@@ -246,6 +246,7 @@ fn timelapse_pause_resume_clear_replace_and_replay_decode() {
         .unwrap();
     assert_eq!(recorder.flush_and_collect().len(), 1);
 
+    let first_only = recorder.capture_boundary();
     // Pause recording -> commit should NOT be captured.
     recorder.set_enabled(false);
     assert!(!recorder.is_enabled());
@@ -305,6 +306,7 @@ fn timelapse_pause_resume_clear_replace_and_replay_decode() {
     assert!(recorder.render_frame_at_progress(0.5, 128, 128).is_none());
 
     recorder.replace_frames(captured);
+    assert_eq!(first_only.collect().len(), 1);
     assert_eq!(recorder.frame_count(), 2);
     assert!(recorder.render_frame_at_progress(1.0, 128, 128).is_some());
 }
@@ -688,6 +690,7 @@ fn trajectory_replay_respects_layer_z_flood_fill_clear_and_commit_removal() {
             tolerance_u8: 25,
             close_gap_px: 2,
             expand_px: 1,
+            expand_px_signed: None,
             clip_roi: None,
             mask_bounds: None,
             mask_rle: None,
@@ -800,6 +803,7 @@ fn trajectory_replay_fill_spread_animation_progresses_smoothly() {
             tolerance_u8: 25,
             close_gap_px: 1,
             expand_px: 1,
+            expand_px_signed: None,
             clip_roi: None,
             mask_bounds: None,
             mask_rle: None,
@@ -912,6 +916,7 @@ fn recorded_flood_fill_honors_clip_roi_and_isolates_stray_lineart_seed() {
             tolerance_u8: 36,
             close_gap_px: 1,
             expand_px: 0,
+            expand_px_signed: None,
             clip_roi: Some([20, 20, 50, 50]),
             mask_bounds: None,
             mask_rle: None,
@@ -964,6 +969,7 @@ fn trajectory_replay_honors_clipping_mask_blend_mode_opacity_and_lock_alpha() {
             tolerance_u8: 10,
             close_gap_px: 0,
             expand_px: 0,
+            expand_px_signed: None,
             clip_roi: Some([20, 20, 40, 40]),
             mask_bounds: None,
             mask_rle: None,
@@ -1148,6 +1154,7 @@ fn trajectory_mp4_many_fills_followed_by_strokes_respects_target_duration_and_an
                 tolerance_u8: 0,
                 close_gap_px: 0,
                 expand_px: 0,
+                expand_px_signed: None,
                 clip_roi: Some([bx, by, 8, 6]),
                 mask_bounds: Some([bx, by, 8, 6]),
                 mask_rle: Some(vec![0, 48]),
@@ -1698,6 +1705,7 @@ fn codex2_tilted_stroke_and_ruler_clip_base_and_mix_op_replay() {
         dilution_u8: 0,
         keep_opacity: false,
         color_amount_u8: 255,
+        pressure_strength: false,
     });
     let frame = traj.render_replay_rgba_with_options(
         128,
@@ -1872,6 +1880,7 @@ fn legacy_soft_blend_record_ignores_new_preset_pressure_defaults() {
         pressure_color_load_u8: 0,
         pressure_blending_u8: 0,
         pressure_dilution_u8: 0,
+        pressure_strength: false,
     };
     rec.set_last_mix_op(old);
     let render = |r: &TrajectoryRecorder| {
@@ -1957,6 +1966,7 @@ fn trajectory_replay_respects_watercolor_color_amount_and_legacy_default() {
         dilution_u8: 0,
         keep_opacity: false,
         color_amount_u8: 0,
+        pressure_strength: false,
     });
     let frame_zero = zero_load.render_replay_rgba_with_options(128, 128, 1.0, opts);
     let idx = (64 * 128 + 64) * 4;
@@ -2114,6 +2124,7 @@ fn trajectory_replay_pigment_mix_regular_and_watercolor_yield_green_transitions(
         dilution_u8: 0,
         keep_opacity: false,
         color_amount_u8: 192,
+        pressure_strength: false,
     });
     let frame_wc = traj_wc.render_replay_rgba_with_options(128, 128, 1.0, opts);
     assert!(
@@ -2191,6 +2202,7 @@ fn trajectory_replay_wet_mix_pigment_single_dab_matches_linear_mixing() {
         dilution_u8: 0,
         keep_opacity: false,
         color_amount_u8: 192,
+        pressure_strength: false,
     };
     traj.set_last_mix_op(mix_op);
     let replay = traj.render_replay_rgba_with_options(128, 128, 1.0, opts);
@@ -4517,4 +4529,1358 @@ fn wacom_pressure_roundtrip_preserves_stationary_levels_and_long_hops() {
     );
     recorder.remove_by_commit_id(55);
     assert_eq!(recorder.stats().compressed_bytes, 0);
+}
+
+#[test]
+fn m12_04_timelapse_replays_low_opacity_binary_pen_and_pressure_blur() {
+    use saier_timelapse::{
+        RecordedBrushOverrides, RecordedMixKind, RecordedMixOp, TrajectoryReplayOptions,
+    };
+
+    // 1. Binary pen at 25% opacity replays uniform non-white pixels with zero AA fringe.
+    let mut bin_rec = TrajectoryRecorder::new();
+    bin_rec.record_stroke(
+        1,
+        "binary_pen",
+        [0.0, 0.0, 0.0, 1.0],
+        8.0,
+        0.25,
+        1.0,
+        false,
+        &[StrokePoint {
+            x: 32.5,
+            y: 32.5,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 0.0,
+        }],
+    );
+    bin_rec.set_last_brush_overrides(RecordedBrushOverrides {
+        binary_mode: Some(true),
+        ..RecordedBrushOverrides::default()
+    });
+    let bin_frame = bin_rec.render_replay_rgba_with_options(
+        64,
+        64,
+        1.0,
+        TrajectoryReplayOptions {
+            paper_rgba: [255, 255, 255, 255],
+            show_cursor: false,
+            include_hover: false,
+            animate_fills: false,
+        },
+    );
+    let mut painted_vals = std::collections::BTreeSet::new();
+    for px in bin_frame.as_chunks::<4>().0 {
+        if *px != [255, 255, 255, 255] {
+            assert_eq!(px[0], px[1]);
+            assert_eq!(px[1], px[2]);
+            assert!(
+                px[0] > 140 && px[0] < 230,
+                "unexpected low-opacity binary color {px:?}"
+            );
+            painted_vals.insert(px[0]);
+        }
+    }
+    assert_eq!(
+        painted_vals.len(),
+        1,
+        "low-opacity binary pen must have zero AA edge shades: {painted_vals:?}"
+    );
+
+    // 2. Blur replay respects pressure modulation when `pressure_strength: true`
+    // and preserves legacy constant-strength replay when omitted from JSON.
+    let replay_blur = |pressure: f32, pressure_strength: bool, strip_json_flag: bool| -> (u8, u8) {
+        let mut r = TrajectoryRecorder::new();
+        r.record_stroke(
+            1,
+            "pen",
+            [1.0, 0.0, 0.0, 1.0],
+            12.0,
+            1.0,
+            1.0,
+            false,
+            &[
+                StrokePoint {
+                    x: 24.0,
+                    y: 32.0,
+                    pressure: 1.0,
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                    time_ms: 0.0,
+                },
+                StrokePoint {
+                    x: 24.0,
+                    y: 44.0,
+                    pressure: 1.0,
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                    time_ms: 5.0,
+                },
+            ],
+        );
+        r.set_last_brush_overrides(RecordedBrushOverrides {
+            binary_mode: Some(true),
+            ..RecordedBrushOverrides::default()
+        });
+        r.record_stroke(
+            1,
+            "blur",
+            [0.0, 0.0, 0.0, 1.0],
+            12.0,
+            0.95,
+            0.35,
+            false,
+            &[
+                StrokePoint {
+                    x: 36.5,
+                    y: 38.0,
+                    pressure,
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                    time_ms: 10.0,
+                },
+                StrokePoint {
+                    x: 37.5,
+                    y: 38.0,
+                    pressure,
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                    time_ms: 15.0,
+                },
+            ],
+        );
+        r.set_last_mix_op(RecordedMixOp {
+            kind: RecordedMixKind::Blur,
+            strength_u8: 242,
+            hardness_u8: 90,
+            persistence_u8: 128,
+            blending_u8: 0,
+            pressure_color_load_u8: 0,
+            pressure_blending_u8: 0,
+            pressure_dilution_u8: 0,
+            dilution_u8: 0,
+            keep_opacity: false,
+            color_amount_u8: 0,
+            pressure_strength,
+        });
+        if strip_json_flag {
+            let mut val = serde_json::to_value(r.strokes()).unwrap();
+            val[1]["mix_op"]
+                .as_object_mut()
+                .unwrap()
+                .remove("pressure_strength");
+            r.replace_strokes(serde_json::from_value(val).unwrap());
+            assert!(!r.strokes()[1].mix_op.unwrap().pressure_strength);
+        }
+        let frame = r.render_replay_rgba_with_options(
+            64,
+            64,
+            1.0,
+            TrajectoryReplayOptions {
+                paper_rgba: [255, 255, 255, 255],
+                show_cursor: false,
+                include_hover: false,
+                animate_fills: false,
+            },
+        );
+        // Outside edge x=36 (center 36.5) is white paper before blur: softening bleeds red in, lowering G.
+        // Inside edge x=35 (center 35.5) is solid red before blur: softening blends white in, raising G.
+        (frame[(38 * 64 + 36) * 4 + 1], frame[(38 * 64 + 35) * 4 + 1])
+    };
+    let (out_g_light, in_g_light) = replay_blur(0.15, true, false);
+    let (out_g_firm, in_g_firm) = replay_blur(1.0, true, false);
+    assert!(
+        out_g_firm < out_g_light && out_g_light < 255,
+        "expected firm blur replay (outside green={out_g_firm}) to bleed more red than light blur replay (green={out_g_light})"
+    );
+    assert!(
+        in_g_firm > in_g_light,
+        "expected firm blur replay (inside green={in_g_firm}) to soften more than light blur replay (green={in_g_light})"
+    );
+    assert_eq!(
+        replay_blur(0.15, false, true),
+        replay_blur(1.0, false, true),
+        "legacy Blur JSON without pressure_strength must replay constant strength regardless of pressure"
+    );
+
+    // 3. 1px binary replay at integer coordinate (10.0, 10.0) anchors to exact single pixel (10, 10).
+    let mut bin1_rec = TrajectoryRecorder::new();
+    bin1_rec.record_stroke(
+        1,
+        "binary_pen",
+        [0.0, 0.0, 0.0, 1.0],
+        0.5,
+        0.4,
+        1.0,
+        false,
+        &[StrokePoint {
+            x: 10.0,
+            y: 10.0,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 0.0,
+        }],
+    );
+    bin1_rec.set_last_brush_overrides(RecordedBrushOverrides {
+        binary_mode: Some(true),
+        ..RecordedBrushOverrides::default()
+    });
+    let bin1_frame = bin1_rec.render_replay_rgba_with_options(
+        32,
+        32,
+        1.0,
+        TrajectoryReplayOptions {
+            paper_rgba: [255, 255, 255, 255],
+            show_cursor: false,
+            include_hover: false,
+            animate_fills: false,
+        },
+    );
+    let mut bin1_coords = Vec::new();
+    for y in 8..=12 {
+        for x in 8..=12 {
+            let idx = (y * 32 + x) * 4;
+            if bin1_frame[idx] < 255 {
+                bin1_coords.push((x, y));
+            }
+        }
+    }
+    assert_eq!(
+        bin1_coords,
+        vec![(10, 10)],
+        "expected 1px binary replay at (10.0, 10.0) to anchor single pixel (10, 10), got {bin1_coords:?}"
+    );
+}
+
+#[test]
+fn m12_05_codex_round11_stamp_v2_preserves_legacy_binary_pen_replay() {
+    use saier_timelapse::{RecordedBrushOverrides, TrajectoryReplayOptions};
+
+    let mut rec = TrajectoryRecorder::new();
+    rec.record_stroke(
+        1,
+        "binary_pen",
+        [0.0, 0.0, 0.0, 1.0],
+        8.0,
+        0.25,
+        1.0,
+        false,
+        &[StrokePoint {
+            x: 32.5,
+            y: 32.5,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 0.0,
+        }],
+    );
+    rec.set_last_brush_overrides(RecordedBrushOverrides {
+        binary_mode: Some(true),
+        ..RecordedBrushOverrides::default()
+    });
+    assert!(rec.strokes()[0].stamp_v2);
+
+    // Strip `stamp_v2` to simulate a legacy pre-M12-04 trajectory file: 25% opacity binary_pen
+    // thresholded after opacity (0.25 < 0.5) and painted nothing.
+    let mut legacy_val = serde_json::to_value(rec.strokes()).unwrap();
+    legacy_val[0].as_object_mut().unwrap().remove("stamp_v2");
+    rec.replace_strokes(serde_json::from_value(legacy_val).unwrap());
+    assert!(!rec.strokes()[0].stamp_v2);
+
+    let legacy_frame = rec.render_replay_rgba_with_options(
+        64,
+        64,
+        1.0,
+        TrajectoryReplayOptions {
+            paper_rgba: [255, 255, 255, 255],
+            show_cursor: false,
+            include_hover: false,
+            animate_fills: false,
+        },
+    );
+    assert!(
+        legacy_frame
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| *px == [255, 255, 255, 255]),
+        "legacy pre-M12-04 25% binary_pen replay must retain original blank output"
+    );
+}
+
+#[test]
+fn m12_05_codex_round12_legacy_blur_smudge_preset_and_custom_texture_replay() {
+    use saier_brush::CustomBrushTexture;
+    use saier_timelapse::{RecordedBrushOverrides, RecordedTipBitmap, TrajectoryReplayOptions};
+
+    let pts = vec![
+        StrokePoint {
+            x: 12.0,
+            y: 32.0,
+            pressure: 0.35,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 0.0,
+        },
+        StrokePoint {
+            x: 52.0,
+            y: 32.0,
+            pressure: 0.85,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 40.0,
+        },
+    ];
+    let replay_opts = TrajectoryReplayOptions {
+        paper_rgba: [255, 255, 255, 255],
+        show_cursor: false,
+        include_hover: false,
+        animate_fills: false,
+    };
+    let make_legacy_rec = |preset_id: &str| -> Vec<u8> {
+        let mut rec = TrajectoryRecorder::new();
+        rec.record_stroke(
+            1,
+            preset_id,
+            [0.1, 0.2, 0.8, 1.0],
+            10.0,
+            0.8,
+            0.5,
+            false,
+            &pts,
+        );
+        let mut val = serde_json::to_value(rec.strokes()).unwrap();
+        val[0].as_object_mut().unwrap().remove("stamp_v2");
+        rec.replace_strokes(serde_json::from_value(val).unwrap());
+        rec.render_replay_rgba_with_options(64, 64, 1.0, replay_opts)
+    };
+
+    let legacy_pen = make_legacy_rec("pen");
+    let legacy_blur = make_legacy_rec("blur");
+    let legacy_smudge = make_legacy_rec("smudge");
+    assert_eq!(
+        legacy_blur, legacy_pen,
+        "legacy archived 'blur' records (no stamp_v2) must preserve Pen fallback replay"
+    );
+    assert_eq!(
+        legacy_smudge, legacy_pen,
+        "legacy archived 'smudge' records (no stamp_v2) must preserve Pen fallback replay"
+    );
+
+    let mut modern_blur = TrajectoryRecorder::new();
+    modern_blur.record_stroke(1, "blur", [0.1, 0.2, 0.8, 1.0], 10.0, 0.8, 0.5, false, &pts);
+    let modern_blur_frame = modern_blur.render_replay_rgba_with_options(64, 64, 1.0, replay_opts);
+    assert_ne!(
+        modern_blur_frame, legacy_blur,
+        "modern stamp_v2 blur preset differs from legacy Pen fallback"
+    );
+
+    // 2. Custom bitmap paper texture + texture_scale replay modulates stroke pixels cleanly.
+    let mut checker_alpha = Vec::with_capacity(64);
+    for y in 0..8 {
+        for x in 0..8 {
+            checker_alpha.push(if ((x / 4) + (y / 4)) % 2 == 0 { 255 } else { 0 });
+        }
+    }
+    let checker_tex = CustomBrushTexture::new("Checker", 8, 8, checker_alpha).unwrap();
+    let rec_with_tex = |tex: Option<&CustomBrushTexture>, scale: f32| -> Vec<u8> {
+        let mut rec = TrajectoryRecorder::new();
+        rec.record_stroke(1, "pen", [0.0, 0.0, 0.0, 1.0], 12.0, 1.0, 0.85, false, &pts);
+        if let Some(t) = tex {
+            rec.set_last_brush_overrides(RecordedBrushOverrides {
+                custom_texture: Some(RecordedTipBitmap::from_texture("paper", t)),
+                texture_strength_u8: Some(230),
+                texture_scale: Some(scale),
+                ..RecordedBrushOverrides::default()
+            });
+        }
+        rec.render_replay_rgba_with_options(64, 64, 1.0, replay_opts)
+    };
+    let untextured = rec_with_tex(None, 1.0);
+    let tex_s1 = rec_with_tex(Some(&checker_tex), 1.0);
+    let tex_s25 = rec_with_tex(Some(&checker_tex), 2.5);
+    assert_ne!(tex_s1, untextured);
+    assert_ne!(tex_s25, untextured);
+    assert_ne!(tex_s25, tex_s1);
+}
+
+#[test]
+fn m12_05_codex_round13_legacy_replay_preserves_dab_generation() {
+    use saier_brush::PressureCurve;
+    use saier_timelapse::{RecordedBrushOverrides, TrajectoryReplayOptions};
+
+    let replay_opts = TrajectoryReplayOptions {
+        paper_rgba: [255, 255, 255, 255],
+        show_cursor: false,
+        include_hover: false,
+        animate_fills: false,
+    };
+
+    // 1. Pre-stamp_v2 stroke with zero pressure & pressure_size.min = 0.0 retains 0.5px dab floor,
+    //    whereas stamp_v2=true skips the 0-radius dab cleanly.
+    let zero_pts = vec![
+        StrokePoint {
+            x: 20.0,
+            y: 32.0,
+            pressure: 0.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 0.0,
+        },
+        StrokePoint {
+            x: 44.0,
+            y: 32.0,
+            pressure: 0.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 20.0,
+        },
+    ];
+    let mut rec_zero = TrajectoryRecorder::new();
+    rec_zero.record_stroke(
+        1,
+        "pen",
+        [0.0, 0.0, 0.0, 1.0],
+        12.0,
+        1.0,
+        1.0,
+        false,
+        &zero_pts,
+    );
+    rec_zero.set_last_brush_overrides(RecordedBrushOverrides {
+        pressure_curves: Some([
+            PressureCurve::with_gamma(1.0, 0.0, 1.0),
+            PressureCurve::with_gamma(1.0, 1.0, 1.0),
+        ]),
+        ..RecordedBrushOverrides::default()
+    });
+    let v2_zero_frame = rec_zero.render_replay_rgba_with_options(64, 64, 1.0, replay_opts);
+    assert!(
+        v2_zero_frame
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|px| *px == [255, 255, 255, 255]),
+        "stamp_v2 stroke with 0-pressure and min=0.0 curve must skip zero-radius dabs"
+    );
+
+    let mut legacy_val = serde_json::to_value(rec_zero.strokes()).unwrap();
+    legacy_val[0].as_object_mut().unwrap().remove("stamp_v2");
+    rec_zero.replace_strokes(serde_json::from_value(legacy_val).unwrap());
+    assert!(!rec_zero.strokes()[0].stamp_v2);
+    let legacy_zero_frame = rec_zero.render_replay_rgba_with_options(64, 64, 1.0, replay_opts);
+    assert!(
+        legacy_zero_frame
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| *px != [255, 255, 255, 255]),
+        "pre-stamp_v2 stroke must retain legacy 0.5px dab floor during dab generation"
+    );
+
+    // 2. Legacy `binary_pen` (no stamp_v2) uses legacy Pen spacing/pressure curves before binarization,
+    //    matching a legacy `pen` stroke with binary_mode=true rather than M12-04 binary_pen defaults.
+    let bin_pts = vec![
+        StrokePoint {
+            x: 12.0,
+            y: 32.0,
+            pressure: 0.4,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 0.0,
+        },
+        StrokePoint {
+            x: 52.0,
+            y: 32.0,
+            pressure: 0.4,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 40.0,
+        },
+    ];
+    let mut legacy_bin = TrajectoryRecorder::new();
+    legacy_bin.record_stroke(
+        1,
+        "binary_pen",
+        [0.0, 0.0, 0.0, 1.0],
+        16.0,
+        0.75,
+        1.0,
+        false,
+        &bin_pts,
+    );
+    let mut bin_val = serde_json::to_value(legacy_bin.strokes()).unwrap();
+    bin_val[0].as_object_mut().unwrap().remove("stamp_v2");
+    legacy_bin.replace_strokes(serde_json::from_value(bin_val).unwrap());
+
+    let mut legacy_pen_bin = TrajectoryRecorder::new();
+    legacy_pen_bin.record_stroke(
+        1,
+        "pen",
+        [0.0, 0.0, 0.0, 1.0],
+        16.0,
+        0.75,
+        1.0,
+        false,
+        &bin_pts,
+    );
+    legacy_pen_bin.set_last_brush_overrides(RecordedBrushOverrides {
+        binary_mode: Some(true),
+        ..RecordedBrushOverrides::default()
+    });
+    let mut pen_bin_val = serde_json::to_value(legacy_pen_bin.strokes()).unwrap();
+    pen_bin_val[0].as_object_mut().unwrap().remove("stamp_v2");
+    legacy_pen_bin.replace_strokes(serde_json::from_value(pen_bin_val).unwrap());
+
+    assert_eq!(
+        legacy_bin.render_replay_rgba_with_options(64, 64, 1.0, replay_opts),
+        legacy_pen_bin.render_replay_rgba_with_options(64, 64, 1.0, replay_opts),
+        "legacy binary_pen must preserve original Pen spacing & pressure curves before binarizing"
+    );
+}
+
+#[test]
+fn m12_05_codex_round14_legacy_replay_preserves_5pct_opacity_floor() {
+    use saier_timelapse::TrajectoryReplayOptions;
+
+    let pts = vec![StrokePoint {
+        x: 32.0,
+        y: 32.0,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        time_ms: 0.0,
+    }];
+    let replay_opts = TrajectoryReplayOptions {
+        paper_rgba: [255, 255, 255, 255],
+        show_cursor: false,
+        include_hover: false,
+        animate_fills: false,
+    };
+
+    let make_rec = |opacity: f32, strip_v2: bool| -> Vec<u8> {
+        let mut rec = TrajectoryRecorder::new();
+        rec.record_stroke(
+            1,
+            "pen",
+            [0.0, 0.0, 0.0, 1.0],
+            12.0,
+            opacity,
+            1.0,
+            false,
+            &pts,
+        );
+        if strip_v2 {
+            let mut val = serde_json::to_value(rec.strokes()).unwrap();
+            val[0].as_object_mut().unwrap().remove("stamp_v2");
+            rec.replace_strokes(serde_json::from_value(val).unwrap());
+        }
+        rec.render_replay_rgba_with_options(64, 64, 1.0, replay_opts)
+    };
+
+    // Archived non-mix stroke at 2% opacity clamps up to legacy 5% floor when stamp_v2 is false,
+    // while stamp_v2=true honors the 1% floor (~2% opacity, lighter than 5%).
+    let legacy_2pct = make_rec(0.02, true);
+    let legacy_5pct = make_rec(0.05, true);
+    let v2_2pct = make_rec(0.02, false);
+    assert_eq!(legacy_2pct, legacy_5pct);
+    assert_ne!(v2_2pct, legacy_2pct);
+}
+
+#[test]
+fn m12_05_codex_round15_legacy_wet_stroke_replay_honors_stamp_v2() {
+    use saier_brush::{
+        apply_mixing_dab_with_dual_tip_and_version, BrushPreset, DabGenerator, SmudgeConfig,
+        SmudgeState,
+    };
+    use saier_scene::{f32_to_u16, u16_to_f32, TileBuffer, TileCoord, TILE_SIZE};
+    use saier_timelapse::{RecordedMixKind, RecordedMixOp, TrajectoryReplayOptions};
+    use std::collections::HashMap;
+
+    let opts = TrajectoryReplayOptions {
+        paper_rgba: [255, 255, 255, 255],
+        show_cursor: false,
+        include_hover: false,
+        animate_fills: false,
+    };
+    let yellow = [1.0_f32, 1.0, 0.0, 1.0];
+    let blue = [0.0_f32, 0.0, 1.0, 1.0];
+    let pt = vec![StrokePoint {
+        x: 32.0,
+        y: 32.0,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        time_ms: 0.0,
+    }];
+    let mix_op = RecordedMixOp {
+        kind: RecordedMixKind::Watercolor,
+        strength_u8: 230,
+        hardness_u8: 255,
+        persistence_u8: 128,
+        blending_u8: 128,
+        pressure_color_load_u8: 0,
+        pressure_blending_u8: 0,
+        pressure_dilution_u8: 0,
+        dilution_u8: 0,
+        keep_opacity: false,
+        color_amount_u8: 255,
+        pressure_strength: false,
+    };
+
+    let build_traj = |strip_v2: bool| -> Vec<u8> {
+        let mut traj = TrajectoryRecorder::new();
+        traj.record_stroke(1, "pen", yellow, 64.0, 1.0, 1.0, false, &pt);
+        traj.record_stroke(1, "pen", blue, 0.8, 230.0 / 255.0, 1.0, false, &pt);
+        traj.set_last_mix_op(mix_op);
+        if strip_v2 {
+            let mut val = serde_json::to_value(traj.strokes()).unwrap();
+            val[1].as_object_mut().unwrap().remove("stamp_v2");
+            traj.replace_strokes(serde_json::from_value(val).unwrap());
+        }
+        traj.render_replay_rgba_with_options(64, 64, 1.0, opts)
+    };
+
+    let legacy_replay = build_traj(true);
+    let v2_replay = build_traj(false);
+    assert_ne!(
+        legacy_replay, v2_replay,
+        "small hard procedural watercolor dab must differ between legacy stamp_v2=false and stamp_v2=true"
+    );
+
+    // Direct reference using apply_mixing_dab_with_dual_tip_and_version(..., false) must match bit-for-bit.
+    let mut ref_tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
+    let mut base_tile = TileBuffer::new_empty();
+    let yellow_px = [f32_to_u16(1.0), f32_to_u16(1.0), 0, f32_to_u16(1.0)];
+    for ly in 0..TILE_SIZE {
+        for lx in 0..TILE_SIZE {
+            base_tile.set_pixel(lx, ly, yellow_px);
+        }
+    }
+    ref_tiles.insert(TileCoord { x: 0, y: 0 }, base_tile);
+
+    let mut preset = BrushPreset::from_id("pen", 0.8);
+    preset.opacity = f32::from(230_u8) / 255.0;
+    preset.hardness = 1.0;
+    preset.legacy_dab_radius = true;
+    preset.legacy_tilt = true;
+    let mut dg = DabGenerator::new();
+    dg.begin_stroke();
+    let mut dabs = dg.add_point(&preset, blue, pt[0]);
+    dabs.extend(dg.finish_stroke(&preset, blue));
+
+    let cfg = SmudgeConfig {
+        persistence: f32::from(mix_op.persistence_u8) / 255.0,
+        hardness: f32::from(mix_op.hardness_u8) / 255.0,
+        strength: (f32::from(mix_op.strength_u8) / 255.0).clamp(0.15, 1.0),
+        blending: f32::from(mix_op.blending_u8) / 255.0,
+        paint_load: [
+            blue[0],
+            blue[1],
+            blue[2],
+            blue[3].clamp(0.15, 1.0) * (f32::from(mix_op.color_amount_u8) / 255.0),
+        ],
+        ..SmudgeConfig::default()
+    };
+    let mut mix_state = SmudgeState::default();
+    for dab in &dabs {
+        apply_mixing_dab_with_dual_tip_and_version(
+            &mut ref_tiles,
+            None,
+            &mut mix_state,
+            &cfg,
+            dab,
+            false,
+            None,
+            None,
+            None,
+            None,
+            false,
+        );
+    }
+    let tile = ref_tiles.get(&TileCoord { x: 0, y: 0 }).unwrap();
+    for y in 29..=35 {
+        for x in 29..=35 {
+            let raw = tile.get_pixel(x, y);
+            let a = u16_to_f32(raw[3]);
+            let expected = [
+                ((u16_to_f32(raw[0]) / a) * 255.0).round().clamp(0.0, 255.0) as u8,
+                ((u16_to_f32(raw[1]) / a) * 255.0).round().clamp(0.0, 255.0) as u8,
+                ((u16_to_f32(raw[2]) / a) * 255.0).round().clamp(0.0, 255.0) as u8,
+                (a * 255.0).round().clamp(0.0, 255.0) as u8,
+            ];
+            let idx = ((y as usize) * 64 + (x as usize)) * 4;
+            assert_eq!(
+                &legacy_replay[idx..idx + 4],
+                &expected,
+                "legacy wet replay pixel ({x}, {y}) mismatch"
+            );
+        }
+    }
+}
+
+#[test]
+fn m12_05_codex_round16_legacy_media_paper_wetness_and_binary_alias_gating() {
+    use saier_brush::{
+        stamp_media_dab_with_tips_alpha_lock_and_version, BrushPreset, CustomBrushTexture,
+        DabGenerator, MediaPhysicsParams,
+    };
+    use saier_scene::{ImpastoLighting, TileBuffer, TileCoord, MEDIA_CH_HEIGHT};
+    use saier_timelapse::{RecordedBrushOverrides, RecordedTipBitmap, TrajectoryReplayOptions};
+    use std::collections::{HashMap, HashSet};
+
+    let replay_opts = TrajectoryReplayOptions {
+        paper_rgba: [255, 255, 255, 255],
+        show_cursor: false,
+        include_hover: false,
+        animate_fills: false,
+    };
+    let pt = vec![StrokePoint {
+        x: 32.0,
+        y: 32.0,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        time_ms: 0.0,
+    }];
+
+    // 1. Unversioned (!stamp_v2) media stamping matches stamp_media_dab_with_tips_alpha_lock_and_version(..., false)
+    // and differs from stamp_v2=true for a small hard procedural dab.
+    let render_impasto = |strip_v2: bool| -> Vec<u8> {
+        let mut traj = TrajectoryRecorder::new();
+        traj.record_stroke_complete(
+            1,
+            None,
+            None,
+            "pen",
+            [0.4, 0.4, 0.4, 1.0],
+            1.2,
+            0.9,
+            1.0,
+            false,
+            &pt,
+            None,
+            Some(RecordedBrushOverrides {
+                impasto_depth: Some(1.0),
+                impasto_gloss: Some(0.5),
+                ..RecordedBrushOverrides::default()
+            }),
+        );
+        traj.record_set_impasto_lighting(
+            ImpastoLighting {
+                enabled: true,
+                azimuth_deg: 0.0,
+                elevation_deg: 35.0,
+                strength: 2.5,
+                specular: 1.5,
+            },
+            None,
+        );
+        if strip_v2 {
+            let mut val = serde_json::to_value(traj.strokes()).unwrap();
+            val[0].as_object_mut().unwrap().remove("stamp_v2");
+            traj.replace_strokes(serde_json::from_value(val).unwrap());
+        }
+        traj.render_replay_rgba_with_options(64, 64, 1.0, replay_opts)
+    };
+    assert_ne!(
+        render_impasto(true),
+        render_impasto(false),
+        "legacy unversioned media stamping must differ from stamp_v2=true"
+    );
+
+    // Sanity check direct media stamper API matches the same stamp_v2 gate on edge pixel (31, 32).
+    let mut p = BrushPreset::from_id("pen", 1.2);
+    p.opacity = 0.9;
+    p.hardness = 1.0;
+    let mut dg = DabGenerator::new();
+    dg.begin_stroke();
+    let dabs = dg.add_point(&p, [0.4, 0.4, 0.4, 1.0], pt[0]);
+    let media_params = MediaPhysicsParams {
+        impasto_depth: 1.0,
+        impasto_gloss: 0.5,
+        ..MediaPhysicsParams::default()
+    };
+    let sample_media_edge = |stamp_v2: bool| -> u16 {
+        let mut media: HashMap<TileCoord, TileBuffer> = HashMap::new();
+        let mut touched = HashSet::new();
+        let base_media = |_coord: TileCoord| -> Option<TileBuffer> { None };
+        let no_color = |_coord: TileCoord| -> Option<TileBuffer> { None };
+        for dab in &dabs {
+            stamp_media_dab_with_tips_alpha_lock_and_version(
+                &mut media,
+                &base_media,
+                dab,
+                &media_params,
+                false,
+                false,
+                None,
+                Some(&no_color),
+                None,
+                None,
+                None,
+                None,
+                &mut touched,
+                stamp_v2,
+            );
+        }
+        media
+            .get(&TileCoord { x: 0, y: 0 })
+            .map_or(0, |b| b.get_pixel(31, 32)[MEDIA_CH_HEIGHT])
+    };
+    assert_ne!(sample_media_edge(true), sample_media_edge(false));
+
+    // 2. Recorded paper texture modulates wetness deposits in stamp_media_dab and visible watercolor diffusion.
+    let render_wet_paper = |fill_byte: u8| -> Vec<u8> {
+        let mut traj = TrajectoryRecorder::new();
+        let tex = CustomBrushTexture::new("paper", 8, 8, vec![fill_byte; 64]).unwrap();
+        traj.record_stroke_complete(
+            1,
+            None,
+            None,
+            "pen",
+            [0.1, 0.3, 0.9, 1.0],
+            8.0,
+            0.55,
+            0.5,
+            false,
+            &pt,
+            None,
+            Some(RecordedBrushOverrides {
+                water_amount: Some(1.0),
+                water_diffusion: Some(0.9),
+                custom_texture: Some(RecordedTipBitmap::from_texture("paper", &tex)),
+                texture_strength_u8: Some(0),
+                ..RecordedBrushOverrides::default()
+            }),
+        );
+        traj.render_replay_rgba_with_options(64, 64, 1.0, replay_opts)
+    };
+    assert_ne!(
+        render_wet_paper(0),
+        render_wet_paper(255),
+        "recorded paper texture must modulate wetness deposition & diffusion during replay"
+    );
+
+    // 3. Unversioned (!stamp_v2) `binary` and `binary-pen` aliases replay as Pen (preserving 25% opacity),
+    // while `stamp_v2=true` binarizes them cleanly.
+    let render_alias = |preset_id: &str, strip_v2: bool| -> Vec<u8> {
+        let mut traj = TrajectoryRecorder::new();
+        traj.record_stroke(
+            1,
+            preset_id,
+            [0.0, 0.0, 0.0, 1.0],
+            10.0,
+            0.25,
+            0.5,
+            false,
+            &pt,
+        );
+        if strip_v2 {
+            let mut val = serde_json::to_value(traj.strokes()).unwrap();
+            val[0].as_object_mut().unwrap().remove("stamp_v2");
+            traj.replace_strokes(serde_json::from_value(val).unwrap());
+        }
+        traj.render_replay_rgba_with_options(64, 64, 1.0, replay_opts)
+    };
+    let legacy_pen = render_alias("pen", true);
+    assert_eq!(render_alias("binary", true), legacy_pen);
+    assert_eq!(render_alias("binary-pen", true), legacy_pen);
+    // Center pixel at 25% opacity over white paper stays visible and soft-edged under Pen fallback.
+    let c_idx = (32 * 64 + 32) * 4;
+    assert!(legacy_pen[c_idx] < 210);
+    // Versioned `binary` & `binary-pen` match `binary_pen` with hard binary coverage (zero AA ramp).
+    let v2_bin_canonical = render_alias("binary_pen", false);
+    let v2_bin = render_alias("binary", false);
+    assert_eq!(v2_bin, v2_bin_canonical);
+    assert_eq!(render_alias("binary-pen", false), v2_bin_canonical);
+    assert_ne!(v2_bin, legacy_pen);
+    let mut non_white = v2_bin
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .filter(|&px| px != [255, 255, 255, 255])
+        .collect::<Vec<_>>();
+    non_white.sort_unstable();
+    non_white.dedup();
+    assert_eq!(
+        non_white.len(),
+        1,
+        "versioned binary alias must produce zero AA ramp, got shades: {non_white:?}"
+    );
+}
+
+#[test]
+fn m12_05_codex_round17_timelapse_bitmap_dedup_and_undo_migration() {
+    use saier_brush::{CustomBrushTexture, CustomBrushTip};
+    use saier_timelapse::{
+        bitmap_asset_key, RecordedBrushOverrides, RecordedTipBitmap, TrajectoryReplayOptions,
+    };
+
+    // High-entropy (incompressible / many-run) 128x128 paper texture and 32x32 custom tip.
+    let tex_alpha: Vec<u8> = (0..(128 * 128))
+        .map(|i| (((i * 73) ^ (i >> 3)) & 0xff) as u8)
+        .collect();
+    let tip_alpha: Vec<u8> = (0..(32 * 32))
+        .map(|i| if (i * 19 + 7) % 5 < 3 { 255 } else { 40 })
+        .collect();
+    let tex = CustomBrushTexture::new("noise_paper", 128, 128, tex_alpha.clone()).unwrap();
+    let tip = CustomBrushTip::new("noisy_tip", "Noisy Tip", 32, 32, tip_alpha.clone()).unwrap();
+
+    let rec_tex = RecordedTipBitmap::from_texture("noise_paper", &tex);
+    let rec_tip = RecordedTipBitmap::from_tip(&tip);
+    assert_eq!(
+        rec_tex.content_key(),
+        bitmap_asset_key("noise_paper", 128, 128, &tex_alpha)
+    );
+    assert_eq!(
+        rec_tip.content_key(),
+        bitmap_asset_key("noisy_tip", 32, 32, &tip_alpha)
+    );
+
+    let make_stroke_pts = |idx: usize| {
+        let y = 10.0 + ((idx % 5) as f32) * 10.0;
+        vec![
+            StrokePoint {
+                x: 8.0,
+                y,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 0.0,
+            },
+            StrokePoint {
+                x: 56.0,
+                y,
+                pressure: 1.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: 16.0,
+            },
+        ]
+    };
+
+    // Baseline single-stroke size.
+    let mut single = TrajectoryRecorder::new();
+    single.record_stroke_complete(
+        1,
+        None,
+        Some(1),
+        "pen",
+        [0.0, 0.0, 0.0, 1.0],
+        8.0,
+        1.0,
+        0.5,
+        false,
+        &make_stroke_pts(0),
+        None,
+        Some(RecordedBrushOverrides {
+            tip_id: Some("noisy_tip".to_owned()),
+            custom_primary_tip: Some(rec_tip.clone()),
+            custom_texture: Some(rec_tex.clone()),
+            texture_strength_u8: Some(230),
+            ..RecordedBrushOverrides::default()
+        }),
+    );
+    let single_raw_bytes = single.stats().raw_bytes;
+
+    let mut traj = TrajectoryRecorder::new();
+    for i in 0..20usize {
+        traj.record_stroke_complete(
+            1,
+            None,
+            Some((i + 1) as u64),
+            "pen",
+            [0.0, 0.0, 0.0, 1.0],
+            8.0,
+            1.0,
+            0.5,
+            false,
+            &make_stroke_pts(i),
+            None,
+            Some(RecordedBrushOverrides {
+                tip_id: Some("noisy_tip".to_owned()),
+                custom_primary_tip: Some(rec_tip.clone()),
+                custom_texture: Some(rec_tex.clone()),
+                texture_strength_u8: Some(230),
+                ..RecordedBrushOverrides::default()
+            }),
+        );
+    }
+
+    let strokes = traj.strokes();
+    assert_eq!(strokes.len(), 20);
+    let first_ov = strokes[0].brush_overrides.as_ref().unwrap();
+    assert!(first_ov.custom_primary_tip.is_some());
+    assert!(first_ov.custom_texture.is_some());
+    assert!(first_ov.custom_primary_tip_ref.is_none());
+    assert!(first_ov.custom_texture_ref.is_none());
+
+    for s in &strokes[1..] {
+        let ov = s.brush_overrides.as_ref().unwrap();
+        assert!(ov.custom_primary_tip.is_none());
+        assert!(ov.custom_texture.is_none());
+        assert_eq!(ov.custom_primary_tip_ref, Some(rec_tip.content_key()));
+        assert_eq!(ov.custom_texture_ref, Some(rec_tex.content_key()));
+    }
+
+    let stats = traj.stats();
+    assert!(
+        stats.raw_bytes < single_raw_bytes * 2,
+        "20 deduplicated strokes ({}) should stay well below 2x a single inline stroke ({})",
+        stats.raw_bytes,
+        single_raw_bytes
+    );
+
+    // Build an equivalent un-deduplicated reference (same 20 strokes all inline via replace_strokes? No, render commit 20 alone inline vs deduplicated).
+    let replay_opts = TrajectoryReplayOptions {
+        paper_rgba: [255, 255, 255, 255],
+        show_cursor: false,
+        ..TrajectoryReplayOptions::default()
+    };
+    let blob = traj.encode_zstd().unwrap();
+    let decoded = TrajectoryRecorder::decode_zstd(&blob).unwrap();
+    let mut restored = TrajectoryRecorder::new();
+    restored.replace_strokes(decoded);
+    let dedup_frame = restored.render_replay_rgba_with_options(64, 64, 1.0, replay_opts);
+
+    // Undo commit 1 (inline bitmap owner) -> commit 2 must receive migrated inline bitmaps and replay identically to inline stroke 2..20!
+    let removed = restored.remove_by_commit_id(1);
+    assert_eq!(removed.len(), 1);
+    let new_owner_ov = restored.strokes()[0].brush_overrides.as_ref().unwrap();
+    assert!(new_owner_ov.custom_primary_tip.is_some());
+    assert!(new_owner_ov.custom_texture.is_some());
+    assert!(new_owner_ov.custom_primary_tip_ref.is_none());
+    assert!(new_owner_ov.custom_texture_ref.is_none());
+    assert_eq!(restored.strokes().len(), 19);
+
+    let after_undo_frame = restored.render_replay_rgba_with_options(64, 64, 1.0, replay_opts);
+    // Standalone inline rendering of strokes 2..20 must match after_undo_frame bit-for-bit.
+    let mut ref_tail = TrajectoryRecorder::new();
+    for i in 1..20usize {
+        ref_tail.record_stroke_complete(
+            1,
+            None,
+            Some((i + 1) as u64),
+            "pen",
+            [0.0, 0.0, 0.0, 1.0],
+            8.0,
+            1.0,
+            0.5,
+            false,
+            &make_stroke_pts(i),
+            None,
+            Some(RecordedBrushOverrides {
+                tip_id: Some("noisy_tip".to_owned()),
+                custom_primary_tip: Some(rec_tip.clone()),
+                custom_texture: Some(rec_tex.clone()),
+                texture_strength_u8: Some(230),
+                ..RecordedBrushOverrides::default()
+            }),
+        );
+    }
+    assert_eq!(
+        after_undo_frame,
+        ref_tail.render_replay_rgba_with_options(64, 64, 1.0, replay_opts)
+    );
+    assert_ne!(dedup_frame, vec![255u8; 64 * 64 * 4]);
+
+    // Re-appending removed commit 1 re-deduplicates against surviving commit 2.
+    restored.append_strokes(removed);
+    let last_ov = restored
+        .strokes()
+        .last()
+        .unwrap()
+        .brush_overrides
+        .as_ref()
+        .unwrap();
+    assert!(last_ov.custom_primary_tip.is_none());
+    assert!(last_ov.custom_texture.is_none());
+    assert_eq!(last_ov.custom_primary_tip_ref, Some(rec_tip.content_key()));
+    assert_eq!(last_ov.custom_texture_ref, Some(rec_tex.content_key()));
+}
+
+#[test]
+fn m12_05_codex_round22_corrupt_bitmap_dimensions_and_low_opacity_watercolor() {
+    use saier_brush::{BrushPreset, SmudgeConfig, StrokePoint};
+    use saier_timelapse::{
+        RecordedBrushOverrides, RecordedMixKind, RecordedMixOp, RecordedTipBitmap,
+        TrajectoryRecorder, TrajectoryReplayOptions,
+    };
+
+    // 1. Corrupt huge bitmap dimensions in a tiny RLE payload must fail dimension checks without hanging.
+    let corrupt_bmp = RecordedTipBitmap {
+        id: "bomb".to_owned(),
+        width: 1_000_000,
+        height: 1_000_000,
+        alpha_rle: vec![1, 255],
+    };
+    assert!(!corrupt_bmp.has_valid_dimensions());
+    assert!(corrupt_bmp.try_content_key().is_none());
+    let _ = corrupt_bmp.content_key();
+    assert!(corrupt_bmp.to_tip().is_none());
+    assert!(corrupt_bmp.to_texture().is_none());
+
+    let pt = vec![StrokePoint {
+        x: 16.0,
+        y: 16.0,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        time_ms: 0.0,
+    }];
+    let mut bomb_traj = TrajectoryRecorder::new();
+    bomb_traj.record_stroke_complete(
+        1,
+        None,
+        Some(1),
+        "pen",
+        [0.0, 0.0, 0.0, 1.0],
+        8.0,
+        1.0,
+        0.5,
+        false,
+        &pt,
+        None,
+        Some(RecordedBrushOverrides {
+            custom_primary_tip: Some(corrupt_bmp),
+            ..RecordedBrushOverrides::default()
+        }),
+    );
+    let encoded = bomb_traj.encode_zstd().unwrap();
+    let decoded = TrajectoryRecorder::decode_zstd(&encoded).unwrap();
+    let mut restored = TrajectoryRecorder::new();
+    restored.replace_strokes(decoded);
+    assert!(!restored.has_tip_asset("bomb"));
+    let _ = restored.remove_by_commit_id(1);
+
+    // 2. RecordedMixOp::from_config preserves low-opacity stamp_v2 watercolor strength (0.05 < 0.15).
+    let replay_wc = |strength: f32, legacy_pre_v2: bool| -> u8 {
+        let mut traj = TrajectoryRecorder::new();
+        let mut preset = BrushPreset::default_sai_watercolor_blend(12.0);
+        preset.opacity = strength;
+        let cfg = SmudgeConfig {
+            persistence: 0.72,
+            hardness: 0.5,
+            strength,
+            blending: 0.5,
+            dilution: 0.1,
+            paint_load: [0.0, 0.0, 0.8, 0.8],
+            ..SmudgeConfig::default()
+        };
+        let mix_op = RecordedMixOp::from_config(RecordedMixKind::Watercolor, &cfg, strength, 0.8);
+        assert!(!mix_op.pressure_strength);
+        traj.record_stroke(
+            1,
+            "watercolor",
+            [0.0, 0.0, 0.8, 1.0],
+            12.0,
+            strength,
+            0.5,
+            false,
+            &pt,
+        );
+        traj.set_last_mix_op(mix_op);
+        if legacy_pre_v2 {
+            let mut val = serde_json::to_value(traj.strokes()).unwrap();
+            val[0].as_object_mut().unwrap().remove("stamp_v2");
+            traj.replace_strokes(serde_json::from_value(val).unwrap());
+        }
+        let rgba = traj.render_replay_rgba_with_options(
+            32,
+            32,
+            1.0,
+            TrajectoryReplayOptions {
+                paper_rgba: [255, 255, 255, 255],
+                show_cursor: false,
+                include_hover: false,
+                animate_fills: false,
+            },
+        );
+        // White paper with blue deposit: lower red channel means darker wash.
+        rgba[(16 * 32 + 16) * 4]
+    };
+    let light_wash_r = replay_wc(0.05, false);
+    let medium_wash_r = replay_wc(0.25, false);
+    let legacy_clamped_r = replay_wc(0.05, true);
+    assert!(
+        light_wash_r > legacy_clamped_r,
+        "stamp_v2 low-opacity wash (R={light_wash_r}) must be lighter than legacy 0.15-clamped wash (R={legacy_clamped_r})"
+    );
+    assert!(light_wash_r > medium_wash_r);
+}
+
+#[test]
+fn m12_05_codex_round25_binary_1px_replay_preserves_subpixel_column() {
+    let mut traj = TrajectoryRecorder::new();
+    let ov = saier_timelapse::RecordedBrushOverrides {
+        binary_mode: Some(true),
+        ..Default::default()
+    };
+
+    // Sub-quarter click at x=9.9, y=10.1 paints column 9 live (floor(9.9) == 9) instead of shifting to x=10.
+    let tap = [StrokePoint {
+        x: 9.9,
+        y: 10.1,
+        pressure: 1.0,
+        tilt_x: 0.0,
+        tilt_y: 0.0,
+        time_ms: 0.0,
+    }];
+    traj.record_stroke_complete(
+        1,
+        None,
+        None,
+        "binary_pen",
+        [0.0, 0.0, 0.0, 1.0],
+        0.5,
+        1.0,
+        1.0,
+        false,
+        &tap,
+        None,
+        Some(ov.clone()),
+    );
+
+    // Multi-point stroke with sub-quarter points (9.89 -> 9.94 share quarter-bin 40, then -> 10.60 > 0.5px step)
+    // retains intermediate sub-quarter moves and paints both column 9 and column 10.
+    let seg = [
+        StrokePoint {
+            x: 9.89,
+            y: 12.1,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 0.0,
+        },
+        StrokePoint {
+            x: 9.94,
+            y: 12.1,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 4.0,
+        },
+        StrokePoint {
+            x: 10.60,
+            y: 12.1,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 8.0,
+        },
+    ];
+    traj.record_stroke_complete(
+        1,
+        None,
+        None,
+        "binary_pen",
+        [0.0, 0.0, 0.0, 1.0],
+        0.5,
+        1.0,
+        1.0,
+        false,
+        &seg,
+        None,
+        Some(ov),
+    );
+    assert_eq!(traj.strokes()[1].point_count(), 3);
+    assert_eq!(
+        traj.strokes()[1].exact_points_xy.as_ref().map(Vec::len),
+        Some(3)
+    );
+
+    let json = serde_json::to_string(traj.strokes()).unwrap();
+    let reparsed_strokes: Vec<saier_timelapse::RecordedStroke> =
+        serde_json::from_str(&json).unwrap();
+    let mut reparsed = TrajectoryRecorder::new();
+    reparsed.replace_strokes(reparsed_strokes);
+
+    let rgba = reparsed.render_replay_rgba_with_options(
+        32,
+        32,
+        1.0,
+        saier_timelapse::TrajectoryReplayOptions {
+            paper_rgba: [255, 255, 255, 255],
+            show_cursor: false,
+            include_hover: false,
+            animate_fills: false,
+        },
+    );
+    let red_at = |x: usize, y: usize| rgba[(y * 32 + x) * 4];
+    assert_eq!(
+        red_at(9, 10),
+        0,
+        "1 px binary dab at x=9.9 must paint black column 9 in replay"
+    );
+    assert_eq!(
+        red_at(10, 10),
+        255,
+        "1 px binary dab at x=9.9 must not spill into white column 10 in replay"
+    );
+    assert_eq!(red_at(9, 12), 0);
+    assert_eq!(red_at(10, 12), 0);
+}
+
+#[test]
+fn m12_05_codex_round37_stamp_v2_replay_preserves_authored_05px_radius() {
+    let mut traj = TrajectoryRecorder::new();
+    let pts = [
+        StrokePoint {
+            x: 16.0,
+            y: 16.0,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 0.0,
+        },
+        StrokePoint {
+            x: 24.0,
+            y: 16.0,
+            pressure: 1.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 16.0,
+        },
+    ];
+    for (idx, preset_id) in ["airbrush", "sai2_marker", "watercolor"].iter().enumerate() {
+        traj.record_stroke_complete(
+            1,
+            None,
+            None,
+            preset_id,
+            [0.0, 0.0, 0.0, 1.0],
+            0.5,
+            1.0,
+            1.0,
+            false,
+            &pts,
+            None,
+            None,
+        );
+        let stroke = &traj.strokes()[idx];
+        assert!(stroke.stamp_v2);
+        assert_eq!(stroke.radius_q, 5);
+        let built = stroke.build_preset_for_test();
+        assert!(
+            (built.base_radius - 0.5).abs() < 1e-6,
+            "stamp_v2 preset {preset_id} must preserve 0.5px authored radius, got {}",
+            built.base_radius
+        );
+    }
+
+    // Legacy (non-stamp_v2) `airbrush` record retains constructor radius floor and legacy flag.
+    let mut legacy_val: serde_json::Value =
+        serde_json::to_value(vec![traj.strokes()[0].clone()]).unwrap();
+    legacy_val[0].as_object_mut().unwrap().remove("stamp_v2");
+    let legacy_strokes: Vec<saier_timelapse::RecordedStroke> =
+        serde_json::from_value(legacy_val).unwrap();
+    let legacy_built = legacy_strokes[0].build_preset_for_test();
+    assert!(!legacy_strokes[0].stamp_v2);
+    assert!(legacy_built.legacy_dab_radius);
+    assert!((legacy_built.base_radius - 1.0).abs() < 1e-6);
 }

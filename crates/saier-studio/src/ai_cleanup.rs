@@ -2481,6 +2481,7 @@ pub fn parse_codex_stroke_plan_json(
                 tilt_x: 0.0,
                 tilt_y: 0.0,
                 corner: false,
+                ..VectorPoint::default()
             })
             .collect();
 
@@ -2868,17 +2869,13 @@ impl CleanupProvider for MockCleanupProvider {
                             x: ox + rw * 0.2,
                             y: oy + rh * 0.2,
                             pressure: 0.6,
-                            tilt_x: 0.0,
-                            tilt_y: 0.0,
-                            corner: false,
+                            ..VectorPoint::default()
                         },
                         VectorPoint {
                             x: ox + rw * 0.8,
                             y: oy + rh * 0.8,
                             pressure: 0.8,
-                            tilt_x: 0.0,
-                            tilt_y: 0.0,
-                            corner: false,
+                            ..VectorPoint::default()
                         },
                     ]),
                 };

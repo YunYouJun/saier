@@ -14,8 +14,10 @@ use saier_gpu::{
     PROPOSAL_MODE_RED_BLUE,
 };
 use saier_scene::{
-    f32_to_u16, linear_to_srgb_f32, srgb_to_linear_f32, u16_to_f32, BlendMode, RectU32,
-    SelectionMask, TileBuffer, TileCoord, TileId, TILE_SIZE,
+    compute_tile_bounds, f32_to_u16, linear_to_srgb_f32, srgb_to_linear_f32, u16_to_f32, BlendMode,
+    ColorProfile, DocumentSnapshot, NodeContent, NodeId, RectU32, SceneNode, SelectionMask,
+    SemanticMeta, TileBuffer, TileCoord, TileId, TilePool, DEFAULT_WATERCOLOR_FRINGE_RADIUS,
+    TILE_SIZE,
 };
 
 #[test]
@@ -1788,7 +1790,7 @@ fn wet_mix_fringe_reads_adjacent_pages_without_changing_raw_paint() {
         .unwrap();
     let mut session =
         engine.begin_wet_mix_session(w, h, SmudgeConfig::default(), false, false, None, None);
-    session.set_watercolor_fringe(1.0);
+    session.set_watercolor_fringe_params(1.0, 1.0);
     let left = fill_solid_tile([1.; 4]);
     let mut right = TileBuffer::new_empty();
     for y in 0..128 {
@@ -1820,8 +1822,8 @@ fn wet_mix_fringe_reads_adjacent_pages_without_changing_raw_paint() {
     assert_eq!(red(0, 0), 255);
     assert_eq!(red(255, 32), 255);
     assert_eq!(red(256, 32), 255);
-    // White over transparent darkens to linear 0.35 (sRGB 160) only on the inside.
-    assert!(red(255, 160).abs_diff(160) <= 2);
+    // White over transparent concentrates to encoded ~0.7968 (sRGB 203) only on the inside at radius=1.0.
+    assert!(red(255, 160).abs_diff(203) <= 2, "got {}", red(255, 160));
     assert_eq!(red(254, 160), 255);
 
     // Seed a contrasting background. A clipped blit must update both sides
@@ -1852,6 +1854,194 @@ fn wet_mix_fringe_reads_adjacent_pages_without_changing_raw_paint() {
     let (tiles, _) = session.finish_and_readback().unwrap();
     let (_, raw) = tiles.iter().find(|(coord, _)| coord.x == 0).unwrap();
     assert_eq!(raw.get_pixel(255, 160), [u16::MAX; 4]);
+}
+
+#[test]
+fn gpu_wet_mix_watercolor_fringe_matches_cpu_across_radii() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+    let (w, h) = (512u32, 256u32);
+    let below_white = vec![255u8; (TILE_SIZE * TILE_SIZE * 4) as usize];
+    let peach_lin = [
+        f32_to_u16(srgb_to_linear_f32(1.0)),
+        f32_to_u16(srgb_to_linear_f32(0.78)),
+        f32_to_u16(srgb_to_linear_f32(0.65)),
+        u16::MAX,
+    ];
+    let mut tile0 = TileBuffer::new_empty();
+    let mut tile1 = TileBuffer::new_empty();
+    for y in 40..200u32 {
+        for x in 128..256u32 {
+            tile0.set_pixel(x, y, peach_lin);
+        }
+        for x in 0..128u32 {
+            tile1.set_pixel(x, y, peach_lin);
+        }
+    }
+
+    for radius in [1.0_f32, 6.0, 12.0] {
+        let mut renderer = engine
+            .create_present_renderer(wgpu::TextureFormat::Bgra8UnormSrgb, w, h)
+            .unwrap();
+        let cfg = SmudgeConfig {
+            persistence: 0.72,
+            strength: 0.85,
+            hardness: 0.65,
+            paint_load: [
+                srgb_to_linear_f32(0.95),
+                srgb_to_linear_f32(0.55),
+                srgb_to_linear_f32(0.60),
+                0.9,
+            ],
+            blending: 0.45,
+            dilution: 0.15,
+            ..SmudgeConfig::default()
+        };
+        let mut session = engine.begin_wet_mix_session(w, h, cfg, false, false, None, None);
+        session.set_watercolor_fringe_params(0.85, radius);
+        for (tx, tile) in [(0, &tile0), (1, &tile1)] {
+            assert!(session.ensure_tile_uploaded(
+                TileCoord { x: tx, y: 0 },
+                Some(tile),
+                None,
+                Some(&below_white)
+            ));
+        }
+        let dab = BrushDab {
+            x: 255.0,
+            y: 120.0,
+            radius: 18.0,
+            opacity: 0.9,
+            hardness: 0.65,
+            color: cfg.paint_load,
+            ..Default::default()
+        };
+        // Full-tile damage on both tiles so the entire block edge is blitted cleanly.
+        for tx in 0..2 {
+            session.track_dab_damage(TileCoord { x: tx, y: 0 }, &dab, true);
+        }
+        renderer.apply_wet_mix_for_test(&engine.device, &engine.queue, &mut session, &[dab]);
+        let (gpu_rgba, _) = renderer.render_existing_offscreen_for_test(
+            &engine.device,
+            &engine.queue,
+            &centered_uniforms(w, h, 3 * w, 3 * h, 3.0, 0.0),
+            3 * w,
+            3 * h,
+        );
+
+        let (readback, _) = session.finish_and_readback().unwrap();
+        let mut pool = TilePool::new();
+        let white_tid = pool.insert(fill_solid_tile([1.0; 4])).unwrap();
+        let base_tiles = BTreeMap::from([
+            (TileCoord { x: 0, y: 0 }, white_tid),
+            (TileCoord { x: 1, y: 0 }, white_tid),
+        ]);
+        let mut layer_tiles = BTreeMap::new();
+        for (coord, buf) in readback {
+            if let Some(tid) = pool.insert(buf) {
+                layer_tiles.insert(coord, tid);
+            }
+        }
+        let mut snap = DocumentSnapshot::new_empty(w, h, ColorProfile::default());
+        let root_id = snap.root_id;
+        let nodes = Arc::make_mut(&mut snap.nodes);
+        Arc::make_mut(nodes.get_mut(&root_id).unwrap()).children = vec![NodeId(1), NodeId(2)];
+        nodes.insert(
+            NodeId(1),
+            Arc::new(SceneNode {
+                id: NodeId(1),
+                name: "WhiteBase".to_owned(),
+                parent: Some(root_id),
+                children: Vec::new(),
+                visible: true,
+                opacity: 1.0,
+                blend_mode: BlendMode::Normal,
+                clipping_mask: false,
+                lock_alpha: false,
+                transform: saier_scene::Affine2D::IDENTITY,
+                bounds: compute_tile_bounds(&base_tiles),
+                mask_tiles: None,
+                media_tiles: None,
+                mask_enabled: true,
+                watercolor_fringe: 0.0,
+                watercolor_fringe_radius: DEFAULT_WATERCOLOR_FRINGE_RADIUS,
+                locked: false,
+                selection_source: false,
+                paper_texture: None,
+                semantic: SemanticMeta::default(),
+                content: NodeContent::Raster {
+                    tiles: Arc::new(base_tiles),
+                },
+            }),
+        );
+        nodes.insert(
+            NodeId(2),
+            Arc::new(SceneNode {
+                id: NodeId(2),
+                name: "Fringed".to_owned(),
+                parent: Some(root_id),
+                children: Vec::new(),
+                visible: true,
+                opacity: 1.0,
+                blend_mode: BlendMode::Normal,
+                clipping_mask: false,
+                lock_alpha: false,
+                transform: saier_scene::Affine2D::IDENTITY,
+                bounds: compute_tile_bounds(&layer_tiles),
+                mask_tiles: None,
+                media_tiles: None,
+                mask_enabled: true,
+                watercolor_fringe: 0.85,
+                watercolor_fringe_radius: radius,
+                locked: false,
+                selection_source: false,
+                paper_texture: None,
+                semantic: SemanticMeta::default(),
+                content: NodeContent::Raster {
+                    tiles: Arc::new(layer_tiles),
+                },
+            }),
+        );
+
+        let cpu_rgba = saier_scene::composite_roi(&snap, &pool, RectU32::new(0, 0, w, h));
+        let mut max_diff = 0u8;
+        let mut max_coord = (0u32, 0u32);
+        // Sample inside the safe interior away from the unmapped bottom tile boundary (`y >= 256 - 15`).
+        for y in 20..220u32 {
+            for x in 100..410u32 {
+                let gi = ((3 * y + 1) * (3 * w) + 3 * x + 1) as usize * 4;
+                let ci = (y * w + x) as usize * 4;
+                for ch in 0..3 {
+                    let diff = gpu_rgba[gi + ch].abs_diff(cpu_rgba[ci + ch]);
+                    if diff > max_diff {
+                        max_diff = diff;
+                        max_coord = (x, y);
+                    }
+                }
+            }
+        }
+        assert!(
+            max_diff <= 2,
+            "GPU vs CPU watercolor fringe mismatch at radius={radius}: max_diff={max_diff} at {max_coord:?}"
+        );
+        if radius >= 12.0 {
+            // Confirm 6px inside the top edge (y=46, x=255) is visibly shaded in GPU preview too.
+            let interior_gi = ((3 * 120 + 1) * (3 * w) + 3 * 180 + 1) as usize * 4;
+            let band_gi = ((3 * 46 + 1) * (3 * w) + 3 * 255 + 1) as usize * 4;
+            assert!(
+                gpu_rgba[band_gi + 1] < gpu_rgba[interior_gi + 1] - 4,
+                "expected 6px inward shading at radius=12: band={:?}, interior={:?}",
+                &gpu_rgba[band_gi..band_gi + 3],
+                &gpu_rgba[interior_gi..interior_gi + 3]
+            );
+        }
+    }
 }
 
 #[test]
@@ -4579,6 +4769,312 @@ fn present_renderer_red_blue_proposal_mode_tints_draft_cyan_and_proposal_red() {
         assert!(
             luma(overlap_px) < luma(draft_px) && luma(overlap_px) < luma(prop_px),
             "[{format:?}] expected overlap pixel {overlap_px:?} to be darker than draft {draft_px:?} and proposal {prop_px:?}"
+        );
+    }
+}
+
+#[test]
+fn wet_mix_fringe_preview_excludes_fringe_only_neighbors_from_stroke_damage() {
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+    let (w, h) = (512, 256);
+    let mut renderer = engine
+        .create_present_renderer(wgpu::TextureFormat::Bgra8UnormSrgb, w, h)
+        .unwrap();
+    let mut session =
+        engine.begin_wet_mix_session(w, h, SmudgeConfig::default(), false, false, None, None);
+    session.set_watercolor_fringe_params(1.0, 12.0);
+    let empty = TileBuffer::new_empty();
+    let c0 = TileCoord { x: 0, y: 0 };
+    let c1 = TileCoord { x: 1, y: 0 };
+    for &c in &[c0, c1] {
+        assert!(session.ensure_tile_uploaded(c, Some(&empty), None, None));
+    }
+
+    // Dab centered at x=250 with radius=4 lies strictly inside tile (0,0) (246..254),
+    // while its 12px watercolor fringe reaches tile (1,0) (up to 266).
+    let dab = BrushDab {
+        x: 250.0,
+        y: 128.0,
+        radius: 4.0,
+        opacity: 1.0,
+        color: [0.9, 0.2, 0.2, 1.0],
+        ..Default::default()
+    };
+    assert!(session.track_dab_damage(c0, &dab, false));
+    session.track_preview_damage(c0, &dab, false);
+    session.track_preview_damage(c1, &dab, false);
+    renderer.apply_wet_mix_for_test(&engine.device, &engine.queue, &mut session, &[dab]);
+
+    let damage = session.take_stroke_damage();
+    assert!(
+        damage.contains_key(&c0),
+        "dab-touched tile (0,0) must remain in committed stroke damage"
+    );
+    assert!(
+        !damage.contains_key(&c1),
+        "fringe-only neighbor tile (1,0) must NOT be in committed stroke damage"
+    );
+
+    let display_dirty = session.expand_damage_for_display(&damage);
+    assert!(
+        display_dirty
+            .iter()
+            .any(|r| r.x + r.width >= 262 && r.x <= 246),
+        "display invalidation must expand across the tile boundary by the 12px fringe halo: {display_dirty:?}"
+    );
+}
+
+#[test]
+fn m12_04_cpu_gpu_parity_subpixel_taper_binary_low_opacity_and_smudge_pressure() {
+    use saier_brush::{apply_mixing_dab_with_dual_tip, SmudgeConfig, SmudgeState};
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+    let coord = TileCoord { x: 0, y: 0 };
+
+    // 1. CPU vs GPU compute parity for sub-pixel taper (r=0.15), true 1px (r=0.5),
+    // and binary mode at low (0.25) & high (0.75) opacity.
+    let dabs = [
+        BrushDab {
+            x: 40.5,
+            y: 40.5,
+            radius: 0.5,
+            opacity: 1.0,
+            hardness: 0.9,
+            color: [0.1, 0.2, 0.8, 1.0],
+            ..BrushDab::default()
+        },
+        BrushDab {
+            x: 64.5,
+            y: 40.5,
+            radius: 0.15,
+            opacity: 1.0,
+            hardness: 0.9,
+            color: [0.1, 0.2, 0.8, 1.0],
+            ..BrushDab::default()
+        },
+        BrushDab {
+            x: 112.5,
+            y: 80.5,
+            radius: 6.0,
+            opacity: 0.25,
+            hardness: 1.0,
+            binary_mode: true,
+            color: [0.85, 0.15, 0.15, 1.0],
+            ..BrushDab::default()
+        },
+        BrushDab {
+            x: 160.5,
+            y: 80.5,
+            radius: 6.0,
+            opacity: 0.75,
+            hardness: 1.0,
+            binary_mode: true,
+            color: [0.15, 0.75, 0.25, 1.0],
+            ..BrushDab::default()
+        },
+    ];
+    let mut cpu_tile = TileBuffer::new_empty();
+    for dab in &dabs {
+        rasterize_dab_into_tile(&mut cpu_tile, coord, dab, false, false);
+    }
+    let gpu_tile = engine
+        .dispatch_brush_dabs_on_tile(&TileBuffer::new_empty(), coord, &dabs, false, false)
+        .unwrap();
+    assert_tile_parity(&cpu_tile, &gpu_tile, 256, "m12_04_compute_parity");
+    assert_eq!(gpu_tile.get_pixel(40, 40)[3], 65535);
+    assert_eq!(gpu_tile.get_pixel(40, 39)[3], 0);
+    assert!(gpu_tile.get_pixel(64, 40)[3] > 0 && gpu_tile.get_pixel(64, 40)[3] < 32768);
+    assert!((i32::from(gpu_tile.get_pixel(112, 80)[3]) - i32::from(f32_to_u16(0.25))).abs() <= 4);
+
+    // 2. Live dab overlay shader matches sub-pixel taper and low-opacity binary output.
+    let (cw, ch) = (256u32, 256u32);
+    let mut renderer = engine
+        .create_present_renderer(wgpu::TextureFormat::Bgra8UnormSrgb, cw, ch)
+        .unwrap();
+    let white_bg = vec![255u8; (cw * ch * 4) as usize];
+    let gpu_dabs: Vec<GpuLiveDab> = dabs.iter().map(GpuLiveDab::from_brush_dab).collect();
+    let live_rgba = renderer.render_live_dab_offscreen_for_test(
+        &engine.device,
+        &engine.queue,
+        &white_bg,
+        &gpu_dabs,
+        &centered_uniforms(cw, ch, cw, ch, 1.0, 0.0),
+        cw,
+        ch,
+    );
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let idx = ((y * cw + x) * 4) as usize;
+        [
+            live_rgba[idx],
+            live_rgba[idx + 1],
+            live_rgba[idx + 2],
+            live_rgba[idx + 3],
+        ]
+    };
+    assert_eq!(px(40, 39), [255, 255, 255, 255]);
+    assert!(px(40, 40)[0] < 100 && px(40, 40)[2] > 200);
+    assert!(px(64, 40)[0] < 245 && px(64, 40)[0] > 100);
+    assert!(px(112, 80)[1] < 245 && px(112, 80)[1] > 180);
+
+    // 3. Pure smudge (paint_load.a = 0) CPU vs GPU wet_mix parity for light vs firm pressure.
+    let mut base_tile = TileBuffer::new_empty();
+    for y in 96..160 {
+        for x in 96..136 {
+            base_tile.blend_pixel_over(x, y, [0.9, 0.05, 0.05, 1.0], false);
+        }
+    }
+    let cfg = SmudgeConfig {
+        persistence: 0.78,
+        strength: 0.85,
+        hardness: 0.40,
+        blending: 1.0,
+        dilution: 0.0,
+        paint_load: [0.0, 0.0, 0.0, 0.0],
+        ..SmudgeConfig::default()
+    };
+    let run_smudge = |dab_opacity: f32| -> TileBuffer {
+        let smudge_dabs = [
+            BrushDab {
+                x: 128.0,
+                y: 128.0,
+                radius: 10.0,
+                opacity: dab_opacity,
+                hardness: 0.40,
+                ..BrushDab::default()
+            },
+            BrushDab {
+                x: 136.0,
+                y: 128.0,
+                radius: 10.0,
+                opacity: dab_opacity,
+                hardness: 0.40,
+                ..BrushDab::default()
+            },
+            BrushDab {
+                x: 144.0,
+                y: 128.0,
+                radius: 10.0,
+                opacity: dab_opacity,
+                hardness: 0.40,
+                ..BrushDab::default()
+            },
+        ];
+        let mut cpu_map = HashMap::from([(coord, base_tile.clone())]);
+        let mut cpu_state = SmudgeState::new();
+        for d in &smudge_dabs {
+            apply_mixing_dab_with_dual_tip(
+                &mut cpu_map,
+                None,
+                &mut cpu_state,
+                &cfg,
+                d,
+                false,
+                None,
+                None,
+                None,
+                None,
+            );
+        }
+        let mut gpu_session = engine
+            .begin_wet_mix_session_with_dual_tip(256, 256, cfg, false, false, None, None, None);
+        assert!(gpu_session.ensure_tile_uploaded(coord, Some(&base_tile), None, None));
+        gpu_session.submit_dabs(&smudge_dabs);
+        let (gpu_vec, _) = gpu_session.finish_and_readback().unwrap();
+        let gpu_map: HashMap<TileCoord, TileBuffer> = gpu_vec.into_iter().collect();
+        assert_tile_parity(
+            &cpu_map[&coord],
+            &gpu_map[&coord],
+            512,
+            &format!("smudge_pressure_{dab_opacity}"),
+        );
+        gpu_map.into_iter().next().unwrap().1
+    };
+    let light_res = run_smudge(0.20);
+    let firm_res = run_smudge(0.85);
+    assert!(
+        firm_res.get_pixel(144, 128)[3] > light_res.get_pixel(144, 128)[3] + 5000,
+        "firm smudge ({}) must deposit strictly more pigment than light smudge ({})",
+        firm_res.get_pixel(144, 128)[3],
+        light_res.get_pixel(144, 128)[3]
+    );
+}
+
+#[test]
+fn m12_04_codex_round10_gpu_binary_1px_subpixel_anchor_parity() {
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+    let coord = TileCoord { x: 0, y: 0 };
+    let (cw, ch) = (64u32, 64u32);
+    let mut renderer = engine
+        .create_present_renderer(wgpu::TextureFormat::Bgra8UnormSrgb, cw, ch)
+        .unwrap();
+    let white_bg = vec![255u8; (cw * ch * 4) as usize];
+
+    for &(dx, dy) in &[(10.0_f32, 10.0_f32), (10.0, 10.5), (10.5, 10.5)] {
+        let dab = BrushDab {
+            x: dx,
+            y: dy,
+            radius: 0.5,
+            opacity: 0.35,
+            hardness: 1.0,
+            binary_mode: true,
+            color: [0.0, 0.0, 0.0, 1.0],
+            ..BrushDab::default()
+        };
+        let mut cpu_tile = TileBuffer::new_empty();
+        rasterize_dab_into_tile(&mut cpu_tile, coord, &dab, false, false);
+        let gpu_tile = engine
+            .dispatch_brush_dabs_on_tile(&TileBuffer::new_empty(), coord, &[dab], false, false)
+            .unwrap();
+        assert_tile_parity(&cpu_tile, &gpu_tile, 256, "binary_1px_anchor");
+
+        let mut compute_coords = Vec::new();
+        for py in 8..=12 {
+            for px in 8..=12 {
+                if gpu_tile.get_pixel(px, py)[3] != 0 {
+                    compute_coords.push((px, py));
+                }
+            }
+        }
+        assert_eq!(
+            compute_coords,
+            vec![(10, 10)],
+            "compute binary 1px at ({dx}, {dy}) must paint exact single pixel (10,10)"
+        );
+
+        let live_rgba = renderer.render_live_dab_offscreen_for_test(
+            &engine.device,
+            &engine.queue,
+            &white_bg,
+            &[GpuLiveDab::from_brush_dab(&dab)],
+            &centered_uniforms(cw, ch, cw, ch, 1.0, 0.0),
+            cw,
+            ch,
+        );
+        let mut live_coords = Vec::new();
+        for py in 8..=12 {
+            for px in 8..=12 {
+                let idx = ((py * cw + px) * 4) as usize;
+                if live_rgba[idx] < 250 {
+                    live_coords.push((px, py));
+                }
+            }
+        }
+        assert_eq!(
+            live_coords,
+            vec![(10, 10)],
+            "live overlay binary 1px at ({dx}, {dy}) must paint exact single pixel (10,10)"
         );
     }
 }

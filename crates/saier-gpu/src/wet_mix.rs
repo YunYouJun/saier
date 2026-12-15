@@ -6,10 +6,13 @@ use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
 use saier_brush::{
-    touched_tile_range_for_dab, BrushDab, CustomBrushTexture, CustomBrushTip, SmudgeConfig,
-    SmudgeState,
+    touched_tile_range_for_dab, touched_tile_range_for_disk, BrushDab, CustomBrushTexture,
+    CustomBrushTip, SmudgeConfig, SmudgeState,
 };
-use saier_scene::{RectU32, TileBuffer, TileCoord, TILE_SIZE};
+use saier_scene::{
+    clamp_watercolor_fringe_radius, RectU32, TileBuffer, TileCoord,
+    DEFAULT_WATERCOLOR_FRINGE_RADIUS, TILE_SIZE,
+};
 
 use crate::engine::{GpuError, GpuLiveDab};
 use crate::tile_atlas::PAGE_TABLE_UNMAPPED;
@@ -85,9 +88,13 @@ struct WetMixStepUniform {
     blit_count: u32,
     blit_base: u32,
     watercolor_fringe: f32,
+    watercolor_fringe_radius: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<WetMixStepUniform>() == 48);
+const _: () = assert!(std::mem::size_of::<WetMixStepUniform>() == 64);
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -571,6 +578,7 @@ pub struct GpuWetMixSession {
     grid_w: u32,
     grid_h: u32,
     watercolor_fringe: f32,
+    watercolor_fringe_radius: f32,
     max_slots: u32,
     sample_all: bool,
     config: SmudgeConfig,
@@ -594,6 +602,7 @@ pub struct GpuWetMixSession {
     blit_list_used: usize,
     slot_map: HashMap<TileCoord, u32>,
     stroke_damage: HashMap<TileCoord, RectU32>,
+    preview_damage: HashMap<TileCoord, RectU32>,
     slot_coords: Vec<TileCoord>,
     cap_slots: u32,
     capacity_exceeded: bool,
@@ -799,6 +808,7 @@ impl GpuWetMixSession {
             grid_w,
             grid_h,
             watercolor_fringe: 0.0,
+            watercolor_fringe_radius: DEFAULT_WATERCOLOR_FRINGE_RADIUS,
             max_slots,
             sample_all,
             config,
@@ -822,6 +832,7 @@ impl GpuWetMixSession {
             blit_list_used: 0,
             slot_map: HashMap::new(),
             stroke_damage: HashMap::new(),
+            preview_damage: HashMap::new(),
             slot_coords: Vec::new(),
             cap_slots,
             capacity_exceeded: false,
@@ -982,29 +993,71 @@ impl GpuWetMixSession {
         self.watercolor_fringe = strength.clamp(0.0, 1.0);
     }
 
-    /// Whether preview pixels need a second ring of alpha samples.
+    /// Apply both layer edge strength and radial width `[1.0, 15.0]` to the preview.
+    pub fn set_watercolor_fringe_params(&mut self, strength: f32, radius: f32) {
+        self.watercolor_fringe = strength.clamp(0.0, 1.0);
+        self.watercolor_fringe_radius = clamp_watercolor_fringe_radius(radius);
+    }
+
+    /// Whether preview pixels need a border ring of alpha samples.
     #[must_use]
     pub fn has_watercolor_fringe(&self) -> bool {
         self.watercolor_fringe > 0.001
     }
 
-    /// Accumulate the part of a writable tile covered by this stroke. The
-    /// preview and the final CPU upload use the same document-space bounds.
-    /// Returns true on the first write to this tile (including after a read-only seed).
-    pub fn track_dab_damage(&mut self, coord: TileCoord, dab: &BrushDab, full_tile: bool) -> bool {
+    /// Integer pixel halo margin needed for the active watercolor fringe width (`0` when disabled).
+    #[must_use]
+    pub fn watercolor_fringe_margin(&self) -> u32 {
+        if self.has_watercolor_fringe() {
+            clamp_watercolor_fringe_radius(self.watercolor_fringe_radius).ceil() as u32
+        } else {
+            0
+        }
+    }
+
+    /// Inclusive tile coordinate bounds `(min_tx, max_tx, min_ty, max_ty)` whose writable damage
+    /// rect (including watercolor fringe halo) overlaps `dab`.
+    #[must_use]
+    pub fn damage_tile_range_for_dab(&self, dab: &BrushDab) -> (i32, i32, i32, i32) {
+        if dab.radius <= 0.0 {
+            return (0, -1, 0, -1);
+        }
+        let margin = self.watercolor_fringe_margin();
+        if margin == 0 {
+            return touched_tile_range_for_dab(dab);
+        }
+        let clamped_r = dab.radius.max(0.5);
+        let eff_r = if dab.rotation.abs() > 1e-4 {
+            clamped_r * 1.45
+        } else {
+            clamped_r
+        };
+        touched_tile_range_for_disk(dab.x, dab.y, eff_r + margin as f32)
+    }
+
+    fn merge_dab_damage(
+        map: &mut HashMap<TileCoord, RectU32>,
+        canvas_w: u32,
+        canvas_h: u32,
+        coord: TileCoord,
+        dab: &BrushDab,
+        full_tile: bool,
+        extra_margin: i32,
+    ) -> bool {
         let (ox, oy) = coord.pixel_origin();
-        let right = (ox + TILE_SIZE as i32).min(self.canvas_w as i32);
-        let bottom = (oy + TILE_SIZE as i32).min(self.canvas_h as i32);
+        let right = (ox + TILE_SIZE as i32).min(canvas_w as i32);
+        let bottom = (oy + TILE_SIZE as i32).min(canvas_h as i32);
         let (x0, y0, x1, y1) = if full_tile {
             (ox, oy, right, bottom)
         } else {
-            // Match the rotated tip envelope, plus antialiasing and the layer edge.
+            // Match the rotated tip envelope, plus antialiasing and any optional preview fringe.
+            let clamped_r = dab.radius.max(0.5);
             let r = if dab.rotation.abs() > 1e-4 {
-                dab.radius * 1.45
+                clamped_r * 1.45
             } else {
-                dab.radius
+                clamped_r
             };
-            let pad = r.ceil() as i32 + 2;
+            let pad = r.ceil() as i32 + 1 + extra_margin;
             (
                 (dab.x.floor() as i32 - pad).max(ox),
                 (dab.y.floor() as i32 - pad).max(oy),
@@ -1016,7 +1069,7 @@ impl GpuWetMixSession {
             return false;
         }
         let mut rect = RectU32::new(x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32);
-        if let Some(prev) = self.stroke_damage.get_mut(&coord) {
+        if let Some(prev) = map.get_mut(&coord) {
             let right = (prev.x + prev.width).max(rect.x + rect.width);
             let bottom = (prev.y + prev.height).max(rect.y + rect.height);
             rect.x = rect.x.min(prev.x);
@@ -1026,13 +1079,73 @@ impl GpuWetMixSession {
             *prev = rect;
             return false;
         }
-        self.stroke_damage.insert(coord, rect);
+        map.insert(coord, rect);
         true
+    }
+
+    /// Accumulate the writable part of a tile directly touched by `dab` (excluding fringe-only
+    /// neighbors). Returns true on the first write to this tile.
+    pub fn track_dab_damage(&mut self, coord: TileCoord, dab: &BrushDab, full_tile: bool) -> bool {
+        Self::merge_dab_damage(
+            &mut self.stroke_damage,
+            self.canvas_w,
+            self.canvas_h,
+            coord,
+            dab,
+            full_tile,
+            0,
+        )
+    }
+
+    /// Accumulate preview blit damage for `dab`, including watercolor fringe halos across tile
+    /// boundaries, without marking fringe-only neighbor tiles as committed stroke writes.
+    pub fn track_preview_damage(&mut self, coord: TileCoord, dab: &BrushDab, full_tile: bool) {
+        let fringe_pad = self.watercolor_fringe_margin().max(1) as i32;
+        Self::merge_dab_damage(
+            &mut self.preview_damage,
+            self.canvas_w,
+            self.canvas_h,
+            coord,
+            dab,
+            full_tile,
+            fringe_pad,
+        );
     }
 
     /// Drain dirty regions at pen-up. Read-only fringe neighbours are excluded.
     pub fn take_stroke_damage(&mut self) -> HashMap<TileCoord, RectU32> {
+        self.preview_damage.clear();
         std::mem::take(&mut self.stroke_damage)
+    }
+
+    /// Expands writable stroke damage rectangles by the active watercolor fringe halo
+    /// (clamped to canvas bounds) for display / navigator invalidation without inflating
+    /// GPU readback or commit bounds.
+    #[must_use]
+    pub fn expand_damage_for_display(&self, damage: &HashMap<TileCoord, RectU32>) -> Vec<RectU32> {
+        let pad = if self.has_watercolor_fringe() {
+            self.watercolor_fringe_margin().max(1)
+        } else {
+            0
+        };
+        damage
+            .values()
+            .filter_map(|&rect| {
+                let x0 = rect.x.saturating_sub(pad);
+                let y0 = rect.y.saturating_sub(pad);
+                let x1 = rect
+                    .x
+                    .saturating_add(rect.width)
+                    .saturating_add(pad)
+                    .min(self.canvas_w);
+                let y1 = rect
+                    .y
+                    .saturating_add(rect.height)
+                    .saturating_add(pad)
+                    .min(self.canvas_h);
+                (x1 > x0 && y1 > y0).then_some(RectU32::new(x0, y0, x1 - x0, y1 - y0))
+            })
+            .collect()
     }
 
     /// Returns `true` if `coord` already resides in the GPU tile pool.
@@ -1495,10 +1608,11 @@ impl GpuWetMixSession {
             let sw = (smax_x - smin_x + 1).max(1) as u32;
             let sh = (smax_y - smin_y + 1).max(1) as u32;
 
+            let pad_r = dab.radius.max(0.5);
             let rot_pad = if self.params.has_tip != 0 && dab.rotation.abs() > 1e-4 {
-                (dab.radius * 1.45).ceil() as i32 + 1
+                (pad_r * 1.45).ceil() as i32 + 1
             } else {
-                dab.radius.ceil() as i32 + 1
+                pad_r.ceil() as i32 + 1
             };
             let sx0 = (dab.x.floor() as i32 - rot_pad).clamp(0, grid_max_x);
             let sx1 = (dab.x.ceil() as i32 + rot_pad).clamp(0, grid_max_x);
@@ -1530,12 +1644,16 @@ impl GpuWetMixSession {
                 blit_count: 0,
                 blit_base: 0,
                 watercolor_fringe: 0.0,
+                watercolor_fringe_radius: 0.0,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
             };
             let off = i * self.pipelines.step_stride;
             step_bytes[off..off + std::mem::size_of::<WetMixStepUniform>()]
                 .copy_from_slice(bytemuck::bytes_of(&u));
 
-            let (min_tx, max_tx, min_ty, max_ty) = touched_tile_range_for_dab(dab);
+            let (min_tx, max_tx, min_ty, max_ty) = self.damage_tile_range_for_dab(dab);
             for ty in min_ty.max(0)..=max_ty.min(self.grid_h as i32 - 1) {
                 for tx in min_tx.max(0)..=max_tx.min(self.grid_w as i32 - 1) {
                     let coord = TileCoord { x: tx, y: ty };
@@ -1588,8 +1706,9 @@ impl GpuWetMixSession {
             let vh = (self.canvas_h.saturating_sub(oy)).min(TILE_SIZE);
             if vw > 0 && vh > 0 {
                 let rect = self
-                    .stroke_damage
+                    .preview_damage
                     .get(&coord)
+                    .or_else(|| self.stroke_damage.get(&coord))
                     .copied()
                     .unwrap_or(RectU32::new(ox, oy, vw, vh));
                 dirty_rects.push([rect.x, rect.y, rect.width, rect.height]);
@@ -1648,6 +1767,12 @@ impl GpuWetMixSession {
                     blit_count: blit_entries.len() as u32,
                     blit_base: blit_base as u32,
                     watercolor_fringe: self.watercolor_fringe,
+                    watercolor_fringe_radius: clamp_watercolor_fringe_radius(
+                        self.watercolor_fringe_radius,
+                    ),
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
                 };
                 self.write_or_stage(
                     stage_on_encoder.then_some(&mut *encoder),

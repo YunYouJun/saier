@@ -88,9 +88,7 @@ pub fn sample_catmull_rom_with_pressures(
             x: control_points[0][0],
             y: control_points[0][1],
             pressure: pressure_at(0),
-            tilt_x: 0.0,
-            tilt_y: 0.0,
-            corner: false,
+            ..VectorPoint::default()
         }];
     }
 
@@ -118,9 +116,7 @@ pub fn sample_catmull_rom_with_pressures(
                     x,
                     y,
                     pressure,
-                    tilt_x: 0.0,
-                    tilt_y: 0.0,
-                    corner: false,
+                    ..VectorPoint::default()
                 });
             }
         }
@@ -155,9 +151,7 @@ pub fn sample_catmull_rom_with_pressures(
                     x,
                     y,
                     pressure,
-                    tilt_x: 0.0,
-                    tilt_y: 0.0,
-                    corner: false,
+                    ..VectorPoint::default()
                 });
             }
         }
@@ -182,9 +176,7 @@ pub fn sample_catmull_rom_with_closed(
             x: control_points[0][0],
             y: control_points[0][1],
             pressure: envelope.evaluate(0.5),
-            tilt_x: 0.0,
-            tilt_y: 0.0,
-            corner: false,
+            ..VectorPoint::default()
         }];
     }
 
@@ -245,9 +237,7 @@ pub fn sample_catmull_rom_with_closed(
                 x,
                 y,
                 pressure: envelope.evaluate(u),
-                tilt_x: 0.0,
-                tilt_y: 0.0,
-                corner: false,
+                ..VectorPoint::default()
             }
         })
         .collect()
@@ -282,9 +272,7 @@ pub fn sample_polyline_with_pressures(
             } else {
                 envelope.evaluate(0.5)
             },
-            tilt_x: 0.0,
-            tilt_y: 0.0,
-            corner: false,
+            ..VectorPoint::default()
         }];
     }
 
@@ -318,9 +306,7 @@ pub fn sample_polyline_with_pressures(
                 x,
                 y,
                 pressure,
-                tilt_x: 0.0,
-                tilt_y: 0.0,
-                corner: false,
+                ..VectorPoint::default()
             });
         }
     }
@@ -421,9 +407,7 @@ pub fn sample_path_with_corners(
                 x,
                 y,
                 pressure,
-                tilt_x: 0.0,
-                tilt_y: 0.0,
-                corner: false,
+                ..VectorPoint::default()
             });
         }
     }

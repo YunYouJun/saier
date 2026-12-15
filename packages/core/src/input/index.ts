@@ -11,6 +11,7 @@ export {
   createPressureCurve,
   type PressureCurve,
   type PressureCurveConfig,
+  type PressureCurveGamma,
   type PressureCurvePoint,
   type PressureCurvePreset,
 } from './PressureCurve'

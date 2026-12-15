@@ -1,13 +1,16 @@
 use std::collections::HashMap;
 
-use saier_scene::{TileBuffer, TileCoord, VectorPoint, VectorStroke, VectorStrokeTip, TILE_SIZE};
+use saier_scene::{
+    TileBuffer, TileCoord, VectorPoint, VectorPressureCurve, VectorStroke, VectorStrokeTip,
+    TILE_SIZE,
+};
 
-use crate::input::StrokePoint;
+use crate::input::{PressureCurve, StrokePoint};
 use crate::stroke::{
-    rasterize_dab_into_tile_with_tip, touched_tile_range_for_dab, BrushDab, BrushPreset,
+    rasterize_dab_into_tile_with_version, touched_tile_range_for_dab, BrushDab, BrushPreset,
     DabGenerator,
 };
-use crate::texture::{BrushTextureKind, CustomBrushTip};
+use crate::texture::{BrushTextureKind, CustomBrushTexture, CustomBrushTip};
 
 /// Deterministic Ramer-Douglas-Peucker polyline simplification preserving endpoints and pressure.
 #[must_use]
@@ -92,6 +95,82 @@ pub fn find_nearest_stroke_segment(
     best.map(|(sid, idx, t, proj, _)| (sid, idx, t, proj))
 }
 
+fn valid_ctrl_point(anchor: VectorPoint, offset: Option<[f32; 2]>) -> Option<[f32; 2]> {
+    let [dx, dy] = offset?;
+    (dx.is_finite() && dy.is_finite()).then_some([anchor.x + dx, anchor.y + dy])
+}
+
+/// Returns the Catmull-Rom `(p0_xy, p3_xy)` stencil neighbors for span `points[seg] -> points[seg + 1]`.
+pub(crate) fn vector_span_ctrl_points(points: &[VectorPoint], seg: usize) -> ([f32; 2], [f32; 2]) {
+    let n = points.len();
+    let p1 = points[seg];
+    let p2 = points[seg + 1];
+    let p0 = if p1.corner {
+        let ep = extrapolate_vp(p1, p2);
+        [ep.x, ep.y]
+    } else if let Some(ctrl) = valid_ctrl_point(p1, p1.out_ctrl_offset) {
+        ctrl
+    } else if seg == 0 {
+        let ep = extrapolate_vp(points[0], points[1]);
+        [ep.x, ep.y]
+    } else {
+        [points[seg - 1].x, points[seg - 1].y]
+    };
+    let p3 = if p2.corner {
+        let ep = extrapolate_vp(p2, p1);
+        [ep.x, ep.y]
+    } else if let Some(ctrl) = valid_ctrl_point(p2, p2.in_ctrl_offset) {
+        ctrl
+    } else if seg + 2 < n {
+        [points[seg + 2].x, points[seg + 2].y]
+    } else {
+        let ep = extrapolate_vp(points[n - 1], points[n - 2]);
+        [ep.x, ep.y]
+    };
+    (p0, p3)
+}
+
+/// Evaluates sampled points along a single control-point span `points[seg] -> points[seg + 1]`.
+pub(crate) fn evaluate_vector_span_samples(
+    points: &[VectorPoint],
+    seg: usize,
+    subdivisions_per_segment: usize,
+) -> Vec<VectorPoint> {
+    let n = points.len();
+    debug_assert!(seg + 1 < n);
+    let p1 = points[seg];
+    let p2 = points[seg + 1];
+    let has_span_offsets = p1.out_ctrl_offset.is_some() || p2.in_ctrl_offset.is_some();
+    if (n < 3 && !has_span_offsets) || subdivisions_per_segment <= 1 {
+        return vec![p1, p2];
+    }
+    let subs = subdivisions_per_segment;
+    let seg_corner_both = p1.corner && p2.corner;
+    let (p0, p3) = vector_span_ctrl_points(points, seg);
+
+    let mut out = Vec::with_capacity(subs + 1);
+    for step in 0..=subs {
+        let t = (step as f32) / (subs as f32);
+        let [x, y] = if seg_corner_both {
+            [p1.x + (p2.x - p1.x) * t, p1.y + (p2.y - p1.y) * t]
+        } else {
+            catmull_rom_xy(p0, [p1.x, p1.y], [p2.x, p2.y], p3, t)
+        };
+        let smooth_t = t * t * (3.0 - 2.0 * t);
+        out.push(VectorPoint {
+            x,
+            y,
+            pressure: (p1.pressure + (p2.pressure - p1.pressure) * smooth_t).max(0.02),
+            tilt_x: p1.tilt_x + (p2.tilt_x - p1.tilt_x) * t,
+            tilt_y: p1.tilt_y + (p2.tilt_y - p1.tilt_y) * t,
+            corner: false,
+            in_ctrl_offset: None,
+            out_ctrl_offset: None,
+        });
+    }
+    out
+}
+
 /// Evaluates smooth Catmull-Rom sampled points along `stroke`, preserving per-anchor pressure.
 #[must_use]
 pub fn evaluate_vector_stroke_samples(
@@ -99,56 +178,99 @@ pub fn evaluate_vector_stroke_samples(
     subdivisions_per_segment: usize,
 ) -> Vec<VectorPoint> {
     let n = points.len();
-    if n < 3 || subdivisions_per_segment <= 1 {
+    let has_ctrl_offsets = points
+        .iter()
+        .any(|p| p.in_ctrl_offset.is_some() || p.out_ctrl_offset.is_some());
+    if (n < 3 && !has_ctrl_offsets) || n < 2 || subdivisions_per_segment <= 1 {
         return points.to_vec();
     }
-    let subs = subdivisions_per_segment;
-    let mut out = Vec::with_capacity((n - 1) * subs + 1);
+    let mut out = Vec::with_capacity((n - 1) * subdivisions_per_segment + 1);
     for seg in 0..(n - 1) {
-        let p1 = points[seg];
-        let p2 = points[seg + 1];
-        let seg_corner_both = p1.corner && p2.corner;
-        let p0 = if p1.corner {
-            extrapolate_vp(p1, p2)
-        } else if seg == 0 {
-            extrapolate_vp(points[0], points[1])
-        } else {
-            points[seg - 1]
-        };
-        let p3 = if p2.corner {
-            extrapolate_vp(p2, p1)
-        } else if seg + 2 < n {
-            points[seg + 2]
-        } else {
-            extrapolate_vp(points[n - 1], points[n - 2])
-        };
-
         let start_step = usize::from(seg > 0);
-        for step in start_step..=subs {
-            let t = (step as f32) / (subs as f32);
-            let [x, y] = if seg_corner_both {
-                [p1.x + (p2.x - p1.x) * t, p1.y + (p2.y - p1.y) * t]
-            } else {
-                catmull_rom_xy([p0.x, p0.y], [p1.x, p1.y], [p2.x, p2.y], [p3.x, p3.y], t)
-            };
-            let smooth_t = t * t * (3.0 - 2.0 * t);
-            out.push(VectorPoint {
-                x,
-                y,
-                pressure: (p1.pressure + (p2.pressure - p1.pressure) * smooth_t).max(0.02),
-                tilt_x: p1.tilt_x + (p2.tilt_x - p1.tilt_x) * t,
-                tilt_y: p1.tilt_y + (p2.tilt_y - p1.tilt_y) * t,
-                corner: false,
-            });
-        }
+        out.extend(
+            evaluate_vector_span_samples(points, seg, subdivisions_per_segment)
+                .into_iter()
+                .skip(start_step),
+        );
     }
     out
+}
+
+fn pressure_curve_from_vector(curve: &VectorPressureCurve, max_cap: f32) -> PressureCurve {
+    let gamma = if curve.gamma.is_finite() {
+        curve.gamma.clamp(0.05, 8.0)
+    } else {
+        1.0
+    };
+    let min = if curve.min.is_finite() {
+        curve.min.clamp(0.0, max_cap)
+    } else {
+        0.0
+    };
+    let max = if curve.max.is_finite() {
+        curve.max.clamp(0.0, max_cap)
+    } else {
+        1.0_f32.min(max_cap)
+    };
+    let points = curve.points.as_ref().and_then(|pts| {
+        let mut clean: Vec<[f32; 2]> = pts
+            .iter()
+            .filter(|p| p[0].is_finite() && p[1].is_finite())
+            .map(|p| [p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0)])
+            .collect();
+        clean.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        let clean = crate::input::resample_sorted_curve_points(clean, 256);
+        (!clean.is_empty()).then_some(clean)
+    });
+    PressureCurve {
+        gamma,
+        min,
+        max,
+        s_curve: curve.s_curve,
+        ease_out: curve.ease_out,
+        points,
+    }
 }
 
 /// Reconstructs the exact [`BrushPreset`] (including style overrides) for a [`VectorStroke`].
 #[must_use]
 pub fn preset_for_vector_stroke(stroke: &VectorStroke) -> BrushPreset {
-    let mut preset = BrushPreset::from_id(&stroke.brush_preset_id, (stroke.width * 0.5).max(0.5));
+    let radius = if stroke.width.is_finite() {
+        (stroke.width * 0.5).max(0.5)
+    } else {
+        0.5
+    };
+    let stamp_v2 = stroke.style.as_ref().is_some_and(|s| s.stamp_v2);
+    let mut preset = if !stamp_v2
+        && matches!(
+            stroke.brush_preset_id.as_str(),
+            "blur"
+                | "sai2_blur"
+                | "sai2-blur"
+                | "smudge"
+                | "sai2_smudge"
+                | "sai2-smudge"
+                | "binary"
+                | "binary_pen"
+                | "binary-pen"
+                | "sai2_pencil"
+                | "sai2-pencil"
+                | "sai2_marker"
+                | "sai2-marker"
+                | "sai2_airbrush"
+                | "sai2-airbrush"
+        ) {
+        let mut pen = BrushPreset::default_pen(radius);
+        pen.id = stroke.brush_preset_id.clone();
+        pen
+    } else {
+        BrushPreset::from_id(&stroke.brush_preset_id, radius)
+    };
+    if stamp_v2 {
+        preset.base_radius = radius;
+    } else {
+        preset.legacy_dab_radius = true;
+    }
     if let Some(op) = stroke.opacity {
         preset.opacity = op.clamp(0.0, 1.0);
     }
@@ -220,6 +342,31 @@ pub fn preset_for_vector_stroke(stroke: &VectorStroke) -> BrushPreset {
         if let Some(v) = style.tilt_texture_density.filter(|v| v.is_finite()) {
             preset.tilt_texture_density = v.clamp(0.0, 1.0);
         }
+        if let Some(binary_mode) = style.binary_mode {
+            preset.binary_mode = binary_mode;
+        }
+        if let Some(curve) = &style.pressure_size {
+            preset.pressure_size = pressure_curve_from_vector(curve, 5.0);
+        }
+        if let Some(curve) = &style.pressure_opacity {
+            preset.pressure_opacity = pressure_curve_from_vector(curve, 1.0);
+        }
+    }
+    if preset.binary_mode
+        && matches!(
+            stroke.brush_preset_id.as_str(),
+            "binary" | "binary_pen" | "binary-pen"
+        )
+    {
+        preset.hardness = 1.0;
+        preset.texture_kind = BrushTextureKind::None;
+        if !stroke
+            .style
+            .as_ref()
+            .is_some_and(|s| s.custom_texture.is_some())
+        {
+            preset.texture_strength = 0.0;
+        }
     }
     preset
 }
@@ -233,6 +380,9 @@ pub struct VectorRasterLimits {
     pub max_work_pixels: u64,
     /// Optional inclusive `(min_tx, min_ty, max_tx, max_ty)` tile bounds.
     pub allowed_tile_bounds: Option<(i32, i32, i32, i32)>,
+    /// Optional subset of tile bounds that are allocated and painted while
+    /// preserving dab placement over `allowed_tile_bounds`.
+    pub emit_tile_bounds: Option<(i32, i32, i32, i32)>,
 }
 
 impl VectorRasterLimits {
@@ -248,6 +398,7 @@ impl VectorRasterLimits {
                 (width.saturating_sub(1) / TILE_SIZE) as i32,
                 (height.saturating_sub(1) / TILE_SIZE) as i32,
             )),
+            emit_tile_bounds: None,
         }
     }
 }
@@ -258,6 +409,7 @@ impl Default for VectorRasterLimits {
             max_tiles: usize::MAX,
             max_work_pixels: u64::MAX,
             allowed_tile_bounds: None,
+            emit_tile_bounds: None,
         }
     }
 }
@@ -292,14 +444,22 @@ pub fn rasterize_vector_strokes_to_tiles_bounded(
     let mut work_pixels = 0u64;
 
     for stroke in strokes {
+        let stamp_v2 = stroke.style.as_ref().is_some_and(|s| s.stamp_v2);
         let mut preset = preset_for_vector_stroke(stroke);
         let samples = evaluate_vector_stroke_samples(&stroke.points, 6);
-        preset.pressure_size.max = stroke
+        if stroke
             .style
             .as_ref()
-            .and_then(|s| s.pressure_size_max)
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .map_or(2.5, |v| v.clamp(0.1, 5.0));
+            .and_then(|s| s.pressure_size.as_ref())
+            .is_none()
+        {
+            preset.pressure_size.max = stroke
+                .style
+                .as_ref()
+                .and_then(|s| s.pressure_size_max)
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map_or(2.5, |v| v.clamp(0.1, 5.0));
+        }
         let tip = stroke.style.as_ref().and_then(|style| style.tip.as_ref());
         let bitmap = match tip {
             Some(VectorStrokeTip::Bitmap {
@@ -313,10 +473,40 @@ pub fn rasterize_vector_strokes_to_tiles_bounded(
             Some(VectorStrokeTip::Builtin { id }) => CustomBrushTip::builtin_by_id_cached(id),
             _ => bitmap.as_ref(),
         };
+        let custom_tex = stroke
+            .style
+            .as_ref()
+            .and_then(|s| s.custom_texture.as_ref())
+            .and_then(|t| CustomBrushTexture::new("", t.width, t.height, t.alpha.as_ref().clone()));
         let stroke_lock_alpha = lock_alpha || stroke.lock_alpha();
         let tip_pad = if tip.is_some() { 1.45 } else { 1.0 };
-        let max_dab_pad =
-            (preset.base_radius * preset.pressure_size.max.max(1.0) * tip_pad + 4.0) as f64;
+        let has_tilt = stroke
+            .points
+            .iter()
+            .any(|p| p.tilt_x.abs() > 1e-4 || p.tilt_y.abs() > 1e-4);
+        let tilt_radius_mult = if !has_tilt {
+            1.0
+        } else if preset.legacy_tilt {
+            1.65
+        } else {
+            1.0 + preset.tilt_size.clamp(0.0, 2.0)
+        };
+        let max_scatter = (preset.scatter.clamp(0.0, 4.0)
+            + if has_tilt && !preset.legacy_tilt {
+                preset.tilt_scatter.clamp(0.0, 2.0)
+            } else {
+                0.0
+            })
+        .clamp(0.0, 4.0);
+        let max_dab_pad = (preset.base_radius
+            * preset
+                .pressure_size
+                .max
+                .max(preset.pressure_size.min)
+                .max(1.0)
+            * tilt_radius_mult
+            * (tip_pad + max_scatter)
+            + 4.0) as f64;
         let px_bounds = limits
             .allowed_tile_bounds
             .map(|(min_tx, min_ty, max_tx, max_ty)| {
@@ -343,6 +533,8 @@ pub fn rasterize_vector_strokes_to_tiles_bounded(
                         limits,
                         stroke_lock_alpha,
                         tip,
+                        custom_tex.as_ref(),
+                        stamp_v2,
                     )?;
                     active = false;
                 }
@@ -366,6 +558,8 @@ pub fn rasterize_vector_strokes_to_tiles_bounded(
                                     limits,
                                     stroke_lock_alpha,
                                     tip,
+                                    custom_tex.as_ref(),
+                                    stamp_v2,
                                 )?;
                             }
                             dg.begin_stroke();
@@ -383,6 +577,8 @@ pub fn rasterize_vector_strokes_to_tiles_bounded(
                                 limits,
                                 stroke_lock_alpha,
                                 tip,
+                                custom_tex.as_ref(),
+                                stamp_v2,
                             )?;
                         }
                         let exit = interpolate_stroke_point(
@@ -398,6 +594,8 @@ pub fn rasterize_vector_strokes_to_tiles_bounded(
                             limits,
                             stroke_lock_alpha,
                             tip,
+                            custom_tex.as_ref(),
+                            stamp_v2,
                         )?;
                         if t1 < 1.0 {
                             emit_stroke_dabs(
@@ -407,6 +605,8 @@ pub fn rasterize_vector_strokes_to_tiles_bounded(
                                 limits,
                                 stroke_lock_alpha,
                                 tip,
+                                custom_tex.as_ref(),
+                                stamp_v2,
                             )?;
                             active = false;
                         }
@@ -418,6 +618,8 @@ pub fn rasterize_vector_strokes_to_tiles_bounded(
                             limits,
                             stroke_lock_alpha,
                             tip,
+                            custom_tex.as_ref(),
+                            stamp_v2,
                         )?;
                         active = false;
                     }
@@ -457,6 +659,8 @@ pub fn rasterize_vector_strokes_to_tiles_bounded(
                 limits,
                 stroke_lock_alpha,
                 tip,
+                custom_tex.as_ref(),
+                stamp_v2,
             )?;
             prev_pt = Some(*pt);
         }
@@ -469,12 +673,15 @@ pub fn rasterize_vector_strokes_to_tiles_bounded(
                 limits,
                 stroke_lock_alpha,
                 tip,
+                custom_tex.as_ref(),
+                stamp_v2,
             )?;
         }
     }
     Ok(scratch)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_stroke_dabs(
     dabs: impl IntoIterator<Item = BrushDab>,
     scratch: &mut HashMap<TileCoord, TileBuffer>,
@@ -482,6 +689,8 @@ fn emit_stroke_dabs(
     limits: VectorRasterLimits,
     lock_alpha: bool,
     tip: Option<&CustomBrushTip>,
+    custom_texture: Option<&CustomBrushTexture>,
+    stamp_v2: bool,
 ) -> Result<(), VectorRasterBudgetError> {
     let tile_size = i64::from(TILE_SIZE);
     for dab in dabs {
@@ -496,12 +705,21 @@ fn emit_stroke_dabs(
         let d_min_y = i64::from(dab.y.floor() as i32) - pad;
         let d_max_y = i64::from(dab.y.ceil() as i32) + pad + 1;
         let (min_tx, max_tx, min_ty, max_ty) = touched_tile_range_for_dab(&dab);
-        let (left, top, right, bottom) = limits
-            .allowed_tile_bounds
-            .unwrap_or((min_tx, min_ty, max_tx, max_ty));
+        let (mut left, mut top, mut right, mut bottom) = (min_tx, min_ty, max_tx, max_ty);
+        if let Some((al, at, ar, ab)) = limits.allowed_tile_bounds {
+            left = left.max(al);
+            top = top.max(at);
+            right = right.min(ar);
+            bottom = bottom.min(ab);
+        }
+        if let Some((el, et, er, eb)) = limits.emit_tile_bounds {
+            left = left.max(el);
+            top = top.max(et);
+            right = right.min(er);
+            bottom = bottom.min(eb);
+        }
 
-        let coords = (min_ty.max(top)..=max_ty.min(bottom))
-            .flat_map(|y| (min_tx.max(left)..=max_tx.min(right)).map(move |x| TileCoord { x, y }));
+        let coords = (top..=bottom).flat_map(|y| (left..=right).map(move |x| TileCoord { x, y }));
         for coord in coords {
             if !scratch.contains_key(&coord) && scratch.len() >= limits.max_tiles {
                 return Err(VectorRasterBudgetError::TileLimitExceeded(
@@ -520,7 +738,18 @@ fn emit_stroke_dabs(
                 return Err(VectorRasterBudgetError::WorkLimitExceeded(*work_pixels));
             }
             let buf = scratch.entry(coord).or_default();
-            rasterize_dab_into_tile_with_tip(buf, coord, &dab, false, lock_alpha, None, None, tip);
+            rasterize_dab_into_tile_with_version(
+                buf,
+                coord,
+                &dab,
+                false,
+                lock_alpha,
+                None,
+                custom_texture,
+                tip,
+                None,
+                stamp_v2,
+            );
         }
     }
     Ok(())
@@ -601,6 +830,8 @@ fn extrapolate_vp(anchor: VectorPoint, neighbor: VectorPoint) -> VectorPoint {
         tilt_x: anchor.tilt_x,
         tilt_y: anchor.tilt_y,
         corner: false,
+        in_ctrl_offset: None,
+        out_ctrl_offset: None,
     }
 }
 
@@ -616,6 +847,14 @@ pub fn split_vector_stroke_at_anchor(
     if anchor_idx == 0 || anchor_idx + 1 >= stroke.points.len() {
         return None;
     }
+    let mut first_pts = stroke.points[..=anchor_idx].to_vec();
+    if let Some(last) = first_pts.last_mut() {
+        last.out_ctrl_offset = None;
+    }
+    let mut second_pts = stroke.points[anchor_idx..].to_vec();
+    if let Some(first) = second_pts.first_mut() {
+        first.in_ctrl_offset = None;
+    }
     let first = VectorStroke {
         id: stroke.id,
         brush_preset_id: stroke.brush_preset_id.clone(),
@@ -623,7 +862,7 @@ pub fn split_vector_stroke_at_anchor(
         width: stroke.width,
         opacity: stroke.opacity,
         style: stroke.style.clone(),
-        points: std::sync::Arc::new(stroke.points[..=anchor_idx].to_vec()),
+        points: std::sync::Arc::new(first_pts),
     };
     let second = VectorStroke {
         id: new_stroke_id,
@@ -632,7 +871,7 @@ pub fn split_vector_stroke_at_anchor(
         width: stroke.width,
         opacity: stroke.opacity,
         style: stroke.style.clone(),
-        points: std::sync::Arc::new(stroke.points[anchor_idx..].to_vec()),
+        points: std::sync::Arc::new(second_pts),
     };
     Some((first, second))
 }
@@ -648,17 +887,24 @@ pub fn join_vector_strokes(
     b: &VectorStroke,
     b_end: bool,
 ) -> VectorStroke {
+    let reverse_pts = |pts: &mut [VectorPoint]| {
+        pts.reverse();
+        for p in pts {
+            std::mem::swap(&mut p.in_ctrl_offset, &mut p.out_ctrl_offset);
+        }
+    };
     let mut pts_a: Vec<VectorPoint> = (*a.points).clone();
     if !a_end {
-        pts_a.reverse();
+        reverse_pts(&mut pts_a);
     }
     let mut pts_b: Vec<VectorPoint> = (*b.points).clone();
     if b_end {
-        pts_b.reverse();
+        reverse_pts(&mut pts_b);
     }
     if let (Some(last_a), Some(first_b)) = (pts_a.last_mut(), pts_b.first()) {
         if (last_a.x - first_b.x).hypot(last_a.y - first_b.y) <= 1.0 {
             last_a.corner = last_a.corner || first_b.corner;
+            last_a.out_ctrl_offset = first_b.out_ctrl_offset;
             pts_a.extend(pts_b.into_iter().skip(1));
         } else {
             pts_a.extend(pts_b);
@@ -693,16 +939,14 @@ pub fn transform_vector_stroke(
         .points
         .iter()
         .map(|p| {
-            let rx = (p.x - origin[0]) * scale_x;
-            let ry = (p.y - origin[1]) * scale_y;
-            VectorPoint {
-                x: origin[0] + rx * cos_r - ry * sin_r + dx,
-                y: origin[1] + rx * sin_r + ry * cos_r + dy,
-                pressure: p.pressure,
-                tilt_x: p.tilt_x,
-                tilt_y: p.tilt_y,
-                corner: p.corner,
-            }
+            p.map_xy(|px, py| {
+                let rx = (px - origin[0]) * scale_x;
+                let ry = (py - origin[1]) * scale_y;
+                [
+                    origin[0] + rx * cos_r - ry * sin_r + dx,
+                    origin[1] + rx * sin_r + ry * cos_r + dy,
+                ]
+            })
         })
         .collect();
     VectorStroke {

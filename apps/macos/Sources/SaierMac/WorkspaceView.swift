@@ -8,8 +8,6 @@ struct WorkspaceView: View {
     @State private var liveLeftDockWidth: CGFloat? = nil
     @State private var liveRightDockWidth: CGFloat? = nil
 
-    private let stabilizerPresets: [UInt8] = [0, 3, 5, 8, 12, 15, 20]
-
     var body: some View {
         let isZh = model.isZh
         let snap = model.snapshot
@@ -58,6 +56,21 @@ struct WorkspaceView: View {
                         )
                             .allowsHitTesting(false)
                             .accessibilityHidden(true)
+
+                        if let springLabel = snap.springLoadedLabel {
+                            VStack {
+                                Text(springLabel)
+                                    .font(MacTypography.captionMedium)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .macFloatingSurface(in: Capsule())
+                                    .padding(.top, 12)
+                                Spacer()
+                            }
+                            .allowsHitTesting(false)
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel(springLabel)
+                        }
 
                         if model.isImmersive {
                             VStack {
@@ -262,27 +275,54 @@ struct WorkspaceView: View {
 
                 ToolbarItemGroup(placement: .principal) {
                     Menu {
-                        ForEach(stabilizerPresets, id: \.self) { lvl in
-                            Button {
-                                model.setStabilizerLevel(lvl)
-                            } label: {
-                                if snap.stabilizerLevel == lvl {
-                                    Label("\(L10n.pick(isZh, "防抖", "Stabilizer")) \(lvl)", systemImage: "checkmark")
-                                } else {
-                                    Text("\(L10n.pick(isZh, "防抖", "Stabilizer")) \(lvl)")
+                        Button {
+                            model.setStabilizerLevel(0)
+                        } label: {
+                            if snap.stabilizerLevel == 0 {
+                                Label(L10n.pick(isZh, "0 · 关闭", "0 · Off"), systemImage: "checkmark")
+                            } else {
+                                Text(L10n.pick(isZh, "0 · 关闭", "0 · Off"))
+                            }
+                        }
+
+                        Section(L10n.pick(isZh, "平滑修正 (1–15)", "Smooth (1–15)")) {
+                            ForEach(UInt8(1)...UInt8(15), id: \.self) { lvl in
+                                Button {
+                                    model.setStabilizerLevel(lvl)
+                                } label: {
+                                    if snap.stabilizerLevel == lvl {
+                                        Label("\(lvl)", systemImage: "checkmark")
+                                    } else {
+                                        Text("\(lvl)")
+                                    }
+                                }
+                            }
+                        }
+
+                        Section(L10n.pick(isZh, "SAI2 牵引绳 (S-1..S-7)", "Pull-String (S-1..S-7)")) {
+                            ForEach(UInt8(16)...UInt8(22), id: \.self) { lvl in
+                                let label = StabilizerDisplay.label(for: lvl)
+                                Button {
+                                    model.setStabilizerLevel(lvl)
+                                } label: {
+                                    if snap.stabilizerLevel == lvl {
+                                        Label(label, systemImage: "checkmark")
+                                    } else {
+                                        Text(label)
+                                    }
                                 }
                             }
                         }
                     } label: {
                         Label(
-                            "\(L10n.pick(isZh, "防抖", "Stab")) \(snap.stabilizerLevel)",
+                            "\(L10n.pick(isZh, "防抖", "Stab")) \(snap.stabilizerLabel)",
                             systemImage: "scribble"
                         )
                         .font(MacTypography.controlCompact)
                     }
-                    .help(L10n.pick(isZh, "手抖修正等级", "Stroke Stabilizer"))
+                    .help(L10n.pick(isZh, "手抖修正等级（0=关闭 / 1–15=平滑 / S-1–S-7=牵引绳）", "Stroke Stabilizer (0=Off, 1–15=Smooth, S-1–S-7=Pull-String)"))
                     .accessibilityLabel(L10n.pick(isZh, "手抖修正等级", "Stroke Stabilizer"))
-                    .accessibilityValue("\(snap.stabilizerLevel)")
+                    .accessibilityValue(snap.stabilizerLabel)
 
                     Divider()
 
@@ -829,6 +869,9 @@ private struct StatusFooterBar: View {
                     "点击开关 CMYK 软打样（完整配置请见 视图 → 色彩管理与校样）",
                     "Click to toggle CMYK Soft Proofing (View -> Color Management)"
                 ))
+                Text("·")
+                    .foregroundStyle(.quaternary)
+                Text("\(L10n.pick(isZh, "防抖", "Stab")) \(snap.stabilizerLabel)")
                 Text("·")
                     .foregroundStyle(.quaternary)
                 Text("\(snap.canvasWidth)×\(snap.canvasHeight)")

@@ -226,6 +226,46 @@ pub fn stamp_media_dab_with_tips_and_alpha_lock<F, FC>(
     F: Fn(TileCoord) -> Option<TileBuffer>,
     FC: Fn(TileCoord) -> Option<TileBuffer>,
 {
+    stamp_media_dab_with_tips_alpha_lock_and_version(
+        media_tiles,
+        base_media,
+        dab,
+        params,
+        erase,
+        lock_alpha,
+        color_tiles,
+        base_color,
+        custom_tip,
+        dual_tip,
+        custom_tex,
+        selection,
+        touched,
+        true,
+    );
+}
+
+/// Stamps wetness and/or impasto height + gloss into sparse `media_tiles`, supporting explicit
+/// `stamp_v2` falloff and binary-mode versioning for deterministic trajectory replay.
+#[allow(clippy::too_many_arguments)]
+pub fn stamp_media_dab_with_tips_alpha_lock_and_version<F, FC>(
+    media_tiles: &mut HashMap<TileCoord, TileBuffer>,
+    base_media: &F,
+    dab: &BrushDab,
+    params: &MediaPhysicsParams,
+    erase: bool,
+    lock_alpha: bool,
+    color_tiles: Option<&HashMap<TileCoord, TileBuffer>>,
+    base_color: Option<&FC>,
+    custom_tip: Option<&CustomBrushTip>,
+    dual_tip: Option<&CustomBrushTip>,
+    custom_tex: Option<&CustomBrushTexture>,
+    selection: Option<&SelectionMask>,
+    touched: &mut HashSet<TileCoord>,
+    stamp_v2: bool,
+) where
+    F: Fn(TileCoord) -> Option<TileBuffer>,
+    FC: Fn(TileCoord) -> Option<TileBuffer>,
+{
     if dab.opacity <= 0.0 || dab.radius <= 0.0 {
         return;
     }
@@ -233,11 +273,17 @@ pub fn stamp_media_dab_with_tips_and_alpha_lock<F, FC>(
         return;
     }
 
+    let subpixel_scale = if !stamp_v2 || dab.binary_mode {
+        1.0
+    } else {
+        (dab.radius / 0.5).clamp(0.0, 1.0)
+    };
+    let r = dab.radius.max(0.5);
     let has_rotation = dab.rotation.abs() > 1e-4;
     let pad = if custom_tip.is_some() && has_rotation {
-        (dab.radius * 1.45).ceil() as i32 + 1
+        (r * 1.45).ceil() as i32 + 1
     } else {
-        dab.radius.ceil() as i32 + 1
+        r.ceil() as i32 + 1
     };
 
     let doc_x0 = dab.x.floor() as i32 - pad;
@@ -251,7 +297,6 @@ pub fn stamp_media_dab_with_tips_and_alpha_lock<F, FC>(
     let min_ty = doc_y0.div_euclid(tile_size_i);
     let max_ty = doc_y1.div_euclid(tile_size_i);
 
-    let r = dab.radius.max(0.5);
     let inv_r = 1.0 / r;
     let inv_roundness = 1.0 / dab.roundness.clamp(0.05, 1.0);
     let (sin_r, cos_r) = if has_rotation {
@@ -259,12 +304,21 @@ pub fn stamp_media_dab_with_tips_and_alpha_lock<F, FC>(
     } else {
         (0.0, 1.0)
     };
-    let inner_norm = dab.hardness.clamp(0.0, 0.99);
+    let inner_norm = if stamp_v2 {
+        dab.hardness
+            .clamp(0.0, 0.99)
+            .min((1.0 - 0.5 * inv_r).max(0.0))
+    } else {
+        dab.hardness.clamp(0.0, 0.99)
+    };
     let inner_norm_sq = inner_norm * inner_norm;
     let outer = 1.0 + 0.5 * inv_r;
     let outer_sq = outer * outer;
     let inv_edge = 1.0 / (outer - inner_norm).max(0.01);
-    let dab_opacity = dab.opacity.clamp(0.0, 1.0);
+    let dab_opacity = (dab.opacity.clamp(0.0, 1.0) * subpixel_scale).clamp(0.0, 1.0);
+    let binary_single_pixel = stamp_v2 && dab.binary_mode && dab.radius < 0.75;
+    let anchor_x = dab.x.floor() as i32;
+    let anchor_y = dab.y.floor() as i32;
 
     let eval_dab_pixel = |doc_x: i32, doc_y: i32| -> Option<(f32, f32, f32)> {
         let dx = (doc_x as f32 + 0.5) - dab.x;
@@ -279,7 +333,13 @@ pub fn stamp_media_dab_with_tips_and_alpha_lock<F, FC>(
         let ny = ry * inv_roundness;
         let d2 = rx * rx + ny * ny;
 
-        let mut falloff = if let Some(tip) = custom_tip {
+        let mut falloff = if binary_single_pixel {
+            if doc_x == anchor_x && doc_y == anchor_y {
+                1.0
+            } else {
+                return None;
+            }
+        } else if let Some(tip) = custom_tip {
             tip.sample_normalized(rx, ny)
         } else {
             if d2 >= outer_sq {

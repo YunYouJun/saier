@@ -108,6 +108,7 @@ fn vector_intersection_eraser_trims_only_dangling_arm() {
                 tilt_x: 0.0,
                 tilt_y: 0.0,
                 corner: false,
+                ..Default::default()
             },
             VectorPoint {
                 x: 100.0,
@@ -116,6 +117,7 @@ fn vector_intersection_eraser_trims_only_dangling_arm() {
                 tilt_x: 0.0,
                 tilt_y: 0.0,
                 corner: false,
+                ..Default::default()
             },
         ]),
     };
@@ -134,6 +136,7 @@ fn vector_intersection_eraser_trims_only_dangling_arm() {
                 tilt_x: 0.0,
                 tilt_y: 0.0,
                 corner: false,
+                ..Default::default()
             },
             VectorPoint {
                 x: 50.0,
@@ -142,6 +145,7 @@ fn vector_intersection_eraser_trims_only_dangling_arm() {
                 tilt_x: 0.0,
                 tilt_y: 0.0,
                 corner: false,
+                ..Default::default()
             },
         ]),
     };

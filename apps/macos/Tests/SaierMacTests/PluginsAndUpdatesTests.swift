@@ -1,3 +1,4 @@
+import AppKit
 import CSaierStudioFFI
 import Foundation
 import XCTest
@@ -130,8 +131,12 @@ final class PluginsAndUpdatesTests: XCTestCase {
 
             XCTAssertTrue(model.triggerKeyChord(code: "e", timestampMs: 100))
             XCTAssertEqual(model.snapshot.tool, "eraser")
+            XCTAssertTrue(model.snapshot.isSpringLoadedActive)
+            XCTAssertNotNil(model.snapshot.springLoadedLabel)
             XCTAssertFalse(model.keyUpCode("e", timestampMs: 180))
             XCTAssertEqual(model.snapshot.tool, "eraser")
+            XCTAssertFalse(model.snapshot.isSpringLoadedActive)
+            XCTAssertNil(model.snapshot.springLoadedLabel)
 
             XCTAssertTrue(model.triggerKeyChord(code: "g", shift: true, timestampMs: 200))
             XCTAssertEqual(model.snapshot.tool, "lasso_fill")
@@ -191,11 +196,343 @@ final class PluginsAndUpdatesTests: XCTestCase {
                 layers[index].removeValue(forKey: "gradient_map_stops")
             }
             legacy["layers"] = layers
+            legacy.removeValue(forKey: "pending_export_psd_panel")
+            legacy.removeValue(forKey: "export_psd_shortcut")
+            legacy.removeValue(forKey: "gradient_preview_screen")
+            legacy.removeValue(forKey: "has_active_vector_curve")
             let decoded = try JSONDecoder().decode(MacStudioSnapshot.self, from: JSONSerialization.data(withJSONObject: legacy))
             XCTAssertNil(decoded.gradientMapPresets)
             XCTAssertNil(decoded.activeLassoFillMode)
             XCTAssertNil(decoded.lassoFillFeatherPx)
+            XCTAssertFalse(decoded.isPendingExportPsdPanel)
+            XCTAssertNil(decoded.exportPsdShortcut)
+            XCTAssertNil(decoded.gradientPreviewScreen)
+            XCTAssertFalse(decoded.isVectorCurveActive)
             XCTAssertTrue(decoded.layers.allSatisfy { $0.gradientMapStops == nil })
         }
+    }
+
+    func testReboundExportPsdShortcutAndVectorCurveActiveState() throws {
+        try withIsolatedEnvironment(disablePrefs: false) {
+            let appDataDir = URL(
+                fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["SAIER_APP_DATA_DIR"])
+            )
+            let prefsJson = """
+            {
+              "keymap_overrides": [
+                {
+                  "command": "ExportPsd",
+                  "chord": {
+                    "code": "P",
+                    "cmd_or_ctrl": false,
+                    "shift": true,
+                    "alt": false
+                  }
+                }
+              ]
+            }
+            """
+            try Data(prefsJson.utf8).write(to: appDataDir.appendingPathComponent("preferences.json"))
+
+            let defaultPsdUrl = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                .appendingPathComponent("saier-studio-export.psd")
+            let psdExistedBefore = FileManager.default.fileExists(atPath: defaultPsdUrl.path)
+
+            let model = StudioModel()
+            defer { model.shutdown() }
+            let handle = try XCTUnwrap(model.activeHandle)
+
+            var exportPanelRequests = 0
+            model.onExportPsdPanelRequested = {
+                exportPanelRequests += 1
+            }
+            XCTAssertTrue(model.triggerKeyChord(code: "p", shift: true, timestampMs: 100))
+            XCTAssertEqual(exportPanelRequests, 1)
+            XCTAssertFalse(model.snapshot.isPendingExportPsdPanel)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: defaultPsdUrl.path), psdExistedBefore)
+
+            model.addVectorLayer()
+            model.selectTool("vector_curve")
+            XCTAssertFalse(model.snapshot.isVectorCurveActive)
+
+            saier_studio_pointer_begin(handle, 500, 350, 1, 200)
+            saier_studio_pointer_end(handle)
+            saier_studio_pointer_begin(handle, 620, 350, 1, 220)
+            saier_studio_pointer_end(handle)
+            model.syncFromEngine(force: true)
+            XCTAssertTrue(model.snapshot.isVectorCurveActive)
+        }
+    }
+
+    func testModifiedExportPsdShortcutRoutesFromCanvasWithoutWritingFile() throws {
+        try withIsolatedEnvironment(disablePrefs: false) {
+            let appDataDir = URL(
+                fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["SAIER_APP_DATA_DIR"])
+            )
+            let prefsJson = """
+            {
+              "keymap_overrides": [
+                {
+                  "command": "ExportPsd",
+                  "chord": {
+                    "code": "P",
+                    "cmd_or_ctrl": true,
+                    "shift": true,
+                    "alt": false
+                  }
+                }
+              ]
+            }
+            """
+            try Data(prefsJson.utf8).write(to: appDataDir.appendingPathComponent("preferences.json"))
+
+            let defaultPsdUrl = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+                .appendingPathComponent("saier-studio-export.psd")
+            let psdExistedBefore = FileManager.default.fileExists(atPath: defaultPsdUrl.path)
+
+            let model = StudioModel()
+            defer { model.shutdown() }
+            let expected = MacKeyChord(code: "p", cmd: true, shift: true, alt: false)
+            XCTAssertEqual(model.snapshot.exportPsdShortcut, expected)
+            XCTAssertNotNil(expected.swiftUIKeyboardShortcut)
+
+            var exportPanelRequests = 0
+            model.onExportPsdPanelRequested = {
+                exportPanelRequests += 1
+            }
+            let canvasView = MetalCanvasNSView(model: model)
+            let keyEvent = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.command, .shift],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: "P",
+                charactersIgnoringModifiers: "p",
+                isARepeat: false,
+                keyCode: 35
+            ))
+            XCTAssertTrue(canvasView.handleModifiedExportPsdShortcutEvent(keyEvent))
+            XCTAssertEqual(exportPanelRequests, 1)
+            XCTAssertFalse(model.snapshot.isPendingExportPsdPanel)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: defaultPsdUrl.path), psdExistedBefore)
+        }
+    }
+
+    func testGradientPreviewScreenAndFunctionKeyExportPsdShortcut() throws {
+        try withIsolatedEnvironment(disablePrefs: false) {
+            let appDataDir = URL(
+                fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["SAIER_APP_DATA_DIR"])
+            )
+            let prefsJson = """
+            {
+              "keymap_overrides": [
+                {
+                  "command": "ExportPsd",
+                  "chord": {
+                    "code": "F6",
+                    "cmd_or_ctrl": true,
+                    "shift": false,
+                    "alt": false
+                  }
+                }
+              ]
+            }
+            """
+            try Data(prefsJson.utf8).write(to: appDataDir.appendingPathComponent("preferences.json"))
+
+            let model = StudioModel()
+            defer { model.shutdown() }
+            let handle = try XCTUnwrap(model.activeHandle)
+
+            let expected = MacKeyChord(code: "f6", cmd: true, shift: false, alt: false)
+            XCTAssertEqual(model.snapshot.exportPsdShortcut, expected)
+            XCTAssertNotNil(expected.swiftUIKeyboardShortcut)
+
+            var exportPanelRequests = 0
+            model.onExportPsdPanelRequested = {
+                exportPanelRequests += 1
+            }
+            let canvasView = MetalCanvasNSView(model: model)
+            let f6Chars = String(UnicodeScalar(NSF1FunctionKey + 5)!)
+            let f6Event = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.command],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: f6Chars,
+                charactersIgnoringModifiers: f6Chars,
+                isARepeat: false,
+                keyCode: 97
+            ))
+            XCTAssertTrue(canvasView.handleModifiedExportPsdShortcutEvent(f6Event))
+            XCTAssertEqual(exportPanelRequests, 1)
+
+            // Gradient drag must surface `gradient_preview_screen` immediately and clear on pen-up.
+            model.selectTool("gradient")
+            saier_studio_pointer_begin(handle, 400, 300, 1, 10)
+            saier_studio_pointer_move(handle, 520, 360, 1, 20)
+            model.syncFromEngine(force: false, refreshImages: false)
+            let preview = try XCTUnwrap(model.snapshot.gradientPreviewScreen)
+            XCTAssertEqual(preview.count, 2)
+            XCTAssertNotEqual(preview[0], preview[1])
+
+            saier_studio_pointer_end(handle)
+            model.syncFromEngine(force: true)
+            XCTAssertNil(model.snapshot.gradientPreviewScreen)
+        }
+    }
+
+    func testPsdExportWarningAlertScrollsAndReservedKeyShortcutPreemptsCanvasHandler() throws {
+        try withIsolatedEnvironment(disablePrefs: false) {
+            let appDataDir = URL(
+                fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["SAIER_APP_DATA_DIR"])
+            )
+            let prefsJson = """
+            {
+              "keymap_overrides": [
+                {
+                  "command": "ExportPsd",
+                  "chord": {
+                    "code": "Tab",
+                    "cmd_or_ctrl": false,
+                    "shift": false,
+                    "alt": false
+                  }
+                }
+              ]
+            }
+            """
+            try Data(prefsJson.utf8).write(to: appDataDir.appendingPathComponent("preferences.json"))
+
+            let model = StudioModel()
+            defer { model.shutdown() }
+
+            // 1. Long PSD warning list renders inside a height-bounded vertical NSScrollView accessory.
+            let warnings = (0..<40).map { i in
+                "Group 'FX \(i)' has watercolor fringe / paper texture (\(i) hidden child omitted)."
+            }
+            let alert = model.makePsdExportWarningAlert(warnings: warnings)
+            XCTAssertFalse(alert.informativeText.contains("FX 39"))
+            let scroll = try XCTUnwrap(alert.accessoryView as? NSScrollView)
+            XCTAssertTrue(scroll.hasVerticalScroller)
+            XCTAssertLessThanOrEqual(scroll.frame.height, 260.0)
+            let textView = try XCTUnwrap(scroll.documentView as? NSTextView)
+            XCTAssertTrue(textView.string.contains("FX 0"))
+            XCTAssertTrue(textView.string.contains("FX 39"))
+
+            // 2. Rebound plain `Tab` shortcut opens Export PSD instead of toggling immersive mode.
+            var exportPanelRequests = 0
+            model.onExportPsdPanelRequested = {
+                exportPanelRequests += 1
+            }
+            XCTAssertFalse(model.isImmersive)
+            let canvasView = MetalCanvasNSView(model: model)
+            let tabEvent = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: "\t",
+                charactersIgnoringModifiers: "\t",
+                isARepeat: false,
+                keyCode: 48
+            ))
+            canvasView.keyDown(with: tabEvent)
+            XCTAssertEqual(exportPanelRequests, 1)
+            XCTAssertFalse(model.isImmersive)
+        }
+    }
+
+    func testVectorPressureDragUpdatesSnapshotAndBadgeLabel() throws {
+        try withIsolatedEnvironment {
+            let model = StudioModel()
+            defer { model.shutdown() }
+            let handle = try XCTUnwrap(model.activeHandle)
+
+            XCTAssertEqual(CanvasOverlayView.vectorPressureBadgeText(0.75), "75%")
+            XCTAssertEqual(CanvasOverlayView.vectorPressureBadgeText(1.5), "150%")
+            XCTAssertTrue(MetalCanvasNSView.shouldSyncSnapshotOnMouseDown(tool: "vector_pressure"))
+            XCTAssertTrue(MetalCanvasNSView.shouldSyncSnapshotOnDrag(tool: "vector_pressure"))
+
+            model.addVectorLayer()
+            model.selectTool("pen")
+            saier_studio_pointer_begin(handle, 400, 300, 1.0, 10)
+            saier_studio_pointer_move(handle, 560, 300, 1.0, 20)
+            saier_studio_pointer_end(handle)
+            model.syncFromEngine(force: true)
+
+            model.selectTool("vector_pressure")
+            let target = try XCTUnwrap(model.snapshot.vectorControlPointsScreen.last, "expected vector anchor")
+            XCTAssertEqual(target.count, 4)
+            let startPressure = target[2]
+
+            saier_studio_pointer_begin(handle, target[0], target[1], 1.0, 30)
+            model.syncFromEngine(force: false)
+            saier_studio_pointer_move(handle, target[0], target[1] - 40, 1.0, 40)
+            model.syncFromEngine(force: false, refreshImages: false)
+
+            let selectedDuringDrag = model.snapshot.vectorControlPointsScreen.first { $0.count == 4 && $0[3] > 0.5 }
+            let dragged = try XCTUnwrap(selectedDuringDrag, "expected selected vector anchor during drag")
+            XCTAssertGreaterThan(dragged[2], startPressure + 0.1)
+
+            saier_studio_pointer_end(handle)
+            model.syncFromEngine(force: true)
+        }
+    }
+
+    func testExportPsdShortcutPreemptsConflictingStaticMenuShortcuts() {
+        let cmdShiftS = MacKeyChord(code: "s", cmd: true, shift: true, alt: false)
+        XCTAssertNotNil(SaierMenuShortcuts.resolvedExportPsdShortcut(cmdShiftS))
+        XCTAssertNil(
+            SaierMenuShortcuts.resolvedStaticShortcut(
+                code: "s",
+                key: "s",
+                modifiers: [.command, .shift],
+                exportPsdShortcut: cmdShiftS
+            )
+        )
+        XCTAssertNotNil(
+            SaierMenuShortcuts.resolvedStaticShortcut(
+                code: "e",
+                key: "e",
+                modifiers: [.command, .shift],
+                exportPsdShortcut: cmdShiftS
+            )
+        )
+
+        let cmdShiftE = MacKeyChord(code: "e", cmd: true, shift: true, alt: false)
+        XCTAssertNil(
+            SaierMenuShortcuts.resolvedStaticShortcut(
+                code: "e",
+                key: "e",
+                modifiers: [.command, .shift],
+                exportPsdShortcut: cmdShiftE
+            )
+        )
+        XCTAssertNotNil(
+            SaierMenuShortcuts.resolvedStaticShortcut(
+                code: "s",
+                key: "s",
+                modifiers: [.command, .shift],
+                exportPsdShortcut: cmdShiftE
+            )
+        )
+
+        // KeyEquivalent equality also resolves punctuation / symbol chords.
+        let cmdEquals = MacKeyChord(code: "equals", cmd: true, shift: false, alt: false)
+        XCTAssertNil(
+            SaierMenuShortcuts.resolvedStaticShortcut(
+                code: "equals",
+                key: "=",
+                modifiers: [.command],
+                exportPsdShortcut: cmdEquals
+            )
+        )
     }
 }

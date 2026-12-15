@@ -8,6 +8,7 @@ authors.workspace = true
 description = "SQLite WAL + zstd content-addressed incremental .saier project persistence."
 
 [dependencies]
+flate2.workspace = true
 png.workspace = true
 rusqlite.workspace = true
 saier-brush.workspace = true

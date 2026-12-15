@@ -1,13 +1,22 @@
-import type { PressureCurveConfig } from '../input'
+import type { PressureCurveConfig, PressureCurveGamma } from '../input'
 import type { BrushDabBlendMode, BrushEngine } from '../types'
 import type { AirbrushEngineOptions } from './AirbrushEngine'
 import type { CalligraphyEngineOptions } from './CalligraphyEngine'
 import type { PressureFallbackMode, SimpleBrushEngineOptions } from './SimpleBrushEngine'
 import type { SmudgeEngineOptions } from './SmudgeEngine'
 import { AirbrushEngine } from './AirbrushEngine'
-import { CalligraphyEngine } from './CalligraphyEngine'
+import {
+  CALLIGRAPHY_ENGINE_VERSION,
+  CalligraphyEngine,
+  LEGACY_CALLIGRAPHY_ENGINE_VERSION,
+} from './CalligraphyEngine'
 import { SimpleBrushEngine } from './SimpleBrushEngine'
 import { SmudgeEngine } from './SmudgeEngine'
+
+/** Current semantic version for built-in web brush engines. */
+export const BUILTIN_BRUSH_ENGINE_VERSION = '0.2.0'
+/** Pre-0.2.0 legacy version preserved for historical stroke replay compatibility. */
+export const LEGACY_BRUSH_ENGINE_VERSION = '0.1.6-beta.1'
 
 export type BuiltinBrushPresetId
   = | 'pen'
@@ -57,6 +66,7 @@ export type BrushCapability
     | 'tilt-dynamics'
     | 'water-diffusion'
     | 'impasto'
+    | 'binary-mode'
 
 export type DualBrushBlendMode = 'multiply' | 'subtract' | 'min' | 'overlay'
 
@@ -67,6 +77,8 @@ export type BrushPresetEngine = BuiltinBrushPresetEngine | (string & {})
 export interface BrushEngineDescriptor {
   id: BrushPresetEngine
   label?: string
+  /** Semantic version of the brush engine runtime implementation. */
+  version?: string
   /**
    * Engine needs read access to committed canvas pixels, so it only works on
    * surface backends that implement `sampleRegion`.
@@ -99,6 +111,8 @@ export interface BrushPreset {
   name: string
   icon?: string
   group?: string
+  sortOrder?: number
+  toolHint?: string
   source?: BrushPresetSource
   custom?: boolean
   tags?: string[]
@@ -168,6 +182,20 @@ export interface BrushPreset {
   persistence?: number
   /** Wet-edge strength, `0..1`; `0` disables wet-edge behavior. */
   wetEdge?: number
+  /** Preserve existing alpha / keep opacity during wet mixing. */
+  keepOpacity?: boolean
+  /** Binary aliased 0/1 coverage mode (`0%` AA fringe). */
+  binaryMode?: boolean
+  /** Canvas blending weight for SAI2-style wet mixing, `0..1`. */
+  blending?: number
+  /** Minimum mixing pressure floor `0..0.99`. */
+  mixPressureFloor?: number
+  /** Light-pressure fresh color load reduction `0..1`. */
+  pressureColorLoad?: number
+  /** Light-pressure canvas blending increase `0..1`. */
+  pressureBlending?: number
+  /** Light-pressure dilution increase `0..1`. */
+  pressureDilution?: number
   /** Per-dab pigment deposit strength, `0..1`; omitted means full density. */
   density?: number
   /** Optical pigment mixing strength, `0..1`; `0` disables pigment mixing. */
@@ -227,6 +255,8 @@ export interface BrushPresetSummary {
   name: string
   icon?: string
   group?: string
+  sortOrder?: number
+  toolHint?: string
   source?: BrushPresetSource
   custom?: boolean
   tags?: string[]
@@ -277,6 +307,7 @@ export interface BrushPresetSummary {
   description?: string
   remixedFrom?: BrushRemixSource
   capabilities?: BrushCapability[]
+  binaryMode?: boolean
   engineAvailable?: boolean
   engineLabel?: string
   requiresSurfaceSampler?: boolean
@@ -318,6 +349,14 @@ export interface BrushEngineFromPresetOptions {
   paperTextureId?: string
   paperTextureStrength?: number
   paperTextureScale?: number
+  binaryMode?: boolean
+  keepOpacity?: boolean
+  mixPressureFloor?: number
+  pressureColorLoad?: number
+  pressureBlending?: number
+  pressureDilution?: number
+  /** Recorded stroke engine version used to select replay compatibility behavior. */
+  engineVersion?: string
 }
 
 export const DEFAULT_BRUSH_PRESET_ID: BuiltinBrushPresetId = 'pen'
@@ -658,21 +697,25 @@ export function createDefaultBrushEngineRegistry(): BrushEngineRegistry {
     {
       id: 'simple',
       label: 'Simple',
+      version: BUILTIN_BRUSH_ENGINE_VERSION,
       create: ({ preset, options }) => new SimpleBrushEngine(resolveSimpleOptions(preset, options)),
     },
     {
       id: 'airbrush',
       label: 'Airbrush',
+      version: BUILTIN_BRUSH_ENGINE_VERSION,
       create: ({ preset, options }) => new AirbrushEngine(resolveAirbrushOptions(preset, options)),
     },
     {
       id: 'calligraphy',
       label: 'Calligraphy',
+      version: CALLIGRAPHY_ENGINE_VERSION,
       create: ({ preset, options }) => new CalligraphyEngine(resolveCalligraphyOptions(preset, options)),
     },
     {
       id: 'smudge',
       label: 'Smudge',
+      version: BUILTIN_BRUSH_ENGINE_VERSION,
       requiresSurfaceSampler: true,
       supportsMixingControls: true,
       create: ({ preset, options }) => new SmudgeEngine(resolveSmudgeOptions(preset, options)),
@@ -734,6 +777,8 @@ export function inferBrushCapabilities(preset: BrushPreset): BrushCapability[] {
   }
   if ((preset.impastoDepth ?? 0) > 0)
     caps.add('impasto')
+  if (preset.binaryMode === true)
+    caps.add('binary-mode')
   return [...caps]
 }
 
@@ -747,6 +792,8 @@ export function toBrushPresetSummary(
     name: preset.name,
     ...(preset.icon ? { icon: preset.icon } : {}),
     group: preset.group,
+    ...(preset.sortOrder !== undefined ? { sortOrder: preset.sortOrder } : {}),
+    ...(preset.toolHint ? { toolHint: preset.toolHint } : {}),
     source: preset.source,
     custom: preset.custom,
     tags: preset.tags ? [...preset.tags] : undefined,
@@ -776,6 +823,7 @@ export function toBrushPresetSummary(
     ...(preset.license ? { license: preset.license } : {}),
     ...(preset.description ? { description: preset.description } : {}),
     ...(preset.remixedFrom ? { remixedFrom: { ...preset.remixedFrom } } : {}),
+    ...(preset.binaryMode !== undefined ? { binaryMode: preset.binaryMode } : {}),
     capabilities: inferBrushCapabilities(preset),
     engineAvailable: Boolean(descriptor),
     engineLabel: descriptor?.label,
@@ -789,6 +837,51 @@ export function isSyncableBrushPreset(preset: BrushPreset): boolean {
   return preset.custom === true && preset.source !== 'builtin'
 }
 
+export interface ResolvedPresetMixingDefaults {
+  smudge: number
+  colorAmount: number
+  persistence: number
+  density: number
+  dilution: number
+}
+
+/**
+ * Resolve effective wet-mixing defaults for a preset across both UI state
+ * (`PainterController`) and engine creation (`SmudgeEngine`).
+ */
+export function resolvePresetMixingDefaults(preset: BrushPreset): ResolvedPresetMixingDefaults {
+  const isSmudgeEngine = preset.engine === 'smudge'
+  const isBlurRole = preset.toolHint?.toLowerCase() === 'blur'
+  const hasExplicitLowWebSmudge = preset.smudge !== undefined
+    && preset.smudge <= 0.05
+    && (preset.blending === undefined || Math.abs(preset.blending - preset.smudge) <= 1e-6)
+  const authoredSmudge = preset.blending ?? preset.smudge
+  const useBlurFallback = isSmudgeEngine
+    && isBlurRole
+    && !hasExplicitLowWebSmudge
+    && (authoredSmudge ?? 0) <= 0.05
+
+  const smudge = useBlurFallback
+    ? 0.85
+    : authoredSmudge ?? (isSmudgeEngine ? 1 : 0)
+  const colorAmount = useBlurFallback
+    ? 0
+    : preset.colorAmount ?? (isSmudgeEngine ? 0 : 1)
+  const persistence = useBlurFallback && !(preset.persistence && preset.persistence > 0)
+    ? 0.55
+    : preset.persistence ?? (isSmudgeEngine ? 0.82 : 0)
+  const density = preset.density ?? (isSmudgeEngine ? 0.7 : 1)
+  const dilution = preset.dilution ?? (isSmudgeEngine ? 0.15 : 0)
+
+  return {
+    smudge: clamp01(smudge),
+    colorAmount: clamp01(colorAmount),
+    persistence: clamp01(persistence),
+    density: clamp01(density),
+    dilution: clamp01(dilution),
+  }
+}
+
 export function createBrushEngineFromPreset(
   preset: BrushPreset,
   options: BrushEngineFromPresetOptions = {},
@@ -797,18 +890,109 @@ export function createBrushEngineFromPreset(
   return engineRegistry.create(preset, options)
 }
 
+function resolveCurveBounds(
+  specific: PressureCurveConfig | undefined,
+  fallback: PressureCurveConfig | undefined,
+): { min?: number, max?: number } {
+  const readGammaBounds = (cfg: PressureCurveConfig | undefined): { min?: number, max?: number } => {
+    if (typeof cfg !== 'object' || cfg === null || Array.isArray(cfg) || !('gamma' in cfg))
+      return {}
+    const obj = cfg as PressureCurveGamma
+    return {
+      min: typeof obj.min === 'number' && Number.isFinite(obj.min) ? clamp01(obj.min) : undefined,
+      max: typeof obj.max === 'number' && Number.isFinite(obj.max)
+        ? Math.max(0, Math.min(4, obj.max))
+        : undefined,
+    }
+  }
+  return readGammaBounds(specific !== undefined ? specific : fallback)
+}
+
+function resolveClampedBounds(
+  explicitMin: number | undefined,
+  explicitMax: number | undefined,
+  curveBounds: { min?: number, max?: number },
+  defaultMin: number,
+  defaultMax: number,
+  maxCap: number,
+): { min: number, max: number } {
+  const rawMax = explicitMax ?? curveBounds.max
+  const max = rawMax !== undefined ? Math.max(0, Math.min(maxCap, rawMax)) : defaultMax
+  const rawMin = explicitMin ?? curveBounds.min
+  const min = rawMin !== undefined ? clamp01(rawMin) : Math.min(defaultMin, max)
+  return { min, max }
+}
+
+function isPointListCurve(
+  specific: PressureCurveConfig | undefined,
+  fallback: PressureCurveConfig | undefined,
+): boolean {
+  const active = specific !== undefined ? specific : fallback
+  return Array.isArray(active) && active.length > 0
+}
+
+function isLegacyEngineVersion(version: string | undefined): boolean {
+  return version === LEGACY_BRUSH_ENGINE_VERSION
+}
+
+function sanitizeLegacyPressureCurve(
+  config: PressureCurveConfig | undefined,
+): PressureCurveConfig | undefined {
+  if (config === undefined || typeof config === 'function' || Array.isArray(config))
+    return config
+  if (config === 'linear' || config === 'ease-in' || config === 'ease-out' || config === 'ease-in-out')
+    return config
+  return 'linear'
+}
+
+function withLegacyCurvesIfNeeded<T extends {
+  pressureCurve?: PressureCurveConfig
+  sizeCurve?: PressureCurveConfig
+  opacityCurve?: PressureCurveConfig
+}>(resolved: T, legacy: boolean): T {
+  if (!legacy)
+    return resolved
+  return {
+    ...resolved,
+    pressureCurve: sanitizeLegacyPressureCurve(resolved.pressureCurve),
+    sizeCurve: sanitizeLegacyPressureCurve(resolved.sizeCurve),
+    opacityCurve: sanitizeLegacyPressureCurve(resolved.opacityCurve),
+  }
+}
+
 function resolveSimpleOptions(
   preset: BrushPreset,
   options: BrushEngineFromPresetOptions,
 ): SimpleBrushEngineOptions {
   const opacity = clamp01(options.opacity ?? preset.opacity)
   const baseSize = options.baseSize ?? preset.size
-  return {
+  const legacy = isLegacyEngineVersion(options.engineVersion)
+  const sizeRatios = legacy
+    ? { min: preset.minSizeRatio, max: preset.maxSizeRatio }
+    : resolveClampedBounds(
+        preset.minSizeRatio,
+        preset.maxSizeRatio,
+        resolveCurveBounds(preset.sizeCurve, preset.pressureCurve),
+        isPointListCurve(preset.sizeCurve, preset.pressureCurve) ? 0 : 0.2,
+        1,
+        4,
+      )
+  const opacityRatios = legacy
+    ? { min: preset.minOpacity ?? 1, max: preset.maxOpacity ?? 1 }
+    : resolveClampedBounds(
+        preset.minOpacity,
+        preset.maxOpacity,
+        resolveCurveBounds(preset.opacityCurve, preset.pressureCurve),
+        isPointListCurve(preset.opacityCurve, preset.pressureCurve) ? 0 : 1,
+        1,
+        1,
+      )
+  return withLegacyCurvesIfNeeded({
     spacingRatio: options.spacing ?? preset.spacing,
-    minSizeRatio: preset.minSizeRatio,
-    maxSizeRatio: preset.maxSizeRatio,
-    minOpacity: (preset.minOpacity ?? 1) * opacity,
-    maxOpacity: (preset.maxOpacity ?? 1) * opacity,
+    minSizeRatio: sizeRatios.min,
+    maxSizeRatio: sizeRatios.max,
+    minOpacity: opacityRatios.min * opacity,
+    maxOpacity: opacityRatios.max * opacity,
     hardness: options.hardness ?? preset.hardness,
     tipId: options.tipId ?? preset.tipId,
     roundness: options.roundness ?? preset.roundness,
@@ -835,6 +1019,7 @@ function resolveSimpleOptions(
     paperTextureId: options.paperTextureId ?? preset.paperTextureId,
     paperTextureStrength: options.paperTextureStrength ?? preset.paperTextureStrength,
     paperTextureScale: options.paperTextureScale ?? preset.paperTextureScale,
+    ...(legacy ? {} : { binaryMode: options.binaryMode ?? preset.binaryMode }),
     pressureCurve: preset.pressureCurve,
     sizeCurve: preset.sizeCurve,
     opacityCurve: preset.opacityCurve,
@@ -843,7 +1028,7 @@ function resolveSimpleOptions(
     taperOut: preset.taperOut ?? baseSize,
     taperMinFactor: preset.taperMinFactor,
     ...preset.simple,
-  }
+  }, legacy)
 }
 
 function resolveSmudgeOptions(
@@ -852,12 +1037,34 @@ function resolveSmudgeOptions(
 ): SmudgeEngineOptions {
   const opacity = clamp01(options.opacity ?? preset.opacity)
   const baseSize = options.baseSize ?? preset.size
-  return {
+  const legacy = isLegacyEngineVersion(options.engineVersion)
+  const mixing = legacy ? null : resolvePresetMixingDefaults(preset)
+  const sizeRatios = legacy
+    ? { min: preset.minSizeRatio, max: preset.maxSizeRatio }
+    : resolveClampedBounds(
+        preset.minSizeRatio,
+        preset.maxSizeRatio,
+        resolveCurveBounds(preset.sizeCurve, preset.pressureCurve),
+        isPointListCurve(preset.sizeCurve, preset.pressureCurve) ? 0 : 0.2,
+        1,
+        4,
+      )
+  const opacityRatios = legacy
+    ? { min: preset.minOpacity ?? 1, max: preset.maxOpacity ?? 1 }
+    : resolveClampedBounds(
+        preset.minOpacity,
+        preset.maxOpacity,
+        resolveCurveBounds(preset.opacityCurve, preset.pressureCurve),
+        isPointListCurve(preset.opacityCurve, preset.pressureCurve) ? 0 : 1,
+        1,
+        1,
+      )
+  return withLegacyCurvesIfNeeded({
     spacingRatio: options.spacing ?? preset.spacing,
-    minSizeRatio: preset.minSizeRatio,
-    maxSizeRatio: preset.maxSizeRatio,
-    minOpacity: (preset.minOpacity ?? 1) * opacity,
-    maxOpacity: (preset.maxOpacity ?? 1) * opacity,
+    minSizeRatio: sizeRatios.min,
+    maxSizeRatio: sizeRatios.max,
+    minOpacity: opacityRatios.min * opacity,
+    maxOpacity: opacityRatios.max * opacity,
     hardness: options.hardness ?? preset.hardness,
     tipId: options.tipId ?? preset.tipId,
     roundness: options.roundness ?? preset.roundness,
@@ -879,11 +1086,11 @@ function resolveSmudgeOptions(
     taperIn: preset.taperIn ?? baseSize,
     taperOut: preset.taperOut ?? baseSize,
     taperMinFactor: preset.taperMinFactor,
-    smudge: options.smudge ?? preset.smudge,
-    colorAmount: options.colorAmount ?? preset.colorAmount,
-    persistence: options.persistence ?? preset.persistence,
-    density: options.density ?? preset.density,
-    dilution: options.dilution ?? preset.dilution,
+    smudge: options.smudge ?? (mixing ? mixing.smudge : preset.smudge),
+    colorAmount: options.colorAmount ?? (mixing ? mixing.colorAmount : preset.colorAmount),
+    persistence: options.persistence ?? (mixing ? mixing.persistence : preset.persistence),
+    density: options.density ?? (mixing ? mixing.density : preset.density),
+    dilution: options.dilution ?? (mixing ? mixing.dilution : preset.dilution),
     wetEdge: options.wetEdge ?? preset.wetEdge,
     tiltSize: options.tiltSize ?? preset.tiltSize,
     tiltRoundness: options.tiltRoundness ?? preset.tiltRoundness,
@@ -893,8 +1100,18 @@ function resolveSmudgeOptions(
     paperTextureId: options.paperTextureId ?? preset.paperTextureId,
     paperTextureStrength: options.paperTextureStrength ?? preset.paperTextureStrength,
     paperTextureScale: options.paperTextureScale ?? preset.paperTextureScale,
+    ...(legacy
+      ? {}
+      : {
+          binaryMode: options.binaryMode ?? preset.binaryMode,
+          keepOpacity: options.keepOpacity ?? preset.keepOpacity,
+          mixPressureFloor: options.mixPressureFloor ?? preset.mixPressureFloor,
+          pressureColorLoad: options.pressureColorLoad ?? preset.pressureColorLoad,
+          pressureBlending: options.pressureBlending ?? preset.pressureBlending,
+          pressureDilution: options.pressureDilution ?? preset.pressureDilution,
+        }),
     ...preset.simple,
-  }
+  }, legacy)
 }
 
 function resolveAirbrushOptions(
@@ -902,20 +1119,42 @@ function resolveAirbrushOptions(
   options: BrushEngineFromPresetOptions,
 ): AirbrushEngineOptions {
   const opacity = clamp01(options.opacity ?? preset.opacity)
-  return {
+  const legacy = isLegacyEngineVersion(options.engineVersion)
+  const sizeRatios = legacy
+    ? { min: preset.minSizeRatio, max: preset.maxSizeRatio }
+    : resolveClampedBounds(
+        preset.minSizeRatio,
+        preset.maxSizeRatio,
+        resolveCurveBounds(preset.sizeCurve, preset.pressureCurve),
+        isPointListCurve(preset.sizeCurve, preset.pressureCurve) ? 0 : 0.65,
+        1,
+        4,
+      )
+  const opacityRatios = legacy
+    ? { min: preset.minOpacity ?? 0.015, max: preset.maxOpacity ?? 0.055 }
+    : resolveClampedBounds(
+        preset.minOpacity,
+        preset.maxOpacity,
+        resolveCurveBounds(preset.opacityCurve, preset.pressureCurve),
+        isPointListCurve(preset.opacityCurve, preset.pressureCurve) ? 0 : 0.015,
+        isPointListCurve(preset.opacityCurve, preset.pressureCurve) ? 1 : 0.055,
+        1,
+      )
+  return withLegacyCurvesIfNeeded({
     flowRate: options.flow ?? preset.flow,
     spacingRatio: options.spacing ?? preset.spacing,
-    minSizeRatio: preset.minSizeRatio,
-    maxSizeRatio: preset.maxSizeRatio,
-    minOpacity: (preset.minOpacity ?? 0.015) * opacity,
-    maxOpacity: (preset.maxOpacity ?? 0.055) * opacity,
+    minSizeRatio: sizeRatios.min,
+    maxSizeRatio: sizeRatios.max,
+    minOpacity: opacityRatios.min * opacity,
+    maxOpacity: opacityRatios.max * opacity,
     hardness: options.hardness ?? preset.hardness,
     tipId: preset.tipId,
+    ...(legacy ? {} : { binaryMode: options.binaryMode ?? preset.binaryMode }),
     pressureCurve: preset.pressureCurve,
     sizeCurve: preset.sizeCurve,
     opacityCurve: preset.opacityCurve,
     ...preset.airbrush,
-  }
+  }, legacy)
 }
 
 function resolveCalligraphyOptions(
@@ -923,15 +1162,42 @@ function resolveCalligraphyOptions(
   options: BrushEngineFromPresetOptions,
 ): CalligraphyEngineOptions {
   const opacity = clamp01(options.opacity ?? preset.opacity)
+  const compatibilityMode = preset.calligraphy?.compatibilityMode
+    ?? (options.engineVersion === LEGACY_CALLIGRAPHY_ENGINE_VERSION ? 'v1' : 'v2')
+  if (compatibilityMode === 'v1') {
+    return {
+      spacingRatio: options.spacing ?? preset.spacing,
+      minSizeRatio: preset.minSizeRatio,
+      maxSizeRatio: preset.maxSizeRatio,
+      minOpacity: (preset.minOpacity ?? 0.35) * opacity,
+      maxOpacity: (preset.maxOpacity ?? 1) * opacity,
+      hardness: options.hardness ?? preset.hardness,
+      tipId: preset.tipId,
+      ...preset.calligraphy,
+      compatibilityMode: 'v1',
+    }
+  }
+
+  const sizeBounds = resolveCurveBounds(preset.sizeCurve, preset.pressureCurve)
+  const opacityBounds = resolveCurveBounds(preset.opacityCurve, preset.pressureCurve)
+  const sizeIsPoints = isPointListCurve(preset.sizeCurve, preset.pressureCurve)
+  const opacityIsPoints = isPointListCurve(preset.opacityCurve, preset.pressureCurve)
+  const sizeRatios = resolveClampedBounds(preset.minSizeRatio, preset.maxSizeRatio, sizeBounds, sizeIsPoints ? 0 : 0.15, 1, 4)
+  const opacityRatios = resolveClampedBounds(preset.minOpacity, preset.maxOpacity, opacityBounds, opacityIsPoints ? 0 : 0.35, 1, 1)
   return {
     spacingRatio: options.spacing ?? preset.spacing,
-    minSizeRatio: preset.minSizeRatio,
-    maxSizeRatio: preset.maxSizeRatio,
-    minOpacity: (preset.minOpacity ?? 0.35) * opacity,
-    maxOpacity: (preset.maxOpacity ?? 1) * opacity,
+    minSizeRatio: sizeRatios.min,
+    maxSizeRatio: sizeRatios.max,
+    minOpacity: opacityRatios.min * opacity,
+    maxOpacity: opacityRatios.max * opacity,
     hardness: options.hardness ?? preset.hardness,
     tipId: preset.tipId,
+    binaryMode: options.binaryMode ?? preset.binaryMode,
+    pressureCurve: preset.pressureCurve,
+    sizeCurve: preset.sizeCurve,
+    opacityCurve: preset.opacityCurve,
     ...preset.calligraphy,
+    compatibilityMode,
   }
 }
 
@@ -959,6 +1225,8 @@ function cloneBrushEngineDescriptor(descriptor: BrushEngineDescriptor): BrushEng
 function clonePressureCurveConfig(config: PressureCurveConfig | undefined): PressureCurveConfig | undefined {
   if (Array.isArray(config))
     return config.map(point => ({ ...point }))
+  if (config && typeof config === 'object')
+    return { ...config }
   return config
 }
 

@@ -14,14 +14,17 @@ import type {
 } from '@saier/core'
 import type { Painter } from './painter'
 import {
+  BUILTIN_BRUSH_ENGINE_VERSION,
   clonePreset,
   createBrushEngineFromPreset,
+  dabSampleRect,
   empty,
   fromCircle,
   hashTiledSurfaceRegion,
   isEmpty,
   isSmudgeBrushEngine,
   isTickableBrushEngine,
+  LEGACY_BRUSH_ENGINE_VERSION,
   SAIER_OPERATION_SCHEMA,
   SAIER_STROKE_LOG_SCHEMA,
   SAIER_STROKE_SCHEMA,
@@ -29,8 +32,6 @@ import {
   union,
 } from '@saier/core'
 import { toLayerLocalDab } from './utils/transform'
-
-const BUILTIN_ENGINE_VERSION = '0.1.6-beta.1'
 
 export interface PainterBrushStrokeSnapshot {
   kind: 'brush'
@@ -146,6 +147,7 @@ export class PainterStrokeRecording {
     const documentId = this.painter.getActiveDocumentId()
     const paintTarget = this.painter.paintTarget === 'mask' ? 'mask' : 'layer'
     const captureFullCommit = this.enabled || this.hasListeners('stroke:commit') || this.hasListeners('stroke:committed')
+    const descriptor = this.painter.brushEngineRegistry.getDescriptor(options.brushEngineId)
     const commit: SaierStrokeCommit | null = captureFullCommit
       ? {
           schema: SAIER_STROKE_SCHEMA,
@@ -157,7 +159,7 @@ export class PainterStrokeRecording {
           compositeMode: options.compositeMode,
           brushEngine: {
             id: options.brushEngineId,
-            version: BUILTIN_ENGINE_VERSION,
+            version: descriptor?.version ?? BUILTIN_BRUSH_ENGINE_VERSION,
           },
           brushPresetId: options.brushPresetId,
           brushPresetSnapshot: cloneStrokePresetSnapshot(options.brushPresetSnapshot),
@@ -400,21 +402,29 @@ export class PainterStrokeRecording {
   private paintDabs(commit: SaierStrokeCommit, engine: BrushEngine, dabs: BrushDab[]) {
     let dirty = empty()
     const transform = this.painter.document.getLayer(commit.layerId)?.transform
+    const compositeMode = commit.tool === 'eraser' ? 'erase' : commit.compositeMode
     for (const dab of dabs) {
       const localDab = toLayerLocalDab(dab, transform)
 
-      if (isSmudgeBrushEngine(engine)) {
+      if (compositeMode === 'normal' && isSmudgeBrushEngine(engine)) {
         const sampleRegion = this.painter.surface.sampleRegion
         if (!sampleRegion)
           throw new Error('Smudge replay requires a surface backend with sampleRegion')
 
+        const legacySampling = commit.brushEngine.version === LEGACY_BRUSH_ENGINE_VERSION
+        const sampleRect = legacySampling
+          ? fromCircle(localDab.x, localDab.y, localDab.radius)
+          : dabSampleRect(localDab)
         const sample = sampleRegion.call(
           this.painter.surface,
           commit.layerId,
-          fromCircle(localDab.x, localDab.y, localDab.radius),
-          { dab: localDab },
+          sampleRect,
+          {
+            dab: localDab,
+            ...(legacySampling ? { legacySampling: true } : {}),
+          },
         )
-        this.painter.surface.paintDab(commit.layerId, engine.prepareDab(localDab, sample), 'normal')
+        this.painter.surface.paintDab(commit.layerId, engine.prepareDab(localDab, sample), compositeMode)
       }
       else {
         this.paintDabWithEngine(commit, localDab)
@@ -441,13 +451,20 @@ export class PainterStrokeRecording {
     if (snapshot.kind === 'brush' && snapshot.preset) {
       return createBrushEngineFromPreset(
         snapshot.preset,
-        snapshot.options ?? {},
+        {
+          ...(snapshot.options ?? {}),
+          engineVersion: commit.brushEngine.version,
+        },
         this.painter.brushEngineRegistry,
       )
     }
 
     const preset = this.painter.brushRegistry.require(commit.brushPresetId)
-    return createBrushEngineFromPreset(preset, {}, this.painter.brushEngineRegistry)
+    return createBrushEngineFromPreset(
+      preset,
+      { engineVersion: commit.brushEngine.version },
+      this.painter.brushEngineRegistry,
+    )
   }
 
   private createPatchHash(layerId: string, rect: StrokePatch['rect']): Pick<NonNullable<SaierStrokeCommit['result']>, 'patchHash'> {

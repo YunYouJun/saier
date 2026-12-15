@@ -1196,6 +1196,11 @@ fn non_default_props_patch(node: &SceneNode) -> NodePropsPatch {
         lock_alpha: node.lock_alpha.then_some(true),
         transform: (node.transform != saier_scene::Affine2D::IDENTITY).then_some(node.transform),
         watercolor_fringe: (node.watercolor_fringe > 0.001).then_some(node.watercolor_fringe),
+        watercolor_fringe_radius: ((node.watercolor_fringe_radius
+            - saier_scene::DEFAULT_WATERCOLOR_FRINGE_RADIUS)
+            .abs()
+            > f32::EPSILON)
+            .then_some(node.watercolor_fringe_radius),
         locked: node.locked.then_some(true),
         selection_source: node.selection_source.then_some(true),
         paper_texture: node.paper_texture.as_ref().map(|t| Some(t.clone())),

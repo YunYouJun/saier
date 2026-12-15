@@ -202,3 +202,61 @@ fn controller_executes_new_menu_commands_rebinds_and_exposes_gestures() {
         .iter()
         .any(|g| g.chord_en.contains("Alt + Space")));
 }
+
+#[test]
+fn all_presets_bind_all_26_tools_and_sai2_keeps_deselect() {
+    let required_tools = [
+        KeyCommand::ToolPen,
+        KeyCommand::ToolBinaryPen,
+        KeyCommand::ToolPencil,
+        KeyCommand::ToolMarker,
+        KeyCommand::ToolWatercolor,
+        KeyCommand::ToolAirbrush,
+        KeyCommand::ToolSmudge,
+        KeyCommand::ToolBlur,
+        KeyCommand::ToolLiquify,
+        KeyCommand::ToolEraser,
+        KeyCommand::ToolFloodFill,
+        KeyCommand::ToolLassoFill,
+        KeyCommand::ToolVectorEraser,
+        KeyCommand::ToolVectorCurve,
+        KeyCommand::ToolVectorLine,
+        KeyCommand::ToolVectorEdit,
+        KeyCommand::ToolVectorPressure,
+        KeyCommand::ToolGradient,
+        KeyCommand::ToolText,
+        KeyCommand::ToolEyedropper,
+        KeyCommand::ToolSelectRect,
+        KeyCommand::ToolSelectEllipse,
+        KeyCommand::ToolSelectLasso,
+        KeyCommand::ToolMagicWand,
+        KeyCommand::ToolSelectionPen,
+        KeyCommand::ToolSelectionEraser,
+    ];
+    assert_eq!(required_tools.len(), 26);
+
+    for preset in KeymapPreset::ALL {
+        let reg = KeymapRegistry::from_preset(preset);
+        let bound_cmds: HashSet<KeyCommand> = reg
+            .bindings_with_commands()
+            .into_iter()
+            .map(|(_, cmd)| cmd)
+            .collect();
+        for cmd in required_tools {
+            assert!(
+                bound_cmds.contains(&cmd),
+                "preset {preset:?} is missing binding for {cmd:?}"
+            );
+        }
+        assert!(
+            bound_cmds.contains(&KeyCommand::Deselect),
+            "preset {preset:?} is missing Deselect binding"
+        );
+    }
+
+    let sai2 = KeymapRegistry::from_preset(KeymapPreset::Sai2);
+    assert_eq!(
+        sai2.resolve(KeyChord::plain(KeyCodeName::D)),
+        Some(KeyCommand::Deselect)
+    );
+}

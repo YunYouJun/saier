@@ -52,7 +52,26 @@ export interface SurfaceSampleRegionOptions {
    * Optional dab footprint used as sampling weights. When omitted, every pixel
    * inside the requested rect contributes equally.
    */
-  dab?: Pick<BrushDab, 'x' | 'y' | 'radius' | 'hardness' | 'tipId' | 'rotation'>
+  dab?: Pick<
+    BrushDab,
+    | 'x'
+    | 'y'
+    | 'radius'
+    | 'hardness'
+    | 'tipId'
+    | 'rotation'
+    | 'roundness'
+    | 'binaryMode'
+    | 'wetEdge'
+    | 'paperTextureId'
+    | 'paperTextureStrength'
+    | 'paperTextureScale'
+  >
+  /**
+   * Preserve pre-0.2.0 (`0.1.6-beta.1`) circular smudge sampling footprint
+   * (ignoring `dab.roundness` and `dab.binaryMode`) during historical stroke replay.
+   */
+  legacySampling?: boolean
 }
 
 export interface SurfaceSampler {

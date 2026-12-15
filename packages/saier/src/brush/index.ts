@@ -15,8 +15,8 @@ import type * as PIXI from 'pixi.js'
 import type { Painter } from '../painter'
 import {
   createBrushEngineFromPreset,
+  dabSampleRect,
   DEFAULT_BRUSH_PRESET_ID,
-  fromCircle,
   isEmpty,
   isSmudgeBrushEngine,
   isTickableBrushEngine,
@@ -571,7 +571,7 @@ export class PainterBrush {
         const sample = sampleRegion.call(
           this.painter.surface,
           layerId,
-          fromCircle(localDab.x, localDab.y, localDab.radius),
+          dabSampleRect(localDab),
           { dab: localDab },
         )
         this.painter.surface.paintDab(layerId, this.engine.prepareDab(localDab, sample), 'normal')

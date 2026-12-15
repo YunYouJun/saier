@@ -529,3 +529,63 @@ fn value_noise(x: f32, y: f32, seed: u32) -> f32 {
     let bot = v01 + (v11 - v01) * ux;
     top + (bot - top) * uy
 }
+
+/// Computes deterministic 16-char lowercase hex FNV-1a 64-bit digest for asset IDs.
+#[must_use]
+pub fn fnv1a_64_hex(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Deterministically box-downsamples a `width x height` 8-bit grayscale mask so both
+/// dimensions fit within `max_dim.clamp(16, 512)`.
+#[must_use]
+pub fn normalize_grayscale_dimensions(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    max_dim: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let expected = (width as usize).checked_mul(height as usize)?;
+    if width == 0 || height == 0 || pixels.len() < expected {
+        return None;
+    }
+    let limit = max_dim.clamp(16, 512);
+    if width <= limit && height <= limit {
+        return Some((width, height, pixels[..expected].to_vec()));
+    }
+    let scale = (limit as f32) / (width.max(height) as f32);
+    let dst_w = ((width as f32 * scale).round() as u32).clamp(1, limit);
+    let dst_h = ((height as f32 * scale).round() as u32).clamp(1, limit);
+    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize)];
+    let src_w = width as usize;
+    let src_h = height as usize;
+    for dy in 0..dst_h {
+        let sy0 = ((dy as u64 * src_h as u64) / dst_h as u64) as usize;
+        let sy1 = ((((dy + 1) as u64 * src_h as u64).div_ceil(dst_h as u64)) as usize)
+            .max(sy0 + 1)
+            .min(src_h);
+        for dx in 0..dst_w {
+            let sx0 = ((dx as u64 * src_w as u64) / dst_w as u64) as usize;
+            let sx1 = ((((dx + 1) as u64 * src_w as u64).div_ceil(dst_w as u64)) as usize)
+                .max(sx0 + 1)
+                .min(src_w);
+            let mut sum = 0u64;
+            let mut count = 0u64;
+            for sy in sy0..sy1 {
+                let row = sy * src_w;
+                for sx in sx0..sx1 {
+                    sum += u64::from(pixels[row + sx]);
+                    count += 1;
+                }
+            }
+            out[(dy as usize) * (dst_w as usize) + (dx as usize)] =
+                ((sum + count / 2) / count.max(1)).min(255) as u8;
+        }
+    }
+    Some((dst_w, dst_h, out))
+}

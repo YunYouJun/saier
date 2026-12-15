@@ -291,7 +291,9 @@ pub(crate) fn render_menu_bar(
                             &sc(KeyCommand::ExportPsd),
                             true,
                         ) {
-                            if let Some(path) = pick_save_file(
+                            if !vm.psd_export_warnings.is_empty() {
+                                state.pending_psd_export_confirm = true;
+                            } else if let Some(path) = pick_save_file(
                                 loc.pick("导出 Adobe PSD", "Export Adobe PSD"),
                                 "artwork.psd",
                                 &["psd"],
@@ -385,9 +387,7 @@ pub(crate) fn render_menu_bar(
                     &sc(KeyCommand::ClearActiveLayer),
                     vm.active_layer.is_some(),
                 ) {
-                    if let Some(active) = &vm.active_layer {
-                        actions.push(StudioAction::ClearLayer(active.id));
-                    }
+                    actions.push(StudioAction::ClearActiveLayerOrSelection);
                 }
                 ui.separator();
                 let ft_label = if vm.free_transform_active {

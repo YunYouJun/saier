@@ -1,5 +1,11 @@
 export {
   compositeLockAlphaRegion,
+  compositeSourceOverRegion,
+  compositeTileData,
+  compositeTiledSurfaceInPlace,
+  dabDirtyBounds,
+  dabSampleRect,
+  effectiveCoverageAlpha,
   rasterizeDab,
 } from './rasterizer'
 
@@ -12,6 +18,8 @@ export {
   Tile,
   type TileOptions,
 } from './Tile'
+
+export { TiledStrokeAccumulator } from './TiledStrokeAccumulator'
 
 export {
   type TileCoord,

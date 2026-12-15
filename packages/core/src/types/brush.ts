@@ -23,8 +23,10 @@ export interface BrushDab {
   y: number
   /** dab radius, document px */
   radius: number
-  /** single-dab opacity `0..1`, used for accumulation */
+  /** Single-dab opacity `0..1`, used for accumulation. */
   opacity: number
+  /** Resolved input pressure `0..1` at this dab (used by wet-mix pressure dynamics). */
+  pressure?: number
   color: RGBA
   /** edge softness `0..1` (0 = hard, 1 = soft); backend-defined default */
   hardness?: number
@@ -46,6 +48,13 @@ export interface BrushDab {
   paperTextureStrength?: number
   /** Paper texture tiling scale `0.1..16`; omitted means `1`. */
   paperTextureScale?: number
+  /** When true, dab pixel coverage thresholds crisply to 0 or 1 (zero anti-aliasing). */
+  binaryMode?: boolean
+  /**
+   * When true, compositing preserves existing destination alpha (source-atop /
+   * lock-alpha semantics) so transparent pixels never gain alpha.
+   */
+  keepOpacity?: boolean
   /**
    * Per-stroke dab accumulation mode.
    *

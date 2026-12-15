@@ -27,6 +27,16 @@ export interface SmudgeEngineOptions extends SimpleBrushEngineOptions {
   paperTextureStrength?: number
   /** Paper texture tiling scale. */
   paperTextureScale?: number
+  /** When true, compositing preserves existing destination alpha (keep opacity). */
+  keepOpacity?: boolean
+  /** Minimum stylus pressure required before pigment pickup rises above the floor, `0..0.99`. */
+  mixPressureFloor?: number
+  /** Light-pressure fresh color load reduction, `0..1`. */
+  pressureColorLoad?: number
+  /** Light-pressure canvas blending increase, `0..1`. */
+  pressureBlending?: number
+  /** Light-pressure dilution increase, `0..1`. */
+  pressureDilution?: number
 }
 
 export interface SmudgeBrushEngine extends BrushEngine {
@@ -43,6 +53,11 @@ interface ResolvedSmudgeEngineOptions {
   paperTextureId?: string
   paperTextureStrength: number
   paperTextureScale: number
+  keepOpacity: boolean
+  mixPressureFloor: number
+  pressureColorLoad: number
+  pressureBlending: number
+  pressureDilution: number
 }
 
 const DEFAULTS: ResolvedSmudgeEngineOptions = {
@@ -54,6 +69,11 @@ const DEFAULTS: ResolvedSmudgeEngineOptions = {
   wetEdge: 0,
   paperTextureStrength: 0,
   paperTextureScale: 1,
+  keepOpacity: false,
+  mixPressureFloor: 0,
+  pressureColorLoad: 0,
+  pressureBlending: 0,
+  pressureDilution: 0,
 }
 
 /**
@@ -80,6 +100,11 @@ export class SmudgeEngine implements SmudgeBrushEngine {
       paperTextureId: options.paperTextureId,
       paperTextureStrength: clamp01(options.paperTextureStrength ?? DEFAULTS.paperTextureStrength),
       paperTextureScale: Math.max(0.1, Math.min(16, options.paperTextureScale ?? DEFAULTS.paperTextureScale)),
+      keepOpacity: Boolean(options.keepOpacity ?? DEFAULTS.keepOpacity),
+      mixPressureFloor: Math.max(0, Math.min(0.99, options.mixPressureFloor ?? DEFAULTS.mixPressureFloor)),
+      pressureColorLoad: clamp01(options.pressureColorLoad ?? DEFAULTS.pressureColorLoad),
+      pressureBlending: clamp01(options.pressureBlending ?? DEFAULTS.pressureBlending),
+      pressureDilution: clamp01(options.pressureDilution ?? DEFAULTS.pressureDilution),
     }
   }
 
@@ -101,28 +126,48 @@ export class SmudgeEngine implements SmudgeBrushEngine {
     if (!this.ctx)
       throw new Error('SmudgeEngine.prepareDab called before beginStroke')
 
-    this.bucket = this.nextBucket(sample)
-    const color = mixRGBA(this.bucket, this.ctx.color, this.options.colorAmount)
+    const rawPressure = clamp01(dab.pressure ?? 1)
+    const mixFloor = this.options.mixPressureFloor
+    const mixPressure = mixFloor > 0
+      ? clamp01((rawPressure - mixFloor) / (1 - mixFloor))
+      : rawPressure
+    let blending = this.options.smudge
+    let dilution = this.options.dilution
+    let colorAmount = this.options.colorAmount
+    if (
+      this.options.pressureColorLoad > 0
+      || this.options.pressureBlending > 0
+      || this.options.pressureDilution > 0
+    ) {
+      const light = 1 - mixPressure
+      colorAmount = clamp01(colorAmount * (1 - light * this.options.pressureColorLoad))
+      blending = clamp01(blending + (1 - blending) * (light * this.options.pressureBlending))
+      dilution = clamp01(dilution + (1 - dilution) * (light * this.options.pressureDilution))
+    }
+
+    this.bucket = this.nextBucket(sample, blending)
+    const color = mixRGBA(this.bucket, this.ctx.color, colorAmount)
 
     return {
       ...dab,
       color,
       density: this.options.density,
-      dilution: this.options.dilution,
+      dilution,
       wetEdge: this.options.wetEdge,
       paperTextureId: this.options.paperTextureId,
       paperTextureStrength: dab.paperTextureStrength ?? this.options.paperTextureStrength,
       ...(Math.abs(this.options.paperTextureScale - 1) > 1e-4 ? { paperTextureScale: this.options.paperTextureScale } : {}),
+      ...(this.options.keepOpacity || dab.keepOpacity ? { keepOpacity: true } : {}),
       blendMode: 'source-over',
     }
   }
 
-  private nextBucket(sample: RGBA): RGBA {
+  private nextBucket(sample: RGBA, smudgeWeight: number): RGBA {
     const cleanSample = normalizeRGBA(sample)
     if (!this.bucket)
       return cleanSample
 
-    const sampleInfluence = this.options.smudge * (1 - this.options.persistence)
+    const sampleInfluence = smudgeWeight * (1 - this.options.persistence)
     return mixRGBA(this.bucket, cleanSample, sampleInfluence)
   }
 }

@@ -801,15 +801,18 @@ impl KeymapRegistry {
             KeymapPreset::SaierDefault => {
                 bindings.extend([
                     (KeyChord::plain(KeyCodeName::B), KeyCommand::ToolPen),
+                    (KeyChord::shift(KeyCodeName::B), KeyCommand::ToolBinaryPen),
                     (KeyChord::plain(KeyCodeName::N), KeyCommand::ToolPencil),
                     (KeyChord::plain(KeyCodeName::M), KeyCommand::ToolMarker),
                     (KeyChord::plain(KeyCodeName::W), KeyCommand::ToolWatercolor),
                     (KeyChord::plain(KeyCodeName::A), KeyCommand::ToolAirbrush),
                     (KeyChord::plain(KeyCodeName::S), KeyCommand::ToolSmudge),
                     (KeyChord::shift(KeyCodeName::R), KeyCommand::ToolBlur),
+                    (KeyChord::shift(KeyCodeName::L), KeyCommand::ToolLiquify),
                     (KeyChord::plain(KeyCodeName::E), KeyCommand::ToolEraser),
                     (KeyChord::plain(KeyCodeName::G), KeyCommand::ToolFloodFill),
                     (KeyChord::shift(KeyCodeName::G), KeyCommand::ToolLassoFill),
+                    (KeyChord::plain(KeyCodeName::J), KeyCommand::ToolGradient),
                     (
                         KeyChord::plain(KeyCodeName::V),
                         KeyCommand::ToolVectorEraser,
@@ -830,25 +833,60 @@ impl KeymapRegistry {
                     ),
                     (KeyChord::plain(KeyCodeName::Q), KeyCommand::ToolSelectLasso),
                     (KeyChord::plain(KeyCodeName::F), KeyCommand::ToolMagicWand),
+                    (
+                        KeyChord::plain(KeyCodeName::Y),
+                        KeyCommand::ToolSelectionPen,
+                    ),
+                    (
+                        KeyChord::plain(KeyCodeName::Z),
+                        KeyCommand::ToolSelectionEraser,
+                    ),
                     (KeyChord::plain(KeyCodeName::L), KeyCommand::ToggleRightDock),
                 ]);
             }
             KeymapPreset::Sai2 => {
                 bindings.extend([
                     (KeyChord::plain(KeyCodeName::B), KeyCommand::ToolPen),
+                    (KeyChord::shift(KeyCodeName::B), KeyCommand::ToolBinaryPen),
                     (KeyChord::plain(KeyCodeName::N), KeyCommand::ToolPencil),
                     (KeyChord::plain(KeyCodeName::V), KeyCommand::ToolMarker),
                     (KeyChord::plain(KeyCodeName::W), KeyCommand::ToolWatercolor),
                     (KeyChord::plain(KeyCodeName::A), KeyCommand::ToolAirbrush),
                     (KeyChord::plain(KeyCodeName::S), KeyCommand::ToolSmudge),
                     (KeyChord::shift(KeyCodeName::R), KeyCommand::ToolBlur),
+                    (KeyChord::shift(KeyCodeName::L), KeyCommand::ToolLiquify),
                     (KeyChord::plain(KeyCodeName::E), KeyCommand::ToolEraser),
                     (KeyChord::plain(KeyCodeName::G), KeyCommand::ToolFloodFill),
                     (KeyChord::shift(KeyCodeName::G), KeyCommand::ToolLassoFill),
+                    (KeyChord::plain(KeyCodeName::J), KeyCommand::ToolGradient),
+                    (
+                        KeyChord::shift(KeyCodeName::V),
+                        KeyCommand::ToolVectorEraser,
+                    ),
+                    (KeyChord::plain(KeyCodeName::O), KeyCommand::ToolVectorCurve),
+                    (KeyChord::shift(KeyCodeName::O), KeyCommand::ToolVectorLine),
+                    (KeyChord::plain(KeyCodeName::K), KeyCommand::ToolVectorEdit),
+                    (
+                        KeyChord::plain(KeyCodeName::P),
+                        KeyCommand::ToolVectorPressure,
+                    ),
+                    (KeyChord::plain(KeyCodeName::T), KeyCommand::ToolText),
                     (KeyChord::plain(KeyCodeName::I), KeyCommand::ToolEyedropper),
                     (KeyChord::plain(KeyCodeName::M), KeyCommand::ToolSelectRect),
+                    (
+                        KeyChord::shift(KeyCodeName::M),
+                        KeyCommand::ToolSelectEllipse,
+                    ),
                     (KeyChord::plain(KeyCodeName::L), KeyCommand::ToolSelectLasso),
                     (KeyChord::plain(KeyCodeName::F), KeyCommand::ToolMagicWand),
+                    (
+                        KeyChord::plain(KeyCodeName::Y),
+                        KeyCommand::ToolSelectionPen,
+                    ),
+                    (
+                        KeyChord::plain(KeyCodeName::Z),
+                        KeyCommand::ToolSelectionEraser,
+                    ),
                     // Famous SAI single-key Deselect (`D`)
                     (KeyChord::plain(KeyCodeName::D), KeyCommand::Deselect),
                 ]);
@@ -856,28 +894,91 @@ impl KeymapRegistry {
             KeymapPreset::Csp => {
                 bindings.extend([
                     (KeyChord::plain(KeyCodeName::P), KeyCommand::ToolPen),
+                    (KeyChord::shift(KeyCodeName::P), KeyCommand::ToolBinaryPen),
                     (KeyChord::plain(KeyCodeName::N), KeyCommand::ToolPencil),
+                    (KeyChord::shift(KeyCodeName::M), KeyCommand::ToolMarker),
                     (KeyChord::plain(KeyCodeName::B), KeyCommand::ToolWatercolor),
+                    (KeyChord::plain(KeyCodeName::A), KeyCommand::ToolAirbrush),
                     (KeyChord::plain(KeyCodeName::J), KeyCommand::ToolSmudge),
+                    (KeyChord::shift(KeyCodeName::R), KeyCommand::ToolBlur),
+                    (KeyChord::shift(KeyCodeName::L), KeyCommand::ToolLiquify),
                     (KeyChord::plain(KeyCodeName::E), KeyCommand::ToolEraser),
                     (KeyChord::plain(KeyCodeName::G), KeyCommand::ToolFloodFill),
                     (KeyChord::shift(KeyCodeName::G), KeyCommand::ToolLassoFill),
+                    (KeyChord::shift(KeyCodeName::J), KeyCommand::ToolGradient),
+                    (
+                        KeyChord::plain(KeyCodeName::V),
+                        KeyCommand::ToolVectorEraser,
+                    ),
+                    (KeyChord::plain(KeyCodeName::O), KeyCommand::ToolVectorCurve),
+                    (KeyChord::shift(KeyCodeName::O), KeyCommand::ToolVectorLine),
+                    (KeyChord::plain(KeyCodeName::K), KeyCommand::ToolVectorEdit),
+                    (
+                        KeyChord::shift(KeyCodeName::K),
+                        KeyCommand::ToolVectorPressure,
+                    ),
+                    (KeyChord::plain(KeyCodeName::T), KeyCommand::ToolText),
                     (KeyChord::plain(KeyCodeName::I), KeyCommand::ToolEyedropper),
                     (KeyChord::plain(KeyCodeName::M), KeyCommand::ToolSelectRect),
+                    (
+                        KeyChord::plain(KeyCodeName::U),
+                        KeyCommand::ToolSelectEllipse,
+                    ),
                     (KeyChord::plain(KeyCodeName::L), KeyCommand::ToolSelectLasso),
                     (KeyChord::plain(KeyCodeName::W), KeyCommand::ToolMagicWand),
+                    (
+                        KeyChord::plain(KeyCodeName::Y),
+                        KeyCommand::ToolSelectionPen,
+                    ),
+                    (
+                        KeyChord::plain(KeyCodeName::Z),
+                        KeyCommand::ToolSelectionEraser,
+                    ),
                 ]);
             }
             KeymapPreset::Photoshop => {
                 bindings.extend([
                     (KeyChord::plain(KeyCodeName::B), KeyCommand::ToolPen),
+                    (KeyChord::shift(KeyCodeName::B), KeyCommand::ToolBinaryPen),
+                    (KeyChord::plain(KeyCodeName::N), KeyCommand::ToolPencil),
+                    (KeyChord::shift(KeyCodeName::N), KeyCommand::ToolMarker),
+                    (KeyChord::shift(KeyCodeName::W), KeyCommand::ToolWatercolor),
+                    (KeyChord::plain(KeyCodeName::A), KeyCommand::ToolAirbrush),
+                    (KeyChord::plain(KeyCodeName::S), KeyCommand::ToolSmudge),
+                    (KeyChord::shift(KeyCodeName::R), KeyCommand::ToolBlur),
+                    (KeyChord::shift(KeyCodeName::L), KeyCommand::ToolLiquify),
                     (KeyChord::plain(KeyCodeName::E), KeyCommand::ToolEraser),
                     (KeyChord::plain(KeyCodeName::G), KeyCommand::ToolFloodFill),
                     (KeyChord::shift(KeyCodeName::G), KeyCommand::ToolLassoFill),
+                    (KeyChord::plain(KeyCodeName::J), KeyCommand::ToolGradient),
+                    (
+                        KeyChord::plain(KeyCodeName::V),
+                        KeyCommand::ToolVectorEraser,
+                    ),
+                    (KeyChord::plain(KeyCodeName::O), KeyCommand::ToolVectorCurve),
+                    (KeyChord::shift(KeyCodeName::O), KeyCommand::ToolVectorLine),
+                    (KeyChord::plain(KeyCodeName::K), KeyCommand::ToolVectorEdit),
+                    (
+                        KeyChord::plain(KeyCodeName::P),
+                        KeyCommand::ToolVectorPressure,
+                    ),
+                    (KeyChord::plain(KeyCodeName::T), KeyCommand::ToolText),
                     (KeyChord::plain(KeyCodeName::I), KeyCommand::ToolEyedropper),
                     (KeyChord::plain(KeyCodeName::M), KeyCommand::ToolSelectRect),
+                    (
+                        KeyChord::shift(KeyCodeName::M),
+                        KeyCommand::ToolSelectEllipse,
+                    ),
                     (KeyChord::plain(KeyCodeName::L), KeyCommand::ToolSelectLasso),
                     (KeyChord::plain(KeyCodeName::W), KeyCommand::ToolMagicWand),
+                    (
+                        KeyChord::plain(KeyCodeName::Y),
+                        KeyCommand::ToolSelectionPen,
+                    ),
+                    (
+                        KeyChord::plain(KeyCodeName::Z),
+                        KeyCommand::ToolSelectionEraser,
+                    ),
                 ]);
             }
         }

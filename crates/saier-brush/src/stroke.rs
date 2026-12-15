@@ -261,6 +261,12 @@ pub struct BrushPreset {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture_id: Option<String>,
     pub base_radius: f32,
     pub spacing: f32,
     pub hardness: f32,
@@ -321,6 +327,8 @@ pub struct BrushPreset {
     #[serde(default)]
     pub keep_opacity: bool,
     #[serde(default)]
+    pub binary_mode: bool,
+    #[serde(default)]
     pub pigment_mix: f32,
     #[serde(default = "default_pigment_luminance_preserve")]
     pub pigment_luminance_preserve: f32,
@@ -370,9 +378,16 @@ pub struct BrushPreset {
     pub dual_tip_strength: f32,
     #[serde(default)]
     pub dual_tip_blend: DualBrushBlendMode,
+    /// Optional tool role hint (`"blur"`, `"smudge"`, `"watercolor"`, etc.) preserved across
+    /// `.saierbrush` and SAI2 `.ini` imports so presets activate the matching tool engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_hint: Option<String>,
     /// Pre-M5-03 legacy tilt evaluator toggle for unversioned vector/trajectory replay.
     #[serde(default, skip)]
     pub legacy_tilt: bool,
+    /// Pre-M12-04 legacy dab radius floor (`>= 0.5px`) for unversioned (`!stamp_v2`) replay.
+    #[serde(default, skip)]
+    pub legacy_dab_radius: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<BrushAuthor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -395,20 +410,15 @@ impl BrushPreset {
             id: "pen".to_owned(),
             name: "Ink Pen".to_owned(),
             icon: None,
+            group: None,
+            sort_order: 0,
+            texture_id: None,
             base_radius: radius.max(0.5),
             spacing: 0.10,
             hardness: 0.9,
             opacity: 1.0,
-            pressure_size: PressureCurve {
-                gamma: 1.0,
-                min: 0.05,
-                max: 1.0,
-            },
-            pressure_opacity: PressureCurve {
-                gamma: 1.0,
-                min: 0.65,
-                max: 1.0,
-            },
+            pressure_size: PressureCurve::with_gamma(1.0, 0.05, 1.0),
+            pressure_opacity: PressureCurve::with_gamma(1.0, 0.65, 1.0),
             texture_kind: BrushTextureKind::None,
             texture_strength: 0.0,
             texture_scale: 1.0,
@@ -433,6 +443,7 @@ impl BrushPreset {
             pressure_blending: 0.0,
             pressure_dilution: 0.0,
             keep_opacity: false,
+            binary_mode: false,
             pigment_mix: 0.0,
             pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
             water_amount: 0.0,
@@ -458,7 +469,9 @@ impl BrushPreset {
             dual_tip_rotation: 0.0,
             dual_tip_strength: 0.0,
             dual_tip_blend: DualBrushBlendMode::Multiply,
+            tool_hint: None,
             legacy_tilt: false,
+            legacy_dab_radius: false,
             author: None,
             license: None,
         }
@@ -474,16 +487,8 @@ impl BrushPreset {
             spacing: 0.12,
             hardness: 0.15,
             opacity: 0.35,
-            pressure_size: PressureCurve {
-                gamma: 1.0,
-                min: 0.5,
-                max: 1.0,
-            },
-            pressure_opacity: PressureCurve {
-                gamma: 1.2,
-                min: 0.05,
-                max: 1.0,
-            },
+            pressure_size: PressureCurve::with_gamma(1.0, 0.5, 1.0),
+            pressure_opacity: PressureCurve::with_gamma(1.2, 0.05, 1.0),
             tip_id: "airbrush-soft".to_owned(),
             tilt_size: 0.35,
             tilt_roundness: 0.30,
@@ -492,6 +497,144 @@ impl BrushPreset {
             tilt_texture_density: 0.0,
             ..Self::default_pen(radius)
         }
+    }
+
+    /// Strict zero-antialiasing pixel/binary pen preset (SAI2 Binary Pen).
+    #[must_use]
+    pub fn default_binary_pen(radius: f32) -> Self {
+        Self {
+            id: "binary_pen".to_owned(),
+            name: "Binary Pen".to_owned(),
+            base_radius: radius.max(0.5),
+            spacing: 0.12,
+            hardness: 1.0,
+            opacity: 1.0,
+            pressure_size: PressureCurve::with_gamma(1.0, 0.10, 1.0),
+            pressure_opacity: PressureCurve::with_gamma(1.0, 1.0, 1.0),
+            texture_kind: BrushTextureKind::None,
+            texture_strength: 0.0,
+            binary_mode: true,
+            tool_hint: Some("binary_pen".to_owned()),
+            ..Self::default_pen(radius)
+        }
+    }
+
+    /// Calibrated SAI2-style sketching pencil with soft paper grain taper.
+    #[must_use]
+    pub fn default_sai2_pencil(radius: f32) -> Self {
+        Self {
+            id: "sai2_pencil".to_owned(),
+            name: "SAI2 Pencil".to_owned(),
+            base_radius: radius.max(0.5),
+            spacing: 0.10,
+            hardness: 0.68,
+            opacity: 0.82,
+            pressure_size: PressureCurve::with_gamma(1.0, 0.25, 1.0),
+            pressure_opacity: PressureCurve::with_gamma(1.08, 0.12, 0.96),
+            texture_kind: BrushTextureKind::PaperGrain,
+            texture_strength: 0.38,
+            texture_scale: 0.95,
+            texture_edge_only: 0.25,
+            tip_id: "pencil-grain".to_owned(),
+            tool_hint: Some("pencil".to_owned()),
+            ..Self::default_pencil(radius)
+        }
+    }
+
+    /// Calibrated SAI2-style marker with subtle canvas blending and dilution.
+    #[must_use]
+    pub fn default_sai2_marker(radius: f32) -> Self {
+        Self {
+            id: "sai2_marker".to_owned(),
+            name: "SAI2 Marker".to_owned(),
+            base_radius: radius.max(0.8),
+            spacing: 0.09,
+            hardness: 0.74,
+            opacity: 0.88,
+            roundness: 0.92,
+            rotation: 0.0,
+            pressure_size: PressureCurve::with_gamma(0.95, 0.55, 1.0),
+            pressure_opacity: PressureCurve::with_gamma(1.0, 0.35, 1.0),
+            blending: 0.28,
+            dilution: 0.12,
+            persistence: 0.55,
+            color_amount: 0.88,
+            tip_id: "round-hard".to_owned(),
+            tool_hint: Some("marker".to_owned()),
+            ..Self::default_pen(radius)
+        }
+    }
+
+    /// Calibrated SAI2-style ultra-soft shading airbrush.
+    #[must_use]
+    pub fn default_sai2_airbrush(radius: f32) -> Self {
+        Self {
+            id: "sai2_airbrush".to_owned(),
+            name: "SAI2 Airbrush".to_owned(),
+            base_radius: radius.max(1.0),
+            spacing: 0.10,
+            hardness: 0.05,
+            opacity: 0.32,
+            pressure_size: PressureCurve::with_gamma(1.0, 0.55, 1.0),
+            pressure_opacity: PressureCurve::with_gamma(1.25, 0.04, 1.0),
+            tip_id: "airbrush-soft".to_owned(),
+            tool_hint: Some("airbrush".to_owned()),
+            ..Self::default_airbrush(radius)
+        }
+    }
+
+    /// Calibrated SAI2-style pressure-responsive blur brush.
+    #[must_use]
+    pub fn default_sai2_blur(radius: f32) -> Self {
+        Self {
+            id: "sai2_blur".to_owned(),
+            name: "SAI2 Blur".to_owned(),
+            base_radius: radius.max(1.0),
+            spacing: 0.12,
+            hardness: 0.25,
+            opacity: 0.72,
+            pressure_size: PressureCurve::with_gamma(1.0, 0.35, 1.0),
+            pressure_opacity: PressureCurve::with_gamma(1.15, 0.12, 1.0),
+            tip_id: "round-soft".to_owned(),
+            tool_hint: Some("blur".to_owned()),
+            ..Self::default_pen(radius)
+        }
+    }
+
+    /// Calibrated SAI2-style pressure-responsive pure smudge blender.
+    #[must_use]
+    pub fn default_sai2_smudge(radius: f32) -> Self {
+        Self {
+            id: "sai2_smudge".to_owned(),
+            name: "SAI2 Smudge".to_owned(),
+            base_radius: radius.max(1.0),
+            spacing: 0.10,
+            hardness: 0.40,
+            opacity: 0.75,
+            pressure_size: PressureCurve::with_gamma(1.0, 0.25, 1.0),
+            pressure_opacity: PressureCurve::with_gamma(1.10, 0.15, 1.0),
+            blending: 1.0,
+            persistence: 0.78,
+            color_amount: 0.0,
+            tip_id: "round-soft".to_owned(),
+            tool_hint: Some("smudge".to_owned()),
+            ..Self::default_pen(radius)
+        }
+    }
+
+    /// Returns the 8-brush calibrated SAI2 Classic Migration Pack with signature default radii.
+    #[must_use]
+    pub fn sai2_classic_pack() -> [Self; 8] {
+        [
+            Self::default_sai_gpen(2.0),
+            Self::default_sai2_pencil(3.0),
+            Self::default_sai2_watercolor(18.0),
+            Self::default_sai_watercolor_blend(18.0),
+            Self::default_sai2_marker(14.0),
+            Self::default_sai2_airbrush(28.0),
+            Self::default_sai2_blur(16.0),
+            Self::default_binary_pen(1.5),
+        ]
     }
 
     /// Textured sketching pencil preset (SAI2 Pencil).
@@ -504,16 +647,8 @@ impl BrushPreset {
             spacing: 0.14,
             hardness: 0.62,
             opacity: 0.68,
-            pressure_size: PressureCurve {
-                gamma: 1.0,
-                min: 0.35,
-                max: 1.0,
-            },
-            pressure_opacity: PressureCurve {
-                gamma: 1.1,
-                min: 0.15,
-                max: 0.95,
-            },
+            pressure_size: PressureCurve::with_gamma(1.0, 0.35, 1.0),
+            pressure_opacity: PressureCurve::with_gamma(1.1, 0.15, 0.95),
             texture_kind: BrushTextureKind::PaperGrain,
             texture_strength: 0.45,
             texture_scale: 1.0,
@@ -537,16 +672,8 @@ impl BrushPreset {
             spacing: 0.14,
             hardness: 0.38,
             opacity: 0.92,
-            pressure_size: PressureCurve {
-                gamma: 1.0,
-                min: 0.35,
-                max: 1.0,
-            },
-            pressure_opacity: PressureCurve {
-                gamma: 1.05,
-                min: 0.30,
-                max: 1.0,
-            },
+            pressure_size: PressureCurve::with_gamma(1.0, 0.35, 1.0),
+            pressure_opacity: PressureCurve::with_gamma(1.05, 0.30, 1.0),
             texture_kind: BrushTextureKind::CharcoalGrain,
             texture_strength: 0.92,
             texture_scale: 1.0,
@@ -577,16 +704,8 @@ impl BrushPreset {
             spacing: 0.15,
             hardness: 0.50,
             opacity: 0.96,
-            pressure_size: PressureCurve {
-                gamma: 0.95,
-                min: 0.40,
-                max: 1.0,
-            },
-            pressure_opacity: PressureCurve {
-                gamma: 1.0,
-                min: 0.45,
-                max: 1.0,
-            },
+            pressure_size: PressureCurve::with_gamma(0.95, 0.40, 1.0),
+            pressure_opacity: PressureCurve::with_gamma(1.0, 0.45, 1.0),
             texture_kind: BrushTextureKind::CharcoalGrain,
             texture_strength: 0.88,
             texture_scale: 1.15,
@@ -617,16 +736,8 @@ impl BrushPreset {
             spacing: 0.10,
             hardness: 0.78,
             opacity: 0.85,
-            pressure_size: PressureCurve {
-                gamma: 0.9,
-                min: 0.65,
-                max: 1.0,
-            },
-            pressure_opacity: PressureCurve {
-                gamma: 1.0,
-                min: 0.45,
-                max: 1.0,
-            },
+            pressure_size: PressureCurve::with_gamma(0.9, 0.65, 1.0),
+            pressure_opacity: PressureCurve::with_gamma(1.0, 0.45, 1.0),
             tip_id: "marker-chisel".to_owned(),
             roundness: 0.45,
             rotation: -0.45,
@@ -649,16 +760,8 @@ impl BrushPreset {
             spacing: 0.11,
             hardness: 0.35,
             opacity: 0.42,
-            pressure_size: PressureCurve {
-                gamma: 1.0,
-                min: 0.45,
-                max: 1.0,
-            },
-            pressure_opacity: PressureCurve {
-                gamma: 1.15,
-                min: 0.15,
-                max: 1.0,
-            },
+            pressure_size: PressureCurve::with_gamma(1.0, 0.45, 1.0),
+            pressure_opacity: PressureCurve::with_gamma(1.15, 0.15, 1.0),
             texture_kind: BrushTextureKind::WatercolorColdPress,
             texture_strength: 0.48,
             texture_scale: 1.25,
@@ -860,16 +963,8 @@ impl BrushPreset {
             spacing: 0.07,
             hardness: 0.95,
             opacity: 1.0,
-            pressure_size: PressureCurve {
-                gamma: 0.85,
-                min: 0.04,
-                max: 1.0,
-            },
-            pressure_opacity: PressureCurve {
-                gamma: 0.9,
-                min: 0.88,
-                max: 1.0,
-            },
+            pressure_size: PressureCurve::with_gamma(0.85, 0.04, 1.0),
+            pressure_opacity: PressureCurve::with_gamma(0.9, 0.88, 1.0),
             tip_id: "round-hard".to_owned(),
             ..Self::default_pen(radius)
         }
@@ -885,16 +980,8 @@ impl BrushPreset {
             spacing: 0.11,
             hardness: 0.38,
             opacity: 0.82,
-            pressure_size: PressureCurve {
-                gamma: 1.0,
-                min: 0.45,
-                max: 1.0,
-            },
-            pressure_opacity: PressureCurve {
-                gamma: 1.15,
-                min: 0.12,
-                max: 0.95,
-            },
+            pressure_size: PressureCurve::with_gamma(1.0, 0.45, 1.0),
+            pressure_opacity: PressureCurve::with_gamma(1.15, 0.12, 0.95),
             tip_id: "round-soft".to_owned(),
             blending: 0.72,
             pressure_color_load: 0.65,
@@ -905,6 +992,7 @@ impl BrushPreset {
             persistence: 0.58,
             wet_edge: 0.08,
             pigment_mix: 0.35,
+            tool_hint: Some("watercolor".to_owned()),
             ..Self::default_pen(radius)
         }
     }
@@ -915,16 +1003,8 @@ impl BrushPreset {
         Self {
             id: "sai2_watercolor".to_owned(),
             name: "Pressure Watercolor".to_owned(),
-            pressure_size: PressureCurve {
-                gamma: 0.9,
-                min: 0.30,
-                max: 1.0,
-            },
-            pressure_opacity: PressureCurve {
-                gamma: 1.1,
-                min: 0.16,
-                max: 1.0,
-            },
+            pressure_size: PressureCurve::with_gamma(0.9, 0.30, 1.0),
+            pressure_opacity: PressureCurve::with_gamma(1.1, 0.16, 1.0),
             mix_pressure_floor: 0.10,
             pressure_color_load: 1.0,
             pressure_blending: 0.75,
@@ -946,16 +1026,8 @@ impl BrushPreset {
             spacing: 0.13,
             hardness: 0.52,
             opacity: 0.55,
-            pressure_size: PressureCurve {
-                gamma: 1.05,
-                min: 0.30,
-                max: 1.0,
-            },
-            pressure_opacity: PressureCurve {
-                gamma: 1.25,
-                min: 0.10,
-                max: 0.88,
-            },
+            pressure_size: PressureCurve::with_gamma(1.05, 0.30, 1.0),
+            pressure_opacity: PressureCurve::with_gamma(1.25, 0.10, 0.88),
             texture_kind: BrushTextureKind::PaperGrain,
             texture_strength: 0.55,
             texture_scale: 0.9,
@@ -981,16 +1053,8 @@ impl BrushPreset {
             spacing: 0.10,
             hardness: 0.86,
             opacity: 0.92,
-            pressure_size: PressureCurve {
-                gamma: 1.0,
-                min: 0.45,
-                max: 1.0,
-            },
-            pressure_opacity: PressureCurve {
-                gamma: 1.1,
-                min: 0.25,
-                max: 1.0,
-            },
+            pressure_size: PressureCurve::with_gamma(1.0, 0.45, 1.0),
+            pressure_opacity: PressureCurve::with_gamma(1.1, 0.25, 1.0),
             texture_kind: BrushTextureKind::CanvasWeave,
             texture_strength: 0.24,
             texture_scale: 1.1,
@@ -1018,16 +1082,8 @@ impl BrushPreset {
             spacing: 0.10,
             hardness: 0.82,
             opacity: 0.90,
-            pressure_size: PressureCurve {
-                gamma: 0.9,
-                min: 0.18,
-                max: 1.0,
-            },
-            pressure_opacity: PressureCurve {
-                gamma: 1.1,
-                min: 0.30,
-                max: 1.0,
-            },
+            pressure_size: PressureCurve::with_gamma(0.9, 0.18, 1.0),
+            pressure_opacity: PressureCurve::with_gamma(1.1, 0.30, 1.0),
             texture_kind: BrushTextureKind::CharcoalGrain,
             texture_strength: 0.58,
             texture_scale: 1.0,
@@ -1048,7 +1104,13 @@ impl BrushPreset {
     #[must_use]
     pub fn from_id(id: &str, radius: f32) -> Self {
         match id {
+            "binary" | "binary_pen" | "binary-pen" => Self::default_binary_pen(radius),
             "sai_gpen" | "sai-gpen" | "gpen" => Self::default_sai_gpen(radius),
+            "sai2_pencil" | "sai2-pencil" => Self::default_sai2_pencil(radius),
+            "sai2_marker" | "sai2-marker" => Self::default_sai2_marker(radius),
+            "sai2_airbrush" | "sai2-airbrush" => Self::default_sai2_airbrush(radius),
+            "blur" | "sai2_blur" | "sai2-blur" => Self::default_sai2_blur(radius),
+            "smudge" | "sai2_smudge" | "sai2-smudge" => Self::default_sai2_smudge(radius),
             "sai2_watercolor" | "sai2-watercolor" => Self::default_sai2_watercolor(radius),
             "sai_watercolor_blend" | "sai-watercolor-blend" | "sai_blend" => {
                 Self::default_sai_watercolor_blend(radius)
@@ -1824,7 +1886,15 @@ fn make_dab(
         preset,
         color_rng,
     );
-    let mut radius = (preset.base_radius * preset.pressure_size.evaluate(point.pressure)).max(0.5);
+    const MIN_TAPER_RADIUS: f32 = 0.05;
+    let raw_radius = preset.base_radius * preset.pressure_size.evaluate(point.pressure);
+    let mut radius = if preset.legacy_dab_radius || preset.binary_mode {
+        raw_radius.max(0.5)
+    } else if raw_radius <= 1e-4 {
+        0.0
+    } else {
+        raw_radius.max(MIN_TAPER_RADIUS)
+    };
     let mut opacity =
         (preset.opacity * preset.pressure_opacity.evaluate(point.pressure) * dab_color[3])
             .clamp(0.0, 1.0);
@@ -1895,7 +1965,7 @@ fn make_dab(
         }
     }
 
-    if preset.size_jitter > 0.0 {
+    if preset.size_jitter > 0.0 && radius > 0.0 {
         let j = preset.size_jitter.clamp(0.0, 1.0);
         radius *= (1.0 - j * rng.next_f32()).max(0.1);
     }
@@ -1960,7 +2030,7 @@ fn make_dab(
         rotation,
         wet_edge: preset.wet_edge.clamp(0.0, 1.0),
         dilution: preset.dilution.clamp(0.0, 1.0),
-        binary_mode: false,
+        binary_mode: preset.binary_mode,
         pigment_mix: preset.pigment_mix.clamp(0.0, 1.0),
         pigment_luminance_preserve: preset.pigment_luminance_preserve.clamp(0.0, 1.0),
         water_amount: preset.water_amount.clamp(0.0, 1.0),
@@ -1996,10 +2066,14 @@ pub fn effective_texture_strength(base_strength: f32, edge_only: f32, rx: f32, n
 #[inline]
 #[must_use]
 pub fn touched_tile_range_for_dab(dab: &BrushDab) -> (i32, i32, i32, i32) {
+    if dab.radius <= 0.0 {
+        return (0, -1, 0, -1);
+    }
+    let clamped_r = dab.radius.max(0.5);
     let eff_radius = if dab.rotation.abs() > 1e-4 {
-        dab.radius * 1.45
+        clamped_r * 1.45
     } else {
-        dab.radius
+        clamped_r
     };
     crate::smudge::touched_tile_range_for_disk(dab.x, dab.y, eff_radius)
 }
@@ -2102,16 +2176,54 @@ pub fn rasterize_dab_into_tile_with_tips(
     custom_tip: Option<&CustomBrushTip>,
     dual_tip: Option<&CustomBrushTip>,
 ) {
-    let eff_opacity = dab.opacity * (1.0 - dab.dilution.clamp(0.0, 1.0));
-    if eff_opacity <= 0.0 || dab.radius <= 0.0 {
+    rasterize_dab_into_tile_with_version(
+        tile,
+        tile_coord,
+        dab,
+        erase,
+        lock_alpha,
+        selection,
+        custom_texture,
+        custom_tip,
+        dual_tip,
+        true,
+    );
+}
+
+/// Full deterministic tile rasterizer supporting explicit legacy (`!stamp_v2`) vs M12-04+
+/// (`stamp_v2`) subpixel & binary stamping rules for deterministic historical vector/trajectory replay.
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_dab_into_tile_with_version(
+    tile: &mut TileBuffer,
+    tile_coord: TileCoord,
+    dab: &BrushDab,
+    erase: bool,
+    lock_alpha: bool,
+    selection: Option<&SelectionMask>,
+    custom_texture: Option<&CustomBrushTexture>,
+    custom_tip: Option<&CustomBrushTip>,
+    dual_tip: Option<&CustomBrushTip>,
+    stamp_v2: bool,
+) {
+    if dab.radius <= 0.0 {
         return;
     }
+    let subpixel_scale = if !stamp_v2 || dab.binary_mode {
+        1.0
+    } else {
+        (dab.radius / 0.5).clamp(0.0, 1.0)
+    };
+    let eff_opacity = dab.opacity * (1.0 - dab.dilution.clamp(0.0, 1.0)) * subpixel_scale;
+    if eff_opacity <= 0.0 {
+        return;
+    }
+    let r = dab.radius.max(0.5);
     let (ox, oy) = tile_coord.pixel_origin();
     let has_rotation = dab.rotation.abs() > 1e-4;
     let pad = if custom_tip.is_some() && has_rotation {
-        (dab.radius * 1.45).ceil() as i32 + 1
+        (r * 1.45).ceil() as i32 + 1
     } else {
-        dab.radius.ceil() as i32 + 1
+        r.ceil() as i32 + 1
     };
 
     let x0 = (dab.x.floor() as i32 - pad).max(ox);
@@ -2123,7 +2235,6 @@ pub fn rasterize_dab_into_tile_with_tips(
         return;
     }
 
-    let r = dab.radius.max(0.5);
     let inv_r = 1.0 / r;
     let inv_roundness = 1.0 / dab.roundness.clamp(0.05, 1.0);
     let (sin_r, cos_r) = if has_rotation {
@@ -2131,7 +2242,13 @@ pub fn rasterize_dab_into_tile_with_tips(
     } else {
         (0.0, 1.0)
     };
-    let inner_norm = dab.hardness.clamp(0.0, 0.99);
+    let inner_norm = if stamp_v2 {
+        dab.hardness
+            .clamp(0.0, 0.99)
+            .min((1.0 - 0.5 * inv_r).max(0.0))
+    } else {
+        dab.hardness.clamp(0.0, 0.99)
+    };
     let inner_norm_sq = inner_norm * inner_norm;
     let outer = 1.0 + 0.5 * inv_r;
     let outer_sq = outer * outer;
@@ -2237,6 +2354,10 @@ pub fn rasterize_dab_into_tile_with_tips(
         return;
     }
 
+    let binary_single_pixel = stamp_v2 && dab.binary_mode && dab.radius < 0.75;
+    let anchor_x = dab.x.floor() as i32;
+    let anchor_y = dab.y.floor() as i32;
+
     for doc_y in y0..=y1 {
         let ly = (doc_y - oy) as usize;
         let row = &mut tile_pixels[ly * tile_stride..(ly + 1) * tile_stride];
@@ -2255,7 +2376,13 @@ pub fn rasterize_dab_into_tile_with_tips(
             };
             let ny = ry * inv_roundness;
 
-            let mut falloff = if let Some(tip) = custom_tip {
+            let mut falloff = if binary_single_pixel {
+                if doc_x == anchor_x && doc_y == anchor_y {
+                    1.0
+                } else {
+                    continue;
+                }
+            } else if let Some(tip) = custom_tip {
                 tip.sample_normalized(rx, ny)
             } else {
                 let d2 = rx * rx + ny * ny;
@@ -2330,15 +2457,29 @@ pub fn rasterize_dab_into_tile_with_tips(
             } else {
                 1.0
             };
-            let raw_alpha = (eff_opacity * falloff * sel_alpha * tex_mul).clamp(0.0, 1.0);
-            let alpha = if dab.binary_mode {
-                if raw_alpha >= 0.5 {
-                    1.0
+            let alpha = if stamp_v2 {
+                let cov_raw = (falloff * tex_mul).clamp(0.0, 1.0);
+                let cov = if dab.binary_mode {
+                    if cov_raw >= 0.5 {
+                        1.0
+                    } else {
+                        0.0
+                    }
                 } else {
-                    0.0
-                }
+                    cov_raw
+                };
+                (eff_opacity * cov * sel_alpha).clamp(0.0, 1.0)
             } else {
-                raw_alpha
+                let raw_alpha = (eff_opacity * falloff * sel_alpha * tex_mul).clamp(0.0, 1.0);
+                if dab.binary_mode {
+                    if raw_alpha >= 0.5 {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                } else {
+                    raw_alpha
+                }
             };
             if alpha <= 0.0 {
                 continue;

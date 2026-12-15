@@ -5750,7 +5750,8 @@ fn review12_save_fingerprint_nested_group_clip_and_alpha_locked_vector_erase_reg
         "batch_execute containing only an erase miss must keep clean project clean"
     );
 
-    // Segment erase trimming the transparent right arm [140..200] produces 0 pixel tile changes yet commits a geometry trim!
+    // Segment erase cutting the transparent right arm [140..200] at [180, 40] (r=10, w=8 -> threshold=12,
+    // cutting [168..192] into [60..168] and [192..200]) produces 0 pixel tile changes yet commits a geometry split!
     let seg_res = seg_vec
         .dispatch(
             "vector_erase_intersection",
@@ -5765,7 +5766,7 @@ fn review12_save_fingerprint_nested_group_clip_and_alpha_locked_vector_erase_reg
         .unwrap();
     assert_eq!(seg_res["touched_tile_count"].as_u64().unwrap(), 0);
     assert_eq!(seg_res["before_stroke_count"].as_u64().unwrap(), 2);
-    assert_eq!(seg_res["after_stroke_count"].as_u64().unwrap(), 2);
+    assert_eq!(seg_res["after_stroke_count"].as_u64().unwrap(), 3);
     assert!(
         seg_vec
             .autosave_project_if_changed(&seg_proj, true)
@@ -6240,4 +6241,217 @@ fn transparent_pressure_watercolor_leaves_no_mark_live_or_in_replay() {
         },
     );
     assert!(replay.iter().all(|&v| v == 255));
+}
+
+#[test]
+fn m12_02_mcp_smart_flood_fill_preserves_large_and_negative_expand_px() {
+    let mut router = McpToolRouter::new(DocumentStore::new(128, 128, ColorProfile::default()));
+    let line_id = router
+        .dispatch(
+            "layer_mutate",
+            serde_json::json!({ "action": "create", "kind": "raster", "name": "Line" }),
+        )
+        .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    let base_id = router
+        .dispatch(
+            "layer_mutate",
+            serde_json::json!({ "action": "create", "kind": "raster", "name": "Base" }),
+        )
+        .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+
+    // Draw a thick black border leaving a center fillable hole [48..80, 48..80].
+    for rect_kps in [
+        vec![[0.0, 0.0], [128.0, 0.0], [128.0, 48.0], [0.0, 48.0]],
+        vec![[0.0, 80.0], [128.0, 80.0], [128.0, 128.0], [0.0, 128.0]],
+        vec![[0.0, 48.0], [48.0, 48.0], [48.0, 80.0], [0.0, 80.0]],
+        vec![[80.0, 48.0], [128.0, 48.0], [128.0, 80.0], [80.0, 80.0]],
+    ] {
+        router
+            .dispatch(
+                "raster_fill_shape",
+                serde_json::json!({
+                    "layer_id": line_id,
+                    "smooth": false,
+                    "keypoints": rect_kps,
+                    "color": [0.0, 0.0, 0.0, 1.0]
+                }),
+            )
+            .unwrap();
+    }
+
+    // 1. Positive expand_px = 32 must NOT be silently clamped to 16.
+    router
+        .dispatch(
+            "smart_flood_fill",
+            serde_json::json!({
+                "target_layer": base_id,
+                "reference_layers": [line_id],
+                "seed_points": [[64, 64]],
+                "color": [0.9, 0.2, 0.2, 1.0],
+                "tolerance": 0.1,
+                "expand_px": 32
+            }),
+        )
+        .unwrap();
+    let fill_pos = router
+        .trajectory()
+        .strokes()
+        .last()
+        .and_then(|s| s.fill.as_ref())
+        .expect("recorded positive expand fill");
+    assert_eq!(fill_pos.effective_expand_px(), 32);
+
+    let snap_pos = router.store().snapshot("main").unwrap();
+    let rgba_pos = saier_scene::composite_roi(
+        &snap_pos,
+        router.store().pool(),
+        saier_scene::RectU32::new(0, 0, 128, 128),
+    );
+    // Pixel at (24, 64) is 24px outside the hole edge (x=48): requires expand_px > 16!
+    let reach_idx = (64 * 128 + 24) * 4;
+    assert!(
+        rgba_pos[reach_idx] > 200 && rgba_pos[reach_idx + 3] > 200,
+        "expand_px=32 should reach 24px outside hole, got {:?}",
+        &rgba_pos[reach_idx..reach_idx + 4]
+    );
+
+    // 2. Negative expand_px = -2 erodes filled edges inward cleanly.
+    let base2_id = router
+        .dispatch(
+            "layer_mutate",
+            serde_json::json!({ "action": "create", "kind": "raster", "name": "BaseNeg" }),
+        )
+        .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    router
+        .dispatch(
+            "smart_flood_fill",
+            serde_json::json!({
+                "target_layer": base2_id,
+                "reference_layers": [line_id],
+                "seed_points": [[64, 64]],
+                "color": [0.1, 0.7, 0.2, 1.0],
+                "tolerance": 0.1,
+                "expand_px": -2
+            }),
+        )
+        .unwrap();
+    let fill_neg = router
+        .trajectory()
+        .strokes()
+        .last()
+        .and_then(|s| s.fill.as_ref())
+        .expect("recorded negative expand fill");
+    assert_eq!(fill_neg.effective_expand_px(), -2);
+    let snap_neg = router.store().snapshot("main").unwrap();
+    let base2_px = saier_scene::sample_reference_rgba(
+        &snap_neg,
+        router.store().pool(),
+        &[saier_scene::NodeId(base2_id)],
+        saier_scene::RectU32::new(0, 0, 128, 128),
+    );
+    // Border-adjacent hole pixel (48, 64) should be eroded away while center (64, 64) stays filled.
+    assert_eq!(base2_px[64 * 128 + 48][3], 0);
+    assert!(base2_px[64 * 128 + 64][3] > 200);
+}
+
+#[test]
+fn m12_05_codex_round15_mcp_contraction_100px_exterior_and_budget_reject() {
+    let mut router = McpToolRouter::new(DocumentStore::new(512, 512, ColorProfile::default()));
+    let line_id = router
+        .dispatch(
+            "layer_mutate",
+            serde_json::json!({ "action": "create", "kind": "raster", "name": "Wall" }),
+        )
+        .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    let base_id = router
+        .dispatch(
+            "layer_mutate",
+            serde_json::json!({ "action": "create", "kind": "raster", "name": "Base" }),
+        )
+        .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+
+    // Enclose a fillable room [49..450, 12..450]; left wall ends at x=48 (80px outside ROI x=128).
+    for rect_kps in [
+        vec![[0.0, 0.0], [49.0, 0.0], [49.0, 512.0], [0.0, 512.0]],
+        vec![[450.0, 0.0], [512.0, 0.0], [512.0, 512.0], [450.0, 512.0]],
+        vec![[0.0, 0.0], [512.0, 0.0], [512.0, 12.0], [0.0, 12.0]],
+        vec![[0.0, 450.0], [512.0, 450.0], [512.0, 512.0], [0.0, 512.0]],
+    ] {
+        router
+            .dispatch(
+                "raster_fill_shape",
+                serde_json::json!({
+                    "layer_id": line_id,
+                    "smooth": false,
+                    "keypoints": rect_kps,
+                    "color": [0.0, 0.0, 0.0, 1.0]
+                }),
+            )
+            .unwrap();
+    }
+
+    router
+        .dispatch(
+            "smart_flood_fill",
+            serde_json::json!({
+                "target_layer": base_id,
+                "reference_layers": [line_id],
+                "seed_points": [[152, 144]],
+                "color": [0.2, 0.6, 0.9, 1.0],
+                "tolerance": 0.1,
+                "close_gap_px": 0,
+                "expand_px": -100,
+                "roi": { "x": 128, "y": 128, "width": 32, "height": 32 }
+            }),
+        )
+        .unwrap();
+    let snap = router.store().snapshot("main").unwrap();
+    let px = saier_scene::sample_reference_rgba(
+        &snap,
+        router.store().pool(),
+        &[saier_scene::NodeId(base_id)],
+        saier_scene::RectU32::new(128, 128, 32, 32),
+    );
+    // Wall right edge is x=48 -> distance <= 100 through x=148 must be eroded; x=149 survives.
+    assert_eq!(px[16 * 32 + (148 - 128)][3], 0);
+    assert!(px[16 * 32 + (149 - 128)][3] > 200);
+
+    // Out-of-budget contraction halo on large canvas must return Validation error rather than truncating.
+    let mut big_router =
+        McpToolRouter::new(DocumentStore::new(8192, 8192, ColorProfile::default()));
+    let big_layer = big_router
+        .dispatch(
+            "layer_mutate",
+            serde_json::json!({ "action": "create", "kind": "raster", "name": "Big" }),
+        )
+        .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    let err = big_router
+        .dispatch(
+            "smart_flood_fill",
+            serde_json::json!({
+                "target_layer": big_layer,
+                "seed_points": [[4096, 4096]],
+                "color": [0.2, 0.6, 0.9, 1.0],
+                "tolerance": 0.1,
+                "close_gap_px": 100_000,
+                "expand_px": -16
+            }),
+        )
+        .expect_err("over-budget contraction must reject with Validation error");
+    assert!(
+        err.to_string().contains("budget"),
+        "unexpected error message: {err}"
+    );
 }

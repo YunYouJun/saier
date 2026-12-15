@@ -27,6 +27,7 @@ export {
   type BrushPresetSource,
   type BrushPresetSummary,
   type BrushRemixSource,
+  BUILTIN_BRUSH_ENGINE_VERSION,
   type BuiltinBrushPresetEngine,
   type BuiltinBrushPresetId,
   clonePreset,
@@ -38,12 +39,18 @@ export {
   type DualBrushBlendMode,
   inferBrushCapabilities,
   isSyncableBrushPreset,
+  LEGACY_BRUSH_ENGINE_VERSION,
+  type ResolvedPresetMixingDefaults,
+  resolvePresetMixingDefaults,
   toBrushPresetSummary,
 } from './BrushPreset'
 
 export {
+  CALLIGRAPHY_ENGINE_VERSION,
+  type CalligraphyCompatibilityMode,
   CalligraphyEngine,
   type CalligraphyEngineOptions,
+  LEGACY_CALLIGRAPHY_ENGINE_VERSION,
 } from './CalligraphyEngine'
 
 export {

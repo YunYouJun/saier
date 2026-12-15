@@ -852,6 +852,7 @@ fn cyclic_reorder_rejected_and_group_delete_prefer_proposal_and_vector_prefer_ta
                         tilt_x: 0.0,
                         tilt_y: 0.0,
                         corner: false,
+                        ..Default::default()
                     }]),
                 })],
                 tile_deltas: vec![TileDelta {
@@ -896,6 +897,7 @@ fn cyclic_reorder_rejected_and_group_delete_prefer_proposal_and_vector_prefer_ta
                         tilt_x: 0.0,
                         tilt_y: 0.0,
                         corner: false,
+                        ..Default::default()
                     }]),
                 })],
                 tile_deltas: vec![TileDelta {
@@ -1056,6 +1058,7 @@ fn prefer_proposal_group_delete_preserves_reparented_child_and_mixed_tile_report
                         tilt_x: 0.0,
                         tilt_y: 0.0,
                         corner: false,
+                        ..Default::default()
                     }]),
                 })],
                 tile_deltas: vec![TileDelta {
@@ -1120,6 +1123,7 @@ fn prefer_proposal_group_delete_preserves_reparented_child_and_mixed_tile_report
                                 tilt_x: 0.0,
                                 tilt_y: 0.0,
                                 corner: false,
+                                ..Default::default()
                             },
                             VectorPoint {
                                 x: 300.0,
@@ -1128,6 +1132,7 @@ fn prefer_proposal_group_delete_preserves_reparented_child_and_mixed_tile_report
                                 tilt_x: 0.0,
                                 tilt_y: 0.0,
                                 corner: false,
+                                ..Default::default()
                             },
                         ]),
                     }),
@@ -1145,6 +1150,7 @@ fn prefer_proposal_group_delete_preserves_reparented_child_and_mixed_tile_report
                             tilt_x: 0.0,
                             tilt_y: 0.0,
                             corner: false,
+                            ..Default::default()
                         }]),
                     }),
                 ],
@@ -1338,6 +1344,7 @@ fn prefer_proposal_reparented_subgroup_still_deletes_deleted_grandchild_and_pres
                         tilt_x: 0.0,
                         tilt_y: 0.0,
                         corner: false,
+                        ..Default::default()
                     }]),
                 })],
                 tile_deltas: vec![TileDelta {
@@ -1366,6 +1373,7 @@ fn prefer_proposal_reparented_subgroup_still_deletes_deleted_grandchild_and_pres
             tilt_x: 0.0,
             tilt_y: 0.0,
             corner: false,
+            ..Default::default()
         }]),
     };
     let mut expected_soft_tile = TileBuffer::default();
@@ -1438,6 +1446,7 @@ fn prefer_proposal_reparented_subgroup_still_deletes_deleted_grandchild_and_pres
                                 tilt_x: 0.0,
                                 tilt_y: 0.0,
                                 corner: false,
+                                ..Default::default()
                             },
                             VectorPoint {
                                 x: 300.0,
@@ -1446,6 +1455,7 @@ fn prefer_proposal_reparented_subgroup_still_deletes_deleted_grandchild_and_pres
                                 tilt_x: 0.0,
                                 tilt_y: 0.0,
                                 corner: false,
+                                ..Default::default()
                             },
                         ]),
                     }),

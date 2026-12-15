@@ -35,8 +35,8 @@ pub struct FloodFillParams {
     pub tolerance: f32,
     /// Gap-closing morphological radius in pixels (`0` disables gap closing).
     pub close_gap_px: u32,
-    /// Post-fill expansion into line art edges in pixels.
-    pub expand_px: u32,
+    /// Post-fill edge dilation (`> 0`) or erosion (`< 0`) in pixels.
+    pub expand_px: i32,
     /// Optional explicit ROI restricting the fill working bounds.
     pub roi: Option<RectU32>,
 }
@@ -59,6 +59,9 @@ pub struct FloodFillMaskResult {
     pub filled: Vec<bool>,
     pub active_seeds: Vec<(usize, usize)>,
     pub ignored_seed_count: usize,
+    /// Pre-morphological-op flood mask preserved when `expand_px != 0` so drag-fill callers
+    /// can track reached pixels independently of dilated or eroded output paint.
+    pub source_filled: Option<Vec<bool>>,
 }
 
 /// Dirty tiles and wave distance field produced by [`smart_flood_fill`].
@@ -72,7 +75,8 @@ pub struct FloodFillOutput {
 }
 
 #[inline]
-fn max_channel_diff_u8(a: [u8; 4], b: [u8; 4]) -> i32 {
+#[must_use]
+pub fn max_channel_diff_u8(a: [u8; 4], b: [u8; 4]) -> i32 {
     let dr = (i32::from(a[0]) - i32::from(b[0])).abs();
     let dg = (i32::from(a[1]) - i32::from(b[1])).abs();
     let db = (i32::from(a[2]) - i32::from(b[2])).abs();
@@ -97,21 +101,216 @@ pub fn compute_flood_fill_mask_rgba(
     local_seeds: &[(usize, usize)],
     tolerance_u8: u8,
     close_gap_px: u32,
-    expand_px: u32,
+    expand_px: i32,
     has_external_reference: bool,
 ) -> FloodFillMaskResult {
+    compute_flood_fill_mask_rgba_in_bounds(
+        ref_rgba,
+        width,
+        height,
+        local_seeds,
+        tolerance_u8,
+        close_gap_px,
+        expand_px,
+        has_external_reference,
+        (0, 0, width, height),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flood_color_group_rgba(
+    ref_rgba: &[[u8; 4]],
+    width: usize,
+    height: usize,
+    group_seeds: &[(usize, usize)],
+    rep_color: [u8; 4],
+    tol: i32,
+    close_gap_px: u32,
+) -> Vec<bool> {
+    let len = width * height;
+    let mut raw_barrier = vec![false; len];
+    for (idx, &px) in ref_rgba.iter().enumerate() {
+        raw_barrier[idx] = max_channel_diff_u8(px, rep_color) > tol;
+    }
+
+    let closed_barrier = if close_gap_px > 0 {
+        dilate_mask_chebyshev(&raw_barrier, width, height, close_gap_px)
+    } else {
+        raw_barrier.clone()
+    };
+
+    let mut group_filled = vec![false; len];
+    let mut queue = VecDeque::new();
+    for &(sx, sy) in group_seeds {
+        let idx = sy * width + sx;
+        if !closed_barrier[idx] {
+            if !group_filled[idx] {
+                group_filled[idx] = true;
+                queue.push_back((sx, sy));
+            }
+        } else if close_gap_px > 0 && !raw_barrier[idx] && !group_filled[idx] {
+            // Seed lies on a valid matching pixel adjacent to a wall swallowed by Chebyshev dilation.
+            // Step along !raw_barrier (honoring diagonal barrier rules) up to close_gap_px to reach open interior.
+            let r = close_gap_px as usize;
+            let min_x = sx.saturating_sub(r);
+            let max_x = sx.saturating_add(r).min(width - 1);
+            let min_y = sy.saturating_sub(r);
+            let max_y = sy.saturating_add(r).min(height - 1);
+            let win_w = max_x - min_x + 1;
+            let win_h = max_y - min_y + 1;
+            let mut pocket_visited = vec![false; win_w * win_h];
+            let mut pocket_q = VecDeque::new();
+            pocket_visited[(sy - min_y) * win_w + (sx - min_x)] = true;
+            pocket_q.push_back((sx, sy, 0u32));
+            let mut resolved_interior = None;
+            while let Some((px, py, dist)) = pocket_q.pop_front() {
+                let pidx = py * width + px;
+                if !closed_barrier[pidx] {
+                    resolved_interior = Some((px, py));
+                    break;
+                }
+                if dist >= close_gap_px {
+                    continue;
+                }
+                for dy in -1_isize..=1 {
+                    for dx in -1_isize..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let (Some(nx), Some(ny)) =
+                            (px.checked_add_signed(dx), py.checked_add_signed(dy))
+                        else {
+                            continue;
+                        };
+                        if nx < min_x || nx > max_x || ny < min_y || ny > max_y {
+                            continue;
+                        }
+                        let nidx = ny * width + nx;
+                        let lidx = (ny - min_y) * win_w + (nx - min_x);
+                        if raw_barrier[nidx] || pocket_visited[lidx] {
+                            continue;
+                        }
+                        if dx != 0
+                            && dy != 0
+                            && raw_barrier[py * width + nx]
+                            && raw_barrier[ny * width + px]
+                        {
+                            continue;
+                        }
+                        pocket_visited[lidx] = true;
+                        pocket_q.push_back((nx, ny, dist + 1));
+                    }
+                }
+            }
+            if let Some((rx, ry)) = resolved_interior {
+                let ridx = ry * width + rx;
+                if !group_filled[ridx] {
+                    group_filled[ridx] = true;
+                    queue.push_back((rx, ry));
+                }
+            } else {
+                group_filled[idx] = true;
+            }
+        }
+    }
+
+    while let Some((x, y)) = queue.pop_front() {
+        let neighbors = [
+            (x > 0).then(|| (x - 1, y)),
+            (x + 1 < width).then(|| (x + 1, y)),
+            (y > 0).then(|| (x, y - 1)),
+            (y + 1 < height).then(|| (x, y + 1)),
+        ];
+        for (nx, ny) in neighbors.into_iter().flatten() {
+            let nidx = ny * width + nx;
+            if !closed_barrier[nidx] && !group_filled[nidx] {
+                group_filled[nidx] = true;
+                queue.push_back((nx, ny));
+            }
+        }
+    }
+
+    if close_gap_px > 0 {
+        group_filled =
+            expand_constrained_chebyshev(&group_filled, &raw_barrier, width, height, close_gap_px);
+        fill_acute_corner_pockets(
+            &mut group_filled,
+            &closed_barrier,
+            &raw_barrier,
+            width,
+            height,
+            close_gap_px,
+        );
+    }
+
+    group_filled
+}
+
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn compute_flood_fill_mask_rgba_in_bounds(
+    ref_rgba: &[[u8; 4]],
+    width: usize,
+    height: usize,
+    local_seeds: &[(usize, usize)],
+    tolerance_u8: u8,
+    close_gap_px: u32,
+    expand_px: i32,
+    has_external_reference: bool,
+    work_bounds: (usize, usize, usize, usize),
+) -> FloodFillMaskResult {
+    compute_flood_fill_mask_rgba_in_bounds_with_reference_color(
+        ref_rgba,
+        width,
+        height,
+        local_seeds,
+        tolerance_u8,
+        close_gap_px,
+        expand_px,
+        has_external_reference,
+        work_bounds,
+        None,
+    )
+}
+
+/// Computes a gap-closed flood-fill boolean mask constrained to `work_bounds`, optionally
+/// matching all seeds against an explicit `reference_color` so pointer event batching cannot
+/// alter the reference color across disconnected regions.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn compute_flood_fill_mask_rgba_in_bounds_with_reference_color(
+    ref_rgba: &[[u8; 4]],
+    width: usize,
+    height: usize,
+    local_seeds: &[(usize, usize)],
+    tolerance_u8: u8,
+    close_gap_px: u32,
+    expand_px: i32,
+    has_external_reference: bool,
+    work_bounds: (usize, usize, usize, usize),
+    reference_color: Option<[u8; 4]>,
+) -> FloodFillMaskResult {
     let len = width.saturating_mul(height);
-    if width == 0 || height == 0 || ref_rgba.len() != len {
+    let (bx0, by0, bx1, by1) = work_bounds;
+    if width == 0
+        || height == 0
+        || ref_rgba.len() != len
+        || bx0 >= bx1
+        || by0 >= by1
+        || bx1 > width
+        || by1 > height
+    {
         return FloodFillMaskResult {
             filled: Vec::new(),
             active_seeds: Vec::new(),
             ignored_seed_count: 0,
+            source_filled: None,
         };
     }
 
     let mut valid_samples: Vec<((usize, usize), [u8; 4])> = Vec::new();
     for &(lx, ly) in local_seeds {
-        if lx < width && ly < height {
+        if lx >= bx0 && lx < bx1 && ly >= by0 && ly < by1 {
             valid_samples.push(((lx, ly), ref_rgba[ly * width + lx]));
         }
     }
@@ -120,6 +319,7 @@ pub fn compute_flood_fill_mask_rgba(
             filled: vec![false; len],
             active_seeds: Vec::new(),
             ignored_seed_count: 0,
+            source_filled: None,
         };
     }
 
@@ -148,20 +348,46 @@ pub fn compute_flood_fill_mask_rgba(
     }
     let mut color_groups: Vec<SeedColorGroup> = Vec::new();
     let mut active_seeds = Vec::with_capacity(kept_samples.len());
-    for (coord, color) in kept_samples {
-        active_seeds.push(coord);
-        if let Some(group) = color_groups
-            .iter_mut()
-            .find(|g| max_channel_diff_u8(g.rep_color, color) <= tol)
-        {
-            group.seeds.push(coord);
-        } else {
+    if let Some(ref_col) = reference_color {
+        for (coord, _) in kept_samples {
+            active_seeds.push(coord);
+        }
+        if !active_seeds.is_empty() {
             color_groups.push(SeedColorGroup {
-                rep_color: color,
-                seeds: vec![coord],
+                rep_color: ref_col,
+                seeds: active_seeds.clone(),
             });
         }
+    } else {
+        for (coord, color) in kept_samples {
+            active_seeds.push(coord);
+            if let Some(group) = color_groups
+                .iter_mut()
+                .find(|g| max_channel_diff_u8(g.rep_color, color) <= tol)
+            {
+                group.seeds.push(coord);
+            } else {
+                color_groups.push(SeedColorGroup {
+                    rep_color: color,
+                    seeds: vec![coord],
+                });
+            }
+        }
     }
+
+    let has_halo = bx0 > 0 || by0 > 0 || bx1 < width || by1 < height;
+    let rw = bx1 - bx0;
+    let rh = by1 - by0;
+    let roi_rgba = if has_halo {
+        let mut sub = Vec::with_capacity(rw * rh);
+        for ry in 0..rh {
+            let row_start = (by0 + ry) * width + bx0;
+            sub.extend_from_slice(&ref_rgba[row_start..row_start + rw]);
+        }
+        Some(sub)
+    } else {
+        None
+    };
 
     let mut filled = vec![false; len];
     for SeedColorGroup {
@@ -169,134 +395,128 @@ pub fn compute_flood_fill_mask_rgba(
         seeds: group_seeds,
     } in color_groups
     {
-        let mut raw_barrier = vec![false; len];
-        for (idx, &px) in ref_rgba.iter().enumerate() {
-            raw_barrier[idx] = max_channel_diff_u8(px, rep_color) > tol;
-        }
+        let group_filled = if let Some(ref sub_rgba) = roi_rgba {
+            let roi_seeds: Vec<(usize, usize)> = group_seeds
+                .iter()
+                .filter_map(|&(sx, sy)| {
+                    (sx >= bx0 && sx < bx1 && sy >= by0 && sy < by1).then_some((sx - bx0, sy - by0))
+                })
+                .collect();
+            let roi_filled =
+                flood_color_group_rgba(sub_rgba, rw, rh, &roi_seeds, rep_color, tol, close_gap_px);
+            let mut padded = vec![false; len];
+            for ry in 0..rh {
+                let dst = (by0 + ry) * width + bx0;
+                padded[dst..dst + rw].copy_from_slice(&roi_filled[ry * rw..(ry + 1) * rw]);
+            }
 
-        let closed_barrier = if close_gap_px > 0 {
-            dilate_mask_chebyshev(&raw_barrier, width, height, close_gap_px)
-        } else {
-            raw_barrier.clone()
-        };
-
-        let mut group_filled = vec![false; len];
-        let mut queue = VecDeque::new();
-        for &(sx, sy) in &group_seeds {
-            let idx = sy * width + sx;
-            if !closed_barrier[idx] {
-                if !group_filled[idx] {
-                    group_filled[idx] = true;
-                    queue.push_back((sx, sy));
+            if expand_px < 0 {
+                // Sample halo pixels outside work_bounds for erosion distances without ever
+                // allowing halo paths to connect back inside work_bounds.
+                let mut halo_raw_barrier = vec![false; len];
+                for (idx, &px) in ref_rgba.iter().enumerate() {
+                    halo_raw_barrier[idx] = max_channel_diff_u8(px, rep_color) > tol;
                 }
-            } else if close_gap_px > 0 && !raw_barrier[idx] {
-                // Seed lies on a valid matching pixel adjacent to a wall swallowed by Chebyshev dilation.
-                // Step along !raw_barrier (honoring diagonal barrier rules) up to close_gap_px to reach open interior.
-                let mut pocket_visited = vec![false; len];
-                let mut pocket_q = VecDeque::new();
-                pocket_visited[idx] = true;
-                pocket_q.push_back((sx, sy, 0u32));
-                let mut resolved_interior = None;
-                while let Some((px, py, dist)) = pocket_q.pop_front() {
-                    let pidx = py * width + px;
-                    if !closed_barrier[pidx] {
-                        resolved_interior = Some((px, py));
-                        break;
-                    }
-                    if dist >= close_gap_px {
-                        continue;
-                    }
-                    for dy in -1_isize..=1 {
-                        for dx in -1_isize..=1 {
-                            if dx == 0 && dy == 0 {
+                let halo_closed_barrier = if close_gap_px > 0 {
+                    dilate_mask_chebyshev(&halo_raw_barrier, width, height, close_gap_px)
+                } else {
+                    halo_raw_barrier.clone()
+                };
+
+                let mut halo_q = VecDeque::new();
+                for ry in 0..rh {
+                    for rx in 0..rw {
+                        if (rx > 0 && rx + 1 < rw && ry > 0 && ry + 1 < rh)
+                            || !roi_filled[ry * rw + rx]
+                        {
+                            continue;
+                        }
+                        let x = bx0 + rx;
+                        let y = by0 + ry;
+                        let neighbors = [
+                            (x > 0).then(|| (x - 1, y)),
+                            (x + 1 < width).then(|| (x + 1, y)),
+                            (y > 0).then(|| (x, y - 1)),
+                            (y + 1 < height).then(|| (x, y + 1)),
+                        ];
+                        for (nx, ny) in neighbors.into_iter().flatten() {
+                            if nx >= bx0 && nx < bx1 && ny >= by0 && ny < by1 {
                                 continue;
                             }
-                            let nx_i = px as isize + dx;
-                            let ny_i = py as isize + dy;
-                            if nx_i < 0
-                                || ny_i < 0
-                                || nx_i >= width as isize
-                                || ny_i >= height as isize
-                            {
-                                continue;
-                            }
-                            let nx = nx_i as usize;
-                            let ny = ny_i as usize;
                             let nidx = ny * width + nx;
-                            if raw_barrier[nidx] || pocket_visited[nidx] {
-                                continue;
+                            if !halo_closed_barrier[nidx] && !padded[nidx] {
+                                padded[nidx] = true;
+                                halo_q.push_back((nx, ny));
                             }
-                            if dx != 0
-                                && dy != 0
-                                && raw_barrier[py * width + nx]
-                                && raw_barrier[ny * width + px]
-                            {
-                                continue;
-                            }
-                            pocket_visited[nidx] = true;
-                            pocket_q.push_back((nx, ny, dist + 1));
                         }
                     }
                 }
-                if let Some((rx, ry)) = resolved_interior {
-                    let ridx = ry * width + rx;
-                    if !group_filled[ridx] {
-                        group_filled[ridx] = true;
-                        queue.push_back((rx, ry));
+
+                while let Some((x, y)) = halo_q.pop_front() {
+                    let neighbors = [
+                        (x > 0).then(|| (x - 1, y)),
+                        (x + 1 < width).then(|| (x + 1, y)),
+                        (y > 0).then(|| (x, y - 1)),
+                        (y + 1 < height).then(|| (x, y + 1)),
+                    ];
+                    for (nx, ny) in neighbors.into_iter().flatten() {
+                        if nx >= bx0 && nx < bx1 && ny >= by0 && ny < by1 {
+                            continue;
+                        }
+                        let nidx = ny * width + nx;
+                        if !halo_closed_barrier[nidx] && !padded[nidx] {
+                            padded[nidx] = true;
+                            halo_q.push_back((nx, ny));
+                        }
                     }
-                } else {
-                    group_filled[idx] = true;
+                }
+
+                if close_gap_px > 0 {
+                    padded = expand_constrained_chebyshev(
+                        &padded,
+                        &halo_raw_barrier,
+                        width,
+                        height,
+                        close_gap_px,
+                    );
+                    for ry in 0..rh {
+                        let dst = (by0 + ry) * width + bx0;
+                        padded[dst..dst + rw].copy_from_slice(&roi_filled[ry * rw..(ry + 1) * rw]);
+                    }
                 }
             }
-        }
-
-        while let Some((x, y)) = queue.pop_front() {
-            let neighbors = [
-                (x > 0).then(|| (x - 1, y)),
-                (x + 1 < width).then(|| (x + 1, y)),
-                (y > 0).then(|| (x, y - 1)),
-                (y + 1 < height).then(|| (x, y + 1)),
-            ];
-            for (nx, ny) in neighbors.into_iter().flatten() {
-                let nidx = ny * width + nx;
-                if !closed_barrier[nidx] && !group_filled[nidx] {
-                    group_filled[nidx] = true;
-                    queue.push_back((nx, ny));
-                }
-            }
-        }
-
-        if close_gap_px > 0 {
-            group_filled = expand_constrained_chebyshev(
-                &group_filled,
-                &raw_barrier,
+            padded
+        } else {
+            flood_color_group_rgba(
+                ref_rgba,
                 width,
                 height,
+                &group_seeds,
+                rep_color,
+                tol,
                 close_gap_px,
-            );
-            fill_acute_corner_pockets(
-                &mut group_filled,
-                &closed_barrier,
-                &raw_barrier,
-                width,
-                height,
-                close_gap_px,
-            );
-        }
+            )
+        };
 
         for (dst, src) in filled.iter_mut().zip(group_filled.iter()) {
             *dst |= *src;
         }
     }
 
+    let mut source_filled = None;
     if expand_px > 0 {
-        filled = dilate_mask_bfs(&filled, width, height, expand_px);
+        source_filled = Some(filled.clone());
+        filled = dilate_mask_bfs(&filled, width, height, expand_px as u32);
+    } else if expand_px < 0 {
+        source_filled = Some(filled.clone());
+        filled = erode_mask_bfs(&filled, width, height, expand_px.unsigned_abs());
     }
 
     FloodFillMaskResult {
         filled,
         active_seeds,
         ignored_seed_count,
+        source_filled,
     }
 }
 
@@ -333,19 +553,32 @@ pub fn smart_flood_fill<T: TileSource>(
     let w = roi.width as usize;
     let h = roi.height as usize;
 
+    let sample_roi = resolve_contracted_sample_roi(
+        canvas_w,
+        canvas_h,
+        roi,
+        params.expand_px,
+        params.close_gap_px,
+        params.roi.is_some(),
+    )?;
+    let sw = sample_roi.width as usize;
+    let sh = sample_roi.height as usize;
+    let off_x = (roi.x - sample_roi.x) as usize;
+    let off_y = (roi.y - sample_roi.y) as usize;
+
     let ref_ids: Vec<NodeId> = if params.reference_layers.is_empty() {
         vec![params.target_layer]
     } else {
         params.reference_layers.clone()
     };
 
-    let ref_rgba = sample_reference_rgba(snapshot, pool, &ref_ids, roi);
+    let ref_rgba = sample_reference_rgba(snapshot, pool, &ref_ids, sample_roi);
 
-    // Collect valid seeds inside ROI.
+    // Collect valid seeds inside ROI (mapped into sample_roi coordinates).
     let mut local_seeds = Vec::new();
     for &(sx, sy) in &params.seed_points {
         if sx >= roi.x && sy >= roi.y && sx < roi.x + roi.width && sy < roi.y + roi.height {
-            local_seeds.push(((sx - roi.x) as usize, (sy - roi.y) as usize));
+            local_seeds.push(((sx - roi.x) as usize + off_x, (sy - roi.y) as usize + off_y));
         }
     }
     if local_seeds.is_empty() {
@@ -361,16 +594,35 @@ pub fn smart_flood_fill<T: TileSource>(
     let has_external_reference = !params.reference_layers.is_empty()
         && !params.reference_layers.contains(&params.target_layer);
     let tolerance_u8 = (params.tolerance.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let mask_res = compute_flood_fill_mask_rgba(
+    let mut mask_res = compute_flood_fill_mask_rgba_in_bounds(
         &ref_rgba,
-        w,
-        h,
+        sw,
+        sh,
         &local_seeds,
         tolerance_u8,
         params.close_gap_px,
         params.expand_px,
         has_external_reference,
+        (off_x, off_y, off_x + w, off_y + h),
     );
+    if sample_roi != roi {
+        let mut cropped_filled = vec![false; w * h];
+        for rly in 0..h {
+            let src_start = (rly + off_y) * sw + off_x;
+            cropped_filled[rly * w..(rly + 1) * w]
+                .copy_from_slice(&mask_res.filled[src_start..src_start + w]);
+        }
+        mask_res.filled = cropped_filled;
+        mask_res.active_seeds = mask_res
+            .active_seeds
+            .into_iter()
+            .filter_map(|(ax, ay)| {
+                let rx = ax.checked_sub(off_x)?;
+                let ry = ay.checked_sub(off_y)?;
+                (rx < w && ry < h).then_some((rx, ry))
+            })
+            .collect();
+    }
 
     let mut dirty_tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
     let mut filled_pixel_count = 0usize;
@@ -581,7 +833,46 @@ pub fn eval_fill_spread_alpha(dist: u16, max_dist: u16, progress_01: f32, feathe
     u * u * (3.0 - 2.0 * u)
 }
 
-fn resolve_working_roi(
+#[must_use]
+pub fn resolve_contracted_sample_roi(
+    canvas_w: u32,
+    canvas_h: u32,
+    roi: RectU32,
+    expand_px: i32,
+    close_gap_px: u32,
+    explicit_roi: bool,
+) -> Option<RectU32> {
+    if expand_px >= 0 || canvas_w == 0 || canvas_h == 0 || roi.width == 0 || roi.height == 0 {
+        return Some(roi);
+    }
+    let halo = expand_px.unsigned_abs().saturating_add(close_gap_px);
+    let roi_pixels = u64::from(roi.width).saturating_mul(u64::from(roi.height));
+    let max_padded_pixels = if explicit_roi {
+        roi_pixels
+            .saturating_add(roi_pixels.min(2_500_000))
+            .max(roi_pixels.saturating_add(1_048_576))
+    } else {
+        6_000_000
+    };
+    let sx0 = roi.x.saturating_sub(halo);
+    let sy0 = roi.y.saturating_sub(halo);
+    let sx1 = roi
+        .x
+        .saturating_add(roi.width)
+        .saturating_add(halo)
+        .min(canvas_w);
+    let sy1 = roi
+        .y
+        .saturating_add(roi.height)
+        .saturating_add(halo)
+        .min(canvas_h);
+    let cand = RectU32::new(sx0, sy0, sx1.saturating_sub(sx0), sy1.saturating_sub(sy0));
+    let padded_pixels = u64::from(cand.width).saturating_mul(u64::from(cand.height));
+    (padded_pixels <= max_padded_pixels).then_some(cand)
+}
+
+#[must_use]
+pub fn resolve_working_roi(
     canvas_w: u32,
     canvas_h: u32,
     seeds: &[(u32, u32)],
@@ -598,7 +889,7 @@ fn resolve_working_roi(
     }
 
     // For 4K/8K canvases without explicit ROI, center a 2048x2048 window around the seeds.
-    let (sx, sy) = seeds[0];
+    let &(sx, sy) = seeds.first()?;
     let half = 1024u32;
     let x0 = sx.saturating_sub(half).min(canvas_w.saturating_sub(2048));
     let y0 = sy.saturating_sub(half).min(canvas_h.saturating_sub(2048));
@@ -607,11 +898,23 @@ fn resolve_working_roi(
     Some(RectU32::new(x0, y0, w, h))
 }
 
-pub(crate) fn sample_reference_rgba<T: TileSource>(
+#[must_use]
+pub fn sample_reference_rgba<T: TileSource>(
     snapshot: &DocumentSnapshot,
     pool: &T,
     layer_ids: &[NodeId],
     roi: RectU32,
+) -> Vec<[u8; 4]> {
+    sample_reference_rgba_with_override(snapshot, pool, layer_ids, roi, None)
+}
+
+#[must_use]
+pub fn sample_reference_rgba_with_override<T: TileSource>(
+    snapshot: &DocumentSnapshot,
+    pool: &T,
+    layer_ids: &[NodeId],
+    roi: RectU32,
+    override_layer: Option<(NodeId, &HashMap<TileCoord, TileBuffer>)>,
 ) -> Vec<[u8; 4]> {
     let w = roi.width as usize;
     let h = roi.height as usize;
@@ -624,6 +927,7 @@ pub(crate) fn sample_reference_rgba<T: TileSource>(
         let Some(tiles) = node.tiles() else {
             continue;
         };
+        let layer_override = override_layer.and_then(|(oid, map)| (oid == id).then_some(map));
 
         let min_tx = (roi.x as i32).div_euclid(TILE_SIZE as i32);
         let max_tx = ((roi.x + roi.width - 1) as i32).div_euclid(TILE_SIZE as i32);
@@ -633,11 +937,19 @@ pub(crate) fn sample_reference_rgba<T: TileSource>(
         for ty in min_ty..=max_ty {
             for tx in min_tx..=max_tx {
                 let coord = TileCoord { x: tx, y: ty };
-                let Some(tid) = tiles.get(&coord) else {
-                    continue;
-                };
-                let Some(tile) = pool.get_tile(*tid) else {
-                    continue;
+                let owned_override = layer_override.and_then(|m| m.get(&coord));
+                let pool_arc;
+                let tile: &TileBuffer = if let Some(buf) = owned_override {
+                    buf
+                } else {
+                    let Some(tid) = tiles.get(&coord) else {
+                        continue;
+                    };
+                    let Some(arc) = pool.get_tile(*tid) else {
+                        continue;
+                    };
+                    pool_arc = arc;
+                    &pool_arc
                 };
 
                 let (ox, oy) = coord.pixel_origin();
@@ -683,6 +995,54 @@ pub(crate) fn sample_reference_rgba<T: TileSource>(
                 [0, 0, 0, 0]
             }
         })
+        .collect()
+}
+
+fn erode_mask_bfs(mask: &[bool], w: usize, h: usize, radius: u32) -> Vec<bool> {
+    if radius == 0 || mask.is_empty() || w == 0 || h == 0 {
+        return mask.to_vec();
+    }
+    let mut dist = vec![u32::MAX; w * h];
+    let mut queue = VecDeque::new();
+
+    for (idx, &v) in mask.iter().enumerate() {
+        if !v {
+            dist[idx] = 0;
+            queue.push_back((idx % w, idx / w));
+        }
+    }
+
+    if queue.is_empty() {
+        // Every pixel inside the ROI is filled; canvas borders are treated as outside if the
+        // filled mask reaches the ROI boundary only if we want border erosion, or preserve
+        // interior when surrounded by barriers. Erode from pixels adjacent to ROI border too
+        // only when !v; here if queue is empty, nothing borders an unfilled pixel.
+        return mask.to_vec();
+    }
+
+    while let Some((x, y)) = queue.pop_front() {
+        let d = dist[y * w + x];
+        if d >= radius {
+            continue;
+        }
+        let neighbors = [
+            (x > 0).then(|| (x - 1, y)),
+            (x + 1 < w).then(|| (x + 1, y)),
+            (y > 0).then(|| (x, y - 1)),
+            (y + 1 < h).then(|| (x, y + 1)),
+        ];
+        for (nx, ny) in neighbors.into_iter().flatten() {
+            let nidx = ny * w + nx;
+            if dist[nidx] > d + 1 {
+                dist[nidx] = d + 1;
+                queue.push_back((nx, ny));
+            }
+        }
+    }
+
+    mask.iter()
+        .enumerate()
+        .map(|(idx, &v)| v && dist[idx] > radius)
         .collect()
 }
 
@@ -824,7 +1184,10 @@ fn fill_acute_corner_pockets(
     h: usize,
     close_gap_px: u32,
 ) {
-    let max_ray = (close_gap_px.saturating_mul(6)).saturating_add(8) as isize;
+    let max_ray = close_gap_px
+        .saturating_mul(6)
+        .saturating_add(8)
+        .min(w.max(h) as u32) as isize;
     let mut queued = vec![false; w * h];
     let mut queue = VecDeque::new();
 

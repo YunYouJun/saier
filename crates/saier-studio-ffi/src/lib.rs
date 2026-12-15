@@ -71,6 +71,7 @@ pub struct SaierStudioHandle {
 
 impl SaierStudioHandle {
     fn new_internal() -> Self {
+        saier_studio::diagnostics::install_panic_hook();
         static UNTITLED_NUMBERS: LazyLock<Arc<UntitledCanvasNumbers>> =
             LazyLock::new(|| Arc::new(UntitledCanvasNumbers::default()));
         let mut ctrl = StudioController::new_with_untitled_numbers(
@@ -166,6 +167,7 @@ impl SaierStudioHandle {
             self.ctrl.center_canvas(self.logical_w, self.logical_h);
             self.has_centered = true;
         }
+        Self::record_display(&gpu, pixel_w, pixel_h, self.logical_w, self.logical_h);
         self.gpu_state = Some(GpuSurfaceState {
             _instance: instance,
             surface,
@@ -198,6 +200,18 @@ impl SaierStudioHandle {
         self.gpu_state = None;
     }
 
+    fn record_display(gpu: &GpuEngine, w: u32, h: u32, lw: f32, lh: f32) {
+        saier_studio::diagnostics::record_display_info(
+            saier_studio::diagnostics::RuntimeDisplayInfo {
+                window_logical_size: [lw.round() as u32, lh.round() as u32],
+                window_pixel_size: [w, h],
+                scale_factor: w as f32 / lw.max(1.0),
+                gpu_backend: gpu.backend_name.clone(),
+                gpu_adapter: gpu.adapter_name.clone(),
+            },
+        );
+    }
+
     fn resize_viewport(&mut self, pixel_w: u32, pixel_h: u32, logical_w: f32, logical_h: f32) {
         if !logical_w.is_finite() || !logical_h.is_finite() {
             return;
@@ -216,6 +230,7 @@ impl SaierStudioHandle {
         }
 
         if let Some(gs) = &mut self.gpu_state {
+            Self::record_display(&gs.gpu, pixel_w, pixel_h, next_lw, next_lh);
             let max_dim = gs.gpu.max_texture_dimension_2d().max(1);
             let clamped_w = pixel_w.min(max_dim);
             let clamped_h = pixel_h.min(max_dim);
@@ -404,12 +419,13 @@ impl SaierStudioHandle {
 
         if !live_dabs.is_empty() {
             let (pinned_tip, live_dual_tip) = self.ctrl.resolve_live_stroke_tips();
+            let live_texture = self.ctrl.resolve_live_stroke_texture();
             let effective_live_tip = pinned_tip.or(live_tip);
             frame.set_live_brush_assets_with_dual_tip(
                 &gs.gpu.device,
                 &gs.gpu.queue,
                 effective_live_tip.as_ref(),
-                None,
+                live_texture.as_ref(),
                 live_dual_tip.as_ref(),
             );
             frame.stamp_live_dabs(
@@ -580,11 +596,20 @@ pub unsafe extern "C" fn saier_studio_pointer_move(
     timestamp_ms: f64,
 ) {
     if let Some(studio) = unsafe { handle.as_mut() } {
+        let guide_before = studio.ctrl.stabilizer_guide_active();
         studio.ctrl.set_cursor_pos(Some([sx, sy]));
         studio.ctrl.move_pointer(sx, sy, pressure, timestamp_ms);
-        if studio.ctrl.free_transform_active() || studio.ctrl.ruler_drag_active() {
+        if studio.ctrl.free_transform_active()
+            || studio.ctrl.ruler_drag_active()
+            || studio.ctrl.vector_edit_drag_active()
+            || studio.ctrl.vector_freehand_active()
+            || studio.ctrl.gradient_drag_active()
+        {
             studio.bump_revision();
-        } else if studio.ctrl.selection_drag_active()
+        }
+        if studio.ctrl.selection_drag_active()
+            || guide_before
+            || studio.ctrl.stabilizer_guide_active()
             || matches!(
                 studio.ctrl.active_tool(),
                 ActiveTool::SelectionPen | ActiveTool::SelectionEraser
@@ -609,6 +634,7 @@ pub unsafe extern "C" fn saier_studio_pointer_end(handle: *mut SaierStudioHandle
         studio.ctrl.refresh_active_layer_thumbnail();
         studio.ctrl.refresh_navigator_thumbnail();
         studio.ctrl.thumbnails_dirty = false;
+        studio.bump_selection_overlay_revision();
         studio.bump_revision();
     }
 }
@@ -793,6 +819,29 @@ pub unsafe extern "C" fn saier_studio_rotate_by(handle: *mut SaierStudioHandle, 
     if let Some(studio) = unsafe { handle.as_mut() } {
         studio.ctrl.apply_action(
             StudioAction::RotateBy(delta_rad),
+            studio.logical_w,
+            studio.logical_h,
+        );
+        studio.bump_viewport_revision();
+    }
+}
+
+/// Sets the absolute canvas view rotation angle in radians around the viewport center.
+///
+/// Advances only the lightweight viewport revision (`viewport_revision`) so continuous drag
+/// rotation does not force a full JSON snapshot rebuild.
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_set_rotation(handle: *mut SaierStudioHandle, rad: f32) {
+    if !rad.is_finite() {
+        return;
+    }
+    if let Some(studio) = unsafe { handle.as_mut() } {
+        studio.ctrl.apply_action(
+            StudioAction::SetRotation(rad),
             studio.logical_w,
             studio.logical_h,
         );
@@ -1221,8 +1270,33 @@ pub unsafe extern "C" fn saier_studio_draw_straight_line_to(
         studio.ctrl.refresh_active_layer_thumbnail();
         studio.ctrl.refresh_navigator_thumbnail();
         studio.ctrl.thumbnails_dirty = false;
+        studio.bump_selection_overlay_revision();
         studio.bump_revision();
     }
+}
+
+/// Install the process-wide crash reporter before creating the first workspace.
+#[no_mangle]
+pub extern "C" fn saier_studio_install_panic_hook() {
+    saier_studio::diagnostics::install_panic_hook();
+}
+
+/// Queue dirty tabs for background persistence.
+///
+/// # Safety
+/// The handle must be null or exclusively borrowed from a live workspace.
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_request_autosave_if_dirty(
+    handle: *mut SaierStudioHandle,
+) -> bool {
+    let Some(studio) = (unsafe { handle.as_mut() }) else {
+        return false;
+    };
+    let queued = studio.ctrl.request_autosave_if_dirty();
+    if queued {
+        studio.bump_revision();
+    }
+    queued
 }
 
 /// Persists dirty project state to the autosave recovery path if needed.
@@ -1234,6 +1308,7 @@ pub unsafe extern "C" fn saier_studio_draw_straight_line_to(
 pub unsafe extern "C" fn saier_studio_autosave_if_dirty(handle: *mut SaierStudioHandle) {
     if let Some(studio) = unsafe { handle.as_mut() } {
         studio.ctrl.autosave_if_dirty();
+        studio.bump_revision();
     }
 }
 
@@ -1503,6 +1578,7 @@ mod tests {
     struct IsolatedAppDataDirGuard {
         dir: std::path::PathBuf,
         prev: Option<std::ffi::OsString>,
+        prev_disable_blender: Option<std::ffi::OsString>,
     }
 
     impl IsolatedAppDataDirGuard {
@@ -1511,8 +1587,14 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let prev = std::env::var_os("SAIER_APP_DATA_DIR");
+            let prev_disable_blender = std::env::var_os("SAIER_DISABLE_BLENDER_DETECT");
             std::env::set_var("SAIER_APP_DATA_DIR", &dir);
-            Self { dir, prev }
+            std::env::set_var("SAIER_DISABLE_BLENDER_DETECT", "1");
+            Self {
+                dir,
+                prev,
+                prev_disable_blender,
+            }
         }
     }
 
@@ -1523,8 +1605,87 @@ mod tests {
             } else {
                 std::env::remove_var("SAIER_APP_DATA_DIR");
             }
+            if let Some(ref b) = self.prev_disable_blender {
+                std::env::set_var("SAIER_DISABLE_BLENDER_DETECT", b);
+            } else {
+                std::env::remove_var("SAIER_DISABLE_BLENDER_DETECT");
+            }
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn ffi_m12_07_panic_hook_async_autosave_and_multi_tab_recovery() {
+        let _lock = FFI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let data = IsolatedAppDataDirGuard::enter("m12_07");
+        struct PrefsGuard(Option<std::ffi::OsString>);
+        impl Drop for PrefsGuard {
+            fn drop(&mut self) {
+                if let Some(value) = self.0.take() {
+                    std::env::set_var("SAIER_DISABLE_PREFS", value);
+                } else {
+                    std::env::remove_var("SAIER_DISABLE_PREFS");
+                }
+            }
+        }
+        let _prefs = PrefsGuard(std::env::var_os("SAIER_DISABLE_PREFS"));
+        std::env::remove_var("SAIER_DISABLE_PREFS");
+        saier_studio_install_panic_hook();
+        let dir = data.dir.join("autosaves");
+        let command = |studio: &mut SaierStudioHandle, json: serde_json::Value| {
+            let raw = std::ffi::CString::new(json.to_string()).unwrap();
+            assert!(unsafe { saier_studio_dispatch_command_json(studio, raw.as_ptr()) });
+        };
+        {
+            let mut studio = SaierStudioHandle::new_internal();
+            command(&mut studio, serde_json::json!({"type":"add_raster_layer"}));
+            unsafe {
+                saier_studio_autosave_if_dirty(&mut studio);
+            }
+            for seq in 1..=2 {
+                std::fs::copy(
+                    studio.ctrl.autosave_session_path_for_test(),
+                    dir.join(format!("session-0-{seq}.saier")),
+                )
+                .unwrap();
+            }
+            command(
+                &mut studio,
+                serde_json::json!({"type":"discard_owned_autosaves"}),
+            );
+        }
+        assert!(std::panic::catch_unwind(|| panic!("M12-07 simulated crash")).is_err());
+        let mut studio = SaierStudioHandle::new_internal();
+        let snap = build_snapshot(&studio.ctrl, 1);
+        assert!(snap.pending_crash_summary.is_some());
+        assert_eq!(snap.recovery_items.len(), 2);
+        command(
+            &mut studio,
+            serde_json::json!({"type":"restore_recovery_item","id":snap.recovery_items[0].id}),
+        );
+        assert!(studio.ctrl.has_unsaved_changes());
+        command(
+            &mut studio,
+            serde_json::json!({"type":"discard_recovery_item","id":snap.recovery_items[1].id}),
+        );
+        assert!(build_snapshot(&studio.ctrl, 2).recovery_items.is_empty());
+        command(&mut studio, serde_json::json!({"type":"add_raster_layer"}));
+        assert!(unsafe { saier_studio_request_autosave_if_dirty(&mut studio) });
+        assert!(build_snapshot(&studio.ctrl, 3).autosave_in_flight);
+        let start = Instant::now();
+        while studio.ctrl.has_pending_autosave() {
+            unsafe {
+                saier_studio_poll_background(&mut studio);
+            }
+            assert!(start.elapsed().as_secs() < 15);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(studio.ctrl.autosave_session_path_for_test().exists());
+        command(
+            &mut studio,
+            serde_json::json!({"type":"discard_owned_autosaves"}),
+        );
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
     }
 
     #[test]
@@ -2857,8 +3018,358 @@ mod tests {
                 r#"{"type":"dock_panel_to_side","panel":"invalid","side":"left"}"#
             ));
 
+            // M12-01: watercolor fringe radius & paper texture scale preservation roundtrip
+            let active_id = snap8["layers"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|l| l["is_active"] == true))
+                .and_then(|l| l["id"].as_u64())
+                .unwrap();
+            assert!(run_cmd(
+                handle,
+                &format!(
+                    r#"{{"type":"set_layer_watercolor_fringe","id":{active_id},"fringe":0.8}}"#
+                )
+            ));
+            assert!(run_cmd(
+                handle,
+                &format!(
+                    r#"{{"type":"set_layer_watercolor_fringe_radius","id":{active_id},"radius":9.5}}"#
+                )
+            ));
+            assert!(run_cmd(
+                handle,
+                &format!(
+                    r#"{{"type":"set_layer_paper_texture","id":{active_id},"kind":"watercolor","scale":2.25,"strength":0.6}}"#
+                )
+            ));
+            // Omitting scale preserves existing 2.25 while updating strength/kind
+            assert!(run_cmd(
+                handle,
+                &format!(
+                    r#"{{"type":"set_layer_paper_texture","id":{active_id},"kind":"canvas","strength":0.45}}"#
+                )
+            ));
+            let snap_m12 = read_snapshot(handle);
+            let m12_layer = snap_m12["layers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|l| l["id"] == active_id)
+                .unwrap();
+            assert!((m12_layer["watercolor_fringe"].as_f64().unwrap() - 0.8).abs() < 1e-4);
+            assert!((m12_layer["watercolor_fringe_radius"].as_f64().unwrap() - 9.5).abs() < 1e-4);
+            assert_eq!(m12_layer["paper_texture_kind"], "canvas");
+            assert!((m12_layer["paper_texture_strength"].as_f64().unwrap() - 0.45).abs() < 1e-4);
+            assert!((m12_layer["paper_texture_scale"].as_f64().unwrap() - 2.25).abs() < 1e-4);
+
+            // Round-trip imported SAI2 min/max paper scales (0.1 = 10%, 10.0 = 1000%).
+            for expected_scale in [0.1f64, 10.0f64] {
+                assert!(run_cmd(
+                    handle,
+                    &format!(
+                        r#"{{"type":"set_layer_paper_texture","id":{active_id},"kind":"canvas","scale":{expected_scale},"strength":0.45}}"#
+                    )
+                ));
+                let snap_scale = read_snapshot(handle);
+                let scale_layer = snap_scale["layers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|l| l["id"] == active_id)
+                    .unwrap();
+                assert!(
+                    (scale_layer["paper_texture_scale"].as_f64().unwrap() - expected_scale).abs()
+                        < 1e-4
+                );
+            }
+
+            // M12-02: saier_studio_set_rotation, new tool option commands, and pull-string overlay guide.
+            let mut vp = SaierViewportState {
+                viewport_revision: 0,
+                zoom: 0.0,
+                rotation_deg: 0.0,
+                pan_x: 0.0,
+                pan_y: 0.0,
+                flip_h: false,
+                has_viewport_overlays: false,
+            };
+            assert!(saier_studio_get_viewport_state(handle, &mut vp));
+            let state_rev_before = saier_studio_get_state_revision(handle);
+            let vp_rev_before = vp.viewport_revision;
+            saier_studio_set_rotation(handle, f32::NAN);
+            assert!(saier_studio_get_viewport_state(handle, &mut vp));
+            assert_eq!(vp.viewport_revision, vp_rev_before);
+
+            saier_studio_set_rotation(handle, std::f32::consts::FRAC_PI_4);
+            assert!(saier_studio_get_viewport_state(handle, &mut vp));
+            assert_eq!(saier_studio_get_state_revision(handle), state_rev_before);
+            assert!(vp.viewport_revision > vp_rev_before);
+            assert!((vp.rotation_deg - 45.0).abs() < 0.25);
+
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_fill_tolerance","tolerance":0.33}"#
+            ));
+            assert!(run_cmd(handle, r#"{"type":"set_fill_close_gap","px":5}"#));
+            assert!(run_cmd(handle, r#"{"type":"set_fill_expand","px":-2}"#));
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_fill_sample_mode","mode":"all_visible"}"#
+            ));
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_wand_tolerance","tolerance":0.28}"#
+            ));
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_wand_sample_mode","mode":"active_layer"}"#
+            ));
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_liquify_mode","mode":"twirl_cw"}"#
+            ));
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_liquify_strength","strength":0.82}"#
+            ));
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_gradient_radial","radial":true}"#
+            ));
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_gradient_to_transparent","to_transparent":true}"#
+            ));
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_vector_erase_mode","mode":"segment"}"#
+            ));
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"delete_selected_vector_strokes"}"#
+            ));
+            assert!(run_cmd(handle, r#"{"type":"set_fill_expand","px":3}"#));
+
+            let snap_m12_02 = read_snapshot(handle);
+            assert!((snap_m12_02["fill_tolerance"].as_f64().unwrap() - 0.33).abs() < 1e-4);
+            assert_eq!(snap_m12_02["fill_close_gap_px"], 5);
+            assert_eq!(snap_m12_02["fill_expand_px"], 3);
+            assert_eq!(snap_m12_02["fill_sample_mode"], "all_visible");
+            assert!((snap_m12_02["wand_tolerance"].as_f64().unwrap() - 0.28).abs() < 1e-4);
+            assert_eq!(snap_m12_02["wand_sample_mode"], "active_layer");
+            assert_eq!(snap_m12_02["liquify_mode"], "twirl_cw");
+            assert!((snap_m12_02["liquify_strength"].as_f64().unwrap() - 0.82).abs() < 1e-4);
+            assert_eq!(snap_m12_02["gradient_radial"], true);
+            assert_eq!(snap_m12_02["gradient_to_transparent"], true);
+            assert_eq!(snap_m12_02["vector_erase_mode"], "segment");
+
+            // Pull-string S-5 (level 20) exposes stabilizer_guide_screen on the lightweight overlay JSON.
+            assert!(run_cmd(handle, r#"{"type":"select_tool","tool":"pen"}"#));
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_stabilizer_level","level":20}"#
+            ));
+            let snap_s5 = read_snapshot(handle);
+            assert_eq!(snap_s5["stabilizer_label"], "S-5");
+            saier_studio_pointer_begin(handle, 300.0, 250.0, 1.0, 10.0);
+            saier_studio_pointer_move(handle, 420.0, 260.0, 1.0, 30.0);
+            let ov_ptr = saier_studio_copy_selection_overlay_json(handle);
+            assert!(!ov_ptr.is_null());
+            let ov_json: serde_json::Value =
+                serde_json::from_str(CStr::from_ptr(ov_ptr).to_str().unwrap()).unwrap();
+            saier_studio_free_string(ov_ptr);
+            assert_eq!(
+                ov_json["stabilizer_guide_screen"]
+                    .as_array()
+                    .map(|a| a.len()),
+                Some(2)
+            );
+            saier_studio_pointer_end(handle);
+            let ov_end_ptr = saier_studio_copy_selection_overlay_json(handle);
+            let ov_end_json: serde_json::Value =
+                serde_json::from_str(CStr::from_ptr(ov_end_ptr).to_str().unwrap()).unwrap();
+            saier_studio_free_string(ov_end_ptr);
+            assert!(ov_end_json["stabilizer_guide_screen"].is_null());
+
+            // When pointer moves back onto the ink anchor, the disappearing guide MUST still bump
+            // `selection_overlay_revision` so macOS redraws to clear the tether, and vector freehand
+            // with S-5 must also bump `selection_overlay_revision`.
+            saier_studio_pointer_begin(handle, 300.0, 250.0, 1.0, 40.0);
+            saier_studio_pointer_move(handle, 340.0, 250.0, 1.0, 50.0);
+            let ov_guide_on = saier_studio_get_selection_overlay_revision(handle);
+            let ov_on_ptr = saier_studio_copy_selection_overlay_json(handle);
+            let ov_on_json: serde_json::Value =
+                serde_json::from_str(CStr::from_ptr(ov_on_ptr).to_str().unwrap()).unwrap();
+            saier_studio_free_string(ov_on_ptr);
+            let ink_pt = ov_on_json["stabilizer_guide_screen"][0]
+                .as_array()
+                .expect("active guide segment before clearing");
+            let ink_sx = ink_pt[0].as_f64().unwrap() as f32;
+            let ink_sy = ink_pt[1].as_f64().unwrap() as f32;
+            saier_studio_pointer_move(handle, ink_sx, ink_sy, 1.0, 60.0);
+            let ov_guide_off = saier_studio_get_selection_overlay_revision(handle);
+            assert!(
+                ov_guide_off > ov_guide_on,
+                "disappearing pull-string guide must bump selection_overlay_revision"
+            );
+            let ov_clear_ptr = saier_studio_copy_selection_overlay_json(handle);
+            let ov_clear_json: serde_json::Value =
+                serde_json::from_str(CStr::from_ptr(ov_clear_ptr).to_str().unwrap()).unwrap();
+            saier_studio_free_string(ov_clear_ptr);
+            assert!(ov_clear_json["stabilizer_guide_screen"].is_null());
+            saier_studio_pointer_end(handle);
+
+            assert!(run_cmd(handle, r#"{"type":"add_vector_layer"}"#));
+            assert!(run_cmd(handle, r#"{"type":"select_tool","tool":"pen"}"#));
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_stabilizer_level","level":20}"#
+            ));
+            saier_studio_pointer_begin(handle, 300.0, 250.0, 1.0, 70.0);
+            let ov_vec_before = saier_studio_get_selection_overlay_revision(handle);
+            saier_studio_pointer_move(handle, 420.0, 260.0, 1.0, 80.0);
+            let ov_vec_after = saier_studio_get_selection_overlay_revision(handle);
+            assert!(
+                ov_vec_after > ov_vec_before,
+                "vector freehand with S-5 pull-string must bump selection_overlay_revision"
+            );
+            saier_studio_pointer_end(handle);
+
+            // Quick tap of temporary tool shortcut leaves the tool as Eraser (FFI returns false),
+            // but still bumps state revision and clears `spring_loaded_label` / `spring_loaded_active`.
+            assert!(run_cmd(handle, r#"{"type":"select_tool","tool":"pen"}"#));
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"trigger_key_chord","code":"e","timestamp_ms":1000}"#
+            ));
+            let snap_tap_down = read_snapshot(handle);
+            assert_eq!(snap_tap_down["tool"], "eraser");
+            assert_eq!(snap_tap_down["spring_loaded_active"], true);
+            assert!(snap_tap_down["spring_loaded_label"].is_string());
+            let rev_before = saier_studio_get_state_revision(handle);
+            assert!(!run_cmd(
+                handle,
+                r#"{"type":"key_up_code","code":"e","timestamp_ms":1040}"#
+            ));
+            assert!(saier_studio_get_state_revision(handle) > rev_before);
+            let snap_tap_up = read_snapshot(handle);
+            assert_eq!(snap_tap_up["tool"], "eraser");
+            assert_eq!(snap_tap_up["spring_loaded_active"], false);
+            assert!(snap_tap_up["spring_loaded_label"].is_null());
+
             run_cmd(handle, r#"{"type":"discard_owned_autosaves"}"#);
             saier_studio_destroy(handle);
         }
+    }
+
+    #[test]
+    fn ffi_m12_05_brush_assets_organization_and_compact_panel() {
+        let _env_guard = FFI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _data_guard = IsolatedAppDataDirGuard::enter("m12_05");
+        std::env::set_var("SAIER_DISABLE_PREFS", "1");
+        let tmp_dir = std::env::temp_dir().join(format!("saier-ffi-m12-05-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let pkg_path = tmp_dir.join("ffi_pack.saierbrush");
+        let export_path = tmp_dir.join("ffi_exported.saierbrush");
+
+        let tex = saier_brush::CustomBrushTexture::new("FFI Paper", 4, 4, vec![128u8; 16]).unwrap();
+        let mut p1 = saier_brush::BrushPreset::default_binary_pen(2.0);
+        p1.id = "ffi-bin-1".to_owned();
+        p1.name = "FFI Binary".to_owned();
+        p1.group = Some("Inking".to_owned());
+        p1.sort_order = 0;
+        p1.texture_id = Some("ffi-paper".to_owned());
+        p1.texture_strength = 0.65;
+        let json = saier_brush::export_single_preset_package_with_assets(
+            &p1,
+            None,
+            None,
+            Some(("ffi-paper", &tex)),
+        )
+        .unwrap();
+        std::fs::write(&pkg_path, json).unwrap();
+
+        let run_cmd = |handle: *mut SaierStudioHandle, json: &str| -> bool {
+            let cstr = std::ffi::CString::new(json).unwrap();
+            unsafe { saier_studio_dispatch_command_json(handle, cstr.as_ptr()) }
+        };
+        let read_snapshot = |handle: *mut SaierStudioHandle| -> serde_json::Value {
+            unsafe {
+                let ptr = saier_studio_copy_state_json(handle);
+                let val = serde_json::from_str(CStr::from_ptr(ptr).to_str().unwrap()).unwrap();
+                saier_studio_free_string(ptr);
+                val
+            }
+        };
+
+        unsafe {
+            let handle = saier_studio_create();
+            assert!(run_cmd(
+                handle,
+                &format!(
+                    r#"{{"type":"import_brush_package_from_path","path":{}}}"#,
+                    serde_json::to_string(&pkg_path.to_string_lossy().into_owned()).unwrap()
+                )
+            ));
+            let s1 = read_snapshot(handle);
+            assert_eq!(s1["tool"], "binary_pen");
+            assert_eq!(s1["active_custom_texture_id"], "ffi-paper");
+            assert_eq!(s1["custom_textures"].as_array().unwrap().len(), 1);
+            assert_eq!(s1["custom_presets"][0]["binary_mode"], true);
+            assert_eq!(s1["custom_presets"][0]["group"], "Inking");
+
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"duplicate_custom_brush_preset","id":"ffi-bin-1"}"#
+            ));
+            let s2 = read_snapshot(handle);
+            assert_eq!(s2["custom_presets"].as_array().unwrap().len(), 2);
+            let dup_id = s2["active_custom_preset_id"].as_str().unwrap().to_owned();
+
+            assert!(run_cmd(
+                handle,
+                &format!(r#"{{"type":"reorder_custom_brush_preset","id":"{dup_id}","delta":-1}}"#)
+            ));
+            assert!(run_cmd(
+                handle,
+                &format!(
+                    r#"{{"type":"set_custom_brush_preset_group","id":"{dup_id}","group":"Moved"}}"#
+                )
+            ));
+            let s3 = read_snapshot(handle);
+            assert_eq!(s3["custom_presets"][0]["id"], dup_id);
+            assert_eq!(s3["custom_presets"][0]["sort_order"], 0);
+            assert_eq!(s3["custom_presets"][0]["group"], "Moved");
+
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_sai2_compact_brush_panel","enabled":true}"#
+            ));
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_brush_radius","value":30.0}"#
+            ));
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"reset_active_brush_to_default"}"#
+            ));
+            let s4 = read_snapshot(handle);
+            assert_eq!(s4["sai2_compact_brush_panel"], true);
+            assert!((s4["brush_radius"].as_f64().unwrap() - 2.0).abs() < 1e-4);
+
+            assert!(run_cmd(
+                handle,
+                &format!(
+                    r#"{{"type":"export_brush_package_to_path","path":{}}}"#,
+                    serde_json::to_string(&export_path.to_string_lossy().into_owned()).unwrap()
+                )
+            ));
+            assert!(export_path.is_file());
+
+            run_cmd(handle, r#"{"type":"discard_owned_autosaves"}"#);
+            saier_studio_destroy(handle);
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -1,27 +1,64 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::io::{BufRead, BufReader, Cursor, Write};
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use saier_command::{
-    AuthorKind, CommitId, CommitNode, DocumentStore, KernelCommand, StoreCounters,
+    AuthorKind, CommitId, CommitNode, DocumentStore, KernelCommand, StoreCounters, StrokeMeta,
+    TileDelta, TreeOp, VectorOp,
 };
 use saier_scene::{
-    AdjustmentSpec, Affine2D, BlendMode, ColorProfile, DocumentSnapshot, ImpastoLighting,
-    LayerBlendSpace, LayerPaperTexture, NodeContent, NodeId, Rect, RevisionId, RulerLayerSpec,
-    SceneNode, SemanticMeta, TextLayerSpec, TileBuffer, TileCoord, TileEntry, TileId, TilePool,
-    TileResidency, VectorStroke, TILE_SIZE,
+    clamp_watercolor_fringe_radius, AdjustmentSpec, Affine2D, BlendMode, ColorProfile,
+    DocumentSnapshot, ImpastoLighting, LayerBlendSpace, LayerPaperTexture, NodeContent, NodeId,
+    Rect, RevisionId, RulerLayerSpec, SceneNode, SemanticMeta, TextLayerSpec, TileBuffer,
+    TileCoord, TileEntry, TileId, TilePool, TileResidency, VectorPoint, VectorStroke,
+    VectorStrokeStyle, VectorStrokeTexture, VectorStrokeTip, DEFAULT_WATERCOLOR_FRINGE_RADIUS,
+    LEGACY_WATERCOLOR_FRINGE_RADIUS, TILE_SIZE,
 };
 
 use crate::error::StorageError;
 use crate::sha256::Sha256;
 
+const FORMAT_VERSION_V3: &str = "saier.native.v3";
 const FORMAT_VERSION: &str = "saier.native.v2";
 const LEGACY_FORMAT_VERSION: &str = "saier.native.v1";
+const MAX_VECTOR_ASSET_DIM: u32 = 4096;
+const MAX_VECTOR_ASSET_BYTES: usize = 16 * 1024 * 1024;
+
+fn validated_vector_asset_len(key: &str, width: u32, height: u32) -> Result<usize, String> {
+    if width == 0 || height == 0 || width > MAX_VECTOR_ASSET_DIM || height > MAX_VECTOR_ASSET_DIM {
+        return Err(format!(
+            "invalid dimensions ({width}x{height}) for vector asset '{key}' (max {MAX_VECTOR_ASSET_DIM}x{MAX_VECTOR_ASSET_DIM})"
+        ));
+    }
+    usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .filter(|&bytes| bytes <= MAX_VECTOR_ASSET_BYTES)
+        .ok_or_else(|| format!("dimension overflow for vector asset '{key}'"))
+}
+
+/// Session-only recovery information, never included in published projects.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutosaveMetadata {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_canonical_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_file_fingerprint: Option<(u64, u64)>,
+    pub canvas_width: u32,
+    pub canvas_height: u32,
+    pub saved_at_unix_secs: u64,
+    pub pid: u32,
+    pub tab_id: u64,
+}
 
 /// Incremental save statistics returned by [`SaierProjectDb::save_store`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,7 +100,7 @@ struct PersistedCommit {
     second_parent: Option<CommitId>,
     label: String,
     author: AuthorKind,
-    command: KernelCommand,
+    command: PersistedKernelCommand,
     snapshot: PersistedSnapshot,
 }
 
@@ -74,8 +111,140 @@ struct PersistedCommitRef<'a> {
     second_parent: Option<CommitId>,
     label: &'a str,
     author: &'a AuthorKind,
-    command: &'a KernelCommand,
+    command: PersistedKernelCommandRef<'a>,
     snapshot: PersistedSnapshotRef<'a>,
+}
+
+#[derive(Deserialize)]
+struct PersistedVectorStroke {
+    id: u64,
+    brush_preset_id: String,
+    color: [f32; 4],
+    width: f32,
+    #[serde(default)]
+    opacity: Option<f32>,
+    #[serde(default)]
+    style: Option<VectorStrokeStyle>,
+    #[serde(default)]
+    custom_texture_asset: Option<String>,
+    #[serde(default)]
+    tip_bitmap_asset: Option<String>,
+    points: Arc<Vec<VectorPoint>>,
+}
+
+#[derive(Serialize)]
+struct PersistedVectorStrokeRef<'a> {
+    id: u64,
+    brush_preset_id: &'a str,
+    color: [f32; 4],
+    width: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opacity: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    style: Option<Cow<'a, VectorStrokeStyle>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    custom_texture_asset: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tip_bitmap_asset: Option<String>,
+    points: &'a [VectorPoint],
+}
+
+#[allow(clippy::enum_variant_names)]
+#[derive(Deserialize)]
+enum PersistedVectorOp {
+    AddStroke(PersistedVectorStroke),
+    RemoveStroke { stroke_id: u64 },
+    ReplaceStroke(PersistedVectorStroke),
+}
+
+#[allow(clippy::enum_variant_names)]
+#[derive(Serialize)]
+enum PersistedVectorOpRef<'a> {
+    AddStroke(PersistedVectorStrokeRef<'a>),
+    RemoveStroke { stroke_id: u64 },
+    ReplaceStroke(PersistedVectorStrokeRef<'a>),
+}
+
+#[derive(Deserialize)]
+enum PersistedKernelCommand {
+    PatchRasterTiles {
+        layer_id: NodeId,
+        deltas: Vec<TileDelta>,
+        source_meta: Option<StrokeMeta>,
+    },
+    PatchLayerMaskTiles {
+        layer_id: NodeId,
+        deltas: Vec<TileDelta>,
+    },
+    PatchLayerMediaTiles {
+        layer_id: NodeId,
+        deltas: Vec<TileDelta>,
+    },
+    MutateVectorStrokes {
+        layer_id: NodeId,
+        ops: Vec<PersistedVectorOp>,
+        tile_deltas: Vec<TileDelta>,
+    },
+    MutateSceneTree(TreeOp),
+    SetCanvasSize {
+        width: u32,
+        height: u32,
+    },
+    SetCanvasDpi {
+        dpi: f32,
+    },
+    SetColorProfile {
+        color_profile: ColorProfile,
+    },
+    SetImpastoLighting {
+        lighting: ImpastoLighting,
+    },
+    Transaction {
+        label: String,
+        author: AuthorKind,
+        commands: Vec<PersistedKernelCommand>,
+    },
+}
+
+#[derive(Serialize)]
+enum PersistedKernelCommandRef<'a> {
+    PatchRasterTiles {
+        layer_id: NodeId,
+        deltas: &'a [TileDelta],
+        source_meta: &'a Option<StrokeMeta>,
+    },
+    PatchLayerMaskTiles {
+        layer_id: NodeId,
+        deltas: &'a [TileDelta],
+    },
+    PatchLayerMediaTiles {
+        layer_id: NodeId,
+        deltas: &'a [TileDelta],
+    },
+    MutateVectorStrokes {
+        layer_id: NodeId,
+        ops: Vec<PersistedVectorOpRef<'a>>,
+        tile_deltas: &'a [TileDelta],
+    },
+    MutateSceneTree(&'a TreeOp),
+    SetCanvasSize {
+        width: u32,
+        height: u32,
+    },
+    SetCanvasDpi {
+        dpi: f32,
+    },
+    SetColorProfile {
+        color_profile: &'a ColorProfile,
+    },
+    SetImpastoLighting {
+        lighting: &'a ImpastoLighting,
+    },
+    Transaction {
+        label: &'a str,
+        author: &'a AuthorKind,
+        commands: Vec<PersistedKernelCommandRef<'a>>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -130,6 +299,8 @@ struct PersistedNode {
     mask_enabled: bool,
     #[serde(default)]
     watercolor_fringe: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    watercolor_fringe_radius: Option<f32>,
     #[serde(default)]
     locked: bool,
     #[serde(default)]
@@ -158,6 +329,8 @@ struct PersistedNodeRef<'a> {
     media_tiles: Option<Vec<(TileCoord, TileId)>>,
     mask_enabled: bool,
     watercolor_fringe: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    watercolor_fringe_radius: Option<f32>,
     locked: bool,
     selection_source: bool,
     paper_texture: &'a Option<LayerPaperTexture>,
@@ -176,7 +349,7 @@ enum PersistedContent {
         tiles: Vec<(TileCoord, TileId)>,
     },
     Vector {
-        strokes: Vec<VectorStroke>,
+        strokes: Vec<PersistedVectorStroke>,
         cached_tiles: Vec<(TileCoord, TileId)>,
     },
     Adjustment(AdjustmentSpec),
@@ -194,7 +367,7 @@ enum PersistedContentRef<'a> {
         tiles: Vec<(TileCoord, TileId)>,
     },
     Vector {
-        strokes: &'a [VectorStroke],
+        strokes: Vec<PersistedVectorStrokeRef<'a>>,
         cached_tiles: Vec<(TileCoord, TileId)>,
     },
     Adjustment(&'a AdjustmentSpec),
@@ -316,6 +489,12 @@ impl SaierProjectDb {
                 tile_id INTEGER PRIMARY KEY,
                 content_hash INTEGER NOT NULL,
                 zstd_pixels BLOB NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS vector_assets (
+                asset_key TEXT PRIMARY KEY,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                zstd_alpha BLOB NOT NULL
             );
             CREATE TABLE IF NOT EXISTS history (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -468,6 +647,42 @@ impl SaierProjectDb {
     /// are skipped without re-compression, unreachable tiles are pruned, and the commit DAG is stored
     /// as a single `zstd`-compressed blob.
     pub fn save_store(&mut self, store: &DocumentStore) -> Result<SaveStats, StorageError> {
+        self.save_store_incremental(store, true)
+    }
+
+    /// Reuse unchanged tiles and prune unreachable data. Autosaves defer compaction.
+    pub fn save_store_incremental(
+        &mut self,
+        store: &DocumentStore,
+        allow_vacuum: bool,
+    ) -> Result<SaveStats, StorageError> {
+        self.save_incremental(store, allow_vacuum, |_| Ok(()))
+    }
+
+    /// Publish a single recoverable revision, including both recording streams.
+    pub fn save_autosave_bundle_incremental(
+        &mut self,
+        store: &DocumentStore,
+        frames: &[StoredTimelapseFrame],
+        trajectory_blob: &[u8],
+        meta: &AutosaveMetadata,
+    ) -> Result<SaveStats, StorageError> {
+        self.save_incremental(store, false, |tx| {
+            Self::sync_frames(tx, frames)?;
+            Self::write_trajectory(tx, trajectory_blob)?;
+            Self::write_autosave_meta(tx, meta)
+        })
+    }
+
+    fn save_incremental(
+        &mut self,
+        store: &DocumentStore,
+        allow_vacuum: bool,
+        finish: impl FnOnce(&Connection) -> Result<(), StorageError>,
+    ) -> Result<SaveStats, StorageError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut visited_commits = HashSet::new();
         let mut queue: VecDeque<CommitId> = VecDeque::new();
         for &head in store.branch_heads().values() {
@@ -499,8 +714,7 @@ impl SaierProjectDb {
         let mut sorted_live_tiles: Vec<TileId> = live_tile_ids.iter().copied().collect();
         sorted_live_tiles.sort_by_key(|t| t.0);
 
-        let stored_version = self
-            .conn
+        let stored_version = tx
             .query_row(
                 "SELECT value FROM meta WHERE key = 'project_meta'",
                 [],
@@ -509,14 +723,24 @@ impl SaierProjectDb {
             .ok()
             .and_then(|raw| serde_json::from_str::<PersistedMeta>(&raw).ok())
             .map(|m| m.format_version);
-        let same_format = stored_version.as_deref() == Some(FORMAT_VERSION);
+        let same_format = matches!(
+            stored_version.as_deref(),
+            Some(FORMAT_VERSION | FORMAT_VERSION_V3)
+        );
+
+        let mut existing_asset_keys: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = tx.prepare("SELECT asset_key FROM vector_assets")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for r in rows {
+                existing_asset_keys.insert(r?);
+            }
+        }
 
         let mut existing_tile_ids = Vec::new();
         let mut existing_tile_hashes: HashMap<u64, i64> = HashMap::new();
         {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT tile_id, content_hash FROM tiles")?;
+            let mut stmt = tx.prepare("SELECT tile_id, content_hash FROM tiles")?;
             let rows = stmt.query_map([], |row| {
                 Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)?))
             })?;
@@ -529,7 +753,6 @@ impl SaierProjectDb {
             }
         }
 
-        let tx = self.conn.transaction()?;
         let mut stats = SaveStats::default();
 
         if !same_format {
@@ -571,6 +794,7 @@ impl SaierProjectDb {
         }
 
         stats.total_commits = reachable_commits.len();
+        let mut vector_assets = VectorAssetCollector::default();
         let mut history_encoder = zstd::stream::write::Encoder::new(Vec::new(), 6)?;
         for commit in &reachable_commits {
             let commit_ref = PersistedCommitRef {
@@ -579,8 +803,8 @@ impl SaierProjectDb {
                 second_parent: commit.second_parent,
                 label: &commit.label,
                 author: &commit.author,
-                command: &commit.command,
-                snapshot: to_persisted_snapshot_ref(&commit.snapshot),
+                command: to_persisted_command_ref(&commit.command, &mut vector_assets),
+                snapshot: to_persisted_snapshot_ref(&commit.snapshot, &mut vector_assets),
             };
             serde_json::to_writer(&mut history_encoder, &commit_ref)?;
             history_encoder.write_all(b"\n")?;
@@ -590,6 +814,49 @@ impl SaierProjectDb {
             "INSERT OR REPLACE INTO history (id, zstd_blob) VALUES (1, ?1)",
             params![history_zstd],
         )?;
+
+        {
+            let mut insert_asset = tx.prepare(
+                "INSERT OR REPLACE INTO vector_assets (asset_key, width, height, zstd_alpha) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            let mut sorted_keys: Vec<&String> = vector_assets.assets.keys().collect();
+            sorted_keys.sort();
+            for key in &sorted_keys {
+                let (width, height, alpha) = &vector_assets.assets[*key];
+                let expected = validated_vector_asset_len(key, *width, *height)
+                    .map_err(StorageError::InvalidFormat)?;
+                if alpha.len() != expected {
+                    return Err(StorageError::InvalidFormat(format!(
+                        "vector asset '{key}' byte length mismatch: expected {expected}, got {}",
+                        alpha.len()
+                    )));
+                }
+            }
+            for key in sorted_keys {
+                if existing_asset_keys.contains(key) {
+                    continue;
+                }
+                let (width, height, alpha) = &vector_assets.assets[key];
+                let compressed = zstd::encode_all(alpha.as_slice(), 6)?;
+                stats.compressed_bytes += compressed.len();
+                insert_asset.execute(params![
+                    key,
+                    i64::from(*width),
+                    i64::from(*height),
+                    compressed
+                ])?;
+            }
+        }
+        let mut pruned_vector_assets = 0usize;
+        {
+            let mut delete_asset = tx.prepare("DELETE FROM vector_assets WHERE asset_key = ?1")?;
+            for existing_key in &existing_asset_keys {
+                if !vector_assets.assets.contains_key(existing_key) {
+                    delete_asset.execute(params![existing_key])?;
+                    pruned_vector_assets += 1;
+                }
+            }
+        }
 
         tx.execute("DELETE FROM branches", [])?;
         {
@@ -601,8 +868,13 @@ impl SaierProjectDb {
         }
 
         let counters = store.counters();
+        let format_version = if vector_assets.assets.is_empty() {
+            FORMAT_VERSION
+        } else {
+            FORMAT_VERSION_V3
+        };
         let meta = PersistedMeta {
-            format_version: FORMAT_VERSION.to_owned(),
+            format_version: format_version.to_owned(),
             next_tile_id: store.pool().next_id(),
             next_commit_id: counters.next_commit_id,
             next_node_id: counters.next_node_id,
@@ -616,8 +888,12 @@ impl SaierProjectDb {
             params![meta_json],
         )?;
 
+        finish(&tx)?;
         tx.commit()?;
 
+        if !allow_vacuum {
+            return Ok(stats);
+        }
         if let Ok(freelist_count) = self
             .conn
             .query_row("PRAGMA freelist_count", [], |row| row.get::<_, i64>(0))
@@ -627,7 +903,9 @@ impl SaierProjectDb {
                 .query_row("PRAGMA page_count", [], |row| row.get::<_, i64>(0))
                 .unwrap_or(0);
             if freelist_count > 0
-                && (stats.pruned_tiles > 0 || freelist_count * 4 >= page_count.max(1))
+                && (stats.pruned_tiles > 0
+                    || pruned_vector_assets > 0
+                    || freelist_count * 4 >= page_count.max(1))
             {
                 let _ = self.conn.execute_batch("VACUUM;");
             }
@@ -645,7 +923,10 @@ impl SaierProjectDb {
         )?;
         let meta: PersistedMeta = serde_json::from_str(&meta_json)?;
         let legacy = meta.format_version == LEGACY_FORMAT_VERSION;
-        if !legacy && meta.format_version != FORMAT_VERSION {
+        if !legacy
+            && meta.format_version != FORMAT_VERSION
+            && meta.format_version != FORMAT_VERSION_V3
+        {
             return Err(StorageError::CorruptData(format!(
                 "unsupported format version: {}",
                 meta.format_version
@@ -678,10 +959,12 @@ impl SaierProjectDb {
         }
         let pool = TilePool::from_entries(meta.next_tile_id, entries);
 
+        let vector_assets = self.load_vector_assets()?;
+        let mut inline_intern = HashMap::new();
         let mut commits = if legacy {
-            self.load_legacy_commits()?
+            self.load_legacy_commits(&vector_assets, &mut inline_intern)?
         } else {
-            self.load_compressed_commits()?
+            self.load_compressed_commits(&vector_assets, &mut inline_intern)?
         };
         if !meta.color_managed {
             for commit in commits.values_mut() {
@@ -729,7 +1012,56 @@ impl SaierProjectDb {
         ))
     }
 
-    fn load_compressed_commits(&self) -> Result<HashMap<CommitId, CommitNode>, StorageError> {
+    fn load_vector_assets(&self) -> Result<VectorAssetMap, StorageError> {
+        let mut assets = HashMap::new();
+        if !self.table_exists("vector_assets")? {
+            return Ok(assets);
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT asset_key, width, height, zstd_alpha FROM vector_assets")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (key, w_i, h_i, compressed) = row?;
+            let width = u32::try_from(w_i).map_err(|_| {
+                StorageError::CorruptData(format!("invalid width for vector asset '{key}'"))
+            })?;
+            let height = u32::try_from(h_i).map_err(|_| {
+                StorageError::CorruptData(format!("invalid height for vector asset '{key}'"))
+            })?;
+            let expected = validated_vector_asset_len(&key, width, height)
+                .map_err(StorageError::CorruptData)?;
+            let decoder = zstd::stream::read::Decoder::new(Cursor::new(compressed.as_slice()))?;
+            let limit = (expected as u64).saturating_add(1);
+            let mut alpha = Vec::with_capacity(expected.min(64 * 1024));
+            decoder.take(limit).read_to_end(&mut alpha)?;
+            if alpha.len() != expected {
+                return Err(StorageError::CorruptData(format!(
+                    "vector asset '{key}' byte length mismatch: expected {expected}, got {}",
+                    if alpha.len() > expected {
+                        format!(">{expected}")
+                    } else {
+                        alpha.len().to_string()
+                    }
+                )));
+            }
+            assets.insert(key, (width, height, Arc::new(alpha)));
+        }
+        Ok(assets)
+    }
+
+    fn load_compressed_commits(
+        &self,
+        vector_assets: &VectorAssetMap,
+        inline_intern: &mut VectorAssetMap,
+    ) -> Result<HashMap<CommitId, CommitNode>, StorageError> {
         let history_zstd: Vec<u8> =
             self.conn
                 .query_row("SELECT zstd_blob FROM history WHERE id = 1", [], |row| {
@@ -758,15 +1090,19 @@ impl SaierProjectDb {
                     second_parent: pc.second_parent,
                     label: pc.label,
                     author: pc.author,
-                    command: pc.command,
-                    snapshot: from_persisted_snapshot(pc.snapshot),
+                    command: from_persisted_command(pc.command, vector_assets, inline_intern)?,
+                    snapshot: from_persisted_snapshot(pc.snapshot, vector_assets, inline_intern)?,
                 },
             );
         }
         Ok(commits)
     }
 
-    fn load_legacy_commits(&self) -> Result<HashMap<CommitId, CommitNode>, StorageError> {
+    fn load_legacy_commits(
+        &self,
+        vector_assets: &VectorAssetMap,
+        inline_intern: &mut VectorAssetMap,
+    ) -> Result<HashMap<CommitId, CommitNode>, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT commit_id, parent_id, second_parent_id, label, author_json, command_json, snapshot_json
              FROM commits",
@@ -778,6 +1114,8 @@ impl SaierProjectDb {
             let snapshot: String = row.get(6)?;
             let author: String = row.get(4)?;
             let command: String = row.get(5)?;
+            let persisted_cmd: PersistedKernelCommand = serde_json::from_str(&command)?;
+            let persisted_snap: PersistedSnapshot = serde_json::from_str(&snapshot)?;
             commits.insert(
                 id,
                 CommitNode {
@@ -786,8 +1124,12 @@ impl SaierProjectDb {
                     second_parent: row.get::<_, Option<i64>>(2)?.map(|id| CommitId(id as u64)),
                     label: row.get(3)?,
                     author: serde_json::from_str(&author)?,
-                    command: serde_json::from_str(&command)?,
-                    snapshot: from_persisted_snapshot(serde_json::from_str(&snapshot)?),
+                    command: from_persisted_command(persisted_cmd, vector_assets, inline_intern)?,
+                    snapshot: from_persisted_snapshot(
+                        persisted_snap,
+                        vector_assets,
+                        inline_intern,
+                    )?,
                 },
             );
         }
@@ -824,22 +1166,95 @@ impl SaierProjectDb {
     ) -> Result<(), StorageError> {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM timelapse_frames", [])?;
+        Self::insert_frames(&tx, frames)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Append only the missing suffix unless the timeline was replaced or shortened.
+    pub fn sync_timelapse_frames_incremental(
+        &mut self,
+        frames: &[StoredTimelapseFrame],
+    ) -> Result<(), StorageError> {
+        let tx = self.conn.transaction()?;
+        Self::sync_frames(&tx, frames)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn sync_frames(tx: &Connection, frames: &[StoredTimelapseFrame]) -> Result<(), StorageError> {
+        let mut prefix = 0;
+        let mut mismatch = None;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO timelapse_frames (commit_id, author, width, height, png_bytes)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "SELECT seq, commit_id, author, width, height, png_bytes FROM timelapse_frames ORDER BY seq",
             )?;
-            for f in frames {
-                stmt.execute(params![
-                    f.commit_id.0 as i64,
-                    &f.author,
-                    f.width as i64,
-                    f.height as i64,
-                    &f.png_bytes
-                ])?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                if let Some(f) = frames.get(prefix) {
+                    if row.get::<_, i64>(1)? == f.commit_id.0 as i64
+                        && row.get_ref(2)?.as_str().ok() == Some(f.author.as_str())
+                        && row.get::<_, u32>(3)? == f.width
+                        && row.get::<_, u32>(4)? == f.height
+                        && row.get_ref(5)?.as_blob().ok() == Some(f.png_bytes.as_slice())
+                    {
+                        prefix += 1;
+                        continue;
+                    }
+                }
+                mismatch = Some(row.get::<_, i64>(0)?);
+                break;
             }
         }
-        tx.commit()?;
+        if let Some(seq) = mismatch {
+            tx.execute("DELETE FROM timelapse_frames WHERE seq >= ?1", [seq])?;
+        }
+        Self::insert_frames(tx, &frames[prefix..])
+    }
+
+    /// Store recovery information in a session database.
+    pub fn save_autosave_meta(&mut self, meta: &AutosaveMetadata) -> Result<(), StorageError> {
+        Self::write_autosave_meta(&self.conn, meta)
+    }
+
+    fn write_autosave_meta(tx: &Connection, meta: &AutosaveMetadata) -> Result<(), StorageError> {
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('autosave_meta', ?1)",
+            [serde_json::to_string(meta)?],
+        )?;
+        Ok(())
+    }
+
+    /// Legacy projects have no recovery information.
+    pub fn load_autosave_meta(&self) -> Result<Option<AutosaveMetadata>, StorageError> {
+        if !self.table_exists("meta")? {
+            return Ok(None);
+        }
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'autosave_meta'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(raw.map(|s| serde_json::from_str(&s)).transpose()?)
+    }
+
+    fn insert_frames(tx: &Connection, frames: &[StoredTimelapseFrame]) -> Result<(), StorageError> {
+        let mut stmt = tx.prepare(
+            "INSERT INTO timelapse_frames (commit_id, author, width, height, png_bytes)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for f in frames {
+            stmt.execute(params![
+                f.commit_id.0 as i64,
+                &f.author,
+                f.width as i64,
+                f.height as i64,
+                &f.png_bytes
+            ])?;
+        }
         Ok(())
     }
 
@@ -871,7 +1286,11 @@ impl SaierProjectDb {
 
     /// Saves or replaces the zstd-compressed stroke trajectory blob in the `.saier` container.
     pub fn save_trajectory_blob(&mut self, blob: &[u8]) -> Result<(), StorageError> {
-        self.conn.execute(
+        Self::write_trajectory(&self.conn, blob)
+    }
+
+    fn write_trajectory(tx: &Connection, blob: &[u8]) -> Result<(), StorageError> {
+        tx.execute(
             "INSERT OR REPLACE INTO trajectory (id, zstd_blob) VALUES (1, ?1)",
             params![blob],
         )?;
@@ -1309,7 +1728,323 @@ fn decode_tile_bytes(bytes: &[u8]) -> Result<TileBuffer, StorageError> {
         .ok_or_else(|| StorageError::CorruptData("invalid tile buffer pixel count".to_owned()))
 }
 
-fn to_persisted_snapshot_ref(snap: &DocumentSnapshot) -> PersistedSnapshotRef<'_> {
+type VectorAssetMap = HashMap<String, (u32, u32, Arc<Vec<u8>>)>;
+type VectorAssetPtrKey = (usize, usize, u32, u32);
+type VectorAssetPtrCache = HashMap<VectorAssetPtrKey, (Arc<Vec<u8>>, String)>;
+
+#[derive(Default)]
+struct VectorAssetCollector {
+    assets: VectorAssetMap,
+    ptr_cache: VectorAssetPtrCache,
+    #[cfg(test)]
+    hash_computations: usize,
+}
+
+impl VectorAssetCollector {
+    fn intern(&mut self, width: u32, height: u32, alpha: &Arc<Vec<u8>>) -> String {
+        let ptr_key = (Arc::as_ptr(alpha) as usize, alpha.len(), width, height);
+        if let Some((cached_arc, key)) = self.ptr_cache.get(&ptr_key) {
+            if Arc::ptr_eq(cached_arc, alpha) {
+                return key.clone();
+            }
+        }
+        #[cfg(test)]
+        {
+            self.hash_computations += 1;
+        }
+        let (key, _) = intern_vector_asset_entry(&mut self.assets, width, height, alpha);
+        self.ptr_cache
+            .insert(ptr_key, (Arc::clone(alpha), key.clone()));
+        key
+    }
+}
+
+fn compute_vector_asset_key(width: u32, height: u32, alpha: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(&width.to_le_bytes());
+    hasher.update(&height.to_le_bytes());
+    hasher.update(alpha);
+    format!("{width}x{height}:{}", hasher.finalize_hex())
+}
+
+fn intern_vector_asset_entry(
+    map: &mut VectorAssetMap,
+    width: u32,
+    height: u32,
+    alpha: &Arc<Vec<u8>>,
+) -> (String, Arc<Vec<u8>>) {
+    let base = compute_vector_asset_key(width, height, alpha);
+    let mut key = base.clone();
+    let mut suffix = 1usize;
+    while let Some((ew, eh, existing)) = map.get(&key) {
+        if *ew == width
+            && *eh == height
+            && (Arc::ptr_eq(existing, alpha) || existing.as_slice() == alpha.as_slice())
+        {
+            return (key, Arc::clone(existing));
+        }
+        key = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    let shared = Arc::clone(alpha);
+    map.insert(key.clone(), (width, height, Arc::clone(&shared)));
+    (key, shared)
+}
+
+fn to_persisted_vector_stroke_ref<'a>(
+    stroke: &'a VectorStroke,
+    assets: &mut VectorAssetCollector,
+) -> PersistedVectorStrokeRef<'a> {
+    let mut custom_texture_asset = None;
+    let mut tip_bitmap_asset = None;
+    let style = match &stroke.style {
+        Some(st) => {
+            let has_bitmap_tip = matches!(st.tip, Some(VectorStrokeTip::Bitmap { .. }));
+            if st.custom_texture.is_some() || has_bitmap_tip {
+                let mut stripped = st.clone();
+                if let Some(tex) = stripped.custom_texture.take() {
+                    custom_texture_asset = Some(assets.intern(tex.width, tex.height, &tex.alpha));
+                }
+                if let Some(VectorStrokeTip::Bitmap {
+                    width,
+                    height,
+                    alpha,
+                }) = stripped.tip.as_ref()
+                {
+                    tip_bitmap_asset = Some(assets.intern(*width, *height, alpha));
+                    stripped.tip = None;
+                }
+                (!stripped.is_default()).then_some(Cow::Owned(stripped))
+            } else {
+                Some(Cow::Borrowed(st))
+            }
+        }
+        None => None,
+    };
+    PersistedVectorStrokeRef {
+        id: stroke.id,
+        brush_preset_id: &stroke.brush_preset_id,
+        color: stroke.color,
+        width: stroke.width,
+        opacity: stroke.opacity,
+        style,
+        custom_texture_asset,
+        tip_bitmap_asset,
+        points: stroke.points.as_slice(),
+    }
+}
+
+fn from_persisted_vector_stroke(
+    ps: PersistedVectorStroke,
+    assets: &VectorAssetMap,
+    inline_intern: &mut VectorAssetMap,
+) -> Result<VectorStroke, StorageError> {
+    let mut style = ps.style;
+    if let Some(key) = ps.custom_texture_asset {
+        let (width, height, alpha) = assets
+            .get(&key)
+            .ok_or_else(|| StorageError::CorruptData(format!("missing vector asset '{key}'")))?;
+        style
+            .get_or_insert_with(VectorStrokeStyle::default)
+            .custom_texture = Some(VectorStrokeTexture {
+            width: *width,
+            height: *height,
+            alpha: Arc::clone(alpha),
+        });
+    } else if let Some(ref mut tex) = style.as_mut().and_then(|s| s.custom_texture.as_mut()) {
+        let (_, shared) =
+            intern_vector_asset_entry(inline_intern, tex.width, tex.height, &tex.alpha);
+        tex.alpha = shared;
+    }
+
+    if let Some(key) = ps.tip_bitmap_asset {
+        let (width, height, alpha) = assets
+            .get(&key)
+            .ok_or_else(|| StorageError::CorruptData(format!("missing vector asset '{key}'")))?;
+        style.get_or_insert_with(VectorStrokeStyle::default).tip = Some(VectorStrokeTip::Bitmap {
+            width: *width,
+            height: *height,
+            alpha: Arc::clone(alpha),
+        });
+    } else if let Some(VectorStrokeTip::Bitmap {
+        width,
+        height,
+        alpha,
+    }) = style.as_mut().and_then(|s| s.tip.as_mut())
+    {
+        let (_, shared) = intern_vector_asset_entry(inline_intern, *width, *height, alpha);
+        *alpha = shared;
+    }
+
+    Ok(VectorStroke {
+        id: ps.id,
+        brush_preset_id: ps.brush_preset_id,
+        color: ps.color,
+        width: ps.width,
+        opacity: ps.opacity,
+        style,
+        points: ps.points,
+    })
+}
+
+fn to_persisted_command_ref<'a>(
+    cmd: &'a KernelCommand,
+    assets: &mut VectorAssetCollector,
+) -> PersistedKernelCommandRef<'a> {
+    match cmd {
+        KernelCommand::PatchRasterTiles {
+            layer_id,
+            deltas,
+            source_meta,
+        } => PersistedKernelCommandRef::PatchRasterTiles {
+            layer_id: *layer_id,
+            deltas,
+            source_meta,
+        },
+        KernelCommand::PatchLayerMaskTiles { layer_id, deltas } => {
+            PersistedKernelCommandRef::PatchLayerMaskTiles {
+                layer_id: *layer_id,
+                deltas,
+            }
+        }
+        KernelCommand::PatchLayerMediaTiles { layer_id, deltas } => {
+            PersistedKernelCommandRef::PatchLayerMediaTiles {
+                layer_id: *layer_id,
+                deltas,
+            }
+        }
+        KernelCommand::MutateVectorStrokes {
+            layer_id,
+            ops,
+            tile_deltas,
+        } => PersistedKernelCommandRef::MutateVectorStrokes {
+            layer_id: *layer_id,
+            ops: ops
+                .iter()
+                .map(|op| match op {
+                    VectorOp::AddStroke(s) => {
+                        PersistedVectorOpRef::AddStroke(to_persisted_vector_stroke_ref(s, assets))
+                    }
+                    VectorOp::RemoveStroke { stroke_id } => PersistedVectorOpRef::RemoveStroke {
+                        stroke_id: *stroke_id,
+                    },
+                    VectorOp::ReplaceStroke(s) => PersistedVectorOpRef::ReplaceStroke(
+                        to_persisted_vector_stroke_ref(s, assets),
+                    ),
+                })
+                .collect(),
+            tile_deltas,
+        },
+        KernelCommand::MutateSceneTree(op) => PersistedKernelCommandRef::MutateSceneTree(op),
+        KernelCommand::SetCanvasSize { width, height } => {
+            PersistedKernelCommandRef::SetCanvasSize {
+                width: *width,
+                height: *height,
+            }
+        }
+        KernelCommand::SetCanvasDpi { dpi } => {
+            PersistedKernelCommandRef::SetCanvasDpi { dpi: *dpi }
+        }
+        KernelCommand::SetColorProfile { color_profile } => {
+            PersistedKernelCommandRef::SetColorProfile { color_profile }
+        }
+        KernelCommand::SetImpastoLighting { lighting } => {
+            PersistedKernelCommandRef::SetImpastoLighting { lighting }
+        }
+        KernelCommand::Transaction {
+            label,
+            author,
+            commands,
+        } => PersistedKernelCommandRef::Transaction {
+            label,
+            author,
+            commands: commands
+                .iter()
+                .map(|c| to_persisted_command_ref(c, assets))
+                .collect(),
+        },
+    }
+}
+
+fn from_persisted_command(
+    cmd: PersistedKernelCommand,
+    assets: &VectorAssetMap,
+    inline_intern: &mut VectorAssetMap,
+) -> Result<KernelCommand, StorageError> {
+    Ok(match cmd {
+        PersistedKernelCommand::PatchRasterTiles {
+            layer_id,
+            deltas,
+            source_meta,
+        } => KernelCommand::PatchRasterTiles {
+            layer_id,
+            deltas,
+            source_meta,
+        },
+        PersistedKernelCommand::PatchLayerMaskTiles { layer_id, deltas } => {
+            KernelCommand::PatchLayerMaskTiles { layer_id, deltas }
+        }
+        PersistedKernelCommand::PatchLayerMediaTiles { layer_id, deltas } => {
+            KernelCommand::PatchLayerMediaTiles { layer_id, deltas }
+        }
+        PersistedKernelCommand::MutateVectorStrokes {
+            layer_id,
+            ops,
+            tile_deltas,
+        } => {
+            let mut decoded_ops = Vec::with_capacity(ops.len());
+            for op in ops {
+                decoded_ops.push(match op {
+                    PersistedVectorOp::AddStroke(ps) => VectorOp::AddStroke(
+                        from_persisted_vector_stroke(ps, assets, inline_intern)?,
+                    ),
+                    PersistedVectorOp::RemoveStroke { stroke_id } => {
+                        VectorOp::RemoveStroke { stroke_id }
+                    }
+                    PersistedVectorOp::ReplaceStroke(ps) => VectorOp::ReplaceStroke(
+                        from_persisted_vector_stroke(ps, assets, inline_intern)?,
+                    ),
+                });
+            }
+            KernelCommand::MutateVectorStrokes {
+                layer_id,
+                ops: decoded_ops,
+                tile_deltas,
+            }
+        }
+        PersistedKernelCommand::MutateSceneTree(op) => KernelCommand::MutateSceneTree(op),
+        PersistedKernelCommand::SetCanvasSize { width, height } => {
+            KernelCommand::SetCanvasSize { width, height }
+        }
+        PersistedKernelCommand::SetCanvasDpi { dpi } => KernelCommand::SetCanvasDpi { dpi },
+        PersistedKernelCommand::SetColorProfile { color_profile } => {
+            KernelCommand::SetColorProfile { color_profile }
+        }
+        PersistedKernelCommand::SetImpastoLighting { lighting } => {
+            KernelCommand::SetImpastoLighting { lighting }
+        }
+        PersistedKernelCommand::Transaction {
+            label,
+            author,
+            commands,
+        } => {
+            let mut decoded_cmds = Vec::with_capacity(commands.len());
+            for sub in commands {
+                decoded_cmds.push(from_persisted_command(sub, assets, inline_intern)?);
+            }
+            KernelCommand::Transaction {
+                label,
+                author,
+                commands: decoded_cmds,
+            }
+        }
+    })
+}
+
+fn to_persisted_snapshot_ref<'a>(
+    snap: &'a DocumentSnapshot,
+    assets: &mut VectorAssetCollector,
+) -> PersistedSnapshotRef<'a> {
     let nodes = snap
         .nodes
         .values()
@@ -1335,6 +2070,9 @@ fn to_persisted_snapshot_ref(snap: &DocumentSnapshot) -> PersistedSnapshotRef<'_
                 .map(|m| m.iter().map(|(&k, &v)| (k, v)).collect()),
             mask_enabled: node.mask_enabled,
             watercolor_fringe: node.watercolor_fringe,
+            watercolor_fringe_radius: Some(clamp_watercolor_fringe_radius(
+                node.watercolor_fringe_radius,
+            )),
             locked: node.locked,
             selection_source: node.selection_source,
             paper_texture: &node.paper_texture,
@@ -1348,7 +2086,10 @@ fn to_persisted_snapshot_ref(snap: &DocumentSnapshot) -> PersistedSnapshotRef<'_
                     strokes,
                     cached_tiles,
                 } => PersistedContentRef::Vector {
-                    strokes: strokes.as_slice(),
+                    strokes: strokes
+                        .iter()
+                        .map(|s| to_persisted_vector_stroke_ref(s, assets))
+                        .collect(),
                     cached_tiles: cached_tiles.iter().map(|(&k, &v)| (k, v)).collect(),
                 },
                 NodeContent::Adjustment(spec) => PersistedContentRef::Adjustment(spec),
@@ -1373,7 +2114,11 @@ fn to_persisted_snapshot_ref(snap: &DocumentSnapshot) -> PersistedSnapshotRef<'_
     }
 }
 
-fn from_persisted_snapshot(dto: PersistedSnapshot) -> DocumentSnapshot {
+fn from_persisted_snapshot(
+    dto: PersistedSnapshot,
+    assets: &VectorAssetMap,
+    inline_intern: &mut VectorAssetMap,
+) -> Result<DocumentSnapshot, StorageError> {
     let mut nodes = BTreeMap::new();
     for pn in dto.nodes {
         let content = match pn.content {
@@ -1384,10 +2129,16 @@ fn from_persisted_snapshot(dto: PersistedSnapshot) -> DocumentSnapshot {
             PersistedContent::Vector {
                 strokes,
                 cached_tiles,
-            } => NodeContent::Vector {
-                strokes: Arc::new(strokes),
-                cached_tiles: Arc::new(cached_tiles.into_iter().collect()),
-            },
+            } => {
+                let mut decoded_strokes = Vec::with_capacity(strokes.len());
+                for ps in strokes {
+                    decoded_strokes.push(from_persisted_vector_stroke(ps, assets, inline_intern)?);
+                }
+                NodeContent::Vector {
+                    strokes: Arc::new(decoded_strokes),
+                    cached_tiles: Arc::new(cached_tiles.into_iter().collect()),
+                }
+            }
             PersistedContent::Adjustment(spec) => NodeContent::Adjustment(spec),
             PersistedContent::Text { spec, cached_tiles } => NodeContent::Text {
                 spec,
@@ -1413,6 +2164,16 @@ fn from_persisted_snapshot(dto: PersistedSnapshot) -> DocumentSnapshot {
                 media_tiles: pn.media_tiles.map(|v| Arc::new(v.into_iter().collect())),
                 mask_enabled: pn.mask_enabled,
                 watercolor_fringe: pn.watercolor_fringe,
+                watercolor_fringe_radius: pn
+                    .watercolor_fringe_radius
+                    .map(clamp_watercolor_fringe_radius)
+                    .unwrap_or_else(|| {
+                        if pn.watercolor_fringe > 0.001 {
+                            LEGACY_WATERCOLOR_FRINGE_RADIUS
+                        } else {
+                            DEFAULT_WATERCOLOR_FRINGE_RADIUS
+                        }
+                    }),
                 locked: pn.locked,
                 selection_source: pn.selection_source,
                 paper_texture: pn.paper_texture,
@@ -1422,7 +2183,7 @@ fn from_persisted_snapshot(dto: PersistedSnapshot) -> DocumentSnapshot {
         );
     }
 
-    DocumentSnapshot {
+    Ok(DocumentSnapshot {
         revision_id: dto.revision_id,
         root_id: dto.root_id,
         nodes: Arc::new(nodes),
@@ -1431,7 +2192,7 @@ fn from_persisted_snapshot(dto: PersistedSnapshot) -> DocumentSnapshot {
         layer_blend_space: dto.layer_blend_space,
         dpi: dto.dpi,
         impasto_lighting: dto.impasto_lighting,
-    }
+    })
 }
 
 /// Resolves symlinks (including dangling destination symlinks) and relative segments to
@@ -2363,6 +3124,87 @@ mod tests {
     use super::*;
 
     #[test]
+    fn autosave_last_statement_failure_rolls_back_entire_bundle() {
+        let dir = ReadonlyTempDir(next_readonly_temp_dir().unwrap());
+        let path = dir.0.join("rollback.saier");
+        let mut db = SaierProjectDb::open(&path).unwrap();
+        let old = DocumentStore::new(64, 64, ColorProfile::default());
+        let new = DocumentStore::new(128, 128, ColorProfile::default());
+        let mut meta = AutosaveMetadata {
+            title: "old".into(),
+            original_path: None,
+            original_canonical_path: None,
+            original_file_fingerprint: None,
+            canvas_width: 64,
+            canvas_height: 64,
+            saved_at_unix_secs: 1,
+            pid: 1,
+            tab_id: 1,
+        };
+        let mut frames = [StoredTimelapseFrame {
+            seq: 1,
+            commit_id: CommitId(1),
+            author: "human".into(),
+            width: 1,
+            height: 1,
+            png_bytes: vec![1],
+        }];
+        db.save_autosave_bundle_incremental(&old, &frames, b"old", &meta)
+            .unwrap();
+        db.conn
+            .execute_batch(
+                "CREATE TRIGGER fail_last BEFORE INSERT ON meta
+            WHEN NEW.key = 'autosave_meta' BEGIN SELECT RAISE(ABORT, 'fail last'); END;",
+            )
+            .unwrap();
+        let contents = |db: &SaierProjectDb| {
+            [
+                "tiles",
+                "vector_assets",
+                "history",
+                "branches",
+                "meta",
+                "timelapse_frames",
+                "trajectory",
+            ]
+            .map(|table| {
+                let mut stmt = db
+                    .conn
+                    .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+                    .unwrap();
+                let count = stmt.column_count();
+                stmt.query_map([], |row| {
+                    (0..count)
+                        .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+            })
+        };
+        let before = contents(&db);
+        frames[0].png_bytes = vec![2];
+        meta.title = "new".into();
+        let err = db
+            .save_autosave_bundle_incremental(&new, &frames, b"new", &meta)
+            .unwrap_err();
+        assert!(err.to_string().contains("fail last"));
+        drop(db);
+        let reopened = SaierProjectDb::open(&path).unwrap();
+        assert_eq!(contents(&reopened), before);
+        assert_eq!(
+            reopened
+                .load_store()
+                .unwrap()
+                .snapshot("main")
+                .unwrap()
+                .canvas_size,
+            (64, 64)
+        );
+    }
+
+    #[test]
     fn opens_legacy_commit_table_without_rewriting_the_project() {
         let dir = ReadonlyTempDir(next_readonly_temp_dir().unwrap());
         let path = dir.0.join("legacy.saier");
@@ -2528,5 +3370,21 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn vector_asset_collector_reuses_hash_for_shared_arc_allocations() {
+        let mut collector = VectorAssetCollector::default();
+        let shared = Arc::new(vec![128u8; 64 * 64]);
+        let k0 = collector.intern(64, 64, &shared);
+        for _ in 0..499 {
+            assert_eq!(collector.intern(64, 64, &shared), k0);
+        }
+        assert_eq!(collector.hash_computations, 1);
+
+        let distinct = Arc::new(vec![128u8; 64 * 64]);
+        let k1 = collector.intern(64, 64, &distinct);
+        assert_eq!(k1, k0);
+        assert_eq!(collector.hash_computations, 2);
     }
 }

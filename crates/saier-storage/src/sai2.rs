@@ -12,9 +12,11 @@ use saier_command::{
     AuthorKind, DocumentStore, KernelCommand, NodeKind, TileDelta, TreeOp, VectorOp,
 };
 use saier_scene::{
-    f32_to_u16, srgb_to_linear_f32, srgb_u8_to_linear, BlendMode, ColorGamut, ColorProfile,
-    LayerBlendSpace, NodeId, RulerLayerKind, RulerLayerSpec, SelectionMask, SemanticMeta,
-    SemanticRole, TileBuffer, TileCoord, TileId, VectorPoint, VectorStroke, TILE_SIZE,
+    clamp_watercolor_fringe_radius, f32_to_u16, srgb_to_linear_f32, srgb_u8_to_linear, BlendMode,
+    ColorGamut, ColorProfile, LayerBlendSpace, LayerPaperTexture, NodeId, RulerLayerKind,
+    RulerLayerSpec, SelectionMask, SemanticMeta, SemanticRole, TileBuffer, TileCoord, TileId,
+    VectorPoint, VectorStroke, DEFAULT_WATERCOLOR_FRINGE_RADIUS, LEGACY_WATERCOLOR_FRINGE_RADIUS,
+    MAX_LAYER_PAPER_SCALE, MIN_LAYER_PAPER_SCALE, TILE_SIZE,
 };
 
 use crate::error::StorageError;
@@ -91,6 +93,8 @@ pub struct Sai2ImportReport {
     pub imported_group_count: usize,
     pub imported_mask_count: usize,
     pub imported_ruler_count: usize,
+    #[serde(default)]
+    pub imported_selection_layer_count: usize,
     pub used_integrated_fallback: bool,
     pub diagnostics: Vec<Sai2ImportDiagnostic>,
 }
@@ -156,6 +160,12 @@ impl Sai2ImportReport {
             if self.imported_ruler_count > 0 {
                 s.push_str(&format!(" / {} 尺规", self.imported_ruler_count));
             }
+            if self.imported_selection_layer_count > 0 {
+                s.push_str(&format!(
+                    " / {} 选区层",
+                    self.imported_selection_layer_count
+                ));
+            }
             s
         } else {
             let mut s = format!(
@@ -171,6 +181,12 @@ impl Sai2ImportReport {
             }
             if self.imported_ruler_count > 0 {
                 s.push_str(&format!(" / {} rulers", self.imported_ruler_count));
+            }
+            if self.imported_selection_layer_count > 0 {
+                s.push_str(&format!(
+                    " / {} selection layers",
+                    self.imported_selection_layer_count
+                ));
             }
             s
         };
@@ -278,7 +294,9 @@ pub fn decode_sai2_bytes_with_limits(
     let mut mpix_by_id: HashMap<u32, &[u8]> = HashMap::new();
     let mut liwk_by_id: HashMap<u32, &[u8]> = HashMap::new();
     let mut pers_by_id: HashMap<u32, &[u8]> = HashMap::new();
+    let mut sel_by_id: HashMap<u32, &[u8]> = HashMap::new();
     let mut top_pers_chunks: Vec<(u32, &[u8])> = Vec::new();
+    let mut top_sel_chunks: Vec<(u32, &[u8])> = Vec::new();
     let mut selection_chunks: Vec<&[u8]> = Vec::new();
     let mut intg_blob: Option<&[u8]> = None;
     let mut raw_layers: Vec<&[u8]> = Vec::new();
@@ -311,14 +329,28 @@ pub fn decode_sai2_bytes_with_limits(
                     )));
                 }
             }
-            b"pers" => {
+            b"pers" | b"pgrd" | b"rulr" => {
                 if pers_by_id.insert(chunk.object_id, payload).is_some() {
                     return Err(StorageError::InvalidFormat(format!(
-                        "Duplicate SAI2 pers chunk for object id {:#x}",
+                        "Duplicate SAI2 '{}' chunk for object id {:#x}",
+                        fourcc_display(chunk.tag),
                         chunk.object_id
                     )));
                 }
                 top_pers_chunks.push((chunk.object_id, payload));
+            }
+            b"sel " => {
+                if chunk.object_id != 0 {
+                    if sel_by_id.insert(chunk.object_id, payload).is_some() {
+                        return Err(StorageError::InvalidFormat(format!(
+                            "Duplicate SAI2 sel chunk for object id {:#x}",
+                            chunk.object_id
+                        )));
+                    }
+                    top_sel_chunks.push((chunk.object_id, payload));
+                } else {
+                    selection_chunks.push(payload);
+                }
             }
             b"mask" => selection_chunks.push(payload),
             b"intg" => {
@@ -340,27 +372,107 @@ pub fn decode_sai2_bytes_with_limits(
 
     let mut diagnostics: Vec<Sai2ImportDiagnostic> = Vec::new();
 
-    let mut mask_overrides: HashMap<u32, (MaskBounds, bool, &[u8])> = HashMap::new();
-    let known_ids: HashSet<u32> = parsed_layers.iter().map(|l| l.layer_id).collect();
+    let mut mask_overrides: HashMap<u32, (u32, MaskBounds, bool, &[u8])> = HashMap::new();
+    let mut consumed_sel_ids: HashSet<u32> = HashSet::new();
+    let mut resolved_attached_sel_ids: HashSet<u32> = HashSet::new();
+    let layer_types_by_id: HashMap<u32, [u8; 4]> = parsed_layers
+        .iter()
+        .map(|l| (l.layer_id, l.layer_type))
+        .collect();
     for layer in &parsed_layers {
-        if matches!(&layer.layer_type, b"mask" | b"sel ") {
+        if &layer.layer_type == b"sel " {
+            let target_id = layer
+                .parent_layer_id
+                .filter(|id| *id != 0 && layer_types_by_id.contains_key(id))
+                .or_else(|| {
+                    layer.explicit_parent_id.filter(|id| {
+                        *id != 0
+                            && layer_types_by_id
+                                .get(id)
+                                .is_some_and(|t| !matches!(t, b"fold" | b"lset"))
+                    })
+                });
+            if let Some(target_id) = target_id {
+                if let Some(mask_blob) = mpix_by_id
+                    .get(&layer.layer_id)
+                    .or_else(|| sel_by_id.get(&layer.layer_id))
+                    .or_else(|| lpix_by_id.get(&layer.layer_id))
+                    .copied()
+                {
+                    let (bounds, dpcm_blob) = if let Some((tx, ty, tw, th, dpcm_slice)) =
+                        parse_selection_dpcm_header(
+                            mask_blob,
+                            (layer.tile_x, layer.tile_y, layer.tile_w, layer.tile_h),
+                        )? {
+                        (
+                            MaskBounds {
+                                tile_x: tx,
+                                tile_y: ty,
+                                tile_w: tw,
+                                tile_h: th,
+                            },
+                            dpcm_slice,
+                        )
+                    } else {
+                        (
+                            MaskBounds {
+                                tile_x: layer.tile_x,
+                                tile_y: layer.tile_y,
+                                tile_w: layer.tile_w,
+                                tile_h: layer.tile_h,
+                            },
+                            mask_blob,
+                        )
+                    };
+                    mask_overrides.insert(
+                        target_id,
+                        (layer.layer_id, bounds, layer.visible, dpcm_blob),
+                    );
+                }
+            }
+            continue;
+        }
+        if &layer.layer_type == b"mask" {
             let target_id = layer
                 .parent_layer_id
                 .or(layer.explicit_parent_id)
                 .unwrap_or(0);
-            if target_id != 0 && known_ids.contains(&target_id) {
+            if target_id != 0 && layer_types_by_id.contains_key(&target_id) {
                 if let Some(mask_blob) = mpix_by_id
                     .get(&layer.layer_id)
+                    .or_else(|| sel_by_id.get(&layer.layer_id))
                     .or_else(|| lpix_by_id.get(&layer.layer_id))
                     .copied()
                 {
-                    let bounds = MaskBounds {
-                        tile_x: layer.tile_x,
-                        tile_y: layer.tile_y,
-                        tile_w: layer.tile_w,
-                        tile_h: layer.tile_h,
+                    let (bounds, dpcm_blob) = if let Some((tx, ty, tw, th, dpcm_slice)) =
+                        parse_selection_dpcm_header(
+                            mask_blob,
+                            (layer.tile_x, layer.tile_y, layer.tile_w, layer.tile_h),
+                        )? {
+                        (
+                            MaskBounds {
+                                tile_x: tx,
+                                tile_y: ty,
+                                tile_w: tw,
+                                tile_h: th,
+                            },
+                            dpcm_slice,
+                        )
+                    } else {
+                        (
+                            MaskBounds {
+                                tile_x: layer.tile_x,
+                                tile_y: layer.tile_y,
+                                tile_w: layer.tile_w,
+                                tile_h: layer.tile_h,
+                            },
+                            mask_blob,
+                        )
                     };
-                    mask_overrides.insert(target_id, (bounds, layer.visible, mask_blob));
+                    mask_overrides.insert(
+                        target_id,
+                        (layer.layer_id, bounds, layer.visible, dpcm_blob),
+                    );
                     continue;
                 }
             }
@@ -395,14 +507,17 @@ pub fn decode_sai2_bytes_with_limits(
     let mut decoded_tile_count: usize = 0;
     let mut total_mask_entries: usize = 0;
     let mut opaque_reveal_tile_id: Option<TileId> = None;
-    let mut import_candidates: Vec<PreparedLayer> = Vec::new();
+    let mut indexed_candidates: Vec<(usize, PreparedLayer)> = Vec::new();
     let mut folder_stack: Vec<(u8, u32)> = Vec::new();
     let mut consumed_pers_ids: HashSet<u32> = HashSet::new();
+    let mut selection_layer_fallback_mask: Option<SelectionMask> = None;
 
     let mut has_omitted_paint_layer = false;
 
-    for layer in parsed_layers {
-        if matches!(&layer.layer_type, b"mask" | b"sel ") {
+    // Pass 1: decode non-selection layers so attached mask resolution records every genuinely
+    // consumed `sel ` / `mask` object id before Pass 2 emits remaining `sel ` layers.
+    for (orig_idx, layer) in parsed_layers.iter().enumerate() {
+        if &layer.layer_type == b"mask" || &layer.layer_type == b"sel " {
             continue;
         }
 
@@ -435,18 +550,11 @@ pub fn decode_sai2_bytes_with_limits(
             });
         }
 
-        if layer.has_layer_texture {
-            diagnostics.push(Sai2ImportDiagnostic {
-                severity: Sai2ImportDiagnosticSeverity::Info,
-                code: "layer_texture_not_mapped".to_owned(),
-                layer_id: Some(layer.layer_id),
-                layer_name: Some(layer.name.clone()),
-                message: format!(
-                    "Layer paper texture parameters on '{}' were not mapped in M8-01.",
-                    layer.name
-                ),
-            });
-        }
+        let paper_texture = if matches!(&layer.layer_type, b"pers" | b"pgrd" | b"rulr" | b"sel ") {
+            None
+        } else {
+            resolve_sai2_layer_paper_texture(layer, &mut diagnostics)
+        };
 
         match &layer.layer_type {
             b"norm" => {
@@ -479,8 +587,9 @@ pub fn decode_sai2_bytes_with_limits(
                     }
                 };
                 let mask_tiles = decode_and_store_attached_mask(
-                    &layer,
+                    layer,
                     &mpix_by_id,
+                    &sel_by_id,
                     mask_overrides.get(&layer.layer_id).copied(),
                     header.width,
                     header.height,
@@ -490,30 +599,38 @@ pub fn decode_sai2_bytes_with_limits(
                     &mut total_mask_entries,
                     &limits,
                     &mut opaque_reveal_tile_id,
+                    &mut consumed_sel_ids,
+                    &mut resolved_attached_sel_ids,
                     &mut diagnostics,
                 )?;
                 let nid = store.alloc_node_id();
-                import_candidates.push(PreparedLayer {
-                    sai_id: layer.layer_id,
-                    parent_sai_id,
-                    node_id: nid,
-                    kind: PreparedKind::Raster(deltas),
-                    name: fallback_layer_name(&layer.name, "SAI2 图层", layer.layer_id),
-                    visible: layer.visible,
-                    opacity: layer.opacity,
-                    blend_mode,
-                    clipping_mask: layer.clipping_mask,
-                    lock_alpha: layer.lock_alpha,
-                    watercolor_fringe: layer.watercolor_fringe,
-                    locked: layer.locked,
-                    selection_source: layer.selection_source,
-                    mask_tiles,
-                });
+                indexed_candidates.push((
+                    orig_idx,
+                    PreparedLayer {
+                        sai_id: layer.layer_id,
+                        parent_sai_id,
+                        node_id: nid,
+                        kind: PreparedKind::Raster(deltas),
+                        name: fallback_layer_name(&layer.name, "SAI2 图层", layer.layer_id),
+                        visible: layer.visible,
+                        opacity: layer.opacity,
+                        blend_mode,
+                        clipping_mask: layer.clipping_mask,
+                        lock_alpha: layer.lock_alpha,
+                        watercolor_fringe: layer.watercolor_fringe,
+                        watercolor_fringe_radius: layer.watercolor_fringe_radius,
+                        locked: layer.locked,
+                        selection_source: layer.selection_source,
+                        paper_texture,
+                        mask_tiles,
+                    },
+                ));
             }
             b"fold" | b"lset" => {
                 let mask_tiles = decode_and_store_attached_mask(
-                    &layer,
+                    layer,
                     &mpix_by_id,
+                    &sel_by_id,
                     mask_overrides.get(&layer.layer_id).copied(),
                     header.width,
                     header.height,
@@ -523,25 +640,32 @@ pub fn decode_sai2_bytes_with_limits(
                     &mut total_mask_entries,
                     &limits,
                     &mut opaque_reveal_tile_id,
+                    &mut consumed_sel_ids,
+                    &mut resolved_attached_sel_ids,
                     &mut diagnostics,
                 )?;
                 let nid = store.alloc_node_id();
-                import_candidates.push(PreparedLayer {
-                    sai_id: layer.layer_id,
-                    parent_sai_id,
-                    node_id: nid,
-                    kind: PreparedKind::Group,
-                    name: fallback_layer_name(&layer.name, "SAI2 图层组", layer.layer_id),
-                    visible: layer.visible,
-                    opacity: layer.opacity,
-                    blend_mode,
-                    clipping_mask: layer.clipping_mask,
-                    lock_alpha: layer.lock_alpha,
-                    watercolor_fringe: layer.watercolor_fringe,
-                    locked: layer.locked,
-                    selection_source: layer.selection_source,
-                    mask_tiles,
-                });
+                indexed_candidates.push((
+                    orig_idx,
+                    PreparedLayer {
+                        sai_id: layer.layer_id,
+                        parent_sai_id,
+                        node_id: nid,
+                        kind: PreparedKind::Group,
+                        name: fallback_layer_name(&layer.name, "SAI2 图层组", layer.layer_id),
+                        visible: layer.visible,
+                        opacity: layer.opacity,
+                        blend_mode,
+                        clipping_mask: layer.clipping_mask,
+                        lock_alpha: layer.lock_alpha,
+                        watercolor_fringe: layer.watercolor_fringe,
+                        watercolor_fringe_radius: layer.watercolor_fringe_radius,
+                        locked: layer.locked,
+                        selection_source: layer.selection_source,
+                        paper_texture,
+                        mask_tiles,
+                    },
+                ));
             }
             b"liwk" => {
                 let decoded_liwk = liwk_by_id
@@ -596,6 +720,7 @@ pub fn decode_sai2_bytes_with_limits(
                                     max_tiles: remaining_tiles,
                                     max_work_pixels: limits.max_vector_work_pixels,
                                     allowed_tile_bounds,
+                                    emit_tile_bounds: None,
                                 },
                             )
                             .map_err(|err| match err {
@@ -632,8 +757,9 @@ pub fn decode_sai2_bytes_with_limits(
                             (layer_coords, tile_deltas)
                         };
                         let mask_tiles = decode_and_store_attached_mask(
-                            &layer,
+                            layer,
                             &mpix_by_id,
+                            &sel_by_id,
                             mask_overrides.get(&layer.layer_id).copied(),
                             header.width,
                             header.height,
@@ -643,28 +769,39 @@ pub fn decode_sai2_bytes_with_limits(
                             &mut total_mask_entries,
                             &limits,
                             &mut opaque_reveal_tile_id,
+                            &mut consumed_sel_ids,
+                            &mut resolved_attached_sel_ids,
                             &mut diagnostics,
                         )?;
                         let nid = store.alloc_node_id();
-                        import_candidates.push(PreparedLayer {
-                            sai_id: layer.layer_id,
-                            parent_sai_id,
-                            node_id: nid,
-                            kind: PreparedKind::Vector {
-                                strokes,
-                                tile_deltas,
+                        indexed_candidates.push((
+                            orig_idx,
+                            PreparedLayer {
+                                sai_id: layer.layer_id,
+                                parent_sai_id,
+                                node_id: nid,
+                                kind: PreparedKind::Vector {
+                                    strokes,
+                                    tile_deltas,
+                                },
+                                name: fallback_layer_name(
+                                    &layer.name,
+                                    "SAI2 矢量线稿",
+                                    layer.layer_id,
+                                ),
+                                visible: layer.visible,
+                                opacity: layer.opacity,
+                                blend_mode,
+                                clipping_mask: layer.clipping_mask,
+                                lock_alpha: layer.lock_alpha,
+                                watercolor_fringe: layer.watercolor_fringe,
+                                watercolor_fringe_radius: layer.watercolor_fringe_radius,
+                                locked: layer.locked,
+                                selection_source: layer.selection_source,
+                                paper_texture,
+                                mask_tiles,
                             },
-                            name: fallback_layer_name(&layer.name, "SAI2 矢量线稿", layer.layer_id),
-                            visible: layer.visible,
-                            opacity: layer.opacity,
-                            blend_mode,
-                            clipping_mask: layer.clipping_mask,
-                            lock_alpha: layer.lock_alpha,
-                            watercolor_fringe: layer.watercolor_fringe,
-                            locked: layer.locked,
-                            selection_source: layer.selection_source,
-                            mask_tiles,
-                        });
+                        ));
                     }
                     _ => {
                         if let Some(blob) = lpix_by_id.get(&layer.layer_id) {
@@ -679,8 +816,9 @@ pub fn decode_sai2_bytes_with_limits(
                                 limits.max_decoded_tiles,
                             )?;
                             let mask_tiles = decode_and_store_attached_mask(
-                                &layer,
+                                layer,
                                 &mpix_by_id,
+                                &sel_by_id,
                                 mask_overrides.get(&layer.layer_id).copied(),
                                 header.width,
                                 header.height,
@@ -690,6 +828,8 @@ pub fn decode_sai2_bytes_with_limits(
                                 &mut total_mask_entries,
                                 &limits,
                                 &mut opaque_reveal_tile_id,
+                                &mut consumed_sel_ids,
+                                &mut resolved_attached_sel_ids,
                                 &mut diagnostics,
                             )?;
                             diagnostics.push(Sai2ImportDiagnostic {
@@ -703,22 +843,31 @@ pub fn decode_sai2_bytes_with_limits(
                                 ),
                             });
                             let nid = store.alloc_node_id();
-                            import_candidates.push(PreparedLayer {
-                                sai_id: layer.layer_id,
-                                parent_sai_id,
-                                node_id: nid,
-                                kind: PreparedKind::Raster(deltas),
-                                name: fallback_layer_name(&layer.name, "SAI2 图层", layer.layer_id),
-                                visible: layer.visible,
-                                opacity: layer.opacity,
-                                blend_mode,
-                                clipping_mask: layer.clipping_mask,
-                                lock_alpha: layer.lock_alpha,
-                                watercolor_fringe: layer.watercolor_fringe,
-                                locked: layer.locked,
-                                selection_source: layer.selection_source,
-                                mask_tiles,
-                            });
+                            indexed_candidates.push((
+                                orig_idx,
+                                PreparedLayer {
+                                    sai_id: layer.layer_id,
+                                    parent_sai_id,
+                                    node_id: nid,
+                                    kind: PreparedKind::Raster(deltas),
+                                    name: fallback_layer_name(
+                                        &layer.name,
+                                        "SAI2 图层",
+                                        layer.layer_id,
+                                    ),
+                                    visible: layer.visible,
+                                    opacity: layer.opacity,
+                                    blend_mode,
+                                    clipping_mask: layer.clipping_mask,
+                                    lock_alpha: layer.lock_alpha,
+                                    watercolor_fringe: layer.watercolor_fringe,
+                                    watercolor_fringe_radius: layer.watercolor_fringe_radius,
+                                    locked: layer.locked,
+                                    selection_source: layer.selection_source,
+                                    paper_texture,
+                                    mask_tiles,
+                                },
+                            ));
                         } else {
                             has_omitted_paint_layer = true;
                             diagnostics.push(Sai2ImportDiagnostic {
@@ -735,27 +884,36 @@ pub fn decode_sai2_bytes_with_limits(
                     }
                 }
             }
-            b"pers" => {
+            b"pers" | b"pgrd" | b"rulr" => {
                 consumed_pers_ids.insert(layer.layer_id);
                 if let Some(blob) = pers_by_id.get(&layer.layer_id).copied() {
                     if let Some(spec) = decode_pers_chunk(blob, header.width, header.height) {
                         let nid = store.alloc_node_id();
-                        import_candidates.push(PreparedLayer {
-                            sai_id: layer.layer_id,
-                            parent_sai_id,
-                            node_id: nid,
-                            kind: PreparedKind::Ruler(spec),
-                            name: fallback_layer_name(&layer.name, "SAI2 透视尺", layer.layer_id),
-                            visible: layer.visible,
-                            opacity: layer.opacity,
-                            blend_mode,
-                            clipping_mask: layer.clipping_mask,
-                            lock_alpha: layer.lock_alpha,
-                            watercolor_fringe: layer.watercolor_fringe,
-                            locked: layer.locked,
-                            selection_source: layer.selection_source,
-                            mask_tiles: None,
-                        });
+                        indexed_candidates.push((
+                            orig_idx,
+                            PreparedLayer {
+                                sai_id: layer.layer_id,
+                                parent_sai_id,
+                                node_id: nid,
+                                kind: PreparedKind::Ruler(spec),
+                                name: fallback_layer_name(
+                                    &layer.name,
+                                    "SAI2 透视尺",
+                                    layer.layer_id,
+                                ),
+                                visible: layer.visible,
+                                opacity: layer.opacity,
+                                blend_mode,
+                                clipping_mask: layer.clipping_mask,
+                                lock_alpha: layer.lock_alpha,
+                                watercolor_fringe: layer.watercolor_fringe,
+                                watercolor_fringe_radius: layer.watercolor_fringe_radius,
+                                locked: layer.locked,
+                                selection_source: layer.selection_source,
+                                paper_texture: None,
+                                mask_tiles: None,
+                            },
+                        ));
                     } else {
                         diagnostics.push(Sai2ImportDiagnostic {
                             severity: Sai2ImportDiagnosticSeverity::Warning,
@@ -795,8 +953,9 @@ pub fn decode_sai2_bytes_with_limits(
                         limits.max_decoded_tiles,
                     )?;
                     let mask_tiles = decode_and_store_attached_mask(
-                        &layer,
+                        layer,
                         &mpix_by_id,
+                        &sel_by_id,
                         mask_overrides.get(&layer.layer_id).copied(),
                         header.width,
                         header.height,
@@ -806,6 +965,8 @@ pub fn decode_sai2_bytes_with_limits(
                         &mut total_mask_entries,
                         &limits,
                         &mut opaque_reveal_tile_id,
+                        &mut consumed_sel_ids,
+                        &mut resolved_attached_sel_ids,
                         &mut diagnostics,
                     )?;
                     diagnostics.push(Sai2ImportDiagnostic {
@@ -819,22 +980,27 @@ pub fn decode_sai2_bytes_with_limits(
                         ),
                     });
                     let nid = store.alloc_node_id();
-                    import_candidates.push(PreparedLayer {
-                        sai_id: layer.layer_id,
-                        parent_sai_id,
-                        node_id: nid,
-                        kind: PreparedKind::Raster(deltas),
-                        name: fallback_layer_name(&layer.name, "SAI2 图层", layer.layer_id),
-                        visible: layer.visible,
-                        opacity: layer.opacity,
-                        blend_mode,
-                        clipping_mask: layer.clipping_mask,
-                        lock_alpha: layer.lock_alpha,
-                        watercolor_fringe: layer.watercolor_fringe,
-                        locked: layer.locked,
-                        selection_source: layer.selection_source,
-                        mask_tiles,
-                    });
+                    indexed_candidates.push((
+                        orig_idx,
+                        PreparedLayer {
+                            sai_id: layer.layer_id,
+                            parent_sai_id,
+                            node_id: nid,
+                            kind: PreparedKind::Raster(deltas),
+                            name: fallback_layer_name(&layer.name, "SAI2 图层", layer.layer_id),
+                            visible: layer.visible,
+                            opacity: layer.opacity,
+                            blend_mode,
+                            clipping_mask: layer.clipping_mask,
+                            lock_alpha: layer.lock_alpha,
+                            watercolor_fringe: layer.watercolor_fringe,
+                            watercolor_fringe_radius: layer.watercolor_fringe_radius,
+                            locked: layer.locked,
+                            selection_source: layer.selection_source,
+                            paper_texture,
+                            mask_tiles,
+                        },
+                    ));
                 } else {
                     has_omitted_paint_layer = true;
                     diagnostics.push(Sai2ImportDiagnostic {
@@ -866,7 +1032,284 @@ pub fn decode_sai2_bytes_with_limits(
         }
     }
 
-    // Handle standalone document-level `pers` chunks not already attached to a `layr` entry.
+    fn is_effectively_visible(
+        own_visible: bool,
+        parent_sai_id: u32,
+        parent_by_id: &HashMap<u32, u32>,
+        visible_by_id: &HashMap<u32, bool>,
+    ) -> bool {
+        if !own_visible {
+            return false;
+        }
+        let mut cur = parent_sai_id;
+        for _ in 0..64 {
+            if cur == 0 {
+                break;
+            }
+            if visible_by_id.get(&cur) == Some(&false) {
+                return false;
+            }
+            let Some(&next) = parent_by_id.get(&cur) else {
+                break;
+            };
+            cur = next;
+        }
+        true
+    }
+
+    let layer_visible_by_id: HashMap<u32, bool> = parsed_layers
+        .iter()
+        .map(|l| (l.layer_id, l.visible))
+        .collect();
+    let mut sel_parent_by_id: HashMap<u32, u32> = HashMap::new();
+    {
+        let mut pre_stack: Vec<(u8, u32)> = Vec::new();
+        for layer in &parsed_layers {
+            if &layer.layer_type == b"mask"
+                || (&layer.layer_type == b"sel "
+                    && resolved_attached_sel_ids.contains(&layer.layer_id))
+            {
+                continue;
+            }
+            while pre_stack
+                .last()
+                .is_some_and(|&(d, _)| d >= layer.nesting_depth)
+            {
+                pre_stack.pop();
+            }
+            let pid = layer
+                .explicit_parent_id
+                .filter(|id| {
+                    layer_types_by_id
+                        .get(id)
+                        .is_some_and(|t| matches!(t, b"fold" | b"lset"))
+                })
+                .unwrap_or_else(|| pre_stack.last().map_or(0, |&(_, folder_id)| folder_id));
+            sel_parent_by_id.insert(layer.layer_id, pid);
+            if matches!(&layer.layer_type, b"fold" | b"lset") {
+                pre_stack.push((layer.nesting_depth, layer.layer_id));
+            }
+        }
+    }
+
+    // Pass 2: emit every `b"sel "` layer whose pixels were NOT consumed as an attached layer mask.
+    let mut sel_folder_stack: Vec<(u8, u32)> = Vec::new();
+    for (orig_idx, layer) in parsed_layers.iter().enumerate() {
+        if &layer.layer_type == b"mask"
+            || (&layer.layer_type == b"sel " && resolved_attached_sel_ids.contains(&layer.layer_id))
+        {
+            continue;
+        }
+        while sel_folder_stack
+            .last()
+            .is_some_and(|&(d, _)| d >= layer.nesting_depth)
+        {
+            sel_folder_stack.pop();
+        }
+        let parent_sai_id = layer
+            .explicit_parent_id
+            .filter(|id| {
+                layer_types_by_id
+                    .get(id)
+                    .is_some_and(|t| matches!(t, b"fold" | b"lset"))
+            })
+            .unwrap_or_else(|| {
+                sel_folder_stack
+                    .last()
+                    .map_or(0, |&(_, folder_id)| folder_id)
+            });
+        if matches!(&layer.layer_type, b"fold" | b"lset") {
+            sel_folder_stack.push((layer.nesting_depth, layer.layer_id));
+        }
+        if &layer.layer_type != b"sel " {
+            continue;
+        }
+
+        consumed_sel_ids.insert(layer.layer_id);
+        let sel_name = fallback_layer_name(&layer.name, "SAI2 选区层", layer.layer_id);
+        let (blend_mode, _) = sai2_to_blend_mode(layer.blend_mode);
+        let push_unsupported_sel = |diags: &mut Vec<Sai2ImportDiagnostic>| {
+            diags.push(Sai2ImportDiagnostic {
+                severity: Sai2ImportDiagnosticSeverity::Warning,
+                code: "selection_layer_unsupported_encoding".to_owned(),
+                layer_id: Some(layer.layer_id),
+                layer_name: Some(sel_name.clone()),
+                message: format!(
+                    "Skipped SAI2 standalone selection layer '{sel_name}' with unsupported pixel encoding."
+                ),
+            });
+        };
+        let (deltas, tile_bt) = if let Some(blob) = mpix_by_id
+            .get(&layer.layer_id)
+            .or_else(|| sel_by_id.get(&layer.layer_id))
+            .copied()
+        {
+            match decode_and_store_sel_layer_tiles(
+                blob,
+                layer.tile_x,
+                layer.tile_y,
+                layer.tile_w,
+                layer.tile_h,
+                &mut store,
+                &mut decoded_tile_count,
+                limits.max_decoded_tiles,
+            )? {
+                Some(res) => res,
+                None => {
+                    push_unsupported_sel(&mut diagnostics);
+                    continue;
+                }
+            }
+        } else if let Some(blob) = lpix_by_id.get(&layer.layer_id).copied() {
+            let has_sel_header = (blob.len() >= 4
+                && (blob.starts_with(b"sel ") || blob.starts_with(b"mask")))
+                || (blob.len() >= 20 && &blob[16..20] == b"dpcm");
+            if has_sel_header {
+                match decode_and_store_sel_layer_tiles(
+                    blob,
+                    layer.tile_x,
+                    layer.tile_y,
+                    layer.tile_w,
+                    layer.tile_h,
+                    &mut store,
+                    &mut decoded_tile_count,
+                    limits.max_decoded_tiles,
+                )? {
+                    Some(res) => res,
+                    None => {
+                        push_unsupported_sel(&mut diagnostics);
+                        continue;
+                    }
+                }
+            } else if blob.is_empty() && layer.tile_w == 0 && layer.tile_h == 0 {
+                (Vec::new(), BTreeMap::new())
+            } else if blob.len() >= 4 && &blob[0..4] == b"dpcm" {
+                let mut probe_count = decoded_tile_count;
+                match decode_and_store_lpix_tiles(
+                    blob,
+                    layer.tile_x,
+                    layer.tile_y,
+                    layer.tile_w,
+                    layer.tile_h,
+                    &mut store,
+                    &mut probe_count,
+                    limits.max_decoded_tiles,
+                ) {
+                    Ok((deltas, _)) => {
+                        decoded_tile_count = probe_count;
+                        let mut bt = BTreeMap::new();
+                        for d in &deltas {
+                            if let Some(tid) = d.after {
+                                bt.insert(d.coord, tid);
+                            }
+                        }
+                        (deltas, bt)
+                    }
+                    Err(StorageError::CorruptData(_)) => {
+                        match decode_and_store_sel_layer_tiles(
+                            blob,
+                            layer.tile_x,
+                            layer.tile_y,
+                            layer.tile_w,
+                            layer.tile_h,
+                            &mut store,
+                            &mut decoded_tile_count,
+                            limits.max_decoded_tiles,
+                        )? {
+                            Some(res) => res,
+                            None => {
+                                push_unsupported_sel(&mut diagnostics);
+                                continue;
+                            }
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else {
+                match decode_and_store_sel_layer_tiles(
+                    blob,
+                    layer.tile_x,
+                    layer.tile_y,
+                    layer.tile_w,
+                    layer.tile_h,
+                    &mut store,
+                    &mut decoded_tile_count,
+                    limits.max_decoded_tiles,
+                )? {
+                    Some(res) => res,
+                    None => {
+                        push_unsupported_sel(&mut diagnostics);
+                        continue;
+                    }
+                }
+            }
+        } else {
+            (Vec::new(), BTreeMap::new())
+        };
+
+        if is_effectively_visible(
+            layer.visible,
+            parent_sai_id,
+            &sel_parent_by_id,
+            &layer_visible_by_id,
+        ) && selection_layer_fallback_mask.is_none()
+            && !tile_bt.is_empty()
+        {
+            let candidate = SelectionMask::from_layer_alpha(
+                &tile_bt,
+                store.pool(),
+                header.width,
+                header.height,
+            );
+            if !candidate.is_empty() {
+                selection_layer_fallback_mask = Some(candidate);
+            }
+        }
+
+        diagnostics.push(Sai2ImportDiagnostic {
+            severity: Sai2ImportDiagnosticSeverity::Info,
+            code: "selection_layer_imported".to_owned(),
+            layer_id: Some(layer.layer_id),
+            layer_name: Some(sel_name.clone()),
+            message: format!(
+                "Imported SAI2 standalone selection layer '{sel_name}' as hidden selection source."
+            ),
+        });
+
+        let nid = store.alloc_node_id();
+        indexed_candidates.push((
+            orig_idx,
+            PreparedLayer {
+                sai_id: layer.layer_id,
+                parent_sai_id,
+                node_id: nid,
+                kind: PreparedKind::SelectionLayer {
+                    deltas,
+                    _originally_visible: layer.visible,
+                },
+                name: sel_name,
+                visible: false,
+                opacity: layer.opacity,
+                blend_mode,
+                clipping_mask: false,
+                lock_alpha: layer.lock_alpha,
+                watercolor_fringe: 0.0,
+                watercolor_fringe_radius: DEFAULT_WATERCOLOR_FRINGE_RADIUS,
+                locked: layer.locked,
+                selection_source: true,
+                paper_texture: None,
+                mask_tiles: None,
+            },
+        ));
+    }
+
+    indexed_candidates.sort_by_key(|(idx, _)| *idx);
+    let mut import_candidates: Vec<PreparedLayer> = indexed_candidates
+        .into_iter()
+        .map(|(_, layer)| layer)
+        .collect();
+
+    // Handle standalone document-level `pers`/`pgrd`/`rulr` chunks not already attached to a `layr` entry.
     for (oid, blob) in top_pers_chunks {
         if consumed_pers_ids.contains(&oid) {
             continue;
@@ -885,8 +1328,10 @@ pub fn decode_sai2_bytes_with_limits(
                 clipping_mask: false,
                 lock_alpha: false,
                 watercolor_fringe: 0.0,
+                watercolor_fringe_radius: DEFAULT_WATERCOLOR_FRINGE_RADIUS,
                 locked: false,
                 selection_source: false,
+                paper_texture: None,
                 mask_tiles: None,
             });
         } else {
@@ -902,6 +1347,12 @@ pub fn decode_sai2_bytes_with_limits(
         }
     }
 
+    for (oid, blob) in top_sel_chunks {
+        if !consumed_sel_ids.contains(&oid) {
+            selection_chunks.push(blob);
+        }
+    }
+
     // Resolve and validate parent hierarchy in O(N) with a bounded nesting depth limit.
     let mut resolved_parent_sai =
         resolve_and_validate_hierarchy(&import_candidates, &mut diagnostics)?;
@@ -909,7 +1360,7 @@ pub fn decode_sai2_bytes_with_limits(
     let has_decodable_paint = import_candidates.iter().any(|l| match &l.kind {
         PreparedKind::Raster(deltas) => !deltas.is_empty(),
         PreparedKind::Vector { strokes, .. } => !strokes.is_empty(),
-        PreparedKind::Group | PreparedKind::Ruler(_) => false,
+        PreparedKind::Group | PreparedKind::Ruler(_) | PreparedKind::SelectionLayer { .. } => false,
     });
     let has_any_editable_structure = import_candidates.iter().any(|l| {
         matches!(
@@ -923,6 +1374,7 @@ pub fn decode_sai2_bytes_with_limits(
     let mut imported_group_count = 0usize;
     let mut imported_mask_count = 0usize;
     let mut imported_ruler_count = 0usize;
+    let mut imported_selection_layer_count = 0usize;
     let mut used_integrated_fallback = false;
 
     if !has_decodable_paint && (!has_any_editable_structure || has_omitted_paint_layer) {
@@ -967,29 +1419,64 @@ pub fn decode_sai2_bytes_with_limits(
 
     if used_integrated_fallback {
         for layer in import_candidates.into_iter().rev() {
-            let PreparedKind::Ruler(spec) = layer.kind else {
-                continue;
-            };
-            let nid = layer.node_id;
-            imported_ruler_count += 1;
-            tx_cmds.push(KernelCommand::MutateSceneTree(TreeOp::CreateNode {
-                id: nid,
-                parent: NodeId(0),
-                index: None,
-                name: layer.name,
-                kind: NodeKind::Ruler(spec),
-                semantic: SemanticMeta::default(),
-            }));
-            tx_cmds.push(KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
-                node_id: nid,
-                patch: saier_command::NodePropsPatch {
-                    visible: Some(layer.visible),
-                    opacity: Some(layer.opacity),
-                    blend_mode: Some(layer.blend_mode),
-                    locked: Some(layer.locked),
-                    ..Default::default()
-                },
-            }));
+            match layer.kind {
+                PreparedKind::Ruler(spec) => {
+                    let nid = layer.node_id;
+                    imported_ruler_count += 1;
+                    tx_cmds.push(KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: nid,
+                        parent: NodeId(0),
+                        index: None,
+                        name: layer.name,
+                        kind: NodeKind::Ruler(spec),
+                        semantic: SemanticMeta::default(),
+                    }));
+                    tx_cmds.push(KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
+                        node_id: nid,
+                        patch: saier_command::NodePropsPatch {
+                            visible: Some(layer.visible),
+                            opacity: Some(layer.opacity),
+                            blend_mode: Some(layer.blend_mode),
+                            locked: Some(layer.locked),
+                            ..Default::default()
+                        },
+                    }));
+                }
+                PreparedKind::SelectionLayer { deltas, .. } => {
+                    let nid = layer.node_id;
+                    imported_selection_layer_count += 1;
+                    tx_cmds.push(KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: nid,
+                        parent: NodeId(0),
+                        index: None,
+                        name: layer.name,
+                        kind: NodeKind::Raster,
+                        semantic: SemanticMeta {
+                            tags: vec!["sai2_selection".to_owned()],
+                            ..Default::default()
+                        },
+                    }));
+                    tx_cmds.push(KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
+                        node_id: nid,
+                        patch: saier_command::NodePropsPatch {
+                            visible: Some(false),
+                            opacity: Some(layer.opacity),
+                            blend_mode: Some(layer.blend_mode),
+                            locked: Some(layer.locked),
+                            selection_source: Some(true),
+                            ..Default::default()
+                        },
+                    }));
+                    if !deltas.is_empty() {
+                        tx_cmds.push(KernelCommand::PatchRasterTiles {
+                            layer_id: nid,
+                            deltas,
+                            source_meta: None,
+                        });
+                    }
+                }
+                _ => {}
+            }
         }
     } else {
         if let Some(bg_rgb) = canvas_background_srgb(&header) {
@@ -1008,6 +1495,13 @@ pub fn decode_sai2_bytes_with_limits(
             let pid = resolved_parent_sai.remove(&layer.sai_id).unwrap_or(0);
             children_by_parent.entry(pid).or_default().push(layer);
         }
+        for siblings in children_by_parent.values_mut() {
+            siblings.reverse();
+            let ordered =
+                preserve_clipping_chains_around_selection_layers(std::mem::take(siblings));
+            *siblings = ordered;
+            siblings.reverse();
+        }
 
         emit_children_reversed_iterative(
             &mut children_by_parent,
@@ -1017,10 +1511,11 @@ pub fn decode_sai2_bytes_with_limits(
             &mut imported_group_count,
             &mut imported_mask_count,
             &mut imported_ruler_count,
+            &mut imported_selection_layer_count,
         );
     }
 
-    let selection_mask = decode_selection_mask_chunks(
+    let selection_mask = match decode_selection_mask_chunks(
         &selection_chunks,
         header.width,
         header.height,
@@ -1028,7 +1523,11 @@ pub fn decode_sai2_bytes_with_limits(
         &mut decoded_tile_count,
         limits.max_decoded_tiles,
         &mut diagnostics,
-    )?;
+    )? {
+        DecodedSelectionChunks::Mask(mask) => Some(mask),
+        DecodedSelectionChunks::ExplicitEmpty => None,
+        DecodedSelectionChunks::Absent => selection_layer_fallback_mask,
+    };
 
     if !tx_cmds.is_empty() {
         store
@@ -1056,6 +1555,7 @@ pub fn decode_sai2_bytes_with_limits(
             imported_group_count,
             imported_mask_count,
             imported_ruler_count,
+            imported_selection_layer_count,
             used_integrated_fallback,
             diagnostics,
         },
@@ -1139,6 +1639,43 @@ fn resolve_and_validate_hierarchy(
     Ok(resolved)
 }
 
+fn preserve_clipping_chains_around_selection_layers(
+    bottom_to_top: Vec<PreparedLayer>,
+) -> Vec<PreparedLayer> {
+    let len = bottom_to_top.len();
+    let mut is_clipped_after: Vec<bool> = vec![false; len];
+    let mut next_real_clipped = false;
+    for (i, layer) in bottom_to_top.iter().enumerate().rev() {
+        if !matches!(
+            layer.kind,
+            PreparedKind::Ruler(_) | PreparedKind::SelectionLayer { .. }
+        ) {
+            next_real_clipped = layer.clipping_mask;
+        }
+        is_clipped_after[i] = next_real_clipped;
+    }
+
+    let mut out = Vec::with_capacity(len);
+    let mut deferred_selections: Vec<PreparedLayer> = Vec::new();
+    for (i, layer) in bottom_to_top.into_iter().enumerate() {
+        if matches!(layer.kind, PreparedKind::SelectionLayer { .. }) {
+            if is_clipped_after[i] {
+                deferred_selections.push(layer);
+            } else {
+                out.push(layer);
+            }
+        } else if matches!(layer.kind, PreparedKind::Ruler(_)) || layer.clipping_mask {
+            out.push(layer);
+        } else {
+            out.append(&mut deferred_selections);
+            out.push(layer);
+        }
+    }
+    out.append(&mut deferred_selections);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_children_reversed_iterative(
     children_by_parent: &mut HashMap<u32, Vec<PreparedLayer>>,
     tx_cmds: &mut Vec<KernelCommand>,
@@ -1147,6 +1684,7 @@ fn emit_children_reversed_iterative(
     imported_group_count: &mut usize,
     imported_mask_count: &mut usize,
     imported_ruler_count: &mut usize,
+    imported_selection_layer_count: &mut usize,
 ) {
     let mut stack: Vec<(NodeId, PreparedLayer)> = Vec::new();
     if let Some(root_children) = children_by_parent.remove(&0) {
@@ -1160,6 +1698,7 @@ fn emit_children_reversed_iterative(
         let sai_id = layer.sai_id;
         let nid = layer.node_id;
         let is_group = matches!(layer.kind, PreparedKind::Group);
+        let is_selection_layer = matches!(layer.kind, PreparedKind::SelectionLayer { .. });
 
         let node_kind = match &layer.kind {
             PreparedKind::Group => {
@@ -1168,6 +1707,10 @@ fn emit_children_reversed_iterative(
             }
             PreparedKind::Raster(_) => {
                 *imported_layer_count += 1;
+                NodeKind::Raster
+            }
+            PreparedKind::SelectionLayer { .. } => {
+                *imported_selection_layer_count += 1;
                 NodeKind::Raster
             }
             PreparedKind::Vector { .. } => {
@@ -1180,13 +1723,22 @@ fn emit_children_reversed_iterative(
             }
         };
 
+        let semantic = if is_selection_layer {
+            SemanticMeta {
+                tags: vec!["sai2_selection".to_owned()],
+                ..Default::default()
+            }
+        } else {
+            SemanticMeta::default()
+        };
+
         tx_cmds.push(KernelCommand::MutateSceneTree(TreeOp::CreateNode {
             id: nid,
             parent: parent_nid,
             index: None,
             name: layer.name,
             kind: node_kind,
-            semantic: SemanticMeta::default(),
+            semantic,
         }));
         tx_cmds.push(KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
             node_id: nid,
@@ -1197,14 +1749,16 @@ fn emit_children_reversed_iterative(
                 clipping_mask: Some(layer.clipping_mask),
                 lock_alpha: Some(layer.lock_alpha),
                 watercolor_fringe: Some(layer.watercolor_fringe),
+                watercolor_fringe_radius: Some(layer.watercolor_fringe_radius),
                 locked: Some(layer.locked),
                 selection_source: Some(layer.selection_source),
+                paper_texture: layer.paper_texture.map(Some),
                 ..Default::default()
             },
         }));
 
         match layer.kind {
-            PreparedKind::Raster(deltas) => {
+            PreparedKind::Raster(deltas) | PreparedKind::SelectionLayer { deltas, .. } => {
                 if !deltas.is_empty() {
                     tx_cmds.push(KernelCommand::PatchRasterTiles {
                         layer_id: nid,
@@ -1495,13 +2049,22 @@ struct ParsedSai2Layer {
     mask_bounds: Option<MaskBounds>,
     lmsk: Option<LmskDescriptor>,
     watercolor_fringe: f32,
+    watercolor_fringe_radius: f32,
     has_layer_texture: bool,
+    texture_name: Option<String>,
+    texture_enabled: Option<bool>,
+    texture_scale: Option<f32>,
+    texture_strength: Option<f32>,
     name: String,
 }
 
 enum PreparedKind {
     Group,
     Raster(Vec<TileDelta>),
+    SelectionLayer {
+        deltas: Vec<TileDelta>,
+        _originally_visible: bool,
+    },
     Vector {
         strokes: Vec<VectorStroke>,
         tile_deltas: Vec<TileDelta>,
@@ -1523,8 +2086,10 @@ struct PreparedLayer {
     clipping_mask: bool,
     lock_alpha: bool,
     watercolor_fringe: f32,
+    watercolor_fringe_radius: f32,
     locked: bool,
     selection_source: bool,
+    paper_texture: Option<LayerPaperTexture>,
     mask_tiles: Option<StoredMaskTiles>,
 }
 
@@ -1694,7 +2259,12 @@ fn parse_layr_chunk(blob: &[u8]) -> Result<ParsedSai2Layer, StorageError> {
     let mut mask_bounds = None;
     let mut lmsk = None;
     let mut watercolor_fringe = 0.0_f32;
+    let mut watercolor_fringe_radius = DEFAULT_WATERCOLOR_FRINGE_RADIUS;
     let mut has_layer_texture = false;
+    let mut texture_name = None;
+    let mut texture_enabled = None;
+    let mut texture_scale = None;
+    let mut texture_strength = None;
     let mut name = String::new();
 
     let mut pos = SAI2_LAYR_HEADER_LEN;
@@ -1768,10 +2338,36 @@ fn parse_layr_chunk(blob: &[u8]) -> Result<ParsedSai2Layer, StorageError> {
                 }
             }
             b"frng" | b"peff" => {
-                if val.len() >= 2 {
+                if val.len() >= 12 {
+                    let w0 = read_u32_le(val, 0)?;
+                    let w1 = read_u32_le(val, 4)?;
+                    let w2 = read_u32_le(val, 8)?;
+                    if w0 <= 1 && w1 <= 100 && w2 <= 64 {
+                        let enabled = w0 != 0;
+                        let strength = (w1 as f32 / 100.0).clamp(0.0, 1.0);
+                        watercolor_fringe = if enabled { strength } else { 0.0 };
+                        watercolor_fringe_radius = if w2 > 0 {
+                            clamp_watercolor_fringe_radius(w2 as f32)
+                        } else {
+                            DEFAULT_WATERCOLOR_FRINGE_RADIUS
+                        };
+                        continue;
+                    }
+                }
+                if val.len() >= 3 {
                     let enabled = val[0] != 0;
                     let strength = f32::from(val[1].min(100)) / 100.0;
                     watercolor_fringe = if enabled { strength } else { 0.0 };
+                    watercolor_fringe_radius = if val[2] > 0 {
+                        clamp_watercolor_fringe_radius(f32::from(val[2]))
+                    } else {
+                        DEFAULT_WATERCOLOR_FRINGE_RADIUS
+                    };
+                } else if val.len() == 2 {
+                    let enabled = val[0] != 0;
+                    let strength = f32::from(val[1].min(100)) / 100.0;
+                    watercolor_fringe = if enabled { strength } else { 0.0 };
+                    watercolor_fringe_radius = LEGACY_WATERCOLOR_FRINGE_RADIUS;
                 }
             }
             b"mpar" | b"mask" => {
@@ -1813,8 +2409,26 @@ fn parse_layr_chunk(blob: &[u8]) -> Result<ParsedSai2Layer, StorageError> {
                     visible = val[0] != 0;
                 }
             }
-            b"texn" | b"texp" => {
-                has_layer_texture = true;
+            b"texn" => {
+                if let Some(decoded) = decode_sai2_texture_name(val) {
+                    has_layer_texture = true;
+                    texture_name = Some(decoded);
+                }
+            }
+            b"texp" => {
+                let (en, sc, st) = decode_sai2_texp(val);
+                if en.is_some() || sc.is_some() || st.is_some() {
+                    has_layer_texture = true;
+                }
+                if let Some(v) = en {
+                    texture_enabled = Some(v);
+                }
+                if let Some(v) = sc {
+                    texture_scale = Some(v);
+                }
+                if let Some(v) = st {
+                    texture_strength = Some(v);
+                }
             }
             _ => {}
         }
@@ -1842,8 +2456,230 @@ fn parse_layr_chunk(blob: &[u8]) -> Result<ParsedSai2Layer, StorageError> {
         mask_bounds,
         lmsk,
         watercolor_fringe,
+        watercolor_fringe_radius,
         has_layer_texture,
+        texture_name,
+        texture_enabled,
+        texture_scale,
+        texture_strength,
         name: format_sai2_layer_name(&name, name_number),
+    })
+}
+
+fn decode_sai2_texture_name(val: &[u8]) -> Option<String> {
+    if val.len() >= 2 {
+        let char_count = u16::from_le_bytes([val[0], val[1]]) as usize;
+        if char_count > 0 && 2 + char_count.saturating_mul(2) == val.len() {
+            let units: Vec<u16> = val[2..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&u| u != 0)
+                .collect();
+            let decoded = String::from_utf16_lossy(&units).trim().to_owned();
+            if !decoded.is_empty() {
+                return Some(decoded);
+            }
+        }
+    }
+
+    if val.len() >= 4
+        && val.len().is_multiple_of(2)
+        && val
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|c| c[1] == 0 && (c[0] == 0 || (0x20..=0x7e).contains(&c[0])))
+        && val.as_chunks::<2>().0.iter().any(|c| c[0] != 0)
+    {
+        let units: Vec<u16> = val
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&u| u != 0)
+            .collect();
+        let decoded = String::from_utf16_lossy(&units).trim().to_owned();
+        if !decoded.is_empty() {
+            return Some(decoded);
+        }
+    }
+
+    let start = val.iter().position(|&b| b != 0).unwrap_or(val.len());
+    let end = val
+        .iter()
+        .rposition(|&b| b != 0)
+        .map_or(start, |idx| idx + 1);
+    if start < end {
+        if let Ok(utf8) = std::str::from_utf8(&val[start..end]) {
+            let trimmed = utf8.trim();
+            if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+
+    if val.len() >= 2 && val.len().is_multiple_of(2) {
+        let units: Vec<u16> = val
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&u| u != 0)
+            .collect();
+        let decoded = String::from_utf16_lossy(&units).trim().to_owned();
+        if !decoded.is_empty() {
+            return Some(decoded);
+        }
+    }
+
+    None
+}
+
+fn decode_sai2_texp(val: &[u8]) -> (Option<bool>, Option<f32>, Option<f32>) {
+    if val.len() >= 12 {
+        if let (Ok(w0), Ok(w1), Ok(w2)) = (
+            read_u32_le(val, 0),
+            read_u32_le(val, 4),
+            read_u32_le(val, 8),
+        ) {
+            if w0 <= 1 && w1 <= 1000 && w2 <= 100 {
+                return (
+                    Some(w0 != 0),
+                    (w1 > 0).then(|| (w1 as f32 / 100.0).clamp(0.1, 10.0)),
+                    Some((w2 as f32 / 100.0).clamp(0.0, 1.0)),
+                );
+            }
+        }
+    }
+    if val.len() >= 8 {
+        if let (Ok(w0), Ok(w1)) = (read_u32_le(val, 0), read_u32_le(val, 4)) {
+            if w0 <= 1000 && w1 <= 100 {
+                return (
+                    None,
+                    (w0 > 0).then(|| (w0 as f32 / 100.0).clamp(0.1, 10.0)),
+                    Some((w1 as f32 / 100.0).clamp(0.0, 1.0)),
+                );
+            }
+        }
+        if let (Ok(f0), Ok(f1)) = (read_f32_le(val, 0), read_f32_le(val, 4)) {
+            if f0.is_finite()
+                && f1.is_finite()
+                && (0.05..=20.0).contains(&f0)
+                && (0.0..=1.0).contains(&f1)
+            {
+                return (None, Some(f0.clamp(0.1, 10.0)), Some(f1.clamp(0.0, 1.0)));
+            }
+        }
+    }
+    if val.len() >= 4 {
+        let u0 = u16::from_le_bytes([val[0], val[1]]);
+        let u1 = u16::from_le_bytes([val[2], val[3]]);
+        if u0 > 0 && u0 <= 1000 && u1 <= 100 {
+            return (
+                None,
+                Some((f32::from(u0) / 100.0).clamp(0.1, 10.0)),
+                Some((f32::from(u1) / 100.0).clamp(0.0, 1.0)),
+            );
+        }
+    }
+    if val.len() == 2 {
+        return (
+            None,
+            (val[1] > 0).then(|| (f32::from(val[1]) / 100.0).clamp(0.1, 10.0)),
+            Some(f32::from(val[0].min(100)) / 100.0),
+        );
+    }
+    if val.len() == 1 {
+        return (None, None, Some(f32::from(val[0].min(100)) / 100.0));
+    }
+    (None, None, None)
+}
+
+fn map_sai2_texture_name_to_kind(name: &str) -> (&'static str, bool) {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.contains("canvas")
+        || lower.contains("cnvs")
+        || lower.contains("linen")
+        || name.contains("画布")
+        || name.contains("キャンバス")
+    {
+        ("canvas", true)
+    } else if lower.contains("water")
+        || lower.contains("wcol")
+        || lower.contains("cold")
+        || name.contains("水彩")
+        || name.contains("荒目")
+    {
+        ("watercolor", true)
+    } else if lower.contains("noise")
+        || lower.contains("nois")
+        || lower.contains("grain")
+        || name.contains("噪点")
+        || name.contains("ノイズ")
+    {
+        ("noise", true)
+    } else if lower.contains("paper")
+        || lower.contains("papr")
+        || lower.contains("rough")
+        || lower.contains("sketch")
+        || name.contains("纸")
+        || name.contains("紙")
+    {
+        ("paper", true)
+    } else {
+        ("paper", false)
+    }
+}
+
+fn resolve_sai2_layer_paper_texture(
+    layer: &ParsedSai2Layer,
+    diagnostics: &mut Vec<Sai2ImportDiagnostic>,
+) -> Option<LayerPaperTexture> {
+    if !layer.has_layer_texture {
+        return None;
+    }
+    if layer.texture_name.is_none()
+        && layer.texture_strength.is_none()
+        && layer.texture_scale.is_none()
+        && layer.texture_enabled != Some(true)
+    {
+        return None;
+    }
+    if layer.texture_enabled == Some(false) || layer.texture_strength.is_some_and(|s| s <= 0.001) {
+        return None;
+    }
+    let (kind, exact) = match layer.texture_name.as_deref() {
+        Some(raw_name) => {
+            let lower = raw_name.trim().to_ascii_lowercase();
+            if matches!(lower.as_str(), "" | "none" | "无" | "なし") {
+                return None;
+            }
+            map_sai2_texture_name_to_kind(raw_name)
+        }
+        None => ("paper", true),
+    };
+    if !exact {
+        diagnostics.push(Sai2ImportDiagnostic {
+            severity: Sai2ImportDiagnosticSeverity::Info,
+            code: "layer_texture_approximated".to_owned(),
+            layer_id: Some(layer.layer_id),
+            layer_name: Some(layer.name.clone()),
+            message: format!(
+                "Layer paper texture '{}' on '{}' was approximated using '{kind}' preset.",
+                layer.texture_name.as_deref().unwrap_or(""),
+                layer.name
+            ),
+        });
+    }
+    Some(LayerPaperTexture {
+        kind: kind.to_owned(),
+        scale: layer
+            .texture_scale
+            .unwrap_or(1.0)
+            .clamp(MIN_LAYER_PAPER_SCALE, MAX_LAYER_PAPER_SCALE),
+        strength: layer.texture_strength.unwrap_or(0.35).clamp(0.0, 1.0),
     })
 }
 
@@ -2316,6 +3152,7 @@ fn convert_liwk_to_vector_strokes(
                 tilt_x: 0.0,
                 tilt_y: 0.0,
                 corner: (p.flags & 1) != 0,
+                ..VectorPoint::default()
             });
         } else {
             let mut pending_end_pressure: Option<f32> = None;
@@ -2341,6 +3178,7 @@ fn convert_liwk_to_vector_strokes(
                     tilt_x: 0.0,
                     tilt_y: 0.0,
                     corner,
+                    ..VectorPoint::default()
                 });
 
                 if idx + 1 < src.points.len() {
@@ -2403,9 +3241,7 @@ fn convert_liwk_to_vector_strokes(
                             x: pt[0],
                             y: pt[1],
                             pressure: interp_p.clamp(0.0, 1.0),
-                            tilt_x: 0.0,
-                            tilt_y: 0.0,
-                            corner: false,
+                            ..VectorPoint::default()
                         });
                     }
                 } else if let Some(seg_pressures) = pressures_by_seg.get(&p.id) {
@@ -2537,7 +3373,7 @@ fn decode_pers_chunk(blob: &[u8], canvas_w: u32, canvas_h: u32) -> Option<RulerL
     if blob.len() < 8 {
         return None;
     }
-    let mut pos = if &blob[0..4] == b"pers" {
+    let mut pos = if matches!(&blob[0..4], b"pers" | b"pgrd" | b"rulr") {
         4usize
     } else {
         0usize
@@ -2548,6 +3384,13 @@ fn decode_pers_chunk(blob: &[u8], canvas_w: u32, canvas_h: u32) -> Option<RulerL
         ..RulerLayerSpec::default()
     };
     let mut saw_field = false;
+    let mut explicit_kind = false;
+    let mut saw_vp1 = false;
+    let mut saw_vp2 = false;
+    let mut saw_vp3 = false;
+    let mut saw_radii = false;
+    let mut saw_angle = false;
+    let mut saw_horizon = false;
 
     while pos + 4 <= blob.len() {
         let tag = [blob[pos], blob[pos + 1], blob[pos + 2], blob[pos + 3]];
@@ -2562,37 +3405,72 @@ fn decode_pers_chunk(blob: &[u8], canvas_w: u32, canvas_h: u32) -> Option<RulerL
         pos = end;
 
         match &tag {
-            b"kind" | b"mode" => {
+            b"kind" | b"mode" | b"type" => {
                 if val.len() >= 4 {
-                    spec.kind = match read_u32_le(val, 0).ok()? {
-                        1 => RulerLayerKind::Perspective1P,
-                        2 => RulerLayerKind::Perspective2P,
-                        3 => RulerLayerKind::Perspective3P,
-                        4 => RulerLayerKind::Ellipse,
-                        5 => RulerLayerKind::Parallel,
-                        _ => return None,
+                    let ktag = [val[0], val[1], val[2], val[3]];
+                    spec.kind = match &ktag {
+                        b"prl " | b"para" => RulerLayerKind::Parallel,
+                        b"elps" | b"ellp" => RulerLayerKind::Ellipse,
+                        b"conc" => RulerLayerKind::Concentric,
+                        b"radl" | b"radi" => RulerLayerKind::Radial,
+                        b"1pt " | b"vp1 " | b"p1  " => RulerLayerKind::Perspective1P,
+                        b"2pt " | b"vp2 " | b"p2  " => RulerLayerKind::Perspective2P,
+                        b"3pt " | b"vp3 " | b"p3  " => RulerLayerKind::Perspective3P,
+                        _ => match read_u32_le(val, 0).ok()? {
+                            0 | 5 => RulerLayerKind::Parallel,
+                            1 => RulerLayerKind::Perspective1P,
+                            2 => RulerLayerKind::Perspective2P,
+                            3 => RulerLayerKind::Perspective3P,
+                            4 => RulerLayerKind::Ellipse,
+                            6 => RulerLayerKind::Concentric,
+                            7 => RulerLayerKind::Radial,
+                            _ => return None,
+                        },
                     };
+                    explicit_kind = true;
                     saw_field = true;
                 }
             }
             b"vp1 " => {
                 spec.vp_a = decode_pers_vec2(val)?;
+                saw_vp1 = true;
                 saw_field = true;
             }
             b"vp2 " => {
                 spec.vp_b = decode_pers_vec2(val)?;
+                saw_vp2 = true;
                 saw_field = true;
             }
             b"vp3 " => {
                 spec.vp_c = decode_pers_vec2(val)?;
+                saw_vp3 = true;
                 saw_field = true;
             }
-            b"orig" => {
+            b"vp  " | b"axis" => {
+                let (stride, count) = match val.len() {
+                    48 => (16usize, 3usize),
+                    32 => (16usize, 2usize),
+                    24 => (8usize, 3usize),
+                    16 => (8usize, 2usize),
+                    _ => return None,
+                };
+                spec.vp_a = decode_pers_vec2(&val[0..stride])?;
+                spec.vp_b = decode_pers_vec2(&val[stride..stride * 2])?;
+                saw_vp1 = true;
+                saw_vp2 = true;
+                if count >= 3 {
+                    spec.vp_c = decode_pers_vec2(&val[stride * 2..stride * 3])?;
+                    saw_vp3 = true;
+                }
+                saw_field = true;
+            }
+            b"orig" | b"cent" | b"cntr" => {
                 spec.origin = decode_pers_vec2(val)?;
                 saw_field = true;
             }
-            b"radi" => {
+            b"radi" | b"rad " | b"size" => {
                 spec.radii = decode_pers_vec2(val)?;
+                saw_radii = true;
                 saw_field = true;
             }
             b"angl" => {
@@ -2600,8 +3478,54 @@ fn decode_pers_chunk(blob: &[u8], canvas_w: u32, canvas_h: u32) -> Option<RulerL
                     let a = read_f32_le(val, 0).ok()?;
                     if a.is_finite() {
                         spec.angle_rad = a;
+                        saw_angle = true;
                         saw_field = true;
                     }
+                }
+            }
+            b"deg " => {
+                if val.len() >= 4 {
+                    let deg = read_f32_le(val, 0).ok()?;
+                    if deg.is_finite() {
+                        spec.angle_rad = deg.to_radians();
+                        saw_angle = true;
+                        saw_field = true;
+                    }
+                }
+            }
+            b"horz" | b"hriz" => {
+                let y = if val.len() >= 8 {
+                    read_f64_le(val, 0).ok()? as f32
+                } else if val.len() >= 4 {
+                    read_f32_le(val, 0).ok()?
+                } else {
+                    return None;
+                };
+                if y.is_finite() && y.abs() <= 1_000_000.0 {
+                    spec.origin[1] = y;
+                    if !saw_vp1 {
+                        spec.vp_a[1] = y;
+                    }
+                    if !saw_vp2 {
+                        spec.vp_b[1] = y;
+                    }
+                    saw_horizon = true;
+                    saw_field = true;
+                }
+            }
+            b"opac" => {
+                if val.len() >= 4 {
+                    let raw_u = read_u32_le(val, 0).ok()?;
+                    if raw_u <= 100 {
+                        spec.guide_opacity = ((raw_u as f32) / 100.0).clamp(0.05, 1.0);
+                    } else {
+                        let raw_f = read_f32_le(val, 0).ok()?;
+                        if raw_f.is_finite() {
+                            spec.guide_opacity = raw_f.clamp(0.05, 1.0);
+                        }
+                    }
+                } else if !val.is_empty() {
+                    spec.guide_opacity = (f32::from(val[0].min(100)) / 100.0).clamp(0.05, 1.0);
                 }
             }
             b"grid" => {
@@ -2633,6 +3557,22 @@ fn decode_pers_chunk(blob: &[u8], canvas_w: u32, canvas_h: u32) -> Option<RulerL
         }
     }
 
+    if saw_field && !explicit_kind {
+        spec.kind = if saw_vp3 {
+            RulerLayerKind::Perspective3P
+        } else if saw_vp2 || saw_horizon {
+            RulerLayerKind::Perspective2P
+        } else if saw_vp1 {
+            RulerLayerKind::Perspective1P
+        } else if saw_radii {
+            RulerLayerKind::Ellipse
+        } else if saw_angle {
+            RulerLayerKind::Parallel
+        } else {
+            spec.kind
+        };
+    }
+
     saw_field.then_some(spec)
 }
 
@@ -2654,8 +3594,152 @@ fn decode_pers_vec2(val: &[u8]) -> Option<[f32; 2]> {
 }
 
 // ---------------------------------------------------------------------------
-// Selection Mask (`mask` chunk) Decoder
+// Selection Mask (`mask` / `sel ` chunk) Decoder
 // ---------------------------------------------------------------------------
+
+#[inline]
+fn selection_density14_to_alpha_rgba16(val: u16) -> [u16; 4] {
+    let au16 = f32_to_u16((f32::from(val) / 16_384.0).clamp(0.0, 1.0));
+    [au16; 4]
+}
+
+#[inline]
+fn selection_density14_to_tinted_rgba16(val: u16) -> [u16; 4] {
+    let alpha = (f32::from(val) / 16_384.0).clamp(0.0, 1.0);
+    if alpha <= 0.0 {
+        return [0; 4];
+    }
+    [
+        f32_to_u16(srgb_to_linear_f32(0.22) * alpha),
+        f32_to_u16(srgb_to_linear_f32(0.56) * alpha),
+        f32_to_u16(srgb_to_linear_f32(1.0) * alpha),
+        f32_to_u16(alpha),
+    ]
+}
+
+type SelectionDpcmHeader<'a> = (i32, i32, u32, u32, &'a [u8]);
+
+fn parse_selection_dpcm_header(
+    blob: &[u8],
+    default_bounds: (i32, i32, u32, u32),
+) -> Result<Option<SelectionDpcmHeader<'_>>, StorageError> {
+    let payload = if blob.len() >= 8 && matches!(&blob[0..4], b"mask" | b"sel ") {
+        let rest = &blob[4..];
+        if (rest.len() >= 4 && &rest[0..4] == b"dpcm")
+            || (rest.len() >= 20 && &rest[16..20] == b"dpcm")
+        {
+            rest
+        } else {
+            blob
+        }
+    } else {
+        blob
+    };
+
+    if payload.len() >= 4 && &payload[0..4] == b"dpcm" {
+        Ok(Some((
+            default_bounds.0,
+            default_bounds.1,
+            default_bounds.2,
+            default_bounds.3,
+            payload,
+        )))
+    } else if payload.len() >= 20 && &payload[16..20] == b"dpcm" {
+        let tx = read_i32_le(payload, 0)?;
+        let ty = read_i32_le(payload, 4)?;
+        let tw = read_u32_le(payload, 8)?;
+        let th = read_u32_le(payload, 12)?;
+        if tw > MAX_SUBTILE_GRID_DIM || th > MAX_SUBTILE_GRID_DIM {
+            return Err(StorageError::InvalidFormat(
+                "SAI2 selection mask grid exceeds safety limit".to_owned(),
+            ));
+        }
+        Ok(Some((tx, ty, tw, th, &payload[16..])))
+    } else {
+        Ok(None)
+    }
+}
+
+type DecodedSelectionLayerTiles = (Vec<TileDelta>, BTreeMap<TileCoord, TileId>);
+
+#[allow(clippy::too_many_arguments)]
+fn decode_and_store_sel_layer_tiles(
+    blob: &[u8],
+    tile_x: i32,
+    tile_y: i32,
+    tile_w: u32,
+    tile_h: u32,
+    store: &mut DocumentStore,
+    decoded_tile_count: &mut usize,
+    max_decoded_tiles: usize,
+) -> Result<Option<DecodedSelectionLayerTiles>, StorageError> {
+    if blob.is_empty() && tile_w == 0 && tile_h == 0 {
+        return Ok(Some((Vec::new(), BTreeMap::new())));
+    }
+    let Some((eff_tx, eff_ty, eff_tw, eff_th, dpcm_slice)) =
+        parse_selection_dpcm_header(blob, (tile_x, tile_y, tile_w, tile_h))?
+    else {
+        return Ok(None);
+    };
+
+    let mut map: HashMap<TileCoord, TileBuffer> = HashMap::new();
+    decode_dpcm_block_rows::<1, _>(
+        dpcm_slice,
+        "sel",
+        eff_tx,
+        eff_ty,
+        eff_tw,
+        eff_th,
+        |tx, ty, block| match block {
+            SparseBlockData::Solid([val]) => {
+                if val == 0 {
+                    return Ok(());
+                }
+                let px = selection_density14_to_tinted_rgba16(val);
+                write_solid_subtile_rgba16(
+                    &mut map,
+                    tx,
+                    ty,
+                    px,
+                    decoded_tile_count,
+                    max_decoded_tiles,
+                )
+            }
+            SparseBlockData::Planes(deltas) => {
+                let plane = reconstruct_14bit_plane(deltas);
+                write_selection_subtile_into_map(
+                    &mut map,
+                    tx,
+                    ty,
+                    &plane,
+                    selection_density14_to_tinted_rgba16,
+                    decoded_tile_count,
+                    max_decoded_tiles,
+                )
+            }
+        },
+    )?;
+
+    let mut deltas = Vec::with_capacity(map.len());
+    let mut tile_bt = BTreeMap::new();
+    for (coord, buf) in map {
+        if let Some(tid) = store.pool_mut().insert(buf) {
+            tile_bt.insert(coord, tid);
+            deltas.push(TileDelta {
+                coord,
+                before: None,
+                after: Some(tid),
+            });
+        }
+    }
+    Ok(Some((deltas, tile_bt)))
+}
+
+enum DecodedSelectionChunks {
+    Absent,
+    ExplicitEmpty,
+    Mask(SelectionMask),
+}
 
 fn decode_selection_mask_chunks(
     selection_chunks: &[&[u8]],
@@ -2665,34 +3749,17 @@ fn decode_selection_mask_chunks(
     decoded_tile_count: &mut usize,
     max_decoded_tiles: usize,
     diagnostics: &mut Vec<Sai2ImportDiagnostic>,
-) -> Result<Option<SelectionMask>, StorageError> {
+) -> Result<DecodedSelectionChunks, StorageError> {
     if selection_chunks.is_empty() {
-        return Ok(None);
+        return Ok(DecodedSelectionChunks::Absent);
     }
 
+    let mut decoded_any_chunk = false;
+    let default_bounds = (0i32, 0i32, canvas_w.div_ceil(32), canvas_h.div_ceil(32));
     for &blob in selection_chunks {
-        let (tile_x, tile_y, tile_w, tile_h, dpcm_slice) = if blob.len() >= 4
-            && &blob[0..4] == b"dpcm"
-        {
-            (
-                0i32,
-                0i32,
-                canvas_w.div_ceil(32),
-                canvas_h.div_ceil(32),
-                blob,
-            )
-        } else if blob.len() >= 20 && &blob[16..20] == b"dpcm" {
-            let tx = read_i32_le(blob, 0)?;
-            let ty = read_i32_le(blob, 4)?;
-            let tw = read_u32_le(blob, 8)?;
-            let th = read_u32_le(blob, 12)?;
-            if tw > MAX_SUBTILE_GRID_DIM || th > MAX_SUBTILE_GRID_DIM {
-                return Err(StorageError::InvalidFormat(
-                    "SAI2 selection mask grid exceeds safety limit".to_owned(),
-                ));
-            }
-            (tx, ty, tw, th, &blob[16..])
-        } else {
+        let Some((tile_x, tile_y, tile_w, tile_h, dpcm_slice)) =
+            parse_selection_dpcm_header(blob, default_bounds)?
+        else {
             diagnostics.push(Sai2ImportDiagnostic {
                 severity: Sai2ImportDiagnosticSeverity::Warning,
                 code: "selection_mask_omitted".to_owned(),
@@ -2716,12 +3783,11 @@ fn decode_selection_mask_chunks(
                     if val == 0 {
                         return Ok(());
                     }
-                    let au16 = f32_to_u16((f32::from(val) / 16_384.0).clamp(0.0, 1.0));
                     write_solid_subtile_rgba16(
                         &mut tile_map,
                         tx,
                         ty,
-                        [au16; 4],
+                        selection_density14_to_alpha_rgba16(val),
                         decoded_tile_count,
                         max_decoded_tiles,
                     )
@@ -2733,12 +3799,14 @@ fn decode_selection_mask_chunks(
                         tx,
                         ty,
                         &plane,
+                        selection_density14_to_alpha_rgba16,
                         decoded_tile_count,
                         max_decoded_tiles,
                     )
                 }
             },
         )?;
+        decoded_any_chunk = true;
 
         if !tile_map.is_empty() {
             let mut bt: BTreeMap<TileCoord, TileId> = BTreeMap::new();
@@ -2749,12 +3817,16 @@ fn decode_selection_mask_chunks(
             }
             let sel = SelectionMask::from_layer_alpha(&bt, store.pool(), canvas_w, canvas_h);
             if !sel.is_empty() {
-                return Ok(Some(sel));
+                return Ok(DecodedSelectionChunks::Mask(sel));
             }
         }
     }
 
-    Ok(None)
+    Ok(if decoded_any_chunk {
+        DecodedSelectionChunks::ExplicitEmpty
+    } else {
+        DecodedSelectionChunks::Absent
+    })
 }
 
 fn write_selection_subtile_into_map(
@@ -2762,6 +3834,7 @@ fn write_selection_subtile_into_map(
     tx: i32,
     ty: i32,
     plane: &[u16; SAI2_SUBTILE_PIXELS],
+    pixel_for_density: fn(u16) -> [u16; 4],
     decoded_tile_count: &mut usize,
     max_decoded_tiles: usize,
 ) -> Result<(), StorageError> {
@@ -2785,7 +3858,6 @@ fn write_selection_subtile_into_map(
                 continue;
             }
             let doc_x = doc_x_i64 as i32;
-            let au16 = f32_to_u16((f32::from(raw) / 16_384.0).clamp(0.0, 1.0));
             let coord = TileCoord::from_pixel(doc_x, doc_y);
             let (ox, oy) = coord.pixel_origin();
             let lx = (doc_x - ox) as u32;
@@ -2797,7 +3869,7 @@ fn write_selection_subtile_into_map(
                 max_decoded_tiles,
                 None,
             )?;
-            buf.set_pixel(lx, ly, [au16; 4]);
+            buf.set_pixel(lx, ly, pixel_for_density(raw));
         }
     }
     Ok(())
@@ -2811,7 +3883,8 @@ fn write_selection_subtile_into_map(
 fn decode_and_store_attached_mask(
     layer: &ParsedSai2Layer,
     mpix_by_id: &HashMap<u32, &[u8]>,
-    override_entry: Option<(MaskBounds, bool, &[u8])>,
+    sel_by_id: &HashMap<u32, &[u8]>,
+    override_entry: Option<(u32, MaskBounds, bool, &[u8])>,
     canvas_w: u32,
     canvas_h: u32,
     layer_coords: &[TileCoord],
@@ -2820,11 +3893,53 @@ fn decode_and_store_attached_mask(
     total_mask_entries: &mut usize,
     limits: &Sai2DecodeLimits,
     opaque_reveal_tile_id: &mut Option<TileId>,
+    consumed_sel_ids: &mut HashSet<u32>,
+    resolved_attached_sel_ids: &mut HashSet<u32>,
     diagnostics: &mut Vec<Sai2ImportDiagnostic>,
 ) -> Result<Option<StoredMaskTiles>, StorageError> {
     let (bounds, enabled, blob) = if let Some(lmsk) = layer.lmsk {
         if let Some(blob) = mpix_by_id.get(&lmsk.mask_object_id).copied() {
+            consumed_sel_ids.insert(lmsk.mask_object_id);
+            resolved_attached_sel_ids.insert(lmsk.mask_object_id);
             (lmsk.bounds, lmsk.enabled && layer.mask_enabled, blob)
+        } else if let Some(raw_blob) = sel_by_id.get(&lmsk.mask_object_id).copied() {
+            let (resolved_bounds, dpcm_blob) = if let Some((tx, ty, tw, th, dpcm_slice)) =
+                parse_selection_dpcm_header(
+                    raw_blob,
+                    (
+                        lmsk.bounds.tile_x,
+                        lmsk.bounds.tile_y,
+                        lmsk.bounds.tile_w,
+                        lmsk.bounds.tile_h,
+                    ),
+                )? {
+                (
+                    MaskBounds {
+                        tile_x: tx,
+                        tile_y: ty,
+                        tile_w: tw,
+                        tile_h: th,
+                    },
+                    dpcm_slice,
+                )
+            } else {
+                (lmsk.bounds, raw_blob)
+            };
+            consumed_sel_ids.insert(lmsk.mask_object_id);
+            resolved_attached_sel_ids.insert(lmsk.mask_object_id);
+            (
+                resolved_bounds,
+                lmsk.enabled && layer.mask_enabled,
+                dpcm_blob,
+            )
+        } else if let Some((src_id, bounds, ov_enabled, blob)) = override_entry {
+            consumed_sel_ids.insert(src_id);
+            resolved_attached_sel_ids.insert(src_id);
+            (
+                bounds,
+                lmsk.enabled && ov_enabled && layer.mask_enabled,
+                blob,
+            )
         } else {
             diagnostics.push(Sai2ImportDiagnostic {
                 severity: Sai2ImportDiagnosticSeverity::Warning,
@@ -2832,15 +3947,19 @@ fn decode_and_store_attached_mask(
                 layer_id: Some(layer.layer_id),
                 layer_name: Some(layer.name.clone()),
                 message: format!(
-                    "Layer '{}' references mask object {} ('lmsk'), but no matching 'mpix' chunk was found.",
+                    "Layer '{}' references mask object {} ('lmsk'), but no matching 'mpix' or 'sel ' chunk was found.",
                     layer.name, lmsk.mask_object_id
                 ),
             });
             return Ok(None);
         }
-    } else if let Some((bounds, ov_enabled, blob)) = override_entry {
+    } else if let Some((src_id, bounds, ov_enabled, blob)) = override_entry {
+        consumed_sel_ids.insert(src_id);
+        resolved_attached_sel_ids.insert(src_id);
         (bounds, ov_enabled && layer.mask_enabled, blob)
     } else if let Some(blob) = mpix_by_id.get(&layer.layer_id).copied() {
+        consumed_sel_ids.insert(layer.layer_id);
+        resolved_attached_sel_ids.insert(layer.layer_id);
         let bounds = layer.mask_bounds.unwrap_or(MaskBounds {
             tile_x: layer.tile_x,
             tile_y: layer.tile_y,

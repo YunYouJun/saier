@@ -485,12 +485,19 @@ pub fn resolve_menu_command(
             &["jpg", "jpeg"],
         )
         .map(StudioAction::ExportJpegTo),
-        NativeMenuCommand::ExportPsdDialog => pick_save_file(
-            loc.pick("导出 Adobe PSD", "Export Adobe PSD"),
-            "artwork.psd",
-            &["psd"],
-        )
-        .map(StudioAction::ExportPsdTo),
+        NativeMenuCommand::ExportPsdDialog => {
+            if !vm.psd_export_warnings.is_empty() {
+                state.pending_psd_export_confirm = true;
+                None
+            } else {
+                pick_save_file(
+                    loc.pick("导出 Adobe PSD", "Export Adobe PSD"),
+                    "artwork.psd",
+                    &["psd"],
+                )
+                .map(StudioAction::ExportPsdTo)
+            }
+        }
         NativeMenuCommand::ExportTimelapseMp430s => Some(StudioAction::ExportTimelapseMp430s),
         NativeMenuCommand::ExportTrajectoryMp4 => Some(StudioAction::ExportTrajectoryMp4),
         NativeMenuCommand::ExportTimelapse => Some(StudioAction::ExportTimelapse),
@@ -503,7 +510,10 @@ pub fn resolve_menu_command(
         NativeMenuCommand::CutSelection => Some(StudioAction::CutSelection),
         NativeMenuCommand::CopySelection => Some(StudioAction::CopySelection),
         NativeMenuCommand::PasteClipboard => Some(StudioAction::PasteClipboard),
-        NativeMenuCommand::ClearActiveLayer | NativeMenuCommand::ClearActiveLayerDirect => {
+        NativeMenuCommand::ClearActiveLayer => {
+            active_layer.map(|_| StudioAction::ClearActiveLayerOrSelection)
+        }
+        NativeMenuCommand::ClearActiveLayerDirect => {
             active_layer.map(|l| StudioAction::ClearLayer(l.id))
         }
         NativeMenuCommand::ToggleFreeTransform => {

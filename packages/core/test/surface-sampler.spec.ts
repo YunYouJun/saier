@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { averagePremultiplied, TiledSurface } from '../src'
+import { averagePremultiplied, dabSampleRect, TiledSurface } from '../src'
 
 describe('surface sampling', () => {
   it('samples a solid color from tiled surface as straight RGBA', () => {
@@ -135,5 +135,78 @@ describe('surface sampling', () => {
     expect(weighted.r).toBeGreaterThan(unweighted.r)
     expect(weighted.b).toBeLessThan(unweighted.b)
     expect(weighted.a).toBe(1)
+  })
+
+  it('snaps 1px binary smudge sampling to the stamped pixel instead of reading neighbors', () => {
+    const surface = new TiledSurface({ width: 8, height: 8, tileSize: 8 })
+    // Neighbor (3, 3) is red while target (4, 4) starts transparent.
+    surface.writeRegion({ x: 3, y: 3, width: 1, height: 1 }, new Uint8ClampedArray([255, 0, 0, 255]))
+
+    const dab = {
+      x: 4,
+      y: 4,
+      radius: 0.5,
+      opacity: 1,
+      hardness: 0,
+      binaryMode: true,
+      color: { r: 0, g: 0, b: 0, a: 1 },
+    }
+    expect(dabSampleRect(dab)).toEqual({ x: 4, y: 4, width: 1, height: 1 })
+    expect(surface.sampleRegion({ x: 3, y: 3, width: 2, height: 2 }, { dab })).toEqual({
+      r: 0,
+      g: 0,
+      b: 0,
+      a: 0,
+    })
+    expect(surface.sampleRegion(dabSampleRect(dab), { dab })).toEqual({
+      r: 0,
+      g: 0,
+      b: 0,
+      a: 0,
+    })
+
+    // Once target (4, 4) holds green pixels, sampling reads green cleanly even with neighbor red in rect.
+    surface.writeRegion({ x: 4, y: 4, width: 1, height: 1 }, new Uint8ClampedArray([0, 255, 0, 255]))
+    expect(surface.sampleRegion({ x: 3, y: 3, width: 2, height: 2 }, { dab })).toEqual({
+      r: 0,
+      g: 1,
+      b: 0,
+      a: 1,
+    })
+  })
+
+  it('preserves 0.1.6-beta.1 circular smudge sampling under legacySampling while using roundness by default', () => {
+    const surface = new TiledSurface({ width: 9, height: 9, tileSize: 9 })
+    for (let y = 1; y <= 7; y++) {
+      for (let x = 1; x <= 7; x++) {
+        const px = y === 4
+          ? new Uint8ClampedArray([255, 0, 0, 255])
+          : new Uint8ClampedArray([0, 0, 255, 255])
+        surface.writeRegion({ x, y, width: 1, height: 1 }, px)
+      }
+    }
+
+    const ellipticalDab = {
+      x: 4.5,
+      y: 4.5,
+      radius: 3,
+      hardness: 1,
+      roundness: 0.25,
+      rotation: 0,
+    }
+    const circularDab = {
+      ...ellipticalDab,
+      roundness: 1,
+    }
+    const rect = { x: 1, y: 1, width: 8, height: 8 }
+
+    const modern = surface.sampleRegion(rect, { dab: ellipticalDab })
+    expect(modern.r).toBeGreaterThan(0.85)
+    expect(modern.b).toBeLessThan(0.15)
+
+    const legacy = surface.sampleRegion(rect, { dab: ellipticalDab, legacySampling: true })
+    const circular = surface.sampleRegion(rect, { dab: circularDab })
+    expect(legacy).toEqual(circular)
+    expect(legacy.b).toBeGreaterThan(0.3)
   })
 })

@@ -7,7 +7,7 @@ use saier_scene::{
     downsample_rgba8_area_subrect, f32_to_u16, ActiveLayerCompositeCache, Affine2D, BlendMode,
     ColorGamut, ColorProfile, DocumentSnapshot, LayerBlendSpace, NodeContent, NodeId, Rect,
     RectU32, RevisionId, SceneNode, SelectionMask, SelectionOp, SemanticMeta, SemanticRole,
-    TileBuffer, TileCoord, TilePool, TILE_SIZE,
+    TileBuffer, TileCoord, TilePool, DEFAULT_WATERCOLOR_FRINGE_RADIUS, TILE_SIZE,
 };
 
 #[test]
@@ -72,6 +72,7 @@ fn snapshot_clone_shares_arc_and_outline_strips_tiles() {
             media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            watercolor_fringe_radius: DEFAULT_WATERCOLOR_FRINGE_RADIUS,
             locked: false,
             selection_source: false,
             paper_texture: None,
@@ -160,6 +161,7 @@ fn compositor_respects_clipping_mask_multiply_and_point_query() {
             media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            watercolor_fringe_radius: DEFAULT_WATERCOLOR_FRINGE_RADIUS,
             locked: false,
             selection_source: false,
             paper_texture: None,
@@ -191,6 +193,7 @@ fn compositor_respects_clipping_mask_multiply_and_point_query() {
             media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            watercolor_fringe_radius: DEFAULT_WATERCOLOR_FRINGE_RADIUS,
             locked: false,
             selection_source: false,
             paper_texture: None,
@@ -281,6 +284,7 @@ fn sai2_blend_modes_shade_shine_linear_burn_darken_lighten() {
                 media_tiles: None,
                 mask_enabled: true,
                 watercolor_fringe: 0.0,
+                watercolor_fringe_radius: DEFAULT_WATERCOLOR_FRINGE_RADIUS,
                 locked: false,
                 selection_source: false,
                 paper_texture: None,
@@ -308,6 +312,7 @@ fn sai2_blend_modes_shade_shine_linear_burn_darken_lighten() {
                 media_tiles: None,
                 mask_enabled: true,
                 watercolor_fringe: 0.0,
+                watercolor_fringe_radius: DEFAULT_WATERCOLOR_FRINGE_RADIUS,
                 locked: false,
                 selection_source: false,
                 paper_texture: None,
@@ -416,6 +421,7 @@ fn selection_mask_rect_lasso_invert_and_magic_wand() {
             media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            watercolor_fringe_radius: DEFAULT_WATERCOLOR_FRINGE_RADIUS,
             locked: false,
             selection_source: false,
             paper_texture: None,
@@ -563,6 +569,7 @@ fn composite_roi_with_layer_override_matches_committed_snapshot() {
             media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            watercolor_fringe_radius: DEFAULT_WATERCOLOR_FRINGE_RADIUS,
             locked: false,
             selection_source: false,
             paper_texture: None,
@@ -590,6 +597,7 @@ fn composite_roi_with_layer_override_matches_committed_snapshot() {
             media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            watercolor_fringe_radius: DEFAULT_WATERCOLOR_FRINGE_RADIUS,
             locked: false,
             selection_source: false,
             paper_texture: None,
@@ -708,38 +716,124 @@ fn watercolor_fringe_matches_across_tiles_bands_and_single_pixel_samples() {
         tiles: Arc::new(tiles),
     };
     let adjacent = HashMap::from([(TileCoord { x: 1, y: 0 }, left)]);
-    for (layer, parent, offset) in [(1., 0., 0.), (0., 1., 0.), (1., 0.5, 0.5)] {
-        raster.watercolor_fringe = layer;
-        group.watercolor_fringe = parent;
-        raster.transform.0[4] = offset;
-        let nodes = Arc::make_mut(&mut snap.nodes);
-        nodes.insert(group.id, Arc::new(group.clone()));
-        nodes.insert(raster.id, Arc::new(raster.clone()));
-        let full = composite_roi(&snap, &pool, RectU32::new(0, 0, 512, 128));
-        let tile = composite_roi(&snap, &pool, RectU32::new(0, 0, 256, 64));
-        for y in 0..64 {
-            assert_eq!(
-                &tile[y * 1024..(y + 1) * 1024],
-                &full[y * 2048..y * 2048 + 1024]
-            );
-        }
-        for (x, y) in [(0, 0), (255, 30), (256, 30), (12, 63), (255, 63)] {
-            let sample = composite_roi(&snap, &pool, RectU32::new(x, y, 1, 1));
-            let i = ((y * 512 + x) * 4) as usize;
-            assert_eq!(sample, full[i..i + 4]);
-        }
-        assert!(full[255 * 4] < 255 && full[63 * 2048 + 12 * 4] < 255);
-        if offset == 0. {
-            assert_eq!(full[0], 255);
-            let live = composite_roi_with_layer_override(
-                &snap,
-                &pool,
-                RectU32::new(255, 30, 1, 1),
-                Some((raster.id, &adjacent)),
-            );
-            assert_eq!(live, [255; 4]);
+    for radius in [1.0, 3.0, 8.0, 15.0] {
+        for (layer, parent, offset) in [(1., 0., 0.), (0., 1., 0.), (1., 0.5, 0.5)] {
+            raster.watercolor_fringe = layer;
+            raster.watercolor_fringe_radius = radius;
+            group.watercolor_fringe = parent;
+            group.watercolor_fringe_radius = radius;
+            raster.transform.0[4] = offset;
+            let nodes = Arc::make_mut(&mut snap.nodes);
+            nodes.insert(group.id, Arc::new(group.clone()));
+            nodes.insert(raster.id, Arc::new(raster.clone()));
+            let full = composite_roi(&snap, &pool, RectU32::new(0, 0, 512, 128));
+            let tile = composite_roi(&snap, &pool, RectU32::new(0, 0, 256, 64));
+            for y in 0..64 {
+                assert_eq!(
+                    &tile[y * 1024..(y + 1) * 1024],
+                    &full[y * 2048..y * 2048 + 1024]
+                );
+            }
+            for (x, y) in [(0, 0), (255, 30), (256, 30), (12, 63), (255, 63)] {
+                let sample = composite_roi(&snap, &pool, RectU32::new(x, y, 1, 1));
+                let i = ((y * 512 + x) * 4) as usize;
+                assert_eq!(sample, full[i..i + 4]);
+            }
+            assert!(full[255 * 4] < 255 && full[63 * 2048 + 12 * 4] < 255);
+            if offset == 0. {
+                assert_eq!(full[0], 255);
+                let live = composite_roi_with_layer_override(
+                    &snap,
+                    &pool,
+                    RectU32::new(255, 30, 1, 1),
+                    Some((raster.id, &adjacent)),
+                );
+                assert_eq!(live, [255; 4]);
+            }
         }
     }
+}
+
+#[test]
+fn watercolor_fringe_radius_widens_band_and_concentrates_pigment_chroma() {
+    use saier_scene::srgb_to_linear_f32;
+
+    let mut pool = TilePool::new();
+    let mut tile = TileBuffer::new_empty();
+    let lin = [
+        f32_to_u16(srgb_to_linear_f32(1.0)),
+        f32_to_u16(srgb_to_linear_f32(0.78)),
+        f32_to_u16(srgb_to_linear_f32(0.65)),
+        u16::MAX,
+    ];
+    for y in 0..128 {
+        for x in 0..256 {
+            tile.set_pixel(x, y, lin);
+        }
+    }
+    let tid = pool.insert(tile).unwrap();
+    let tiles = BTreeMap::from([(TileCoord { x: 0, y: 0 }, tid)]);
+
+    let make_snap = |radius: f32| {
+        let mut snap = DocumentSnapshot::new_empty(512, 128, ColorProfile::default());
+        let root_id = snap.root_id;
+        let nodes = Arc::make_mut(&mut snap.nodes);
+        let mut node = (**nodes.get(&root_id).unwrap()).clone();
+        Arc::make_mut(nodes.get_mut(&root_id).unwrap()).children = vec![NodeId(1)];
+        node.id = NodeId(1);
+        node.parent = Some(root_id);
+        node.bounds = compute_tile_bounds(&tiles);
+        node.watercolor_fringe = 1.0;
+        node.watercolor_fringe_radius = radius;
+        node.content = NodeContent::Raster {
+            tiles: Arc::new(tiles.clone()),
+        };
+        nodes.insert(NodeId(1), Arc::new(node));
+        snap
+    };
+
+    let rgba_r1 = composite_roi(&make_snap(1.0), &pool, RectU32::new(0, 0, 512, 128));
+    let rgba_r8 = composite_roi(&make_snap(8.0), &pool, RectU32::new(0, 0, 512, 128));
+
+    let px_at = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 512 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    let sat_of = |p: [u8; 4]| -> f32 {
+        let max = p[0].max(p[1]).max(p[2]) as f32;
+        let min = p[0].min(p[1]).min(p[2]) as f32;
+        if max <= 1e-4 {
+            0.0
+        } else {
+            (max - min) / max
+        }
+    };
+    let luma_of =
+        |p: [u8; 4]| -> f32 { 0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32 };
+
+    // Interior far from edges (x=100, y=64) stays unshaded.
+    let interior = px_at(&rgba_r8, 100, 64);
+    assert_eq!(interior, px_at(&rgba_r1, 100, 64));
+    assert_eq!(interior, [255, 199, 166, 255]);
+
+    // 4px inside the right edge (x=251, y=64): untouched at radius=1.0, shaded at radius=8.0.
+    let d4_r1 = px_at(&rgba_r1, 251, 64);
+    let d4_r8 = px_at(&rgba_r8, 251, 64);
+    assert_eq!(d4_r1, interior);
+    assert!(
+        luma_of(d4_r8) < luma_of(interior) - 5.0,
+        "radius=8.0 must darken 4px inside edge: d4_r8={d4_r8:?}, interior={interior:?}"
+    );
+
+    // At the edge pixel (x=255, y=64), pigment concentration deepens luma AND boosts saturation.
+    let edge_r8 = px_at(&rgba_r8, 255, 64);
+    assert!(luma_of(edge_r8) < luma_of(interior));
+    assert!(
+        sat_of(edge_r8) > sat_of(interior) + 0.05,
+        "expected pigment-concentrated saturation boost: edge={edge_r8:?} ({:.3}) vs interior={interior:?} ({:.3})",
+        sat_of(edge_r8),
+        sat_of(interior)
+    );
 }
 
 #[test]
@@ -793,6 +887,7 @@ fn hsl_blends_passthrough_adjustment_mask_fringe_and_transform() {
             media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.85,
+            watercolor_fringe_radius: DEFAULT_WATERCOLOR_FRINGE_RADIUS,
             locked: false,
             selection_source: false,
             paper_texture: None,
@@ -822,6 +917,7 @@ fn hsl_blends_passthrough_adjustment_mask_fringe_and_transform() {
             media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            watercolor_fringe_radius: DEFAULT_WATERCOLOR_FRINGE_RADIUS,
             locked: false,
             selection_source: false,
             paper_texture: None,
@@ -847,6 +943,7 @@ fn hsl_blends_passthrough_adjustment_mask_fringe_and_transform() {
             media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            watercolor_fringe_radius: DEFAULT_WATERCOLOR_FRINGE_RADIUS,
             locked: false,
             selection_source: false,
             paper_texture: None,
@@ -886,6 +983,7 @@ fn hsl_blends_passthrough_adjustment_mask_fringe_and_transform() {
             media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            watercolor_fringe_radius: DEFAULT_WATERCOLOR_FRINGE_RADIUS,
             locked: false,
             selection_source: false,
             paper_texture: None,
@@ -974,6 +1072,7 @@ fn tone_curves_lut_and_adjustment_layer_modify_midtones() {
             media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            watercolor_fringe_radius: DEFAULT_WATERCOLOR_FRINGE_RADIUS,
             locked: false,
             selection_source: false,
             paper_texture: None,
@@ -999,6 +1098,7 @@ fn tone_curves_lut_and_adjustment_layer_modify_midtones() {
             media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            watercolor_fringe_radius: DEFAULT_WATERCOLOR_FRINGE_RADIUS,
             locked: false,
             selection_source: false,
             paper_texture: None,
@@ -1026,6 +1126,7 @@ fn tone_curves_lut_and_adjustment_layer_modify_midtones() {
             media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            watercolor_fringe_radius: DEFAULT_WATERCOLOR_FRINGE_RADIUS,
             locked: false,
             selection_source: false,
             paper_texture: None,
@@ -1109,6 +1210,7 @@ fn sai2_blend_modes_paper_texture_ellipse_and_magic_wand_options() {
             media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            watercolor_fringe_radius: DEFAULT_WATERCOLOR_FRINGE_RADIUS,
             locked: false,
             selection_source: false,
             paper_texture: Some(LayerPaperTexture {
@@ -1134,6 +1236,36 @@ fn sai2_blend_modes_paper_texture_ellipse_and_magic_wand_options() {
         distinct_vals.len() > 2,
         "expected canvas paper grain variation"
     );
+    // Noise/Grain paper texture responds to `scale`.
+    let noise_1x: Vec<f32> = (0..8)
+        .map(|x| {
+            saier_scene::sample_layer_paper_texture_factor(
+                x,
+                0,
+                &LayerPaperTexture {
+                    kind: "noise".to_owned(),
+                    scale: 1.0,
+                    strength: 1.0,
+                },
+            )
+        })
+        .collect();
+    let noise_3x: Vec<f32> = (0..8)
+        .map(|x| {
+            saier_scene::sample_layer_paper_texture_factor(
+                x,
+                0,
+                &LayerPaperTexture {
+                    kind: "noise".to_owned(),
+                    scale: 3.0,
+                    strength: 1.0,
+                },
+            )
+        })
+        .collect();
+    assert_ne!(noise_1x, noise_3x);
+    assert!((noise_3x[0] - noise_3x[1]).abs() < 1e-6);
+    assert!((noise_3x[1] - noise_3x[2]).abs() < 1e-6);
 
     // 3. SelectionMask::apply_ellipse
     let mut sel = SelectionMask::new_empty(64, 64);
@@ -1251,6 +1383,7 @@ fn codex_ruler_layer_does_not_break_clipping_stack_and_wand_seed_works() {
             media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            watercolor_fringe_radius: DEFAULT_WATERCOLOR_FRINGE_RADIUS,
             locked: false,
             selection_source: false,
             paper_texture: None,
@@ -1278,6 +1411,7 @@ fn codex_ruler_layer_does_not_break_clipping_stack_and_wand_seed_works() {
             media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            watercolor_fringe_radius: DEFAULT_WATERCOLOR_FRINGE_RADIUS,
             locked: false,
             selection_source: false,
             paper_texture: None,
@@ -1303,6 +1437,7 @@ fn codex_ruler_layer_does_not_break_clipping_stack_and_wand_seed_works() {
             media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            watercolor_fringe_radius: DEFAULT_WATERCOLOR_FRINGE_RADIUS,
             locked: false,
             selection_source: false,
             paper_texture: None,
@@ -1355,6 +1490,7 @@ fn codex_ruler_layer_does_not_break_clipping_stack_and_wand_seed_works() {
             media_tiles: None,
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            watercolor_fringe_radius: DEFAULT_WATERCOLOR_FRINGE_RADIUS,
             locked: false,
             selection_source: false,
             paper_texture: None,

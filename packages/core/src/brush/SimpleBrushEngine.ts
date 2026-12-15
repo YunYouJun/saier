@@ -89,6 +89,8 @@ export interface SimpleBrushEngineOptions {
   paperTextureStrength?: number
   /** Paper texture tiling scale `0.1..16`. Default `1`. */
   paperTextureScale?: number
+  /** When true, dab coverage is thresholded to 0 or 1 (zero anti-aliasing). Default `false`. */
+  binaryMode?: boolean
   /** Legacy pressure remap used for both size and opacity when specific curves are omitted. */
   pressureCurve?: PressureCurveConfig
   /** Pressure remap for size. Default `linear`. */
@@ -149,6 +151,7 @@ interface ResolvedSimpleBrushEngineOptions {
   paperTextureId?: string
   paperTextureStrength: number
   paperTextureScale: number
+  binaryMode: boolean
   sizeCurve: PressureCurve
   opacityCurve: PressureCurve
   pressureFallback: PressureFallbackMode
@@ -192,6 +195,7 @@ const DEFAULTS = {
   wetEdge: 0,
   paperTextureStrength: 0,
   paperTextureScale: 1,
+  binaryMode: false,
   pressureFallback: 'velocity' as const,
   fallbackPressure: 1,
   velocityPressureMin: 0.05,
@@ -241,6 +245,7 @@ export class SimpleBrushEngine implements BrushEngine {
     this.options = {
       ...DEFAULTS,
       ...definedOptions,
+      binaryMode: Boolean(options.binaryMode ?? DEFAULTS.binaryMode),
       sizeCurve: createPressureCurve(options.sizeCurve ?? pressureCurve),
       opacityCurve: createPressureCurve(options.opacityCurve ?? pressureCurve),
     }
@@ -496,6 +501,7 @@ export class SimpleBrushEngine implements BrushEngine {
       y: dabY,
       radius,
       opacity: clamp01(opacity),
+      pressure: clamp01(pressure),
       color,
       hardness: this.options.hardness,
       ...(roundness < 0.9999 ? { roundness } : {}),
@@ -507,6 +513,7 @@ export class SimpleBrushEngine implements BrushEngine {
       paperTextureId: this.options.paperTextureId,
       paperTextureStrength,
       ...(Math.abs(paperTextureScale - 1) > 1e-4 ? { paperTextureScale } : {}),
+      ...(this.options.binaryMode ? { binaryMode: true } : {}),
       blendMode: this.options.blendMode,
     }
   }

@@ -293,6 +293,14 @@ final class WorkspaceRegistry {
         openNewWorkspaceWindow?()
     }
 
+    func requestAutosaveAllDirty() {
+        for model in dirtyModels() { model.requestAutosaveIfDirty() }
+    }
+
+    func flushAutosaveAllDirtySync() {
+        for model in dirtyModels() { model.flushAutosaveSync() }
+    }
+
     func shutdownAll() {
         floatingPanels.hideAll()
         detachedUpdateOwner?.shutdown()

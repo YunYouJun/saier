@@ -1,5 +1,6 @@
 import type { DirtyRect, RGBA, SurfaceSampleRegionOptions } from '../types'
 import { sampleBrushTipAlpha } from '../brush/tips'
+import { effectiveCoverage } from './rasterizer'
 
 export interface AveragePremultipliedOptions extends SurfaceSampleRegionOptions {
   /** Document-space rect represented by the pixel buffer. Required for dab weights. */
@@ -74,21 +75,31 @@ function sampleWeight(
   if (radius <= 0)
     return 0
 
+  const legacySampling = Boolean(options.legacySampling)
   const px = rect.x + x + 0.5
   const py = rect.y + y + 0.5
+  if (!legacySampling && Boolean(dab.binaryMode)) {
+    const binarySinglePixel = radius < 0.75
+    if (binarySinglePixel && (rect.x + x !== Math.floor(dab.x) || rect.y + y !== Math.floor(dab.y)))
+      return 0
+    return effectiveCoverage(px, py, dab, binarySinglePixel)
+  }
+
   const dx = px - dab.x
   const dy = py - dab.y
   const rotation = -(dab.rotation ?? 0)
   const cos = Math.cos(rotation)
   const sin = Math.sin(rotation)
 
-  return sampleBrushTipAlpha({
+  const alpha = sampleBrushTipAlpha({
     tipId: dab.tipId,
     x: (dx * cos - dy * sin) / radius,
     y: (dx * sin + dy * cos) / radius,
+    ...(legacySampling ? {} : { roundness: dab.roundness }),
     hardness: dab.hardness,
     edgeSize: 0.5 / radius,
   })
+  return alpha
 }
 
 function transparent(): RGBA {

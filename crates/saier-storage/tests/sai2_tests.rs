@@ -629,7 +629,7 @@ fn imports_multilayer_sai2_with_depth_folders_lmsk_polarity_solid_blocks_and_sta
     assert_eq!(outcome.report.imported_mask_count, 1);
     assert!(!outcome.report.used_integrated_fallback);
     assert!(!outcome.report.has_warnings());
-    assert!(outcome
+    assert!(!outcome
         .report
         .diagnostics
         .iter()
@@ -645,6 +645,10 @@ fn imports_multilayer_sai2_with_depth_folders_lmsk_polarity_solid_blocks_and_sta
     assert!(base_node.lock_alpha);
     assert!(!base_node.clipping_mask);
     assert!((base_node.watercolor_fringe - 0.4).abs() < 1e-4);
+    assert!(
+        (base_node.watercolor_fringe_radius - saier_scene::LEGACY_WATERCOLOR_FRINGE_RADIUS).abs()
+            < 1e-4
+    );
     // Off-canvas paint at (-1, 0) in 256x256 coords (x=-16, y=10) is preserved!
     let off_tiles = base_node.tiles().unwrap();
     assert!(off_tiles.contains_key(&TileCoord { x: -1, y: 0 }));
@@ -666,6 +670,14 @@ fn imports_multilayer_sai2_with_depth_folders_lmsk_polarity_solid_blocks_and_sta
     assert_eq!(highlight_node.name, "ハイライト");
     assert_eq!(highlight_node.blend_mode, BlendMode::Shine);
     assert!(highlight_node.clipping_mask);
+    assert_eq!(
+        highlight_node.paper_texture,
+        Some(saier_scene::LayerPaperTexture {
+            kind: "paper".to_owned(),
+            scale: 1.0,
+            strength: 0.35,
+        })
+    );
 
     // Composite and verify:
     // - (10, 10): only Base red (0..32) since folder mask hides (0,0)
@@ -2525,4 +2537,1004 @@ fn codex_p1_p2_sai2_fidelity_work_budget_duplicate_id_linear_srgb_and_templates(
         &empty_node.content,
         NodeContent::Vector { strokes, .. } if strokes.is_empty()
     ));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_m12_03_layr_chunk(
+    id: u32,
+    pfid: Option<u32>,
+    kind: &[u8; 4],
+    tile_w: u32,
+    tile_h: u32,
+    flags: u32,
+    name: &str,
+    extra_params: &[([u8; 4], Vec<u8>)],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"layr");
+    out.extend_from_slice(&id.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&tile_w.to_le_bytes());
+    out.extend_from_slice(&tile_h.to_le_bytes());
+    out.extend_from_slice(b"norm");
+    out.extend_from_slice(&100u32.to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+
+    let utf16: Vec<u16> = name.encode_utf16().collect();
+    let mut name_val = Vec::with_capacity(2 + utf16.len() * 2);
+    name_val.extend_from_slice(&(utf16.len() as u16).to_le_bytes());
+    for cu in utf16 {
+        name_val.extend_from_slice(&cu.to_le_bytes());
+    }
+    out.extend_from_slice(b"name");
+    out.extend_from_slice(&(name_val.len() as u32).to_le_bytes());
+    out.extend_from_slice(&name_val);
+
+    if let Some(parent_id) = pfid {
+        out.extend_from_slice(b"pfid");
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&parent_id.to_le_bytes());
+    }
+
+    for (tag, val) in extra_params {
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&(val.len() as u32).to_le_bytes());
+        out.extend_from_slice(val);
+    }
+
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out
+}
+
+fn push_tlv_field(buf: &mut Vec<u8>, tag: [u8; 4], val: &[u8]) {
+    buf.extend_from_slice(&tag);
+    buf.extend_from_slice(&(val.len() as u32).to_le_bytes());
+    buf.extend_from_slice(val);
+}
+
+#[test]
+fn m12_03_decodes_fringe_radius_paper_textures_selection_layers_and_pers_variants() {
+    use saier_scene::LayerPaperTexture;
+
+    let encode_utf16_prefixed = |s: &str| {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        let mut out = Vec::with_capacity(2 + units.len() * 2);
+        out.extend_from_slice(&(units.len() as u16).to_le_bytes());
+        for cu in units {
+            out.extend_from_slice(&cu.to_le_bytes());
+        }
+        out
+    };
+
+    // 1 + 2 + 3 + 4: Fringe widths, UTF-16LE/ASCII/"None"/custom paper textures, standalone `sel ` in folder, and `pgrd`/`rulr`/`pers` variants.
+    let mut texp_canvas = Vec::new();
+    texp_canvas.extend_from_slice(&150u32.to_le_bytes());
+    texp_canvas.extend_from_slice(&70u32.to_le_bytes());
+
+    let mut peff_12 = Vec::new();
+    peff_12.extend_from_slice(&1u32.to_le_bytes());
+    peff_12.extend_from_slice(&80u32.to_le_bytes());
+    peff_12.extend_from_slice(&25u32.to_le_bytes());
+
+    let mut texp_none = Vec::new();
+    texp_none.extend_from_slice(&100u32.to_le_bytes());
+    texp_none.extend_from_slice(&50u32.to_le_bytes());
+
+    let folder = build_m12_03_layr_chunk(10, None, b"fold", 0, 0, 0x0001_0000, "SelFolder", &[]);
+    let sel_layer = build_m12_03_layr_chunk(
+        11,
+        Some(10),
+        b"sel ",
+        1,
+        1,
+        0x0001_0000,
+        "HairSelection",
+        &[],
+    );
+    let paint_frng3_canvas = build_m12_03_layr_chunk(
+        20,
+        None,
+        b"norm",
+        1,
+        1,
+        0x0001_0000,
+        "Frng3Canvas",
+        &[
+            (*b"frng", vec![1, 60, 9]),
+            (*b"texn", encode_utf16_prefixed("Canvas")),
+            (*b"texp", texp_canvas),
+        ],
+    );
+    let paint_peff12_wcol = build_m12_03_layr_chunk(
+        21,
+        None,
+        b"norm",
+        1,
+        1,
+        0x0001_0000,
+        "Peff12Watercolor",
+        &[(*b"peff", peff_12), (*b"texn", b"Watercolor".to_vec())],
+    );
+    let paint_disabled_none = build_m12_03_layr_chunk(
+        22,
+        None,
+        b"norm",
+        1,
+        1,
+        0x0001_0000,
+        "DisabledFrngNoneTex",
+        &[
+            (*b"frng", vec![0, 50, 7]),
+            (*b"texn", encode_utf16_prefixed("None")),
+            (*b"texp", texp_none),
+        ],
+    );
+    let paint_custom_tex = build_m12_03_layr_chunk(
+        23,
+        None,
+        b"norm",
+        1,
+        1,
+        0x0001_0000,
+        "CustomWeaveLayer",
+        &[(*b"texn", b"CustomWeave_03".to_vec())],
+    );
+
+    let red_lpix = encode_sparse_blocks::<4>(
+        0,
+        0,
+        1,
+        1,
+        &[(0, 0, BlockFill::Solid([0, 0, 0x4000, 0x4000]))],
+    );
+    let sel_mpix = encode_sparse_blocks::<1>(0, 0, 1, 1, &[(0, 0, BlockFill::Solid([0x4000]))]);
+
+    let mut pgrd_concentric = b"pgrd".to_vec();
+    push_tlv_field(&mut pgrd_concentric, *b"kind", &6u32.to_le_bytes());
+    let mut cent_bytes = Vec::new();
+    cent_bytes.extend_from_slice(&40.0f32.to_le_bytes());
+    cent_bytes.extend_from_slice(&50.0f32.to_le_bytes());
+    push_tlv_field(&mut pgrd_concentric, *b"cent", &cent_bytes);
+    pgrd_concentric.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut rulr_radial = b"rulr".to_vec();
+    push_tlv_field(&mut rulr_radial, *b"type", b"radl");
+    push_tlv_field(&mut rulr_radial, *b"cent", &cent_bytes);
+    push_tlv_field(&mut rulr_radial, *b"deg ", &45.0f32.to_le_bytes());
+    rulr_radial.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut pers_3p_packed = b"pers".to_vec();
+    let mut vp_packed = Vec::new();
+    for v in [10.0f32, 20.0, 110.0, 20.0, 64.0, 240.0] {
+        vp_packed.extend_from_slice(&v.to_le_bytes());
+    }
+    push_tlv_field(&mut pers_3p_packed, *b"vp  ", &vp_packed);
+    push_tlv_field(&mut pers_3p_packed, *b"opac", &60u32.to_le_bytes());
+    push_tlv_field(&mut pers_3p_packed, *b"horz", &55.0f32.to_le_bytes());
+    pers_3p_packed.extend_from_slice(&0u32.to_le_bytes());
+
+    let layr_conc =
+        build_m12_03_layr_chunk(30, None, b"pgrd", 0, 0, 0x0001_0000, "ConcentricRuler", &[]);
+    let layr_rad =
+        build_m12_03_layr_chunk(31, None, b"rulr", 0, 0, 0x0001_0000, "RadialRuler", &[]);
+    let layr_3p =
+        build_m12_03_layr_chunk(32, None, b"pers", 0, 0, 0x0001_0000, "Packed3PRuler", &[]);
+
+    let chunks = vec![
+        (*b"layr", 10, folder),
+        (*b"layr", 11, sel_layer),
+        (*b"mpix", 11, sel_mpix),
+        (*b"layr", 20, paint_frng3_canvas),
+        (*b"lpix", 20, red_lpix.clone()),
+        (*b"layr", 21, paint_peff12_wcol),
+        (*b"lpix", 21, red_lpix.clone()),
+        (*b"layr", 22, paint_disabled_none),
+        (*b"lpix", 22, red_lpix.clone()),
+        (*b"layr", 23, paint_custom_tex),
+        (*b"lpix", 23, red_lpix),
+        (*b"layr", 30, layr_conc),
+        (*b"pgrd", 30, pgrd_concentric),
+        (*b"layr", 31, layr_rad),
+        (*b"rulr", 31, rulr_radial),
+        (*b"layr", 32, layr_3p),
+        (*b"pers", 32, pers_3p_packed),
+        (*b"pers", 999, b"persXXXX".to_vec()),
+    ];
+
+    let bytes = assemble_sai2_file(128, 128, 0, 0x00, 0xff808080, &chunks);
+    let outcome = decode_sai2_bytes(&bytes).expect("decode M12-03 features");
+
+    assert_eq!(outcome.report.imported_layer_count, 4);
+    assert_eq!(outcome.report.imported_group_count, 1);
+    assert_eq!(outcome.report.imported_selection_layer_count, 1);
+    assert_eq!(outcome.report.imported_ruler_count, 3);
+    assert!(
+        !outcome
+            .report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "layer_texture_not_mapped"),
+        "layer_texture_not_mapped must never be emitted now"
+    );
+    assert!(outcome
+        .report
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "selection_layer_imported"
+            && d.severity == Sai2ImportDiagnosticSeverity::Info));
+    assert!(outcome
+        .report
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "layer_texture_approximated"
+            && d.severity == Sai2ImportDiagnosticSeverity::Info
+            && d.layer_name.as_deref() == Some("CustomWeaveLayer")));
+    assert!(!outcome.report.diagnostics.iter().any(|d| {
+        d.layer_name.as_deref() == Some("DisabledFrngNoneTex")
+            && d.code == "layer_texture_approximated"
+    }));
+    assert!(outcome
+        .report
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "perspective_ruler_unsupported_variant" && d.layer_id == Some(999)));
+    // Only the malformed persXXXX chunk emits a warning; valid selection/texture info do not.
+    assert_eq!(
+        outcome
+            .report
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Sai2ImportDiagnosticSeverity::Warning)
+            .count(),
+        1
+    );
+
+    let snap = outcome.store.snapshot("main").unwrap();
+    let by_name = |name: &str| {
+        snap.nodes
+            .values()
+            .find(|n| n.name == name)
+            .unwrap_or_else(|| panic!("missing node {name}"))
+    };
+
+    let n20 = by_name("Frng3Canvas");
+    assert!((n20.watercolor_fringe - 0.6).abs() < 1e-4);
+    assert!((n20.watercolor_fringe_radius - 9.0).abs() < 1e-4);
+    assert_eq!(
+        n20.paper_texture,
+        Some(LayerPaperTexture {
+            kind: "canvas".to_owned(),
+            scale: 1.5,
+            strength: 0.7,
+        })
+    );
+
+    let n21 = by_name("Peff12Watercolor");
+    assert!((n21.watercolor_fringe - 0.8).abs() < 1e-4);
+    assert!((n21.watercolor_fringe_radius - 15.0).abs() < 1e-4);
+    assert_eq!(
+        n21.paper_texture.as_ref().map(|t| t.kind.as_str()),
+        Some("watercolor")
+    );
+
+    let n22 = by_name("DisabledFrngNoneTex");
+    assert!((n22.watercolor_fringe - 0.0).abs() < 1e-4);
+    assert_eq!(n22.paper_texture, None);
+
+    let n23 = by_name("CustomWeaveLayer");
+    assert_eq!(
+        n23.paper_texture.as_ref().map(|t| t.kind.as_str()),
+        Some("paper")
+    );
+
+    let n_sel = by_name("HairSelection");
+    assert!(!n_sel.visible);
+    assert!(n_sel.selection_source);
+    assert!(n_sel.semantic.tags.iter().any(|t| t == "sai2_selection"));
+    assert!(n_sel.tiles().is_some_and(|t| !t.is_empty()));
+
+    // Selection layer stays hidden and must not overwrite red pixels with its blue preview tint!
+    let rgba = composite_roi(&snap, outcome.store.pool(), RectU32::new(0, 0, 128, 128));
+    let px10 = &rgba[(10 * 128 + 10) * 4..(10 * 128 + 10) * 4 + 4];
+    assert!(px10[0] > 200 && px10[1] < 20 && px10[2] < 20 && px10[3] == 255);
+
+    // Originally visible standalone selection layer also seeds `outcome.selection_mask` when no document `mask` exists.
+    let sel_mask = outcome
+        .selection_mask
+        .as_ref()
+        .expect("visible sel layer should populate fallback selection_mask");
+    assert!(sel_mask.alpha_at(10, 10) > 0.9);
+    assert!(sel_mask.alpha_at(64, 64) < 0.05);
+
+    // Check ruler variants:
+    match &by_name("ConcentricRuler").content {
+        NodeContent::Ruler(spec) => {
+            assert_eq!(spec.kind, RulerLayerKind::Concentric);
+            assert!((spec.origin[0] - 40.0).abs() < 1e-3);
+            assert!((spec.origin[1] - 50.0).abs() < 1e-3);
+        }
+        other => panic!("expected Concentric ruler, got {other:?}"),
+    }
+    match &by_name("RadialRuler").content {
+        NodeContent::Ruler(spec) => {
+            assert_eq!(spec.kind, RulerLayerKind::Radial);
+            assert!((spec.angle_rad - 45.0f32.to_radians()).abs() < 1e-4);
+        }
+        other => panic!("expected Radial ruler, got {other:?}"),
+    }
+    match &by_name("Packed3PRuler").content {
+        NodeContent::Ruler(spec) => {
+            assert_eq!(spec.kind, RulerLayerKind::Perspective3P);
+            assert!((spec.guide_opacity - 0.6).abs() < 1e-4);
+            assert!((spec.vp_a[0] - 10.0).abs() < 1e-3);
+            assert!((spec.vp_a[1] - 20.0).abs() < 1e-3);
+            assert!((spec.vp_b[1] - 20.0).abs() < 1e-3);
+            assert!((spec.vp_c[1] - 240.0).abs() < 1e-3);
+            assert!((spec.origin[1] - 55.0).abs() < 1e-3);
+        }
+        other => panic!("expected Perspective3P ruler, got {other:?}"),
+    }
+
+    // 3b & 3c: Prefixed document-level `sel `/`mask` chunks + unrecognized `mask` warning + `sel ` with `intg` fallback.
+    let dpcm_sel_1x1 = encode_sparse_blocks::<1>(0, 0, 1, 1, &[(0, 0, BlockFill::Solid([0x4000]))]);
+    let dpcm_sel_2x2 = encode_sparse_blocks::<1>(0, 0, 2, 2, &[(0, 0, BlockFill::Solid([0x4000]))]);
+    let mut prefixed_sel = b"sel ".to_vec();
+    prefixed_sel.extend_from_slice(&0i32.to_le_bytes());
+    prefixed_sel.extend_from_slice(&0i32.to_le_bytes());
+    prefixed_sel.extend_from_slice(&1u32.to_le_bytes());
+    prefixed_sel.extend_from_slice(&1u32.to_le_bytes());
+    prefixed_sel.extend_from_slice(&dpcm_sel_1x1);
+    let bytes_prefixed_sel = assemble_sai2_file(
+        64,
+        64,
+        0,
+        0x00,
+        0,
+        &[(*b"mask", 1, vec![0u8; 8]), (*b"sel ", 0, prefixed_sel)],
+    );
+    let out_prefixed_sel = decode_sai2_bytes(&bytes_prefixed_sel).unwrap();
+    assert!(out_prefixed_sel
+        .selection_mask
+        .as_ref()
+        .is_some_and(|m| m.alpha_at(5, 5) > 0.9));
+    assert!(out_prefixed_sel
+        .report
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "selection_mask_omitted"
+            && d.severity == Sai2ImportDiagnosticSeverity::Warning));
+
+    let mut prefixed_mask = b"mask".to_vec();
+    prefixed_mask.extend_from_slice(&dpcm_sel_2x2);
+    let sel_only_layer =
+        build_m12_03_layr_chunk(50, None, b"sel ", 1, 1, 0x0001_0000, "IntgFallbackSel", &[]);
+    let bytes_sel_intg = assemble_sai2_file(
+        64,
+        64,
+        0,
+        0x00,
+        0,
+        &[
+            (*b"layr", 50, sel_only_layer),
+            (*b"mpix", 50, dpcm_sel_1x1),
+            (*b"intg", 0, encode_intg_solid(64, 64, [20, 40, 200, 255])),
+            (*b"mask", 0, prefixed_mask),
+        ],
+    );
+    let out_sel_intg = decode_sai2_bytes(&bytes_sel_intg).unwrap();
+    assert!(out_sel_intg.report.used_integrated_fallback);
+    assert_eq!(out_sel_intg.report.imported_selection_layer_count, 1);
+    assert!(out_sel_intg.selection_mask.is_some());
+    assert!(out_sel_intg
+        .store
+        .snapshot("main")
+        .unwrap()
+        .nodes
+        .values()
+        .any(|n| n.name == "IntgFallbackSel" && !n.visible && n.selection_source));
+}
+
+#[test]
+fn m12_03_codex_round3_sel_pfid_paint_mask_and_empty_texn_regression() {
+    // 1. A `sel ` record whose `pfid` points to a paint layer attaches as that layer's mask,
+    //    whereas a `sel ` whose `pfid` points to a folder stays a standalone selection layer.
+    let paint = build_m12_03_layr_chunk(
+        10,
+        None,
+        b"norm",
+        2,
+        1,
+        0x0001_0000,
+        "PaintWithSelMask",
+        &[],
+    );
+    let sel_mask =
+        build_m12_03_layr_chunk(11, Some(10), b"sel ", 1, 1, 0x0001_0000, "MaskViaPfid", &[]);
+    let folder = build_m12_03_layr_chunk(20, None, b"fold", 0, 0, 0x0001_0000, "FolderHost", &[]);
+    let sel_in_folder = build_m12_03_layr_chunk(
+        21,
+        Some(20),
+        b"sel ",
+        1,
+        1,
+        0x0001_0000,
+        "SelInsideFolder",
+        &[],
+    );
+
+    // Empty / all-NUL `texn` without `texp` must NOT enable `paper_texture`.
+    let paint_empty_texn = build_m12_03_layr_chunk(
+        30,
+        None,
+        b"norm",
+        1,
+        1,
+        0x0001_0000,
+        "EmptyTexnPaint",
+        &[(*b"texn", Vec::new())],
+    );
+    let paint_nul_texn = build_m12_03_layr_chunk(
+        31,
+        None,
+        b"norm",
+        1,
+        1,
+        0x0001_0000,
+        "NulTexnPaint",
+        &[(*b"texn", vec![0u8; 4])],
+    );
+
+    let paint_lpix = encode_sparse_blocks::<4>(
+        0,
+        0,
+        2,
+        1,
+        &[
+            (0, 0, BlockFill::Solid([0, 0, 0x4000, 0x4000])),
+            (1, 0, BlockFill::Solid([0, 0, 0x4000, 0x4000])),
+        ],
+    );
+    let one_lpix = encode_sparse_blocks::<4>(
+        0,
+        0,
+        1,
+        1,
+        &[(0, 0, BlockFill::Solid([0, 0x4000, 0, 0x4000]))],
+    );
+    // Unconceal [0..32) (val=0) and conceal [32..64) (val=0) via sparse 1x1 mask covering only [0..32)
+    // Wait: attached mask in `decode_and_store_mpix_tiles` treats 0 as reveal (`concealment14_to_reveal_u16`)!
+    // Setting `conceal = 0x4000` at tile (0, 0) hides [0..32) while leaving [32..64) revealed.
+    let conceal_00 = encode_sparse_blocks::<1>(0, 0, 1, 1, &[(0, 0, BlockFill::Solid([0x4000]))]);
+
+    let bytes = assemble_sai2_file(
+        64,
+        64,
+        0,
+        0x00,
+        0,
+        &[
+            (*b"layr", 10, paint),
+            (*b"lpix", 10, paint_lpix),
+            (*b"layr", 11, sel_mask),
+            (*b"mpix", 11, conceal_00.clone()),
+            (*b"layr", 20, folder),
+            (*b"layr", 21, sel_in_folder),
+            (*b"mpix", 21, conceal_00),
+            (*b"layr", 30, paint_empty_texn),
+            (*b"lpix", 30, one_lpix.clone()),
+            (*b"layr", 31, paint_nul_texn),
+            (*b"lpix", 31, one_lpix),
+        ],
+    );
+    let outcome = decode_sai2_bytes(&bytes).expect("decode sel pfid and empty texn");
+    assert_eq!(outcome.report.imported_mask_count, 1);
+    assert_eq!(outcome.report.imported_selection_layer_count, 1);
+
+    let snap = outcome.store.snapshot("main").unwrap();
+    let p_masked = snap
+        .nodes
+        .values()
+        .find(|n| n.name == "PaintWithSelMask")
+        .expect("PaintWithSelMask node");
+    assert!(p_masked.mask_tiles.is_some());
+
+    let empty_texn_node = snap
+        .nodes
+        .values()
+        .find(|n| n.name == "EmptyTexnPaint")
+        .expect("EmptyTexnPaint");
+    assert_eq!(empty_texn_node.paper_texture, None);
+
+    let nul_texn_node = snap
+        .nodes
+        .values()
+        .find(|n| n.name == "NulTexnPaint")
+        .expect("NulTexnPaint");
+    assert_eq!(nul_texn_node.paper_texture, None);
+    assert!(!outcome
+        .report
+        .diagnostics
+        .iter()
+        .any(|d| d.code == "layer_texture_not_mapped" || d.code == "layer_texture_approximated"));
+}
+
+#[test]
+fn m12_03_codex_round4_lmsk_sel_fallback_and_unresolved_sel_preservation() {
+    // 1. Paint layer whose `lmsk` references object id 50 stored only as a `sel ` chunk -> resolves cleanly.
+    let paint_sel_lmsk = build_layr_chunk(&LayrBuilder {
+        id: 1,
+        link_group_id: 0,
+        name_number: 0,
+        pfid: None,
+        kind: b"norm",
+        tile_x: 0,
+        tile_y: 0,
+        tile_w: 1,
+        tile_h: 1,
+        blend: b"norm",
+        opacity: 100,
+        flags: 0x0001_0000,
+        name: "PaintSelLmsk",
+        fringe: None,
+        has_texture: false,
+        lmsk: Some((50, 0, 0, 1, 1, [0x01, 0x00, 0x00, 0x00])),
+    });
+    let sel_50 = build_m12_03_layr_chunk(50, Some(1), b"sel ", 1, 1, 0x0001_0000, "Sel50", &[]);
+
+    // 2. Paint layer whose `lmsk` references missing id 99, while `sel ` layer 51 (pfid=2) holds override mask.
+    let paint_miss_lmsk = build_layr_chunk(&LayrBuilder {
+        id: 2,
+        link_group_id: 0,
+        name_number: 0,
+        pfid: None,
+        kind: b"norm",
+        tile_x: 0,
+        tile_y: 0,
+        tile_w: 1,
+        tile_h: 1,
+        blend: b"norm",
+        opacity: 100,
+        flags: 0x0001_0000,
+        name: "PaintOverrideFallback",
+        fringe: None,
+        has_texture: false,
+        lmsk: Some((99, 0, 0, 1, 1, [0x01, 0x00, 0x00, 0x00])),
+    });
+    let sel_51 = build_m12_03_layr_chunk(51, Some(2), b"sel ", 1, 1, 0x0001_0000, "Sel51", &[]);
+
+    // 3. Unsupported `text` layer without `lpix` has child `sel ` layer 52 (pfid=3) -> must survive as standalone selection layer.
+    let uncached_text =
+        build_m12_03_layr_chunk(3, None, b"text", 1, 1, 0x0001_0000, "UncachedText", &[]);
+    let sel_52 = build_m12_03_layr_chunk(52, Some(3), b"sel ", 1, 1, 0x0001_0000, "SelOnText", &[]);
+
+    let one_lpix = encode_sparse_blocks::<4>(
+        0,
+        0,
+        1,
+        1,
+        &[(0, 0, BlockFill::Solid([0, 0x4000, 0, 0x4000]))],
+    );
+    let mask_block = encode_sparse_blocks::<1>(0, 0, 1, 1, &[(0, 0, BlockFill::Solid([0x4000]))]);
+    let mut prefixed_sel = Vec::new();
+    prefixed_sel.extend_from_slice(&0i32.to_le_bytes());
+    prefixed_sel.extend_from_slice(&0i32.to_le_bytes());
+    prefixed_sel.extend_from_slice(&1u32.to_le_bytes());
+    prefixed_sel.extend_from_slice(&1u32.to_le_bytes());
+    prefixed_sel.extend_from_slice(&mask_block);
+
+    let bytes = assemble_sai2_file(
+        32,
+        32,
+        0,
+        0x00,
+        0,
+        &[
+            (*b"layr", 1, paint_sel_lmsk),
+            (*b"lpix", 1, one_lpix.clone()),
+            (*b"layr", 50, sel_50),
+            (*b"sel ", 50, prefixed_sel.clone()),
+            (*b"layr", 2, paint_miss_lmsk),
+            (*b"lpix", 2, one_lpix),
+            (*b"layr", 51, sel_51),
+            (*b"sel ", 51, prefixed_sel.clone()),
+            (*b"layr", 3, uncached_text),
+            (*b"layr", 52, sel_52),
+            (*b"sel ", 52, prefixed_sel),
+        ],
+    );
+
+    let outcome = decode_sai2_bytes(&bytes).expect("decode lmsk sel fallback and unresolved sel");
+    assert_eq!(outcome.report.imported_mask_count, 2);
+    assert_eq!(outcome.report.imported_selection_layer_count, 1);
+    assert!(
+        !outcome
+            .report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "missing_mask_pixels"),
+        "resolved sel / override masks must not warn missing_mask_pixels: {:?}",
+        outcome.report.diagnostics
+    );
+
+    let snap = outcome.store.snapshot("main").unwrap();
+    let n1 = snap
+        .nodes
+        .values()
+        .find(|n| n.name == "PaintSelLmsk")
+        .unwrap();
+    let n2 = snap
+        .nodes
+        .values()
+        .find(|n| n.name == "PaintOverrideFallback")
+        .unwrap();
+    let sel_text_node = snap
+        .nodes
+        .values()
+        .find(|n| n.name == "SelOnText")
+        .expect("SelOnText must be preserved as standalone selection layer");
+    assert!(n1.mask_tiles.is_some());
+    assert!(n2.mask_tiles.is_some());
+    assert!(sel_text_node.selection_source);
+    assert!(!sel_text_node.visible);
+    assert!(snap
+        .nodes
+        .values()
+        .all(|n| n.name != "Sel50" && n.name != "Sel51"));
+}
+
+#[test]
+fn m12_03_codex_round5_lmsk_mpix_does_not_duplicate_sel_layer() {
+    let paint_mpix_lmsk = build_layr_chunk(&LayrBuilder {
+        id: 1,
+        link_group_id: 0,
+        name_number: 0,
+        pfid: None,
+        kind: b"norm",
+        tile_x: 0,
+        tile_y: 0,
+        tile_w: 1,
+        tile_h: 1,
+        blend: b"norm",
+        opacity: 100,
+        flags: 0x0001_0000,
+        name: "PaintMpixLmsk",
+        fringe: None,
+        has_texture: false,
+        lmsk: Some((60, 0, 0, 1, 1, [0x01, 0x00, 0x00, 0x00])),
+    });
+    // Visible `sel ` layer record whose mask object id (60) is stored in `mpix` and referenced by `lmsk`.
+    let sel_60 = build_m12_03_layr_chunk(60, Some(1), b"sel ", 1, 1, 0x0001_0000, "Sel60", &[]);
+    let one_lpix = encode_sparse_blocks::<4>(
+        0,
+        0,
+        1,
+        1,
+        &[(0, 0, BlockFill::Solid([0, 0x4000, 0, 0x4000]))],
+    );
+    let mask_block = encode_sparse_blocks::<1>(0, 0, 1, 1, &[(0, 0, BlockFill::Solid([0x4000]))]);
+
+    let bytes = assemble_sai2_file(
+        32,
+        32,
+        0,
+        0x00,
+        0,
+        &[
+            (*b"layr", 1, paint_mpix_lmsk),
+            (*b"lpix", 1, one_lpix),
+            (*b"layr", 60, sel_60),
+            (*b"mpix", 60, mask_block),
+        ],
+    );
+
+    let outcome = decode_sai2_bytes(&bytes).expect("decode lmsk mpix sel deduplication");
+    assert_eq!(outcome.report.imported_mask_count, 1);
+    assert_eq!(outcome.report.imported_selection_layer_count, 0);
+    assert!(outcome.selection_mask.is_none());
+
+    let snap = outcome.store.snapshot("main").unwrap();
+    let paint = snap
+        .nodes
+        .values()
+        .find(|n| n.name == "PaintMpixLmsk")
+        .unwrap();
+    assert!(paint.mask_tiles.is_some());
+    assert!(snap.nodes.values().all(|n| n.name != "Sel60"));
+}
+
+#[test]
+fn m12_03_codex_round7_unsupported_standalone_sel_encoding_warns_without_aborting() {
+    let paint_layr = build_m12_03_layr_chunk(1, None, b"norm", 1, 1, 0x0001_0000, "PaintBase", &[]);
+    let paint_lpix = encode_sparse_blocks::<4>(
+        0,
+        0,
+        1,
+        1,
+        &[(0, 0, BlockFill::Solid([0, 0, 0x4000, 0x4000]))],
+    );
+    let sel_unsupported =
+        build_m12_03_layr_chunk(70, None, b"sel ", 1, 1, 0x0001_0000, "UnknownSel", &[]);
+    let bytes = assemble_sai2_file(
+        32,
+        32,
+        0,
+        0x00,
+        0,
+        &[
+            (*b"layr", 1, paint_layr),
+            (*b"lpix", 1, paint_lpix),
+            (*b"layr", 70, sel_unsupported),
+            (*b"lpix", 70, b"unkn\x00\x01\x02\x03".to_vec()),
+        ],
+    );
+
+    let outcome = decode_sai2_bytes(&bytes).expect("unsupported sel encoding must warn, not abort");
+    let snap = outcome.store.snapshot("main").unwrap();
+    assert!(snap.nodes.values().any(|n| n.name == "PaintBase"));
+    assert!(snap.nodes.values().all(|n| n.name != "UnknownSel"));
+    assert!(outcome.report.diagnostics.iter().any(|d| {
+        d.severity == Sai2ImportDiagnosticSeverity::Warning
+            && d.code == "selection_layer_unsupported_encoding"
+    }));
+
+    // Supported `dpcm` header with truncated/corrupt body must still fail with CorruptData.
+    let corrupt_bytes = assemble_sai2_file(
+        32,
+        32,
+        0,
+        0x00,
+        0,
+        &[
+            (
+                *b"layr",
+                1,
+                build_m12_03_layr_chunk(1, None, b"norm", 1, 1, 0x0001_0000, "PaintBase", &[]),
+            ),
+            (
+                *b"lpix",
+                1,
+                encode_sparse_blocks::<4>(
+                    0,
+                    0,
+                    1,
+                    1,
+                    &[(0, 0, BlockFill::Solid([0, 0, 0x4000, 0x4000]))],
+                ),
+            ),
+            (
+                *b"layr",
+                71,
+                build_m12_03_layr_chunk(
+                    71,
+                    None,
+                    b"sel ",
+                    1,
+                    1,
+                    0x0001_0000,
+                    "CorruptDpcmSel",
+                    &[],
+                ),
+            ),
+            (*b"lpix", 71, b"dpcm\x00\x00".to_vec()),
+        ],
+    );
+    assert!(matches!(
+        decode_sai2_bytes(&corrupt_bytes),
+        Err(saier_storage::StorageError::CorruptData(_))
+    ));
+}
+
+#[test]
+fn m12_03_codex_round8_hidden_folder_sel_not_promoted_as_fallback_selection() {
+    let mask_block = encode_sparse_blocks::<1>(0, 0, 1, 1, &[(0, 0, BlockFill::Solid([0x4000]))]);
+    let paint_layr = build_m12_03_layr_chunk(1, None, b"norm", 1, 1, 0x0001_0000, "PaintBase", &[]);
+    let paint_lpix = encode_sparse_blocks::<4>(
+        0,
+        0,
+        1,
+        1,
+        &[(0, 0, BlockFill::Solid([0, 0, 0x4000, 0x4000]))],
+    );
+    let hidden_folder =
+        build_m12_03_layr_chunk(10, None, b"fold", 0, 0, 0x0000_0000, "HiddenFolder", &[]);
+    let sel_in_hidden = build_m12_03_layr_chunk(
+        20,
+        Some(10),
+        b"sel ",
+        1,
+        1,
+        0x0001_0000,
+        "SelInHiddenFolder",
+        &[],
+    );
+
+    // Part 1: visible `sel ` inside a hidden folder must NOT become the active selection mask.
+    let hidden_only = assemble_sai2_file(
+        32,
+        32,
+        0,
+        0x00,
+        0,
+        &[
+            (*b"layr", 1, paint_layr.clone()),
+            (*b"lpix", 1, paint_lpix.clone()),
+            (*b"layr", 10, hidden_folder.clone()),
+            (*b"layr", 20, sel_in_hidden.clone()),
+            (*b"mpix", 20, mask_block.clone()),
+        ],
+    );
+    let out1 = decode_sai2_bytes(&hidden_only).expect("hidden folder sel decode");
+    assert!(
+        out1.selection_mask.is_none(),
+        "selection inside hidden folder must not clip canvas on open"
+    );
+    assert!(out1
+        .store
+        .snapshot("main")
+        .unwrap()
+        .nodes
+        .values()
+        .any(|n| n.name == "SelInHiddenFolder"));
+
+    // Part 2: a subsequent genuinely visible root-level `sel ` must still become fallback selection.
+    let visible_root_sel =
+        build_m12_03_layr_chunk(30, None, b"sel ", 1, 1, 0x0001_0000, "VisibleRootSel", &[]);
+    let with_root_sel = assemble_sai2_file(
+        32,
+        32,
+        0,
+        0x00,
+        0,
+        &[
+            (*b"layr", 1, paint_layr),
+            (*b"lpix", 1, paint_lpix),
+            (*b"layr", 10, hidden_folder),
+            (*b"layr", 20, sel_in_hidden),
+            (*b"mpix", 20, mask_block.clone()),
+            (*b"layr", 30, visible_root_sel),
+            (*b"mpix", 30, mask_block),
+        ],
+    );
+    let out2 = decode_sai2_bytes(&with_root_sel).expect("root visible sel decode");
+    let mask = out2
+        .selection_mask
+        .expect("visible root sel must become fallback selection");
+    assert!(mask.alpha_at(0, 0) > 0.9);
+}
+
+#[test]
+fn m12_05_codex_round12_selection_layer_preserves_clipping_chain() {
+    // Top-to-bottom SAI2 layer stack:
+    //   1. ClippedHighlight (blue across 64x32, clipping_mask=true)
+    //   2. MidSelection     (b"sel ", placed directly between highlight and base)
+    //   3. PaintBase        (opaque red on left half 0..32 only)
+    let paint_base = build_m12_03_layr_chunk(1, None, b"norm", 1, 1, 0x0001_0000, "PaintBase", &[]);
+    let mid_sel = build_m12_03_layr_chunk(2, None, b"sel ", 1, 1, 0x0001_0000, "MidSelection", &[]);
+    let clipped_hl =
+        build_m12_03_layr_chunk(3, None, b"norm", 2, 1, 0x0101_0000, "ClippedHighlight", &[]);
+
+    let red_lpix = encode_sparse_blocks::<4>(
+        0,
+        0,
+        1,
+        1,
+        &[(0, 0, BlockFill::Solid([0, 0, 0x4000, 0x4000]))],
+    );
+    let sel_mpix = encode_sparse_blocks::<1>(0, 0, 1, 1, &[(0, 0, BlockFill::Solid([0x4000]))]);
+    let blue_lpix = encode_sparse_blocks::<4>(
+        0,
+        0,
+        2,
+        1,
+        &[
+            (0, 0, BlockFill::Solid([0x4000, 0, 0, 0x4000])),
+            (1, 0, BlockFill::Solid([0x4000, 0, 0, 0x4000])),
+        ],
+    );
+
+    let bytes = assemble_sai2_file(
+        64,
+        32,
+        0,
+        0x00,
+        0,
+        &[
+            (*b"layr", 3, clipped_hl),
+            (*b"lpix", 3, blue_lpix),
+            (*b"layr", 2, mid_sel),
+            (*b"mpix", 2, sel_mpix),
+            (*b"layr", 1, paint_base),
+            (*b"lpix", 1, red_lpix),
+        ],
+    );
+
+    let outcome = decode_sai2_bytes(&bytes).expect("sai2 decode with mid selection layer");
+    let snap = outcome.store.snapshot("main").unwrap();
+    let sel_node = snap
+        .nodes
+        .values()
+        .find(|n| n.name == "MidSelection")
+        .expect("selection layer preserved");
+    assert!(sel_node.selection_source);
+    assert!(!sel_node.visible);
+    assert!(!sel_node.clipping_mask);
+
+    let composited = composite_roi(&snap, outcome.store.pool(), RectU32::new(0, 0, 64, 32));
+    let left_idx = (10 * 64 + 10) * 4;
+    let right_idx = (10 * 64 + 48) * 4;
+    assert_eq!(
+        &composited[left_idx..left_idx + 4],
+        &[0, 0, 255, 255],
+        "highlight must clip onto PaintBase left half"
+    );
+    assert_eq!(
+        &composited[right_idx..right_idx + 4],
+        &[0, 0, 0, 0],
+        "highlight must stay transparent outside PaintBase right half"
+    );
+}
+
+#[test]
+fn m12_03_codex_round30_explicit_empty_document_mask_does_not_activate_visible_sel_layer() {
+    let paint_layr = build_m12_03_layr_chunk(1, None, b"norm", 1, 1, 0x0001_0000, "Base", &[]);
+    let paint_lpix = encode_sparse_blocks::<4>(
+        0,
+        0,
+        1,
+        1,
+        &[(0, 0, BlockFill::Solid([0, 0, 0x4000, 0x4000]))],
+    );
+    let visible_sel = build_m12_03_layr_chunk(2, None, b"sel ", 1, 1, 0x0001_0000, "SavedSel", &[]);
+    let sel_mpix = encode_sparse_blocks::<1>(0, 0, 1, 1, &[(0, 0, BlockFill::Solid([0x4000]))]);
+
+    // Valid all-zero document selection mask chunk alongside a visible saved `sel ` layer.
+    let empty_doc_mask = encode_sparse_blocks::<1>(0, 0, 1, 1, &[(0, 0, BlockFill::Solid([0]))]);
+    let with_empty_doc_mask = assemble_sai2_file(
+        32,
+        32,
+        0,
+        0x00,
+        0,
+        &[
+            (*b"layr", 1, paint_layr.clone()),
+            (*b"lpix", 1, paint_lpix.clone()),
+            (*b"layr", 2, visible_sel.clone()),
+            (*b"mpix", 2, sel_mpix.clone()),
+            (*b"mask", 0, empty_doc_mask),
+        ],
+    );
+    let out_empty = decode_sai2_bytes(&with_empty_doc_mask).expect("explicit empty mask decode");
+    assert!(
+        out_empty.selection_mask.is_none(),
+        "explicit all-zero document selection mask must stay None instead of falling back to visible sel layer"
+    );
+
+    // Without a document `mask` chunk, the visible saved `sel ` layer still provides the fallback mask.
+    let without_doc_mask = assemble_sai2_file(
+        32,
+        32,
+        0,
+        0x00,
+        0,
+        &[
+            (*b"layr", 1, paint_layr),
+            (*b"lpix", 1, paint_lpix),
+            (*b"layr", 2, visible_sel),
+            (*b"mpix", 2, sel_mpix),
+        ],
+    );
+    let out_fallback = decode_sai2_bytes(&without_doc_mask).expect("fallback sel decode");
+    assert!(
+        out_fallback
+            .selection_mask
+            .as_ref()
+            .is_some_and(|m| m.alpha_at(5, 5) > 0.9),
+        "absent document mask must still fall back to visible sel layer"
+    );
 }

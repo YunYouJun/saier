@@ -72,6 +72,8 @@ pub struct NodePropsPatch {
     #[serde(default)]
     pub watercolor_fringe: Option<f32>,
     #[serde(default)]
+    pub watercolor_fringe_radius: Option<f32>,
+    #[serde(default)]
     pub locked: Option<bool>,
     #[serde(default)]
     pub selection_source: Option<bool>,

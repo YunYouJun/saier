@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use saier_scene::{
-    compute_tile_bounds, ColorProfile, DocumentSnapshot, ImpastoLighting, LayerBlendSpace,
-    NodeContent, NodeId, Rect, RevisionId, SceneNode, SemanticMeta, TileCoord, TileEvictionReport,
-    TileId, TilePool, TilePoolBudget, TilePoolStats, VectorStroke,
+    clamp_watercolor_fringe_radius, compute_tile_bounds, ColorProfile, DocumentSnapshot,
+    ImpastoLighting, LayerBlendSpace, NodeContent, NodeId, Rect, RevisionId, SceneNode,
+    SemanticMeta, TileCoord, TileEvictionReport, TileId, TilePool, TilePoolBudget, TilePoolStats,
+    VectorStroke, DEFAULT_WATERCOLOR_FRINGE_RADIUS,
 };
 
 use crate::command::{
@@ -893,6 +894,7 @@ impl DocumentStore {
                     media_tiles: None,
                     mask_enabled: true,
                     watercolor_fringe: 0.0,
+                    watercolor_fringe_radius: DEFAULT_WATERCOLOR_FRINGE_RADIUS,
                     locked: false,
                     selection_source: false,
                     paper_texture: None,
@@ -1114,6 +1116,9 @@ fn apply_props_patch(node: &mut SceneNode, patch: &NodePropsPatch) {
     if let Some(watercolor_fringe) = patch.watercolor_fringe {
         node.watercolor_fringe = watercolor_fringe.clamp(0.0, 1.0);
     }
+    if let Some(radius) = patch.watercolor_fringe_radius {
+        node.watercolor_fringe_radius = clamp_watercolor_fringe_radius(radius);
+    }
     if let Some(locked) = patch.locked {
         node.locked = locked;
     }
@@ -1154,6 +1159,11 @@ pub(crate) fn diff_node_props(before: &SceneNode, after: &SceneNode) -> Option<N
         watercolor_fringe: ((before.watercolor_fringe - after.watercolor_fringe).abs()
             > f32::EPSILON)
             .then_some(after.watercolor_fringe),
+        watercolor_fringe_radius: ((before.watercolor_fringe_radius
+            - after.watercolor_fringe_radius)
+            .abs()
+            > f32::EPSILON)
+            .then_some(after.watercolor_fringe_radius),
         locked: (before.locked != after.locked).then_some(after.locked),
         selection_source: (before.selection_source != after.selection_source)
             .then_some(after.selection_source),

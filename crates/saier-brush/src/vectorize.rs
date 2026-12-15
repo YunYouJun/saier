@@ -303,6 +303,7 @@ pub fn try_vectorize_rgba_to_strokes(
                     tilt_x: 0.0,
                     tilt_y: 0.0,
                     corner: false,
+                    ..VectorPoint::default()
                 }
             })
             .collect();
@@ -355,14 +356,23 @@ pub fn try_vectorize_rgba_to_strokes(
     built.truncate(opts.max_strokes);
 
     // Each stored stroke is self-contained. Bound the uncompressed bitmap payload
-    // before persisting the same custom shape for many strokes in one conversion.
+    // before persisting the same custom shape or paper grain for many strokes in one conversion.
     const MAX_EMBEDDED_TIP_BYTES: usize = 16 * 1024 * 1024;
-    if let Some(VectorStrokeTip::Bitmap { alpha, .. }) =
-        opts.style.as_ref().and_then(|style| style.tip.as_ref())
+    let tip_bytes = match opts.style.as_ref().and_then(|style| style.tip.as_ref()) {
+        Some(VectorStrokeTip::Bitmap { alpha, .. }) => alpha.len(),
+        _ => 0,
+    };
+    let tex_bytes = opts
+        .style
+        .as_ref()
+        .and_then(|style| style.custom_texture.as_ref())
+        .map_or(0, |t| t.alpha.len());
+    if tip_bytes
+        .saturating_add(tex_bytes)
+        .saturating_mul(built.len())
+        > MAX_EMBEDDED_TIP_BYTES
     {
-        if alpha.len().saturating_mul(built.len()) > MAX_EMBEDDED_TIP_BYTES {
-            return Err(VectorizeError::EmbeddedTipBudgetExceeded);
-        }
+        return Err(VectorizeError::EmbeddedTipBudgetExceeded);
     }
 
     let strokes = built

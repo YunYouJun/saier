@@ -1,7 +1,11 @@
-use std::fs::{self, File};
-use std::io::Write;
+use std::collections::hash_map::RandomState;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::hash::BuildHasher;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -301,12 +305,229 @@ pub fn parse_blender_version(stdout: &str) -> Option<String> {
     None
 }
 
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn create_private_probe_dir(base: &Path) -> std::io::Result<TempDirGuard> {
+    static NEXT_PROBE_ID: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let hasher_state = RandomState::new();
+    for attempt in 0u64..32 {
+        let seq = NEXT_PROBE_ID.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        let nonce = hasher_state.hash_one((pid, seq, nanos, attempt));
+        let candidate = base.join(format!("saier_probe_{pid}_{seq}_{nonce:016x}"));
+        #[cfg(unix)]
+        let mut builder = DirBuilder::new();
+        #[cfg(not(unix))]
+        let builder = DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(TempDirGuard(candidate)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        ErrorKind::AlreadyExists,
+        "exhausted unique probe directory names",
+    ))
+}
+
+fn create_exclusive_probe_file(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+fn read_capped_temp_file(path: &Path) -> Vec<u8> {
+    const MAX_CAPTURE_BYTES: u64 = 512 * 1024;
+    let Ok(file) = File::open(path) else {
+        return Vec::new();
+    };
+    let mut buf = Vec::new();
+    let _ = file.take(MAX_CAPTURE_BYTES).read_to_end(&mut buf);
+    buf
+}
+
+#[cfg(unix)]
+fn terminate_probe_process_tree(child: &mut std::process::Child) {
+    extern "C" {
+        fn kill(pid: core::ffi::c_int, sig: core::ffi::c_int) -> core::ffi::c_int;
+    }
+    const SIGKILL: core::ffi::c_int = 9;
+    if let Ok(pgid) = core::ffi::c_int::try_from(child.id()) {
+        if pgid > 0 {
+            // SAFETY: `child` was spawned in its own process group (`pgid == child.id()`)
+            // and has not been reaped yet (`try_wait` has not returned `Ok(Some(_))`), so
+            // `-pgid` targets the live probe process group.
+            unsafe {
+                let _ = kill(-pgid, SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(windows)]
+mod windows_job {
+    use core::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    type Handle = *mut c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(security_attrs: *const c_void, name: *const u16) -> Handle;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    pub(super) struct ProbeJob {
+        handle: Handle,
+        disarmed: bool,
+    }
+
+    impl ProbeJob {
+        pub(super) fn attach(child: &std::process::Child) -> Option<Self> {
+            // SAFETY: Win32 calls with null/process handle valid for the lifetime of `child`.
+            unsafe {
+                let handle = CreateJobObjectW(core::ptr::null(), core::ptr::null());
+                if handle.is_null() {
+                    return None;
+                }
+                if AssignProcessToJobObject(handle, child.as_raw_handle()) == 0 {
+                    let _ = CloseHandle(handle);
+                    return None;
+                }
+                Some(Self {
+                    handle,
+                    disarmed: false,
+                })
+            }
+        }
+
+        pub(super) fn disarm(&mut self) {
+            self.disarmed = true;
+        }
+
+        pub(super) fn terminate(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    let _ = TerminateJobObject(self.handle, 1);
+                }
+            }
+            self.disarmed = true;
+        }
+    }
+
+    impl Drop for ProbeJob {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    if !self.disarmed {
+                        let _ = TerminateJobObject(self.handle, 1);
+                    }
+                    let _ = CloseHandle(self.handle);
+                }
+                self.handle = core::ptr::null_mut();
+            }
+        }
+    }
+}
+
+fn run_command_output_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<Output> {
+    let probe_dir = create_private_probe_dir(&std::env::temp_dir()).ok()?;
+    let out_path = probe_dir.0.join("out.tmp");
+    let err_path = probe_dir.0.join("err.tmp");
+    let out_file = create_exclusive_probe_file(&out_path).ok()?;
+    let err_file = create_exclusive_probe_file(&err_path).ok()?;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().ok()?;
+    #[cfg(windows)]
+    let mut job = windows_job::ProbeJob::attach(&child);
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                #[cfg(windows)]
+                if let Some(ref mut j) = job {
+                    j.disarm();
+                }
+                break st;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    #[cfg(windows)]
+                    if let Some(ref mut j) = job {
+                        j.terminate();
+                    }
+                    #[cfg(unix)]
+                    terminate_probe_process_tree(&mut child);
+                    #[cfg(not(unix))]
+                    {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                #[cfg(windows)]
+                if let Some(ref mut j) = job {
+                    j.terminate();
+                }
+                #[cfg(unix)]
+                terminate_probe_process_tree(&mut child);
+                #[cfg(not(unix))]
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                return None;
+            }
+        }
+    };
+    Some(Output {
+        status,
+        stdout: read_capped_temp_file(&out_path),
+        stderr: read_capped_temp_file(&err_path),
+    })
+}
+
 /// Spawns `<blender_exe> --version` silently to read its version string.
 #[must_use]
 pub fn probe_blender_version(executable: &Path) -> Option<String> {
     let mut cmd = Command::new(executable);
     configure_silent_command(&mut cmd);
-    let out = cmd.arg("--version").output().ok()?;
+    cmd.arg("--version");
+    let out = run_command_output_with_timeout(&mut cmd, Duration::from_secs(5))?;
     if !out.status.success() {
         return None;
     }
@@ -464,8 +685,7 @@ sys.exit(1)
 "##;
     let mut cmd = Command::new(blender_exe);
     configure_silent_command(&mut cmd);
-    let Ok(out) = cmd
-        .env("PYTHONDONTWRITEBYTECODE", "1")
+    cmd.env("PYTHONDONTWRITEBYTECODE", "1")
         .env("SAIER_EXT_EXPECTED_VER", expected_version)
         .args([
             "--background",
@@ -473,9 +693,8 @@ sys.exit(1)
             "1",
             "--python-expr",
             py_expr,
-        ])
-        .output()
-    else {
+        ]);
+    let Some(out) = run_command_output_with_timeout(&mut cmd, Duration::from_secs(12)) else {
         return false;
     };
     out.status.success()
@@ -1071,5 +1290,123 @@ mod tests {
         assert!(extension_dir_has_current_version(&tmp));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_output_timeout_kills_stalled_child_and_captures_fast_output() {
+        let mut fast = Command::new("/bin/sh");
+        fast.args(["-c", "printf 'Blender 5.3.0\\n'"]);
+        let out = run_command_output_with_timeout(&mut fast, Duration::from_secs(2))
+            .expect("fast command should return output");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "Blender 5.3.0\n");
+
+        let start = Instant::now();
+        let mut slow = Command::new("/bin/sh");
+        slow.args(["-c", "sleep 5"]);
+        let timed_out = run_command_output_with_timeout(&mut slow, Duration::from_millis(120));
+        assert!(timed_out.is_none());
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        // Wrapper process that exits immediately while leaving a grandchild holding inherited stdio
+        // file descriptors open must still return promptly with captured output (no pipe hang or
+        // leaked reader threads).
+        let wrapper_start = Instant::now();
+        let mut wrapper = Command::new("/bin/sh");
+        wrapper.args(["-c", "printf 'Blender 5.3.0\\n'; sleep 5 & exit 0"]);
+        let wrapper_out = run_command_output_with_timeout(&mut wrapper, Duration::from_millis(500))
+            .expect("wrapper output should return immediately after parent exits");
+        assert!(wrapper_out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&wrapper_out.stdout),
+            "Blender 5.3.0\n"
+        );
+        assert!(wrapper_start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn m12_05_codex_round17_private_probe_dir_and_cleanup() {
+        let dir_path = {
+            let guard = create_private_probe_dir(&std::env::temp_dir()).unwrap();
+            assert!(guard.0.is_dir());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&guard.0).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "probe temp dir must be owner-only 0700");
+            }
+            let out = guard.0.join("out.tmp");
+            let first = create_exclusive_probe_file(&out);
+            assert!(first.is_ok());
+            drop(first);
+            let second = create_exclusive_probe_file(&out);
+            assert_eq!(
+                second.unwrap_err().kind(),
+                ErrorKind::AlreadyExists,
+                "exclusive creation must refuse existing file/symlink"
+            );
+            guard.0.clone()
+        };
+        assert!(
+            !dir_path.exists(),
+            "TempDirGuard drop must remove private probe directory"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn m12_05_codex_round24_timeout_terminates_probe_process_tree() {
+        extern "C" {
+            fn kill(pid: core::ffi::c_int, sig: core::ffi::c_int) -> core::ffi::c_int;
+        }
+        let pid_guard = create_private_probe_dir(&std::env::temp_dir()).unwrap();
+        let pid_file = pid_guard.0.join("grandchild.pid");
+        let pid_tmp = pid_guard.0.join("grandchild.pid.tmp");
+
+        let script = "sleep 30 &\ngp=$!\nprintf '%s' \"$gp\" > \"$1\"\nmv \"$1\" \"$2\"\nwait\n";
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            script,
+            "sh",
+            &pid_tmp.to_string_lossy(),
+            &pid_file.to_string_lossy(),
+        ]);
+
+        let out = run_command_output_with_timeout(&mut cmd, Duration::from_millis(300));
+        assert!(out.is_none(), "hung launcher probe must time out");
+
+        let pid_text = fs::read_to_string(&pid_file)
+            .expect("launcher must record background child PID before timeout");
+        let _ = fs::remove_file(&pid_file);
+        let _ = fs::remove_file(&pid_tmp);
+        let child_pid: core::ffi::c_int = pid_text
+            .trim()
+            .parse()
+            .expect("grandchild PID should parse cleanly");
+        assert!(child_pid > 0);
+
+        let wait_deadline = Instant::now() + Duration::from_millis(600);
+        let mut alive = true;
+        while Instant::now() < wait_deadline {
+            // SAFETY: signal 0 probes liveness without sending a signal.
+            let rc = unsafe { kill(child_pid, 0) };
+            if rc != 0 {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if alive {
+            // SAFETY: clean up leaked grandchild if the test failed before returning.
+            unsafe {
+                let _ = kill(child_pid, 9);
+            }
+        }
+        assert!(
+            !alive,
+            "timed-out probe must terminate descendant processes in the probe process group"
+        );
     }
 }

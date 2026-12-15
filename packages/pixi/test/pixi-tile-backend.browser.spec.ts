@@ -235,4 +235,293 @@ describe('pixiTileTextureBackend', () => {
     expect(multiplied[0]).toBeLessThan(40)
     expect(multiplied[2]).toBeLessThan(40)
   })
+
+  it('renders max-alpha marker strokes live mid-stroke before endStroke without double-darkening', async () => {
+    const { app, backend } = await createFixture()
+
+    backend.createLayer('ink')
+    const layer = backend.getDisplayHandle('ink') as Container
+
+    // Seed an opaque red base inside tile (1, 1) [16..32, 16..32] and nearby neighbor tiles.
+    backend.beginStroke('ink')
+    backend.paintDab('ink', {
+      x: 20,
+      y: 20,
+      radius: 12,
+      opacity: 1,
+      hardness: 0,
+      binaryMode: true,
+      color: { r: 1, g: 0, b: 0, a: 1 },
+    }, 'normal')
+    backend.endStroke('ink')
+    backend.flushUploads()
+
+    const baselineChildren = layer.children.length
+
+    // Begin a max-alpha Marker stroke and flush uploads mid-stroke before endStroke.
+    backend.beginStroke('ink')
+    backend.paintDab('ink', {
+      x: 18.5,
+      y: 20.5,
+      radius: 5,
+      opacity: 0.4,
+      hardness: 0,
+      blendMode: 'max-alpha',
+      color: { r: 0, g: 0, b: 1, a: 1 },
+    }, 'normal')
+    backend.paintDab('ink', {
+      x: 44.5,
+      y: 20.5,
+      radius: 5,
+      opacity: 0.4,
+      hardness: 0,
+      blendMode: 'max-alpha',
+      color: { r: 0, g: 1, b: 0, a: 1 },
+    }, 'normal')
+
+    backend.flushUploads()
+
+    // Live stage shows mid-stroke Marker pixels both over opaque base (21, 20) and over transparent canvas (44, 20).
+    const firstOverRed = pixelAt(readPixels(app, layer, { x: 16, y: 20, width: 1, height: 1 }), 1, 0, 0)
+    expect(firstOverRed[2]).toBeGreaterThan(95)
+    expect(firstOverRed[2]).toBeLessThan(110)
+    expect(firstOverRed[0]).toBeGreaterThan(145)
+    expect(firstOverRed[0]).toBeLessThan(162)
+
+    const liveOnEmpty = pixelAt(readPixels(app, layer, { x: 44, y: 20, width: 1, height: 1 }), 1, 0, 0)
+    expect(liveOnEmpty[3]).toBeGreaterThan(95)
+    expect(liveOnEmpty[3]).toBeLessThan(110)
+    expect(liveOnEmpty[1]).toBeGreaterThan(95)
+    expect(liveOnEmpty[1]).toBeLessThan(110)
+
+    // Paint an overlapping second max-alpha dab inside tile (1, 1) and flush mid-stroke again.
+    backend.paintDab('ink', {
+      x: 23.5,
+      y: 20.5,
+      radius: 5,
+      opacity: 0.4,
+      hardness: 0,
+      blendMode: 'max-alpha',
+      color: { r: 0, g: 0, b: 1, a: 1 },
+    }, 'normal')
+    backend.flushUploads()
+
+    // No duplicate tile sprites created in the layer container for overlapping tile (1, 1).
+    expect(layer.children.length).toBeGreaterThan(baselineChildren)
+    const singleMid = pixelAt(readPixels(app, layer, { x: 16, y: 20, width: 1, height: 1 }), 1, 0, 0)
+    const overlapMid = pixelAt(readPixels(app, layer, { x: 21, y: 20, width: 1, height: 1 }), 1, 0, 0)
+    expect(Math.abs(overlapMid[2]! - singleMid[2]!)).toBeLessThanOrEqual(2)
+    expect(Math.abs(overlapMid[0]! - singleMid[0]!)).toBeLessThanOrEqual(2)
+
+    // readRegion matches the mid-stroke preview before endStroke.
+    const midReadRegion = backend.readRegion('ink', { x: 14, y: 14, width: 34, height: 14 })
+    expect(pixelAt(midReadRegion, 34, 21 - 14, 20 - 14)).toEqual(overlapMid)
+
+    // End the stroke and flush: committed pixels equal mid-stroke preview bit-for-bit and release preview buffers.
+    const spriteCountDuringStroke = layer.children.length
+    backend.endStroke('ink')
+    backend.flushUploads()
+
+    expect(layer.children.length).toBe(spriteCountDuringStroke)
+    expect(backend.readRegion('ink', { x: 14, y: 14, width: 34, height: 14 })).toEqual(midReadRegion)
+    const afterCommitOverlap = pixelAt(readPixels(app, layer, { x: 21, y: 20, width: 1, height: 1 }), 1, 0, 0)
+    expect(afterCommitOverlap).toEqual(overlapMid)
+    const mem = backend.getMemorySnapshot()
+    expect(mem.metadata?.allocatedTileCount).toBe(backend.getSurface('ink').allocatedTileCount)
+  })
+
+  it('renders max-alpha marker preview on display-masked layers mid-stroke', async () => {
+    const { app, backend, stage } = await createFixture()
+
+    backend.createLayer('base')
+    backend.beginStroke('base')
+    backend.paintDab('base', {
+      x: 20,
+      y: 20,
+      radius: 6,
+      opacity: 1,
+      hardness: 0,
+      binaryMode: true,
+      color: { r: 1, g: 1, b: 1, a: 1 },
+    }, 'normal')
+    backend.endStroke('base')
+
+    backend.createLayer('clip')
+    backend.beginStroke('clip')
+    backend.paintDab('clip', {
+      x: 20,
+      y: 20,
+      radius: 12,
+      opacity: 1,
+      hardness: 0,
+      binaryMode: true,
+      color: { r: 1, g: 0, b: 0, a: 1 },
+    }, 'normal')
+    backend.endStroke('clip')
+
+    backend.setLayerDisplayMask('clip', 'base', 'alpha')
+    backend.flushUploads()
+
+    backend.beginStroke('clip')
+    backend.paintDab('clip', {
+      x: 22,
+      y: 20,
+      radius: 10,
+      opacity: 0.4,
+      hardness: 0,
+      blendMode: 'max-alpha',
+      color: { r: 0, g: 0, b: 1, a: 1 },
+    }, 'normal')
+    backend.flushUploads()
+
+    // Masked-out region remains hidden while masked-in region updates mid-stroke.
+    const maskedOut = pixelAt(readPixels(app, stage, { x: 29, y: 20, width: 1, height: 1 }), 1, 0, 0)
+    const maskedIn = pixelAt(readPixels(app, stage, { x: 22, y: 20, width: 1, height: 1 }), 1, 0, 0)
+    expect(maskedOut[3]).toBe(0)
+    expect(maskedIn[2]).toBeGreaterThan(95)
+    expect(maskedIn[2]).toBeLessThan(110)
+
+    backend.endStroke('clip')
+    backend.flushUploads()
+    expect(pixelAt(readPixels(app, stage, { x: 22, y: 20, width: 1, height: 1 }), 1, 0, 0)).toEqual(maskedIn)
+  })
+
+  it('invalidates display-masked and mask previews when restarting a tiled stroke without endStroke', async () => {
+    const { app, backend, stage } = await createFixture()
+
+    backend.createLayer('base')
+    backend.beginStroke('base')
+    backend.paintDab('base', {
+      x: 20,
+      y: 20,
+      radius: 10,
+      opacity: 1,
+      hardness: 0,
+      binaryMode: true,
+      color: { r: 1, g: 1, b: 1, a: 1 },
+    }, 'normal')
+    backend.endStroke('base')
+
+    backend.createLayer('clip')
+    backend.beginStroke('clip')
+    backend.paintDab('clip', {
+      x: 20,
+      y: 20,
+      radius: 10,
+      opacity: 1,
+      hardness: 0,
+      binaryMode: true,
+      color: { r: 1, g: 0, b: 0, a: 1 },
+    }, 'normal')
+    backend.endStroke('clip')
+
+    backend.setLayerDisplayMask('clip', 'base', 'alpha')
+    backend.flushUploads()
+
+    const baseline = pixelAt(readPixels(app, stage, { x: 20, y: 20, width: 1, height: 1 }), 1, 0, 0)
+    expect(baseline).toEqual(new Uint8Array([255, 0, 0, 255]))
+
+    // 1. Restarting stroke on masked layer ('clip') discards its blue max-alpha preview.
+    backend.beginStroke('clip')
+    backend.paintDab('clip', {
+      x: 20,
+      y: 20,
+      radius: 8,
+      opacity: 0.5,
+      hardness: 0,
+      blendMode: 'max-alpha',
+      color: { r: 0, g: 0, b: 1, a: 1 },
+    }, 'normal')
+    backend.flushUploads()
+    expect(pixelAt(readPixels(app, stage, { x: 20, y: 20, width: 1, height: 1 }), 1, 0, 0)[2]).toBeGreaterThan(100)
+
+    backend.beginStroke('clip')
+    backend.flushUploads()
+    expect(pixelAt(readPixels(app, stage, { x: 20, y: 20, width: 1, height: 1 }), 1, 0, 0)).toEqual(baseline)
+    backend.endStroke('clip')
+
+    // 2. Restarting stroke on mask layer ('base') clears its overlay preview on the clipped stage too.
+    backend.beginStroke('base')
+    backend.paintDab('base', {
+      x: 42,
+      y: 20,
+      radius: 8,
+      opacity: 1,
+      hardness: 0,
+      blendMode: 'max-alpha',
+      color: { r: 1, g: 1, b: 1, a: 1 },
+    }, 'normal')
+    backend.flushUploads()
+
+    backend.beginStroke('base')
+    backend.flushUploads()
+    expect(pixelAt(readPixels(app, stage, { x: 42, y: 20, width: 1, height: 1 }), 1, 0, 0)[3]).toBe(0)
+  })
+
+  it('discards active stroke overlay on the previous layer when beginStroke switches layers', async () => {
+    const { app, backend, stage } = await createFixture()
+
+    backend.createLayer('a')
+    backend.createLayer('b')
+
+    backend.beginStroke('a')
+    backend.paintDab('a', {
+      x: 16,
+      y: 16,
+      radius: 6,
+      opacity: 0.6,
+      hardness: 0,
+      blendMode: 'max-alpha',
+      color: { r: 1, g: 0, b: 0, a: 1 },
+    }, 'normal')
+    backend.flushUploads()
+    expect(alphaAt(app, stage, 16, 16)).toBeGreaterThan(100)
+
+    // Switch straight to layer 'b' without calling endStroke('a'): layer 'a' overlay must be discarded.
+    backend.beginStroke('b')
+    expect(backend.readRegion('a', { x: 16, y: 16, width: 1, height: 1 })[3]).toBe(0)
+
+    backend.flushUploads()
+    expect(alphaAt(app, stage, 16, 16)).toBe(0)
+    backend.endStroke('b')
+
+    // Also verify masked layer 'masked' discards its preview when beginStroke switches to 'b'.
+    backend.createHiddenLayer('mask')
+    backend.beginStroke('mask')
+    backend.paintDab('mask', {
+      x: 40,
+      y: 40,
+      radius: 8,
+      opacity: 1,
+      hardness: 0,
+      binaryMode: true,
+      color: { r: 1, g: 1, b: 1, a: 1 },
+    }, 'normal')
+    backend.endStroke('mask')
+
+    backend.createLayer('masked')
+    backend.setLayerDisplayMask('masked', 'mask', 'alpha')
+    backend.flushUploads()
+
+    backend.beginStroke('masked')
+    backend.paintDab('masked', {
+      x: 40,
+      y: 40,
+      radius: 6,
+      opacity: 0.5,
+      hardness: 0,
+      blendMode: 'max-alpha',
+      color: { r: 0, g: 0, b: 1, a: 1 },
+    }, 'normal')
+    backend.flushUploads()
+    const maskedMid = pixelAt(readPixels(app, stage, { x: 40, y: 40, width: 1, height: 1 }), 1, 0, 0)
+    expect(maskedMid[2]).toBeGreaterThan(100)
+    expect(maskedMid[0]).toBe(0)
+
+    backend.beginStroke('b')
+    expect(backend.readRegion('masked', { x: 40, y: 40, width: 1, height: 1 })[3]).toBe(0)
+    backend.flushUploads()
+    expect(alphaAt(app, stage, 40, 40)).toBe(0)
+    backend.endStroke('b')
+  })
 })

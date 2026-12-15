@@ -1,6 +1,16 @@
 import type { BrushPreset, StrokePatch } from '../src'
 import { describe, expect, it, vi } from 'vitest'
-import { Document, isSyncableBrushPreset, PainterController, UndoManager } from '../src'
+import {
+  createBrushEngineFromPreset,
+  createBrushPackage,
+  Document,
+  isSmudgeBrushEngine,
+  isSyncableBrushPreset,
+  PainterController,
+  parseBrushPackage,
+  resolvePresetMixingDefaults,
+  UndoManager,
+} from '../src'
 
 const PATCH: StrokePatch = {
   layerId: 'layer-1',
@@ -396,5 +406,130 @@ describe('painterController', () => {
 
     expect(layersSpy).not.toHaveBeenCalled()
     expect(historySpy).not.toHaveBeenCalled()
+  })
+
+  it('resolves Studio blur and watercolor blending presets into controller brush state and engine options', () => {
+    const document = new Document({ width: 100, height: 100 })
+    const studioBlur: BrushPreset = {
+      id: 'studio-blur',
+      name: 'Studio Blur',
+      toolHint: 'blur',
+      engine: 'smudge',
+      tipId: 'round-soft',
+      size: 20,
+      opacity: 0.8,
+      spacing: 0.2,
+      hardness: 0.8,
+      blending: 0,
+    }
+    const studioWatercolor: BrushPreset = {
+      id: 'studio-watercolor',
+      name: 'Studio Watercolor',
+      toolHint: 'watercolor',
+      engine: 'smudge',
+      tipId: 'round-soft',
+      size: 24,
+      opacity: 0.9,
+      spacing: 0.18,
+      hardness: 0.6,
+      blending: 0.72,
+      colorAmount: 0.35,
+      persistence: 0.64,
+      density: 0.82,
+      dilution: 0.3,
+    }
+    const controller = new PainterController({
+      document,
+      brushPresets: [PEN_PRESET, studioBlur, studioWatercolor],
+    })
+
+    // Selecting Studio Blur resolves blur fallback defaults instead of smudging with foreground paint.
+    controller.brush.setPreset('studio-blur')
+    const blurState = controller.getState().brush
+    expect(blurState).toMatchObject({
+      presetId: 'studio-blur',
+      smudge: 0.85,
+      colorAmount: 0,
+      persistence: 0.55,
+      density: 0.7,
+      dilution: 0.15,
+    })
+
+    // Even when PainterBrush passes explicit controller brush options, engine blurs red into blue without painting black.
+    const blurEngine = createBrushEngineFromPreset(studioBlur, {
+      opacity: blurState.opacity,
+      spacing: blurState.spacing,
+      hardness: blurState.hardness,
+      baseSize: blurState.size,
+      smudge: blurState.smudge,
+      colorAmount: blurState.colorAmount,
+      dilution: blurState.dilution,
+      persistence: blurState.persistence,
+      density: blurState.density,
+    })
+    if (!isSmudgeBrushEngine(blurEngine))
+      throw new Error('expected SmudgeBrushEngine')
+
+    blurEngine.beginStroke({ color: { r: 0, g: 0, b: 0, a: 1 }, baseSize: blurState.size })
+    const [d0] = blurEngine.addPoint({ x: 10, y: 10, pressure: 1, time: 0 })
+    const picked = blurEngine.prepareDab(d0!, { r: 1, g: 0, b: 0, a: 1 })
+    expect(picked.color.r).toBeGreaterThan(0.9)
+    expect(picked.color.g).toBeLessThan(0.05)
+
+    // Selecting Studio Watercolor preserves `blending` when `smudge` is absent.
+    controller.brush.setPreset('studio-watercolor')
+    const wcState = controller.getState().brush
+    expect(wcState).toMatchObject({
+      presetId: 'studio-watercolor',
+      smudge: 0.72,
+      colorAmount: 0.35,
+      persistence: 0.64,
+      density: 0.82,
+      dilution: 0.3,
+    })
+
+    // Editing smudge and saving a custom preset updates `blending` so it never shadows `smudge`.
+    controller.brush.setSmudge(0.25)
+    const customWc = controller.brush.createCustomPreset({ name: 'Custom WC', select: true })
+    expect(customWc.smudge).toBe(0.25)
+    expect(customWc.blending).toBe(0.25)
+
+    // Initial normalizeBrushState also honors mixing defaults when `brush.presetId` is supplied directly.
+    const directBlurController = new PainterController({
+      document,
+      brushPresets: [PEN_PRESET, studioBlur],
+      brush: { presetId: 'studio-blur' },
+    })
+    expect(directBlurController.getState().brush).toMatchObject({
+      presetId: 'studio-blur',
+      smudge: 0.85,
+      colorAmount: 0,
+      persistence: 0.55,
+    })
+
+    // Lowering smudge to <= 0.05 on a saved web blur preset preserves low blending & custom colorAmount.
+    controller.brush.setPreset('studio-blur')
+    controller.brush.setSmudge(0.03)
+    controller.brush.setColorAmount(0.25)
+    const lowBlendBlur = controller.brush.createCustomPreset({ name: 'Low Blend Blur', select: true })
+    expect(lowBlendBlur.smudge).toBe(0.03)
+    expect(lowBlendBlur.blending).toBe(0.03)
+
+    controller.brush.setPreset('pen')
+    controller.brush.setPreset(lowBlendBlur.id)
+    expect(controller.getState().brush).toMatchObject({
+      presetId: lowBlendBlur.id,
+      smudge: 0.03,
+      colorAmount: 0.25,
+    })
+
+    controller.brush.setSmudge(0)
+    controller.brush.setColorAmount(0.4)
+    const zeroBlendBlur = controller.brush.createCustomPreset({ name: 'Zero Blend Blur', select: true })
+    const reimported = parseBrushPackage(createBrushPackage([zeroBlendBlur], { name: 'Custom Blur Pack' }))
+    expect(resolvePresetMixingDefaults(reimported.presets[0]!)).toMatchObject({
+      smudge: 0,
+      colorAmount: 0.4,
+    })
   })
 })

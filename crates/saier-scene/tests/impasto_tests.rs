@@ -5,7 +5,8 @@ use saier_scene::{
     apply_impasto_relief_to_buffer, composite_roi, composite_roi_with_media_override, f32_to_u16,
     u16_to_f32, Affine2D, BlendMode, ColorProfile, DocumentSnapshot, ImpastoLighting, NodeContent,
     NodeId, Rect, RectU32, SceneNode, SemanticMeta, TileBuffer, TileCoord, TileId, TilePool,
-    MEDIA_CH_GLOSS, MEDIA_CH_HEIGHT, MEDIA_CH_PRESENCE, MEDIA_CH_WETNESS, TILE_SIZE,
+    DEFAULT_WATERCOLOR_FRINGE_RADIUS, MEDIA_CH_GLOSS, MEDIA_CH_HEIGHT, MEDIA_CH_PRESENCE,
+    MEDIA_CH_WETNESS, TILE_SIZE,
 };
 
 fn make_raster_snapshot(
@@ -39,6 +40,7 @@ fn make_raster_snapshot(
             media_tiles: media_tiles.map(Arc::new),
             mask_enabled: true,
             watercolor_fringe: 0.0,
+            watercolor_fringe_radius: DEFAULT_WATERCOLOR_FRINGE_RADIUS,
             locked: false,
             selection_source: false,
             paper_texture: None,

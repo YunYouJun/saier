@@ -72,6 +72,16 @@ final class WorkspaceLayoutTests: XCTestCase {
             let layer = try XCTUnwrap(model.snapshot.layers.first(where: { $0.isActive }))
             model.setLayerWatercolorFringe(layer.id, fringe: 0.75)
             XCTAssertEqual(model.snapshot.layers.first(where: { $0.id == layer.id })?.watercolorFringe, 0.75)
+            model.setLayerWatercolorFringeRadius(layer.id, radius: 9.5)
+            XCTAssertEqual(model.snapshot.layers.first(where: { $0.id == layer.id })?.watercolorFringeRadius ?? 0, 9.5, accuracy: 0.001)
+            model.setLayerPaperTexture(layer.id, kind: "watercolor", strength: 0.55, scale: 2.2)
+            let textured = try XCTUnwrap(model.snapshot.layers.first(where: { $0.id == layer.id }))
+            XCTAssertEqual(textured.paperTextureKind, "watercolor")
+            XCTAssertEqual(textured.paperTextureStrength, 0.55, accuracy: 0.001)
+            XCTAssertEqual(textured.paperTextureScale, 2.2, accuracy: 0.001)
+            model.undo()
+            model.undo()
+            XCTAssertEqual(model.snapshot.layers.first(where: { $0.id == layer.id })?.watercolorFringeRadius ?? 0, layer.watercolorFringeRadius, accuracy: 0.001)
             model.undo()
             XCTAssertEqual(model.snapshot.layers.first(where: { $0.id == layer.id })?.watercolorFringe, layer.watercolorFringe)
         }
@@ -207,6 +217,47 @@ final class WorkspaceLayoutTests: XCTestCase {
             } else {
                 XCTFail("Expected an active layer")
             }
+        }
+    }
+
+    func testM1202ToolRailStabilizerDisplayAndCommandsRoundTrip() throws {
+        XCTAssertEqual(ToolDescriptor.railTools.count, 26)
+        XCTAssertEqual(ToolDescriptor.brushFamilyTools.count, 9)
+        XCTAssertEqual(StabilizerDisplay.label(for: 0), "0")
+        XCTAssertEqual(StabilizerDisplay.label(for: 15), "15")
+        XCTAssertEqual(StabilizerDisplay.label(for: 16), "S-1")
+        XCTAssertEqual(StabilizerDisplay.label(for: 20), "S-5")
+        XCTAssertEqual(StabilizerDisplay.label(for: 22), "S-7")
+        XCTAssertEqual(StabilizerDisplay.modeLabel(for: 0, isZh: false), "Off")
+        XCTAssertEqual(StabilizerDisplay.modeLabel(for: 15, isZh: false), "Smooth")
+        XCTAssertEqual(StabilizerDisplay.modeLabel(for: 20, isZh: false), "Pull-String")
+        XCTAssertEqual(StabilizerDisplay.modeLabel(for: 20, isZh: true), "牵引绳")
+
+        try withIsolatedEnvironment {
+            let model = StudioModel()
+            defer { model.shutdown() }
+            let handle = try XCTUnwrap(model.activeHandle)
+
+            model.setFillExpand(-2)
+            model.setFillSampleMode("all_visible")
+            model.setWandTolerance(0.25)
+            model.setLiquifyMode("twirl_cw")
+            model.setGradientRadial(true)
+            model.setVectorEraseMode("segment")
+            model.setStabilizerLevel(20)
+
+            XCTAssertEqual(model.snapshot.fillExpandPx, -2)
+            XCTAssertEqual(model.snapshot.fillSampleMode, "all_visible")
+            XCTAssertEqual(model.snapshot.wandTolerance, 0.25, accuracy: 0.001)
+            XCTAssertEqual(model.snapshot.liquifyMode, "twirl_cw")
+            XCTAssertTrue(model.snapshot.gradientRadial)
+            XCTAssertEqual(model.snapshot.vectorEraseMode, "segment")
+            XCTAssertEqual(model.snapshot.stabilizerLabel, "S-5")
+
+            var vp = SaierViewportState()
+            saier_studio_set_rotation(handle, Float.pi / 6.0)
+            XCTAssertTrue(saier_studio_get_viewport_state(handle, &vp))
+            XCTAssertEqual(vp.rotation_deg, 30.0, accuracy: 0.25)
         }
     }
 }

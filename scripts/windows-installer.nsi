@@ -142,6 +142,7 @@ Section "MainApplication" SecMain
   WriteRegStr HKCU "Software\Classes\SaierStudio.Project\shell\open\command" "" '"$INSTDIR\saier-studio.exe" "%1"'
 
   WriteRegStr HKCU "Software\Classes\.saierbrush" "" "SaierStudio.BrushPackage"
+  WriteRegStr HKCU "Software\Classes\.saierbrushes" "" "SaierStudio.BrushPackage"
   WriteRegStr HKCU "Software\Classes\SaierStudio.BrushPackage" "" "$(BrushTypeDesc)"
   WriteRegStr HKCU "Software\Classes\SaierStudio.BrushPackage\DefaultIcon" "" "$INSTDIR\saier-studio.exe,0"
   WriteRegStr HKCU "Software\Classes\SaierStudio.BrushPackage\shell\open\command" "" '"$INSTDIR\saier-studio.exe" "%1"'
@@ -162,6 +163,7 @@ Section "MainApplication" SecMain
   WriteRegStr HKCU "Software\Classes\Applications\saier-studio.exe\SupportedTypes" ".saier" ""
   WriteRegStr HKCU "Software\Classes\Applications\saier-studio.exe\SupportedTypes" ".sai2" ""
   WriteRegStr HKCU "Software\Classes\Applications\saier-studio.exe\SupportedTypes" ".saierbrush" ""
+  WriteRegStr HKCU "Software\Classes\Applications\saier-studio.exe\SupportedTypes" ".saierbrushes" ""
   WriteRegStr HKCU "Software\Classes\Applications\saier-studio.exe\SupportedTypes" ".psd" ""
   WriteRegStr HKCU "Software\Classes\Applications\saier-studio.exe\SupportedTypes" ".png" ""
   WriteRegStr HKCU "Software\Classes\Applications\saier-studio.exe\SupportedTypes" ".jpg" ""
@@ -220,6 +222,10 @@ Section "Uninstall"
   StrCmp $0 "SaierStudio.BrushPackage" 0 skip_del_brush_default
     DeleteRegValue HKCU "Software\Classes\.saierbrush" ""
   skip_del_brush_default:
+  ReadRegStr $0 HKCU "Software\Classes\.saierbrushes" ""
+  StrCmp $0 "SaierStudio.BrushPackage" 0 skip_del_brushes_default
+    DeleteRegValue HKCU "Software\Classes\.saierbrushes" ""
+  skip_del_brushes_default:
   DeleteRegKey HKCU "Software\Classes\SaierStudio.BrushPackage"
 
   DeleteRegValue HKCU "Software\Classes\.psd\OpenWithProgids" "SaierStudio.Psd"

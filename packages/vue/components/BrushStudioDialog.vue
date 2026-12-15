@@ -13,8 +13,8 @@ import {
   createBrushEngineFromPreset,
   createBrushPackage,
   createDefaultBrushEngineRegistry,
+  dabSampleRect,
   encodeBrushSharePayload,
-  fromCircle,
   isSmudgeBrushEngine,
   listBrushTips,
   listPaperTextures,
@@ -22,6 +22,7 @@ import {
   registerCustomBrushTip,
   registerCustomPaperTexture,
   renderBrushPreview,
+  resolvePresetMixingDefaults,
   serializeBrushPackage,
   Stabilizer,
   TiledSurface,
@@ -153,6 +154,7 @@ let drawing = false
 
 function syncDraftFromProp(source: BrushPreset): void {
   const copy = clonePreset(source)
+  const resolvedMix = resolvePresetMixingDefaults(copy)
   Object.keys(draft).forEach((key) => {
     delete (draft as unknown as Record<string, unknown>)[key]
   })
@@ -169,16 +171,17 @@ function syncDraftFromProp(source: BrushPreset): void {
     flow: 24,
     taperIn: 0,
     taperOut: 0,
-    smudge: 0,
-    colorAmount: 1,
-    dilution: 0,
-    persistence: 0.75,
     wetEdge: 0,
-    density: 1,
     paperTextureStrength: 0,
     paperTextureScale: 1,
     license: 'CC0-1.0',
     ...copy,
+    smudge: resolvedMix.smudge,
+    colorAmount: resolvedMix.colorAmount,
+    dilution: resolvedMix.dilution,
+    persistence: resolvedMix.persistence,
+    density: resolvedMix.density,
+    ...(copy.blending !== undefined ? { blending: resolvedMix.smudge } : {}),
   })
   tagsText.value = (copy.tags ?? []).join(', ')
   authorName.value = copy.author?.name ?? ''
@@ -195,8 +198,16 @@ watch(() => [props.open, props.preset] as const, ([open, preset]) => {
   }
 }, { immediate: true })
 
+function updateSmudgePickup(value: number): void {
+  draft.smudge = value
+  if (draft.blending !== undefined)
+    draft.blending = value
+}
+
 function buildFinalPreset(): BrushPreset {
   const out = clonePreset(draft)
+  if (out.blending !== undefined)
+    out.blending = out.smudge
   const tags = tagsText.value.split(',').map(s => s.trim()).filter(Boolean)
   out.tags = tags.length > 0 ? tags : undefined
   if (authorName.value.trim()) {
@@ -260,6 +271,7 @@ watch(
     draft.flow,
     draft.sizeCurve,
     draft.smudge,
+    draft.blending,
     draft.colorAmount,
     draft.dilution,
     draft.persistence,
@@ -332,7 +344,7 @@ function applyTrialDabs(dabs: BrushDab[]): void {
   const smudgeEngine = isSmudgeBrushEngine(trialEngine) ? trialEngine : null
   for (const dab of dabs) {
     if (smudgeEngine) {
-      const sample = trialSurface.sampleRegion(fromCircle(dab.x, dab.y, dab.radius), { dab })
+      const sample = trialSurface.sampleRegion(dabSampleRect(dab), { dab })
       rasterizeDab(trialSurface, smudgeEngine.prepareDab(dab, sample), 'normal')
     }
     else {
@@ -664,7 +676,7 @@ const formatFlow = (v: number) => `${Math.round(v)}/s`
             <PainterSlider :model-value="draft.wetEdge ?? 0" variant="row" :label="text.wetEdge" :min="0" :max="1" :step="0.01" :format-value="formatPercent" @update:model-value="draft.wetEdge = $event" />
 
             <template v-if="draft.engine === 'smudge'">
-              <PainterSlider :model-value="draft.smudge ?? 0.5" variant="row" :label="text.smudge" :min="0" :max="1" :step="0.01" :format-value="formatPercent" @update:model-value="draft.smudge = $event" />
+              <PainterSlider :model-value="draft.smudge ?? 0.5" variant="row" :label="text.smudge" :min="0" :max="1" :step="0.01" :format-value="formatPercent" @update:model-value="updateSmudgePickup($event)" />
               <PainterSlider :model-value="draft.colorAmount ?? 0.25" variant="row" :label="text.colorAmount" :min="0" :max="1" :step="0.01" :format-value="formatPercent" @update:model-value="draft.colorAmount = $event" />
               <PainterSlider :model-value="draft.persistence ?? 0.75" variant="row" :label="text.persistence" :min="0" :max="0.98" :step="0.01" :format-value="formatPercent" @update:model-value="draft.persistence = $event" />
             </template>

@@ -3595,7 +3595,14 @@ fn m12_07_incremental_autosave_and_cancellation_barriers() {
         assert!(ctrl.request_autosave_if_dirty());
         ctrl.apply_action(action, 1200., 900.);
         ctrl.flush_autosave_worker();
-        assert!(!path.exists() && !ctrl.has_pending_autosave());
+        assert!(
+            !path.exists() && !ctrl.has_pending_autosave(),
+            "saved={}, draft={}, pending={}, status={}",
+            saved.exists(),
+            path.exists(),
+            ctrl.has_pending_autosave(),
+            ctrl.view_model().status_message
+        );
     }
     assert_eq!(
         saier_storage::SaierProjectDb::open_readonly(&saved)
@@ -3830,18 +3837,47 @@ fn m12_07_discard_remaining_preserves_restored_and_unverified_paths_stay_unbound
 #[test]
 #[ignore = "3000 x 4000, 40 painted layers"]
 fn m12_08_large_canvas_incremental_draft() {
+    benchmark_large_draft(3000, 4000);
+}
+
+#[test]
+#[ignore = "8K portrait, 40 painted layers"]
+fn m13_01_large_canvas_8k() {
+    benchmark_large_draft(6144, 8192);
+}
+
+fn latency_ms(mut samples: Vec<Duration>) -> serde_json::Value {
+    samples.sort_unstable();
+    let percentile =
+        |p: usize| samples[(samples.len() * p).div_ceil(100) - 1].as_secs_f64() * 1000.;
+    serde_json::json!({
+        "n": samples.len(), "p50": percentile(50), "p95": percentile(95),
+        "p99": percentile(99), "max": percentile(100)
+    })
+}
+
+#[test]
+fn latency_uses_nearest_rank() {
+    let samples = (1..=640).rev().map(Duration::from_millis).collect();
+    assert_eq!(
+        latency_ms(samples),
+        serde_json::json!({
+            "n": 640, "p50": 320.0, "p95": 608.0, "p99": 634.0, "max": 640.0
+        })
+    );
+}
+
+fn benchmark_large_draft(width: u32, height: u32) {
     let root = DraftTestDir::new("large");
     let mut ctrl = StudioController::new();
     ctrl.set_autosave_dir_for_test(root.0.join("drafts"));
-    ctrl.apply_action(
-        StudioAction::NewDocumentTab {
-            width: 3000,
-            height: 4000,
-        },
-        1440.,
-        900.,
-    );
-    let started = std::time::Instant::now();
+    ctrl.apply_action(StudioAction::NewDocumentTab { width, height }, 1440., 900.);
+    let initial_layers = ctrl.view_model().layers;
+    let mut down = Vec::with_capacity(40);
+    let mut moves = Vec::with_capacity(640);
+    let mut up = Vec::with_capacity(40);
+    let mut enqueue = Duration::ZERO;
+    let started = Instant::now();
     for layer in 0..40 {
         ctrl.apply_action(StudioAction::AddRasterLayer, 1440., 900.);
         let tool = [
@@ -3855,35 +3891,209 @@ fn m12_08_large_canvas_incremental_draft() {
             1440.,
             900.,
         );
-        let [x, y] = ctrl.doc_to_screen(800., 500. + layer as f32 * 72.);
-        ctrl.begin_pointer(x, y, 0.05, 0.);
+        let scale = height as f32 / 4000.;
+        let [x, y] = ctrl.doc_to_screen(800. * scale, (500. + layer as f32 * 72.) * scale);
+        let time = layer as f64 * 160.;
+        let before = Instant::now();
+        ctrl.begin_pointer(x, y, 0.05, time);
+        down.push(before.elapsed());
         for step in 1..=16 {
             let t = step as f32 / 16.;
-            ctrl.move_pointer(
-                x + t * 100.,
-                y + t * 10.,
-                (std::f32::consts::PI * t).sin().max(0.05),
-                step as f64 * 8.,
-            );
+            let pressure = (std::f32::consts::PI * t).sin().max(0.05);
+            let before = Instant::now();
+            ctrl.move_pointer(x + t * 100., y + t * 10., pressure, time + step as f64 * 8.);
+            moves.push(before.elapsed());
         }
+        let before = Instant::now();
         ctrl.end_pointer();
+        up.push(before.elapsed());
         if layer == 19 {
+            let before = Instant::now();
             assert!(ctrl.request_autosave_if_dirty());
+            enqueue = before.elapsed();
         }
     }
+    let paint = started.elapsed();
+    let before = Instant::now();
     ctrl.flush_autosave_worker();
-    ctrl.autosave_if_dirty();
+    let drain = before.elapsed();
+    let before = Instant::now();
+    assert!(ctrl.request_autosave_if_dirty());
+    ctrl.flush_autosave_worker();
+    let save = before.elapsed();
     let stats = ctrl.last_autosave_stats_for_test().unwrap();
     assert!(stats.skipped_existing_tiles > 0);
     let path = ctrl.autosave_session_path_for_test();
+    let before = Instant::now();
     let db = saier_storage::SaierProjectDb::open_readonly(path).unwrap();
     let store = db.load_store().unwrap();
     let snap = store.snapshot("main").unwrap();
-    assert_eq!(snap.canvas_size, (3000, 4000));
-    assert!(ctrl.view_model().layers.len() >= 40);
-    eprintln!(
-        "40 layers + two autosaves in {:?}, {} tiles reused",
-        started.elapsed(),
-        stats.skipped_existing_tiles
+    let restore = before.elapsed();
+    assert_eq!(snap.canvas_size, (width, height));
+    let outline = snap.to_outline();
+    let painted = outline
+        .root
+        .children
+        .iter()
+        .filter(|l| l.tile_count > 0 && !initial_layers.iter().any(|old| old.id == l.id))
+        .count();
+    assert_eq!(painted, 40);
+    // Undo and redo can schedule drafts, so measure them after verifying the second save.
+    let before = Instant::now();
+    ctrl.apply_action(StudioAction::Undo, 1440., 900.);
+    let undo = before.elapsed();
+    let before = Instant::now();
+    ctrl.apply_action(StudioAction::Redo, 1440., 900.);
+    let redo = before.elapsed();
+    let ms = |d: Duration| d.as_secs_f64() * 1000.;
+    println!(
+        "SAIER_BENCH {}",
+        serde_json::json!({
+            "canvas": [width, height], "painted_layers": painted,
+            "reused_tiles": stats.skipped_existing_tiles,
+            "down_ms": latency_ms(down), "move_ms": latency_ms(moves), "up_ms": latency_ms(up),
+            "paint_ms": ms(paint), "enqueue_ms": ms(enqueue), "drain_ms": ms(drain),
+            "undo_ms": ms(undo), "redo_ms": ms(redo), "save_ms": ms(save),
+            "restore_ms": ms(restore)
+        })
+    );
+}
+
+#[test]
+fn m13_03_failed_draft_write_retries_without_another_edit() {
+    let root = DraftTestDir::new("retry");
+    let dir = root.0.join("drafts");
+    let mut ctrl = StudioController::new();
+    ctrl.set_autosave_dir_for_test(dir.clone());
+    std::fs::write(&dir, b"blocked").unwrap();
+    ctrl.apply_action(StudioAction::AddRasterLayer, 1200., 900.);
+    ctrl.autosave_if_dirty();
+    assert!(ctrl.has_unsaved_changes());
+    assert!(!ctrl.has_pending_autosave());
+    assert_eq!(std::fs::read(&dir).unwrap(), b"blocked");
+    std::fs::remove_file(dir).unwrap();
+    assert!(ctrl.request_autosave_if_dirty());
+    ctrl.flush_autosave_worker();
+    let db = saier_storage::SaierProjectDb::open_readonly(ctrl.autosave_session_path_for_test())
+        .unwrap();
+    assert!(db.load_store().unwrap().snapshot("main").is_ok());
+    assert!(!ctrl.request_autosave_if_dirty());
+}
+
+#[test]
+fn m13_03_abrupt_exit_recovers_both_tabs() {
+    const CHILD: &str = "SAIER_TEST_M13_DRAFT_CHILD";
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let mut writer = StudioController::new();
+        writer.set_autosave_dir_for_test(dir.into());
+        for width in [320, 480] {
+            writer.apply_action(
+                StudioAction::NewDocumentTab { width, height: 256 },
+                1200.,
+                900.,
+            );
+            writer.apply_action(StudioAction::AddRasterLayer, 1200., 900.);
+        }
+        writer.autosave_if_dirty();
+        // Skip all Rust destructors, including the controller's graceful shutdown flush.
+        std::process::exit(73);
+    }
+    let root = DraftTestDir::new("abrupt");
+    let dir = root.0.join("drafts");
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "m13_03_abrupt_exit_recovers_both_tabs"])
+        .env(CHILD, &dir)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(73));
+    let mut reader = StudioController::new();
+    reader.set_autosave_dir_for_test(dir.clone());
+    reader.discover_recovery_entries_in_dir_for_test(&dir);
+    assert_eq!(reader.view_model().recovery_items.len(), 2);
+    reader.apply_action(StudioAction::RestoreAllRecoveryItems, 1200., 900.);
+    assert_eq!(reader.view_model().tabs.len(), 2);
+    let mut sizes = Vec::new();
+    for tab in 0..2 {
+        reader.apply_action(StudioAction::SwitchDocumentTab(tab), 1200., 900.);
+        assert!(reader.has_unsaved_changes());
+        let db = saier_storage::SaierProjectDb::open_readonly(
+            reader.restored_recovery_path_for_test().unwrap(),
+        )
+        .unwrap();
+        sizes.push(
+            db.load_store()
+                .unwrap()
+                .snapshot("main")
+                .unwrap()
+                .canvas_size,
+        );
+    }
+    sizes.sort_unstable();
+    assert_eq!(sizes, [(320, 256), (480, 256)]);
+}
+
+#[test]
+#[ignore = "1,000 strokes with periodic draft checkpoints"]
+fn m13_02_long_session() {
+    let root = DraftTestDir::new("soak");
+    let mut ctrl = StudioController::new();
+    ctrl.set_autosave_dir_for_test(root.0.join("drafts"));
+    ctrl.apply_action(
+        StudioAction::NewDocumentTab {
+            width: 6144,
+            height: 8192,
+        },
+        1440.,
+        900.,
+    );
+    ctrl.apply_action(StudioAction::AddRasterLayer, 1440., 900.);
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1440., 900.);
+    ctrl.apply_action(StudioAction::SetRadius(3.), 1440., 900.);
+    let mut moves = Vec::new();
+    let mut checkpoints = Vec::new();
+    let start = Instant::now();
+    for stroke in 0..1000 {
+        let [x, y] = ctrl.doc_to_screen(
+            800. + (stroke % 20) as f32 * 200.,
+            500. + (stroke / 20) as f32 * 130.,
+        );
+        let time = stroke as f64 * 100.;
+        ctrl.begin_pointer(x, y, 0.5, time);
+        for step in 1..=8 {
+            let before = Instant::now();
+            ctrl.move_pointer(
+                x + step as f32,
+                y + step as f32,
+                0.7,
+                time + step as f64 * 8.,
+            );
+            moves.push(before.elapsed());
+        }
+        ctrl.end_pointer();
+        if stroke % 100 == 99 {
+            let before = Instant::now();
+            assert!(ctrl.request_autosave_if_dirty());
+            ctrl.flush_autosave_worker();
+            assert!(!ctrl.request_autosave_if_dirty(), "checkpoint failed");
+            checkpoints.push(serde_json::json!({
+                "strokes": stroke + 1, "elapsed_ms": start.elapsed().as_millis(),
+                "save_ms": before.elapsed().as_secs_f64()*1000.,
+                "move_ms": latency_ms(std::mem::take(&mut moves))
+            }));
+        }
+    }
+    let db = saier_storage::SaierProjectDb::open_readonly(ctrl.autosave_session_path_for_test())
+        .unwrap();
+    assert_eq!(
+        db.load_store()
+            .unwrap()
+            .snapshot("main")
+            .unwrap()
+            .canvas_size,
+        (6144, 8192)
+    );
+    println!(
+        "SAIER_BENCH {}",
+        serde_json::json!({"canvas":[6144,8192],"checkpoints":checkpoints})
     );
 }

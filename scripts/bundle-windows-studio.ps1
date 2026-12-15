@@ -1,6 +1,7 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [switch]$Release,
+    [switch]$Candidate,
     [switch]$NoBuild,
     [switch]$Zip,
     [switch]$Installer,
@@ -128,6 +129,10 @@ try {
     Copy-Item -Path $sdlDll -Destination (Join-Path $targetBinDir 'SDL3.dll') -Force
 
     $distDir = Join-Path $RepoRoot 'dist'
+    if ($Candidate) {
+        $distDir = Join-Path $distDir "candidate-$(Get-Date -Format yyyyMMdd-HHmmss)-$PID"
+        New-Item -ItemType Directory -Path $distDir | Out-Null
+    }
     $signingDir = Join-Path $distDir 'signing\desktop'
     $uninstaller = Join-Path $signingDir 'Uninstall.exe'
     $stageDir = Join-Path $distDir 'Saier-Studio-windows-x86_64'
@@ -139,14 +144,32 @@ try {
 
         $appBinary = if ($UsePreparedBinaries) { Join-Path $signingDir 'saier-studio.exe' } else { $exePath }
         Copy-Item -Path $appBinary -Destination (Join-Path $stageDir 'saier-studio.exe') -Force
+        # Cargo tests can replace target/release/saier-studio.exe with the headless
+        # binary after the desktop build releases its lock. Check the staged copy.
+        if ($Release) {
+            $reader = [IO.BinaryReader]::new([IO.File]::OpenRead((Join-Path $stageDir 'saier-studio.exe')))
+            try {
+                $reader.BaseStream.Position = 0x3c
+                $peOffset = $reader.ReadUInt32()
+                $reader.BaseStream.Position = $peOffset
+                if ($reader.ReadUInt32() -ne 0x4550) { throw 'Invalid Windows PE signature' }
+                # COFF header + signature (24 bytes), then Subsystem at optional header offset 68.
+                $reader.BaseStream.Position = $peOffset + 24 + 68
+                if ($reader.ReadUInt16() -ne 2) {
+                    throw 'Expected a Windows GUI release binary. Rebuild with the desktop feature before packaging.'
+                }
+            } finally {
+                $reader.Dispose()
+            }
+        }
         Copy-Item -Path $sdlDll -Destination (Join-Path $stageDir 'SDL3.dll') -Force
 
         $icoOut = Join-Path $stageDir 'AppIcon.ico'
         $icoSrcPath = $null
         if ($buildScriptOutDir) {
-            $candidate = Join-Path $buildScriptOutDir 'AppIcon.ico'
-            if (Test-Path $candidate) {
-                $icoSrcPath = $candidate
+            $iconCandidate = Join-Path $buildScriptOutDir 'AppIcon.ico'
+            if (Test-Path $iconCandidate) {
+                $icoSrcPath = $iconCandidate
             }
         }
         if (-not $icoSrcPath) {

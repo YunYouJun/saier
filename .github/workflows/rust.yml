@@ -160,5 +160,7 @@ jobs:
       - name: Run Windows clippy and native studio test matrix
         shell: pwsh
         run: |
+          # Avoid overlapping GPU device tests on the Server 2022 software adapter.
+          if ('${{ matrix.os }}' -eq 'windows-2022') { $env:RUST_TEST_THREADS = '1' }
           $sdlWork = Join-Path $env:RUNNER_TEMP 'sdl3-vc'
           pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/test-windows-studio.ps1 -Sdl3Dir $sdlWork

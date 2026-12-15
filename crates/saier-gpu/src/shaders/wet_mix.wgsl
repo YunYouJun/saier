@@ -588,11 +588,13 @@ fn blit_wet_mix_to_committed(
     @builtin(local_invocation_index) lidx: u32,
     @builtin(workgroup_id) wid: vec3<u32>,
 ) {
-    let list_idx = gid.z;
-    if (list_idx >= step.blit_count) {
-        return;
+    // FXC treats even workgroup-wide storage reads as potentially divergent.
+    // Guard the loads, but keep both barriers outside all bounds/fringe guards.
+    let list_idx = wid.z;
+    var entry = vec4<u32>(0u);
+    if (list_idx < step.blit_count) {
+        entry = blit_list[step.blit_base + list_idx];
     }
-    let entry = blit_list[step.blit_base + list_idx];
     let tx = entry.x;
     let ty = entry.y;
     let slot = entry.z;
@@ -606,12 +608,9 @@ fn blit_wet_mix_to_committed(
     let wg_min_gy = wid.y * 16u;
     let wg_doc_x0 = tx * 256u + min_lx + wg_min_gx;
     let wg_doc_y0 = ty * 256u + min_ly + wg_min_gy;
-    if (wg_min_gx > max_gx || wg_min_gy > max_gy ||
-        wg_doc_x0 >= params.canvas_size.x || wg_doc_y0 >= params.canvas_size.y) {
-        return;
-    }
-
-    let has_fringe = step.watercolor_fringe > 0.001;
+    let in_bounds = list_idx < step.blit_count && wg_min_gx <= max_gx && wg_min_gy <= max_gy &&
+        wg_doc_x0 < params.canvas_size.x && wg_doc_y0 < params.canvas_size.y;
+    let has_fringe = in_bounds && step.watercolor_fringe > 0.001;
     var fringe_r = 1;
     var fringe_half_mass = 1e-4;
     var fringe_w: array<f32, 16>;
@@ -634,8 +633,8 @@ fn blit_wet_mix_to_committed(
         }
         fringe_half_mass = max(0.5 * (1.0 - fringe_w[0]), 1e-4);
 
-        let wg_ox = i32(tx * 256u + (bounds & 255u) + wid.x * 16u);
-        let wg_oy = i32(ty * 256u + ((bounds >> 8u) & 255u) + wid.y * 16u);
+        let wg_ox = i32(wg_doc_x0);
+        let wg_oy = i32(wg_doc_y0);
         let pad_w = 16 + 2 * fringe_r;
         let pad_h = 16 + 2 * fringe_r;
         let total_pad = pad_w * pad_h;
@@ -661,9 +660,12 @@ fn blit_wet_mix_to_committed(
             }
             wg_fringe_alpha[pair_i] = e0 | (e1 << 16u);
         }
-        workgroupBarrier();
+    }
+    workgroupBarrier();
 
-        let h_total = 16 * pad_h;
+    if (has_fringe) {
+        let pad_w = 16 + 2 * fringe_r;
+        let h_total = 16 * pad_w;
         for (var i = i32(lidx); i < h_total; i = i + 256) {
             let hx = i % 16;
             let hy = i / 16;
@@ -686,10 +688,10 @@ fn blit_wet_mix_to_committed(
                 wg_fringe_h[i] = select(-1.0, sum, valid);
             }
         }
-        workgroupBarrier();
     }
+    workgroupBarrier();
 
-    if (gid.x > ((bounds >> 16u) & 255u) || gid.y > (bounds >> 24u)) {
+    if (!in_bounds || gid.x > max_gx || gid.y > max_gy) {
         return;
     }
     let lx = (bounds & 255u) + gid.x;

@@ -89,6 +89,86 @@ pub fn composite_roi_with_grid<T: TileSource + Sync>(
     composite_roi_inner(snapshot, pool, roi, grid_step_px, None, None, None)
 }
 
+/// Center-sample a flat normal-blend stack without compositing a full-size frame.
+/// Returns None when effects or layer dependencies require the general compositor.
+#[must_use]
+pub fn sample_flat_preview<T: TileSource>(
+    snapshot: &DocumentSnapshot,
+    pool: &T,
+    width: u32,
+    height: u32,
+) -> Option<Vec<u8>> {
+    let (cw, ch) = snapshot.canvas_size;
+    // Bound the additional linear scratch buffer to 16 MiB.
+    if width == 0
+        || height == 0
+        || width > cw
+        || height > ch
+        || width.saturating_mul(height) > 1024 * 1024
+    {
+        return None;
+    }
+    let root = snapshot.node(snapshot.root_id)?;
+    let mut layers = Vec::new();
+    for &id in &root.children {
+        let node = snapshot.node(id)?;
+        if !node.visible || node.opacity <= 0.0 {
+            continue;
+        }
+        if node.clipping_mask
+            || node.blend_mode != BlendMode::Normal
+            || !node.transform.is_identity()
+            || node.mask_tiles.is_some()
+            || node.media_tiles.is_some()
+            || node.watercolor_fringe > 0.001
+            || node.paper_texture.is_some()
+        {
+            return None;
+        }
+        layers.push((node.tiles()?, node.opacity.clamp(0.0, 1.0)));
+    }
+    // Preserve the recorder's exact floating-point rounding at tile boundaries.
+    let axis = |src: u32, dst: u32| -> Vec<u32> {
+        (0..dst)
+            .map(|p| ((((p as f64 + 0.5) / dst as f64) * src as f64).floor() as u32).min(src - 1))
+            .collect()
+    };
+    let xs = axis(cw, width);
+    let ys = axis(ch, height);
+    let span = |axis: &[u32], tile: i32| {
+        let start = axis.partition_point(|&p| ((p / TILE_SIZE) as i32) < tile);
+        let end = axis.partition_point(|&p| ((p / TILE_SIZE) as i32) <= tile);
+        start..end
+    };
+    let gamut = snapshot.encoded_layer_blend_gamut();
+    let mut acc = vec![[0.0; 4]; width as usize * height as usize];
+    for (tiles, opacity) in layers {
+        for (coord, &id) in tiles.iter() {
+            let cols = span(&xs, coord.x);
+            let rows = span(&ys, coord.y);
+            if cols.is_empty() || rows.is_empty() {
+                continue;
+            }
+            let tile = pool.get_tile(id)?;
+            for y in rows {
+                let row = (ys[y] % TILE_SIZE) * TILE_SIZE;
+                for x in cols.clone() {
+                    let px = tile.as_pixels()[(row + xs[x] % TILE_SIZE) as usize];
+                    if px[3] == 0 {
+                        continue;
+                    }
+                    let dst = &mut acc[y * width as usize + x];
+                    let src = px.map(|v| u16_to_f32(v) * opacity);
+                    *dst = blend_layer_pixel(*dst, src, BlendMode::Normal, gamut);
+                }
+            }
+        }
+    }
+    let mut out = vec![0; acc.len() * 4];
+    linear_acc_to_srgb_into(&acc, RectU32::new(0, 0, width, height), None, &mut out);
+    Some(out)
+}
+
 fn composite_roi_inner<T: TileSource + Sync>(
     snapshot: &DocumentSnapshot,
     pool: &T,

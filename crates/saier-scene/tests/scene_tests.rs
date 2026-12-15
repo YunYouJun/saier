@@ -1820,3 +1820,56 @@ fn giant_empty_selection_mask_avoids_dense_allocation() {
     sel.clear();
     assert!(sel.is_empty());
 }
+
+#[test]
+fn flat_preview_matches_center_samples_and_declines_effects() {
+    use saier_scene::compositor::sample_flat_preview;
+    let mut pool = TilePool::new();
+    let mut snap = DocumentSnapshot::new_empty(513, 333, ColorProfile::default());
+    let mut root = snap.node(snap.root_id).unwrap().as_ref().clone();
+    let nodes = Arc::make_mut(&mut snap.nodes);
+    for id in [NodeId(1), NodeId(2)] {
+        let mut tile = TileBuffer::new_empty();
+        for y in 0..TILE_SIZE {
+            for x in 0..TILE_SIZE {
+                tile.blend_pixel_over(
+                    x,
+                    y,
+                    [x as f32 / 256., y as f32 / 256., id.0 as f32 * 0.4, 0.8],
+                    false,
+                );
+            }
+        }
+        let tid = pool.insert(tile).unwrap();
+        let mut tiles = BTreeMap::new();
+        tiles.insert(TileCoord { x: 1, y: 0 }, tid);
+        tiles.insert(TileCoord { x: 0, y: 1 }, tid);
+        nodes.insert(
+            id,
+            Arc::new(SceneNode {
+                id,
+                parent: Some(root.id),
+                children: vec![],
+                opacity: 0.6,
+                content: NodeContent::Raster {
+                    tiles: Arc::new(tiles),
+                },
+                ..root.clone()
+            }),
+        );
+        root.children.push(id);
+    }
+    nodes.insert(root.id, Arc::new(root));
+    let mut expected = Vec::new();
+    for y in 0..33 {
+        for x in 0..57 {
+            let px = ((x as f64 + 0.5) / 57. * 513.) as u32;
+            let py = ((y as f64 + 0.5) / 33. * 333.) as u32;
+            expected.extend(composite_roi(&snap, &pool, RectU32::new(px, py, 1, 1)));
+        }
+    }
+    assert!(expected.iter().any(|&v| v != 0));
+    assert_eq!(sample_flat_preview(&snap, &pool, 57, 33).unwrap(), expected);
+    Arc::make_mut(Arc::make_mut(&mut snap.nodes).get_mut(&NodeId(2)).unwrap()).clipping_mask = true;
+    assert!(sample_flat_preview(&snap, &pool, 57, 33).is_none());
+}

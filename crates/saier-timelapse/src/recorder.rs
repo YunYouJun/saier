@@ -199,29 +199,36 @@ impl TimelapseRecorder {
                                     .clamp(1, max_dim.max(1));
                                 let th = ((f64::from(ch) * scale).round() as u32)
                                     .clamp(1, max_dim.max(1));
-                                let mut buf = vec![0u8; (tw as usize) * (th as usize) * 4];
-                                for dy in 0..th {
-                                    let py = ((((dy as f64) + 0.5) / f64::from(th)) * f64::from(ch))
-                                        .floor()
-                                        as u32;
-                                    let py = py.min(ch - 1);
-                                    for dx in 0..tw {
-                                        let px = ((((dx as f64) + 0.5) / f64::from(tw))
-                                            * f64::from(cw))
+                                let buf = saier_scene::compositor::sample_flat_preview(
+                                    &snapshot, &tiles, tw, th,
+                                )
+                                .unwrap_or_else(|| {
+                                    let mut buf = vec![0u8; (tw as usize) * (th as usize) * 4];
+                                    for dy in 0..th {
+                                        let py = ((((dy as f64) + 0.5) / f64::from(th))
+                                            * f64::from(ch))
                                         .floor()
                                             as u32;
-                                        let px = px.min(cw - 1);
-                                        let sample = saier_scene::composite_roi(
-                                            &snapshot,
-                                            &tiles,
-                                            RectU32::new(px, py, 1, 1),
-                                        );
-                                        if sample.len() >= 4 {
-                                            let idx = ((dy * tw + dx) as usize) * 4;
-                                            buf[idx..idx + 4].copy_from_slice(&sample[..4]);
+                                        let py = py.min(ch - 1);
+                                        for dx in 0..tw {
+                                            let px = ((((dx as f64) + 0.5) / f64::from(tw))
+                                                * f64::from(cw))
+                                            .floor()
+                                                as u32;
+                                            let px = px.min(cw - 1);
+                                            let sample = saier_scene::composite_roi(
+                                                &snapshot,
+                                                &tiles,
+                                                RectU32::new(px, py, 1, 1),
+                                            );
+                                            if sample.len() >= 4 {
+                                                let idx = ((dy * tw + dx) as usize) * 4;
+                                                buf[idx..idx + 4].copy_from_slice(&sample[..4]);
+                                            }
                                         }
                                     }
-                                }
+                                    buf
+                                });
                                 (buf, tw, th)
                             } else {
                                 let full = composite_roi_with_grid(

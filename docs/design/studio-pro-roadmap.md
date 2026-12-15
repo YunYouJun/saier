@@ -203,7 +203,7 @@ title: Studio Pro Roadmap (M5–M10)
   - **Win32 COM 原生文件对话框**：在 `crates/saier-studio/src/native_dialog.rs` 用零依赖 COM `IFileOpenDialog` / `IFileSaveDialog`（`FOS_PICKFOLDERS`、扩展名过滤器、`HWND` 模态挂靠）彻底替换 `powershell.exe` 子进程，消除打开/保存/选目录的冷启动与终端闪烁；
   - **Win32 系统透明剪贴板**：新增 `crates/saier-studio/src/os_clipboard.rs` 并接入 `StudioController`，支持 `"PNG"` 注册格式与 `CF_DIBV5`（32-bit BGRA Alpha）无损透明双向互贴，并兼容第三方 32-bit `BI_RGB` / `BI_BITFIELDS` / 24-bit DIB 导入；
   - **单实例与发版闭环**：新增 `crates/saier-studio/src/single_instance.rs`，通过会话隔离的 Named Pipe + 互斥锁将资源管理器双击 `.saier` / `.saierbrush` / `.psd` / 图片路由至已有窗口新开标签页；统一 `.github/workflows/studio-release.yml` 复用 `scripts/bundle-windows-studio.ps1` 与 `windows-installer.nsi` 同时产出便携 `.zip` 与 NSIS `setup.exe`（补齐 `.saier` / `.saierbrush` / `.psd` / `.sai2` 关联、`windowsX64Installer` 清单字段及 `package.json` `studio:win*` 脚本）。
-  - **Windows 自动化验证矩阵与实机边界**：Windows 原生验证矩阵（clippy、MediaFoundation H.264 MP4、COM 文件对话框、PNG/`CF_DIBV5` 透明剪贴板、Named Pipe 单实例、Wintab ABI、DX12 GPU parity 与性能基准）现已通过 `pnpm studio:win:test`（`-IncludeGpu` 含 GPU/性能回归）与 `.github/workflows/rust.yml` 自动化覆盖；物理数位板硬件回归（Wacom/XP-Pen/Huion + 混合 DPI）、真实 SAI2 导出的 `.sai2` 样本交叉验证与 CJK IME 候选框定位仍作为实机手工清单保留。
+  - **Windows 自动化验证矩阵与实机边界**：Windows 原生验证矩阵（clippy、MediaFoundation H.264 MP4、COM 文件对话框、PNG/`CF_DIBV5` 透明剪贴板、Named Pipe 单实例、Wintab ABI、DX12 GPU parity 与性能基准）现已通过 `pnpm studio:win:test`（`-IncludeGpu` 含 GPU/性能回归）与 `.github/workflows/rust.yml` 自动化覆盖；物理数位板硬件回归（Wacom/XP-Pen/Huion + 混合 DPI）与 CJK IME 候选框定位仍作为实机手工清单保留。
 
 ---
 
@@ -372,8 +372,41 @@ title: Studio Pro Roadmap (M5–M10)
 | 双屏数位笔     | 检测到 Wacom 和 HID 手写笔，已跑 WinTab 与 Ink 输入回归                                                  | 两种驱动分别检查笔尖对齐、轻压、侧键、倾斜、150% ↔ 100% 拖窗与 Alt-Tab                                                                 |
 | 中文与日文 IME | 通过四档坐标换算、画布选区与 egui 组合串取消、提交、剪切及粘贴测试。本机索引 236 个字体面、94 个家族     | 各缩放档用微软拼音、小狼毫、搜狗及日文输入法检查画布、图层名、笔刷名和新建画布对话框的候选框、取消与选区替换                           |
 | 大画布与恢复   | 3000 × 4000 合成压测通过。40 层笔、二值笔和水彩笔绘制及两次自动保存约 5.1 秒，复用 67 个瓦片，恢复库可读 | 3000 × 4000、40 层以上真实插画检查 1 px 轻压收尖、二值笔、混色、1–15 px 边缘、连填、长按 E / I、自动保存帧耗时与强杀后多标签原路径冲突 |
-| 跨软件交付     | Photoshop 2024（25.2.0）实开两份测试 PSD，确认正片叠底组、中日文名称、透明度锁定、整层锁定与用户蒙版存在 | PS 仍需核对反色与白底蒙版像素。Cubism 4.2 停在未注册启动界面，CSP 未测，另需画师真实 SAI2 稿件                                         |
+| 跨软件交付     | Photoshop 2024（25.2.0）实开两份测试 PSD，确认正片叠底组、中日文名称、透明度锁定、整层锁定与用户蒙版存在 | PS 仍需核对反色与白底蒙版像素。Cubism 4.2 停在未注册启动界面，CSP 未测。                                                               |
 | Windows 包     | ZIP 与 NSIS 分目录解包，四个文件逐字节一致。两份程序均通过 MCP 初始化和桌面窗口响应检查                  | 在隔离用户环境中确认安装、启动和文件关联打开                                                                                           |
+
+### M13 · 专业绘画稳定性与性能 {#m13}
+
+- [x] M13-01 大画布控制器基准。运行 `pnpm studio:bench`（PowerShell 7、Rust Release），默认每档独立启动三次。用 `pnpm studio:bench -Runs 1` 快速检查，原始 JSON 保存在 `target/studio-bench/`。
+- [ ] M13-02 长会话内存趋势、呈现帧耗时与自动保存卡顿定位。
+- [x] M13-03 异常退出、多标签恢复与写入失败回归。
+- [x] M13-04 合成 PSD 像素核对与 SAI2 自动化回归。
+- [ ] M13-05 Windows 数位板、输入法与跨屏实测，沿用 M12-08 清单。
+- [ ] M13-06 候选包安装、文件关联实开与完整创作验收。
+
+#### M13-01 复测方法
+
+3000 × 4000 和 6144 × 8192 各画 40 个稀疏图层。每层一笔，轮换笔、二值笔和水彩笔，固定压力曲线与 16 次移动。第 20 层异步保存，第 40 层等待前次保存完成后再保存。要求复用已有瓦片，且重新读出的主分支快照尺寸正确、40 个图层均有瓦片。最后各执行一次撤销和重做，两者可能触发额外草稿写入。
+
+- `down_ms`、`move_ms`、`up_ms` 按最近秩报告控制器调用耗时。每轮移动 640 次，落笔和收笔各 40 次，后两者的 P99 等于最大值。
+- `paint_ms` 包含建层、切换工具、绘画与首次保存入队（`enqueue_ms`）。`drain_ms` 是画完后等待首次保存的剩余时间，`save_ms` 是第二次入队至完成，`restore_ms` 是只读打开数据库至取得快照。
+- 每 20 ms 读取测试进程的峰值工作集，可能遗漏退出前的最后一次增长。用同机、同电源模式、相同构建配置下各轮指标的中位数比较。此场景未覆盖 GPU 呈现、真实笔延迟或满幅铺色。
+
+2026-12-15 Windows x64 Release 三轮中位数：3000 × 4000 和 6144 × 8192 的移动 P95 分别为 0.544 和 0.954 ms，第二次保存分别耗时 1.50 和 5.96 s，恢复快照分别耗时 70 和 120 ms。这是优化前的基线，8K 首次入队只需 0.131 ms。
+
+#### M13-02 至 M13-06 验收记录（2026-12-15，Windows x64）
+
+**M13-02** 自动保存等待录像帧生成。长边超过 4096 的普通平铺图层改为按瓦片采样，沿用原中心点与混色计算。复杂效果回退到逐点合成。逐像素对照通过。相同 40 层负载复测三轮，8K 第二次保存中位数降至 235 ms，移动 P95 为 0.934 ms。3000 × 4000 保留面积缩放，第二次保存约 1.53 s。
+
+运行 `pnpm studio:bench -Soak -Runs 1`，每 100 笔保存一次，每 250 ms 记录一次工作集。一次 8K 加速输入共 1000 笔，绘画和保存约 8.77 s，末段工作集约 570 MiB，含最后重读工程的进程峰值 1438 MiB。首末两次保存分别耗时 640 和 1076 ms。此项保留撤销历史，尚需长时间真实绘画和窗口呈现测试。独立 GPU 短笔测试中，4096²、250 px 水彩笔 36 笔收笔 P95 为 5.11 ms，开启 0.75 水彩边缘后为 13.14 ms。
+
+**M13-03** 运行 `cargo test -p saier-studio --test studio_tests -- m13_03 m12_07`。覆盖双标签草稿落盘后子进程跳过析构退出、恢复后的原路径冲突、取消写入、损坏草稿、写入失败后无新编辑重试。子进程测试在保存完成后退出，未模拟物理断电。
+
+**M13-04** 两份 128 × 128 合成 PSD 的图层、蒙版数量与 32768 个 RGBA 像素通过核对，参照为 Pillow 读取的内嵌合成图。18 项 SAI2 回归通过。本轮验收不包含画师真实稿件。
+
+**M13-05** `pnpm studio:win:test -IncludeGpu` 覆盖 WinTab / Ink、混合 DPI、输入法坐标和 GPU。自动化已通过，物理笔、跨屏和各输入法候选窗仍按 M12-08 逐项实测。
+
+**M13-06** 用 `pnpm studio:win:release -Candidate` 在 `dist/candidate-*` 单独打包。Release 打包时校验暂存程序的 Windows GUI 子系统，避免同路径的无界面测试程序进入安装包。已验证 ZIP 和 NSIS 解包文件一致、便携版绘画保存后用 NSIS 解出的程序重开、传入 PSD 路径后桌面窗口响应。隔离账户安装、文件关联双击、卸载及画师完整创作仍待验证。
 
 ## 六、云乐坊统一账号与客户端登录 {#client-login}
 

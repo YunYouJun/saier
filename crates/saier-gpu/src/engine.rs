@@ -454,7 +454,8 @@ impl GpuEngine {
         Ok((engine, surface_config))
     }
 
-    fn from_adapter(adapter: wgpu::Adapter) -> Result<Self, GpuError> {
+    /// Builds the engine on a caller-selected adapter, using the normal device and pipeline setup.
+    pub fn from_adapter(adapter: wgpu::Adapter) -> Result<Self, GpuError> {
         let info = adapter.get_info();
         let adapter_name = info.name;
         let backend_name = format!("{:?}", info.backend);

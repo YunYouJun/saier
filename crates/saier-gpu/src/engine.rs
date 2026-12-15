@@ -4822,6 +4822,20 @@ pub fn clear_color_for_surface(rgba_srgb: [f32; 4], surface_is_srgb: bool) -> wg
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn dx12_fxc_compiles_wet_mix_pipelines() {
+        // The default adapter can be Vulkan even on Windows, hiding FXC errors.
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::DX12;
+        desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+        let instance = wgpu::Instance::new(desc);
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            return;
+        };
+        GpuEngine::from_adapter(adapter).expect("DX12 pipeline creation");
+    }
+
     #[test]
     fn clear_color_for_surface_respects_srgb_and_unorm_surfaces() {
         let srgb = [

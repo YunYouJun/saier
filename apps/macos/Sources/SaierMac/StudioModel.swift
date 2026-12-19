@@ -1629,6 +1629,58 @@ final class LayerListState {
     }
 }
 
+struct CloudSnapshotExportDTO: Decodable, Sendable {
+    let ok: Bool
+    let error: String?
+    let stagingDir: String
+    let stagingPath: String
+    let suggestedTitle: String
+    let canvasWidth: UInt32
+    let canvasHeight: UInt32
+    let sizeBytes: UInt64
+    let sha256: String
+    let includedTimelapse: Bool
+    let writtenTiles: Int
+
+    enum CodingKeys: String, CodingKey {
+        case ok, error, sha256
+        case stagingDir = "staging_dir"
+        case stagingPath = "staging_path"
+        case suggestedTitle = "suggested_title"
+        case canvasWidth = "canvas_width"
+        case canvasHeight = "canvas_height"
+        case sizeBytes = "size_bytes"
+        case includedTimelapse = "included_timelapse"
+        case writtenTiles = "written_tiles"
+    }
+
+    init(
+        ok: Bool = true,
+        error: String? = nil,
+        stagingDir: String,
+        stagingPath: String,
+        suggestedTitle: String = "Untitled",
+        canvasWidth: UInt32 = 1024,
+        canvasHeight: UInt32 = 1024,
+        sizeBytes: UInt64,
+        sha256: String = "",
+        includedTimelapse: Bool = false,
+        writtenTiles: Int = 0
+    ) {
+        self.ok = ok
+        self.error = error
+        self.stagingDir = stagingDir
+        self.stagingPath = stagingPath
+        self.suggestedTitle = suggestedTitle
+        self.canvasWidth = canvasWidth
+        self.canvasHeight = canvasHeight
+        self.sizeBytes = sizeBytes
+        self.sha256 = sha256
+        self.includedTimelapse = includedTimelapse
+        self.writtenTiles = writtenTiles
+    }
+}
+
 @MainActor
 @Observable
 final class StudioModel {
@@ -1669,8 +1721,11 @@ final class StudioModel {
     var showBlenderPopover: Bool = false
     var showQuickAccessMenu: Bool = false
     var showOperationAssistant: Bool = false
+    @ObservationIgnored var operationIndex: OperationIndex?
+    @ObservationIgnored var pendingOperation: OperationMenu?
     var showSaveWorkspaceSheet: Bool = false
     var showAiCleanupSheet: Bool = false
+    var showCloudArtworksSheet: Bool = false
     var layerSearchQuery: String = "" {
         didSet { layerListState.syncFilter(layerSearchQuery) }
     }
@@ -2308,7 +2363,7 @@ final class StudioModel {
 
     // MARK: - High-level Intent Helpers
 
-    func selectTool(_ tool: String) { dispatch(["type": "select_tool", "tool": tool]) }
+    @discardableResult func selectTool(_ tool: String) -> Bool { dispatch(["type": "select_tool", "tool": tool]) }
     func setLassoFillFeather(_ px: Float) { dispatch(["type": "set_lasso_fill_feather", "px": px]) }
     func setBrushRadius(_ value: Float) { dispatch(["type": "set_brush_radius", "value": value]) }
     func setBrushOpacity(_ value: Float) { dispatch(["type": "set_brush_opacity", "value": value]) }
@@ -3007,6 +3062,50 @@ final class StudioModel {
         presentPanel(panel) { [weak self] url in
             self?.dispatch(["type": "import_image_as_layer", "path": url.path])
         }
+    }
+
+    func exportCloudSnapshot(tabId: UInt64? = nil, includeTimelapse: Bool = false) -> CloudSnapshotExportDTO? {
+        guard let handle = activeHandle else { return nil }
+        let targetTab: MacDocumentTab?
+        if let tabId {
+            guard let explicit = snapshot.tabs.first(where: { $0.id == tabId }) else {
+                return CloudSnapshotExportDTO(
+                    ok: false,
+                    error: L10n.pick(isZh, "目标标签页不存在。", "Target tab no longer exists."),
+                    stagingDir: "",
+                    stagingPath: "",
+                    sizeBytes: 0
+                )
+            }
+            targetTab = explicit
+        } else {
+            targetTab = snapshot.tabs.first(where: { $0.active })
+        }
+        var reqObj: [String: Any] = ["include_timelapse": includeTimelapse]
+        if let targetTab {
+            reqObj["tab_id"] = Int(targetTab.id)
+            reqObj["expected_generation"] = targetTab.documentGeneration
+        }
+        guard let reqData = try? JSONSerialization.data(withJSONObject: reqObj),
+              let reqStr = String(data: reqData, encoding: .utf8),
+              let outPtr = reqStr.withCString({ saier_studio_export_cloud_snapshot_json(handle, $0) })
+        else {
+            return nil
+        }
+        defer { saier_studio_free_string(outPtr) }
+        let jsonStr = String(cString: outPtr)
+        return jsonStr.data(using: .utf8)
+            .flatMap { try? JSONDecoder().decode(CloudSnapshotExportDTO.self, from: $0) }
+    }
+
+    @discardableResult
+    func openCloudProjectSnapshot(at fileURL: URL, title: String, openInNewTab: Bool = true) -> Bool {
+        dispatch([
+            "type": "open_cloud_project_snapshot",
+            "path": fileURL.path,
+            "title": title,
+            "open_in_new_tab": openInNewTab,
+        ])
     }
 
     private struct CoordinatedSavePrepDTO: Decodable {

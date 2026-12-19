@@ -7,11 +7,20 @@ struct SaierApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var registry = WorkspaceRegistry.shared
     @State private var account = SaierAccountStore()
+    @State private var cloudArtworks = SaierCloudArtworkStore()
 
     var body: some Scene {
         WindowGroup(registry.isZh ? "云绘" : "Saier", id: "workspace") {
-            DocumentWindowRootView(registry: registry, appDelegate: appDelegate)
-                .task { await account.initialize() }
+            DocumentWindowRootView(
+                registry: registry,
+                appDelegate: appDelegate,
+                account: account,
+                cloudArtworks: cloudArtworks
+            )
+            .task {
+                wireAccountStores()
+                await account.initialize()
+            }
         }
         .windowStyle(.titleBar)
         .windowToolbarStyle(.unified(showsTitle: true))
@@ -21,8 +30,29 @@ struct SaierApp: App {
         }
 
         Settings {
-            SettingsView(registry: registry, account: account)
-                .task { await account.initialize() }
+            SettingsView(registry: registry, account: account, cloudArtworks: cloudArtworks)
+                .task {
+                    wireAccountStores()
+                    await account.initialize()
+                }
+        }
+    }
+
+    private func wireAccountStores() {
+        account.onAuthContextChange = { context in
+            cloudArtworks.handleAuthContextChange(context)
+        }
+        account.onMembershipChange = { snapshot in
+            cloudArtworks.handleMembershipSnapshot(snapshot)
+        }
+        account.onSwitchAccountWillBegin = {
+            cloudArtworks.pauseForAccountSwitch()
+        }
+        account.onSwitchAccountDidCancel = {
+            cloudArtworks.resumeAfterCancelledAccountSwitch()
+        }
+        account.onSignOutRequested = {
+            await cloudArtworks.disconnectStorage()
         }
     }
 }
@@ -30,6 +60,8 @@ struct SaierApp: App {
 private struct DocumentWindowRootView: View {
     var registry: WorkspaceRegistry
     var appDelegate: AppDelegate
+    var account: SaierAccountStore
+    var cloudArtworks: SaierCloudArtworkStore
 
     @Environment(\.openWindow) private var openWindow
     @State private var windowID = UUID()
@@ -38,7 +70,13 @@ private struct DocumentWindowRootView: View {
     var body: some View {
         Group {
             if let model {
-                WorkspaceView(windowID: windowID, registry: registry, model: model)
+                WorkspaceView(
+                    windowID: windowID,
+                    registry: registry,
+                    model: model,
+                    account: account,
+                    cloudArtworks: cloudArtworks
+                )
             } else {
                 Color.clear
                     .frame(minWidth: 960, minHeight: 620)
@@ -90,7 +128,7 @@ private struct WorkspaceCommands: Commands {
 
         CommandGroup(after: .help) {
             Button(OperationAssistantView.title(isZh: isZh)) {
-                model?.showOperationAssistant = true
+                model?.openOperationAssistant()
             }
             .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "k", key: "k", modifiers: [.command], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(model == nil)
@@ -130,6 +168,11 @@ private struct WorkspaceCommands: Commands {
                 }
             }
             .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "o", key: "o", modifiers: [.command], exportPsdShortcut: snap.exportPsdShortcut))
+
+            Button(L10n.pick(isZh, "云端画稿库…", "Cloud Artworks…")) {
+                model?.showCloudArtworksSheet = true
+            }
+            .disabled(model == nil)
 
             Button(L10n.pick(isZh, "导入 PaintTool SAI 2 (.sai2)…", "Import PaintTool SAI 2 (.sai2)…")) {
                 model?.importSai2Panel()
@@ -406,6 +449,13 @@ private struct WorkspaceCommands: Commands {
                 .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "e", key: "e", modifiers: [.command], exportPsdShortcut: snap.exportPsdShortcut))
 
                 let activeLayer = snap.layers.first(where: { $0.id == activeId })
+                if let activeLayer, activeLayer.kindId == "raster" {
+                    Button(activeLayer.lockAlpha
+                        ? L10n.pick(isZh, "解锁透明像素", "Unlock Alpha")
+                        : L10n.pick(isZh, "锁定透明像素", "Lock Alpha")) {
+                        model?.setLayerLockAlpha(activeId, locked: !activeLayer.lockAlpha)
+                    }
+                }
                 if activeLayer?.kindId == "vector" {
                     Button(L10n.pick(isZh, "栅格化矢量图层", "Rasterize Vector Layer")) {
                         model?.rasterizeVectorLayer(activeId)

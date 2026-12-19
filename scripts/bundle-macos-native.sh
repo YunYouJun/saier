@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Keep profile data out of the environment of build tools and dependencies.
+# Keep profile and optional Google Drive OAuth values out of build tools and dependencies.
 PROFILE_BASE64="${SAIER_MACOS_PROFILE_BASE64:-}"
-unset SAIER_MACOS_PROFILE_BASE64
+GOOGLE_DRIVE_CLIENT_ID="${SAIER_GOOGLE_DRIVE_CLIENT_ID:-}"
+GOOGLE_DRIVE_REDIRECT_URI="${SAIER_GOOGLE_DRIVE_REDIRECT_URI:-}"
+unset SAIER_MACOS_PROFILE_BASE64 SAIER_GOOGLE_DRIVE_CLIENT_ID SAIER_GOOGLE_DRIVE_REDIRECT_URI
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "Error: macOS native bundling is only supported on Darwin." >&2
@@ -255,6 +257,11 @@ cat > "$EN_LPROJ_DIR/InfoPlist.strings" <<'EOF'
 EOF
 
 /usr/libexec/PlistBuddy -c "Merge \"$SCRIPT_DIR/macos-document-types.plist\"" "$CONTENTS_DIR/Info.plist"
+if [[ -n "$GOOGLE_DRIVE_CLIENT_ID" || -n "$GOOGLE_DRIVE_REDIRECT_URI" ]]; then
+  SAIER_GOOGLE_DRIVE_CLIENT_ID="$GOOGLE_DRIVE_CLIENT_ID" \
+  SAIER_GOOGLE_DRIVE_REDIRECT_URI="$GOOGLE_DRIVE_REDIRECT_URI" \
+    python3 "$SCRIPT_DIR/macos-google-drive-plist.py" "$CONTENTS_DIR/Info.plist"
+fi
 plutil -lint "$CONTENTS_DIR/Info.plist"
 plutil -lint "$ZH_LPROJ_DIR/InfoPlist.strings"
 plutil -lint "$EN_LPROJ_DIR/InfoPlist.strings"

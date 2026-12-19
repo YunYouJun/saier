@@ -1001,6 +1001,12 @@ pub enum MacStudioCommand {
         display_path: String,
         staged_path: String,
     },
+    OpenCloudProjectSnapshot {
+        path: String,
+        title: String,
+        #[serde(default = "default_true")]
+        open_in_new_tab: bool,
+    },
     ExportPngTo {
         path: String,
     },
@@ -2755,6 +2761,22 @@ pub fn apply_mac_command(
             display_path: PathBuf::from(display_path),
             staged_path: PathBuf::from(staged_path),
         },
+        MacStudioCommand::OpenCloudProjectSnapshot {
+            path,
+            title,
+            open_in_new_tab,
+        } => {
+            ctrl.apply_action(
+                StudioAction::OpenCloudProjectSnapshot {
+                    path: PathBuf::from(path),
+                    title,
+                    open_in_new_tab,
+                },
+                vw,
+                vh,
+            );
+            return ctrl.last_cloud_open_succeeded();
+        }
         MacStudioCommand::ExportPngTo { path } => StudioAction::ExportPngTo(PathBuf::from(path)),
         MacStudioCommand::ExportPsdTo { path } => StudioAction::ExportPsdTo(PathBuf::from(path)),
         MacStudioCommand::ImportImageAsLayer { path } => {

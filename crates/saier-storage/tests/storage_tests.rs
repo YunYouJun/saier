@@ -4441,3 +4441,124 @@ fn autosave_metadata_and_frame_prefix_round_trip() {
     db.sync_timelapse_frames_incremental(&frames).unwrap();
     assert_eq!(db.load_timelapse_frames().unwrap()[0].width, 4);
 }
+
+#[test]
+fn staged_project_dir_into_path_transfers_ownership_and_enforces_private_mode() {
+    let dir = saier_storage::StagedProjectDir::create().unwrap();
+    let db_path = dir.db_path();
+    std::fs::write(&db_path, b"payload").unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    let transferred = dir.into_path();
+    assert!(transferred.is_dir());
+    assert!(db_path.is_file());
+    let _ = std::fs::remove_dir_all(&transferred);
+}
+
+#[test]
+fn load_store_bounded_rejects_oversized_canvas_tile_budget_and_zstd_bomb() {
+    use saier_storage::ProjectLoadLimits;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "saier-bounded-load-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let project_path = tmp_dir.join("bounded.saier");
+
+    let mut store = DocumentStore::new(
+        512,
+        512,
+        ColorProfile::LinearRgba16 {
+            gamut: ColorGamut::Srgb,
+        },
+    );
+    let layer_id = store.alloc_node_id();
+    store
+        .commit(
+            "main",
+            "add layer",
+            AuthorKind::Human,
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: layer_id,
+                parent: NodeId(0),
+                index: None,
+                name: "Layer".to_owned(),
+                kind: NodeKind::Raster,
+                semantic: SemanticMeta::default(),
+            }),
+        )
+        .unwrap();
+    paint_dot(&mut store, layer_id, 50.0, 50.0, [1.0, 0.0, 0.0, 1.0]);
+
+    let mut db = SaierProjectDb::open(&project_path).unwrap();
+    db.save_store(&store).unwrap();
+    db.checkpoint_and_close().unwrap();
+
+    let ro = SaierProjectDb::open_readonly(&project_path).unwrap();
+
+    // 1. Valid within generous limits
+    assert!(ro
+        .load_store_bounded(&ProjectLoadLimits::cloud_default(1024))
+        .is_ok());
+
+    // 2. Reject canvas dimension exceeding limit
+    let mut small_dim = ProjectLoadLimits::cloud_default(1024);
+    small_dim.max_canvas_dim = 256;
+    assert!(ro.load_store_bounded(&small_dim).is_err());
+
+    // 3. Reject decoded tile memory budget
+    let mut tight_mem = ProjectLoadLimits::cloud_default(1024);
+    tight_mem.max_total_decoded_bytes = 1024;
+    assert!(ro.load_store_bounded(&tight_mem).is_err());
+    drop(ro);
+
+    // 4. Reject compressed zstd bomb exceeding tile buffer size
+    let oversized_zeros = vec![0u8; 600 * 1024];
+    let compressed_bomb = zstd::bulk::compress(&oversized_zeros, 3).unwrap();
+    let conn = rusqlite::Connection::open(&project_path).unwrap();
+    conn.execute("UPDATE tiles SET zstd_pixels = ?1", [compressed_bomb])
+        .unwrap();
+    drop(conn);
+
+    let bomb_ro = SaierProjectDb::open_readonly(&project_path).unwrap();
+    assert!(bomb_ro
+        .load_store_bounded(&ProjectLoadLimits::cloud_default(1024))
+        .is_err());
+    drop(bomb_ro);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn staged_project_dir_cleanup_removes_only_stale_dirs() {
+    use saier_storage::StagedProjectDir;
+
+    let root = std::env::temp_dir().join(format!("saier-stage-sweep-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let stale = root.join("stage-old");
+    let non_stage = root.join("unrelated-dir");
+    std::fs::create_dir_all(&stale).unwrap();
+    std::fs::create_dir_all(&non_stage).unwrap();
+
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    let removed =
+        StagedProjectDir::cleanup_stale_in_root(&root, std::time::Duration::from_millis(10));
+    assert_eq!(removed, 1);
+    assert!(!stale.exists());
+    assert!(non_stage.exists());
+
+    let _ = std::fs::remove_dir_all(&root);
+}

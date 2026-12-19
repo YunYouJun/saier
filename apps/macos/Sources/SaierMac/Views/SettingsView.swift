@@ -4,6 +4,7 @@ import SwiftUI
 struct SettingsView: View {
     var registry: WorkspaceRegistry
     let account: SaierAccountStore
+    let cloudArtworks: SaierCloudArtworkStore
 
     var body: some View {
         if let model = registry.activeModel {
@@ -20,7 +21,7 @@ struct SettingsView: View {
                         Label(L10n.pick(isZh, "快捷键与通用", "Keymap & General"), systemImage: "keyboard")
                     }
 
-                SyncLibrarySettingsTab(registry: registry, model: model, account: account)
+                SyncLibrarySettingsTab(registry: registry, model: model, account: account, cloudArtworks: cloudArtworks)
                     .tabItem {
                         Label(L10n.pick(isZh, "账号与同步", "Account & Sync"), systemImage: "person.crop.circle")
                     }
@@ -41,8 +42,11 @@ struct SettingsView: View {
         } else {
             let isZh = registry.isZh
             VStack(spacing: MacSpacing.md) {
-                Form { AccountSettingsSection(account: account, isZh: isZh) }
-                    .formStyle(.grouped)
+                Form {
+                    AccountSettingsSection(account: account, isZh: isZh)
+                    CloudArtworksSettingsSection(account: account, cloudArtworks: cloudArtworks, model: nil, isZh: isZh)
+                }
+                .formStyle(.grouped)
                 Image(systemName: "slider.horizontal.3")
                     .font(.system(size: 28))
                     .foregroundStyle(.secondary)
@@ -54,7 +58,7 @@ struct SettingsView: View {
                 }
                 .buttonStyle(.borderedProminent)
             }
-            .frame(width: 480, height: 400)
+            .frame(width: 480, height: 460)
             .padding(MacSpacing.lg)
         }
     }
@@ -337,6 +341,7 @@ private struct SyncLibrarySettingsTab: View {
     var registry: WorkspaceRegistry
     var model: StudioModel
     let account: SaierAccountStore
+    let cloudArtworks: SaierCloudArtworkStore
 
     var body: some View {
         let isZh = model.isZh
@@ -344,6 +349,7 @@ private struct SyncLibrarySettingsTab: View {
 
         Form {
             AccountSettingsSection(account: account, isZh: isZh)
+            CloudArtworksSettingsSection(account: account, cloudArtworks: cloudArtworks, model: model, isZh: isZh)
             Section(L10n.pick(isZh, "同步资源库文件夹", "Syncable Artist Library Folder")) {
                 LabeledContent(L10n.pick(isZh, "当前位置", "Current Folder")) {
                     Text(
@@ -430,6 +436,137 @@ private struct SyncLibrarySettingsTab: View {
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+private struct CloudArtworksSettingsSection: View {
+    let account: SaierAccountStore
+    let cloudArtworks: SaierCloudArtworkStore
+    let model: StudioModel?
+    let isZh: Bool
+
+    var body: some View {
+        let cosConnected = cloudArtworks.isProviderConnected(.yunlefunStorage)
+        let cosQuota = cloudArtworks.providerQuotaSummary(.yunlefunStorage)
+        let driveAvailability = cloudArtworks.availability(for: .googleDrive)
+        let driveConnected = cloudArtworks.isProviderConnected(.googleDrive)
+
+        Section(L10n.pick(isZh, "云端画稿与存储提供方 (.saier)", "Cloud Artworks & Providers (.saier)")) {
+            LabeledContent(L10n.pick(isZh, "云乐坊云盘 (COS)", "YunLeFun Cloud (COS)")) {
+                Text(cosStatusText(cosConnected: cosConnected))
+                    .font(MacTypography.captionMedium)
+                    .foregroundStyle(cosStatusColor(cosConnected: cosConnected))
+            }
+
+            if let cosQuota {
+                LabeledContent(L10n.pick(isZh, "通用会员配额", "Universal Quota")) {
+                    Text("\(CloudArtworksSheet.formatBytes(cosQuota.usedBytes)) / \(CloudArtworksSheet.formatBytes(cosQuota.quotaBytes))")
+                        .font(MacTypography.monoValue)
+                }
+            }
+
+            LabeledContent("Google Drive") {
+                Text(driveStatusText(availability: driveAvailability, driveConnected: driveConnected))
+                    .font(MacTypography.captionMedium)
+                    .foregroundStyle(driveConnected ? MacSurfaceRole.statusPositive : .secondary)
+            }
+
+            if account.issue != .build {
+                HStack(spacing: MacSpacing.sm) {
+                    if account.status != .authenticated {
+                        Text(L10n.pick(isZh, "请先在上方登录云乐坊账号", "Sign in with YunLeFun above first"))
+                            .font(MacTypography.caption)
+                            .foregroundStyle(.secondary)
+                    } else if cloudArtworks.phase == .connecting {
+                        Button(L10n.pick(isZh, "取消授权", "Cancel")) {
+                            cloudArtworks.cancelConnectStorage()
+                        }
+                    } else {
+                        if let model {
+                            Button(L10n.pick(isZh, "管理云画稿与存储…", "Manage Cloud Artworks…")) {
+                                model.showCloudArtworksSheet = true
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                        if cosConnected {
+                            Button(L10n.pick(isZh, "刷新", "Refresh")) {
+                                Task { await cloudArtworks.refreshFiles() }
+                            }
+                            .disabled(cloudArtworks.phase.isBusy)
+
+                            Spacer()
+
+                            Button(L10n.pick(isZh, "断开云盘授权", "Disconnect COS")) {
+                                Task { await cloudArtworks.disconnectProvider(.yunlefunStorage) }
+                            }
+                            .disabled(cloudArtworks.phase.isBusy)
+                        } else {
+                            Button(L10n.pick(isZh, "连接云乐坊云盘", "Connect COS")) {
+                                cloudArtworks.selectProvider(.yunlefunStorage)
+                                Task { await cloudArtworks.connectStorage() }
+                            }
+                            .disabled(cloudArtworks.phase.isBusy || cloudArtworks.isPausedForAccountSwitch)
+                        }
+                    }
+                }
+            }
+
+            Text(L10n.pick(
+                isZh,
+                "云乐坊云盘复用单客户端多资源授权并共享通用会员空间配额；有效会员还可接入 Google Drive 等外部云盘（独立隔离凭据，互不覆盖本地/iCloud 与 Web 工程）。",
+                "YunLeFun Cloud reuses your saier-macos client across resources with universal membership quota; active members may also connect external providers like Google Drive with isolated credentials."
+            ))
+            .font(MacTypography.caption)
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    private func cosStatusText(cosConnected: Bool) -> String {
+        if account.issue == .build {
+            return L10n.pick(isZh, "此构建未配置关联域名", "Unavailable in unsigned build")
+        }
+        if cloudArtworks.isPausedForAccountSwitch {
+            return L10n.pick(isZh, "切换账号暂停中", "Paused during account switch")
+        }
+        if cloudArtworks.providerNeedsReauth(.yunlefunStorage) {
+            return L10n.pick(isZh, "需要重新授权", "Re-authorization required")
+        }
+        if cosConnected {
+            return L10n.pick(isZh, "已连接", "Connected")
+        }
+        return L10n.pick(isZh, "未连接", "Not connected")
+    }
+
+    private func cosStatusColor(cosConnected: Bool) -> Color {
+        if cloudArtworks.providerNeedsReauth(.yunlefunStorage) {
+            return MacSurfaceRole.statusWarning
+        }
+        if cosConnected {
+            return MacSurfaceRole.statusPositive
+        }
+        return .secondary
+    }
+
+    private func driveStatusText(availability: CloudProviderAvailability, driveConnected: Bool) -> String {
+        if driveConnected {
+            return L10n.pick(isZh, "已连接", "Connected")
+        }
+        switch availability {
+        case .requiresBuildEntitlement:
+            return L10n.pick(isZh, "需正式签名构建", "Requires signed build")
+        case .requiresPlatformSignIn:
+            return L10n.pick(isZh, "请先登录账号", "Sign in first")
+        case .membershipChecking:
+            return L10n.pick(isZh, "核验会员中…", "Checking membership…")
+        case .membershipUnavailable:
+            return L10n.pick(isZh, "会员核验暂不可用", "Membership check unavailable")
+        case .requiresActiveMembership:
+            return L10n.pick(isZh, "需云乐坊会员", "Member only")
+        case .notConfigured:
+            return L10n.pick(isZh, "会员可用（待配置连接器）", "Member eligible (connector unconfigured)")
+        case .available:
+            return L10n.pick(isZh, "已解锁 · 未连接", "Unlocked · Not connected")
+        }
     }
 }
 

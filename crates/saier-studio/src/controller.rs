@@ -57,8 +57,8 @@ use saier_storage::{
     encode_rgba8_to_png_with_profile, export_psd_to_path, export_rgba8_to_jpeg_path_with_profile,
     import_psd_from_path, import_sai2_from_path_with_limits, inspect_psd_export_warnings,
     is_hard_linked_file, project_file_fingerprint, resolve_canonical_project_path,
-    AutosaveMetadata, ProjectFileIdentity, ProjectWriteLock, PsdExportWarning, Sai2DecodeLimits,
-    Sai2ImportReport, SaierProjectDb, SaveStats, StagedProjectDir, StorageError,
+    AutosaveMetadata, ProjectFileIdentity, ProjectLoadLimits, ProjectWriteLock, PsdExportWarning,
+    Sai2DecodeLimits, Sai2ImportReport, SaierProjectDb, SaveStats, StagedProjectDir, StorageError,
     StoredTimelapseFrame,
 };
 pub use saier_timelapse::VideoEncoderBackend;
@@ -1123,6 +1123,11 @@ pub enum StudioAction {
     LoadProjectFromStaged {
         display_path: PathBuf,
         staged_path: PathBuf,
+    },
+    OpenCloudProjectSnapshot {
+        path: PathBuf,
+        title: String,
+        open_in_new_tab: bool,
     },
     ExportPsd,
     ExportPsdTo(PathBuf),
@@ -3892,6 +3897,7 @@ pub struct StudioController {
     document_generation: u64,
     next_document_generation: u64,
     last_save_succeeded: bool,
+    last_cloud_open_succeeded: bool,
     router: McpToolRouter,
     timelapse: Arc<TimelapseRecorder>,
     timelapse_enabled: bool,
@@ -4426,6 +4432,7 @@ impl StudioController {
             document_generation: 1,
             next_document_generation: 2,
             last_save_succeeded: false,
+            last_cloud_open_succeeded: false,
             router: McpToolRouter::new(store),
             timelapse,
             timelapse_enabled: true,
@@ -4908,6 +4915,12 @@ impl StudioController {
     #[must_use]
     pub const fn last_save_succeeded(&self) -> bool {
         self.last_save_succeeded
+    }
+
+    /// Returns whether the most recent cloud artwork open command loaded successfully.
+    #[must_use]
+    pub const fn last_cloud_open_succeeded(&self) -> bool {
+        self.last_cloud_open_succeeded
     }
 
     fn bump_document_generation(&mut self) -> u64 {
@@ -10562,6 +10575,19 @@ impl StudioController {
                     &staged_path,
                     [viewport_w, viewport_h],
                 );
+            }
+            StudioAction::OpenCloudProjectSnapshot {
+                path,
+                title,
+                open_in_new_tab,
+            } => {
+                let ok = self.open_cloud_project_snapshot(
+                    &path,
+                    &title,
+                    [viewport_w, viewport_h],
+                    open_in_new_tab,
+                );
+                self.last_cloud_open_succeeded = ok;
             }
             StudioAction::ExportPsd => {
                 self.export_psd_to_path_action(Path::new(DEFAULT_PSD_PATH));
@@ -24085,43 +24111,46 @@ impl StudioController {
         ok
     }
 
-    fn load_project_from_open_db(
+    fn install_loaded_project_store(
         &mut self,
-        display_path: &Path,
-        io_path: PathBuf,
+        loaded: DocumentStore,
         db: SaierProjectDb,
+        origin: LoadedProjectOrigin<'_>,
         viewport: Option<[f32; 2]>,
         open_in_new_tab: bool,
-    ) {
+    ) -> bool {
         let loc = self.locale;
-        match db.load_store() {
-            Ok(loaded) => {
-                let Ok(snap) = loaded.snapshot("main") else {
-                    self.status_message =
-                        loc.pick("读取工程失败", "Load project failed").to_owned();
-                    return;
-                };
-                if !self.validate_canvas_dimensions_for_gpu(snap.canvas_size.0, snap.canvas_size.1)
-                {
-                    return;
-                }
-                if let Some([vw, vh]) = viewport.filter(|_| open_in_new_tab) {
-                    self.new_document_tab(snap.canvas_size.0, snap.canvas_size.1, vw, vh);
-                }
-                let loaded_fp = db.source_fingerprint();
-                let loaded_meta = file_meta_tuple(&io_path);
-                let top_id = snap
-                    .node(snap.root_id)
-                    .and_then(|r| r.children.last().copied())
-                    .unwrap_or(NodeId(1));
-                self.clear_fill_spread();
-                *self.router.store_mut() = loaded;
-                self.router.store_mut().add_observer(self.timelapse.clone());
-                self.active_layer = top_id;
-                self.selected_layers.clear();
-                self.selected_layers.insert(top_id);
-                self.restore_timelapse_and_trajectory(&db);
-                drop(db);
+        let Ok(snap) = loaded.snapshot("main") else {
+            self.status_message = loc.pick("读取工程失败", "Load project failed").to_owned();
+            return false;
+        };
+        if !self.validate_canvas_dimensions_for_gpu(snap.canvas_size.0, snap.canvas_size.1) {
+            return false;
+        }
+        self.clear_filter_preview();
+        if let Some([vw, vh]) = viewport.filter(|_| open_in_new_tab) {
+            self.new_document_tab(snap.canvas_size.0, snap.canvas_size.1, vw, vh);
+        }
+        let top_id = snap
+            .node(snap.root_id)
+            .and_then(|r| r.children.last().copied())
+            .unwrap_or(NodeId(1));
+        self.clear_fill_spread();
+        *self.router.store_mut() = loaded;
+        self.router.store_mut().add_observer(self.timelapse.clone());
+        self.active_layer = top_id;
+        self.selected_layers.clear();
+        self.selected_layers.insert(top_id);
+        self.restore_timelapse_and_trajectory(&db);
+        drop(db);
+
+        match origin {
+            LoadedProjectOrigin::Disk {
+                display_path,
+                io_path,
+                loaded_meta,
+                loaded_fp,
+            } => {
                 self.current_project_path = Some(display_path.to_path_buf());
                 self.last_loaded_file_meta = loaded_meta;
                 self.last_loaded_file_fingerprint = Some((io_path, loaded_fp));
@@ -24151,11 +24180,254 @@ impl StudioController {
                     display_path.display()
                 );
             }
+            LoadedProjectOrigin::Cloud { title } => {
+                let clean_title =
+                    sanitize_cloud_snapshot_title(title, loc.pick("云端画稿", "Cloud Artwork"));
+                self.current_project_path = None;
+                self.last_loaded_file_meta = None;
+                self.last_loaded_file_fingerprint = None;
+                self.external_conflict_path = None;
+                self.bump_document_generation();
+                self.reset_document_bridge_state();
+                if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
+                    tab.title = clean_title.clone();
+                    tab.untitled_number = None;
+                }
+                self.last_saved_commit_id = self.router.store().head_commit_id("main").ok();
+                self.last_autosave_commit_id = self.last_saved_commit_id;
+                self.last_sai2_import_report = None;
+                self.sync_canvas_dimensions_from_store();
+                if let Some([vw, vh]) = viewport {
+                    self.rotation_rad = 0.0;
+                    self.flip_h = false;
+                    self.center_canvas(vw, vh);
+                }
+                self.committed_dirty = true;
+                self.refresh_layer_thumbnails();
+                self.refresh_navigator_thumbnail();
+                self.status_message = format!(
+                    "{} {}",
+                    loc.pick("已载入云端画稿", "Opened cloud artwork"),
+                    clean_title
+                );
+            }
+        }
+        true
+    }
+
+    fn load_project_from_open_db(
+        &mut self,
+        display_path: &Path,
+        io_path: PathBuf,
+        db: SaierProjectDb,
+        viewport: Option<[f32; 2]>,
+        open_in_new_tab: bool,
+    ) {
+        let loc = self.locale;
+        match db.load_store() {
+            Ok(loaded) => {
+                let loaded_fp = db.source_fingerprint();
+                let loaded_meta = file_meta_tuple(&io_path);
+                self.install_loaded_project_store(
+                    loaded,
+                    db,
+                    LoadedProjectOrigin::Disk {
+                        display_path,
+                        io_path,
+                        loaded_meta,
+                        loaded_fp,
+                    },
+                    viewport,
+                    open_in_new_tab,
+                );
+            }
             Err(e) => {
                 self.status_message =
                     format!("{}: {e}", loc.pick("读取工程失败", "Load project failed"));
             }
         }
+    }
+
+    /// Exports a compact, WAL-checkpointed single-file `.saier` cloud snapshot without mutating
+    /// editor state, switching active tabs, committing active edits, touching local disk paths, or
+    /// recording recent files.
+    #[must_use]
+    pub fn export_cloud_snapshot(
+        &self,
+        target_tab_id: Option<u64>,
+        expected_generation: Option<u64>,
+        include_timelapse: bool,
+    ) -> CloudSnapshotExport {
+        let loc = self.locale;
+        let err_result = |msg: String| CloudSnapshotExport {
+            ok: false,
+            error: Some(msg),
+            staging_dir: String::new(),
+            staging_path: String::new(),
+            suggested_title: String::new(),
+            canvas_width: 0,
+            canvas_height: 0,
+            size_bytes: 0,
+            sha256: String::new(),
+            included_timelapse: include_timelapse,
+            written_tiles: 0,
+        };
+
+        let target_idx = match target_tab_id {
+            Some(id) => match self.tabs.iter().position(|t| t.id == id) {
+                Some(idx) => idx,
+                None => {
+                    return err_result(
+                        loc.pick("目标标签页不存在", "Target tab no longer exists")
+                            .to_owned(),
+                    );
+                }
+            },
+            None => self.active_tab_index,
+        };
+        let is_active_tab = target_idx == self.active_tab_index;
+        let tab_gen = if is_active_tab {
+            self.document_generation
+        } else {
+            self.tabs[target_idx].document_generation
+        };
+        if let Some(expected_gen) = expected_generation {
+            if tab_gen != expected_gen {
+                return err_result(
+                    loc.pick(
+                        "标签页文档已更换，已取消过期的云端导出",
+                        "Tab document changed; cancelled stale cloud export",
+                    )
+                    .to_owned(),
+                );
+            }
+        }
+
+        if is_active_tab && self.text_edit.is_some() {
+            return err_result(
+                loc.pick(
+                    "请先完成或确认当前文字编辑后再导出云端画稿",
+                    "Finish active text editing before exporting a cloud snapshot",
+                )
+                .to_owned(),
+            );
+        }
+
+        let (store, timelapse, trajectory, canvas_width, canvas_height, raw_title) =
+            if is_active_tab {
+                (
+                    self.router.store(),
+                    &self.timelapse,
+                    &self.trajectory,
+                    self.canvas_w,
+                    self.canvas_h,
+                    self.tabs.get(target_idx).map_or("", |t| t.title.as_str()),
+                )
+            } else {
+                let tab = &self.tabs[target_idx];
+                (
+                    &tab.store,
+                    &tab.timelapse,
+                    &tab.trajectory,
+                    tab.canvas_w,
+                    tab.canvas_h,
+                    tab.title.as_str(),
+                )
+            };
+
+        let suggested_title =
+            sanitize_cloud_snapshot_title(raw_title, loc.pick("未命名画稿", "Untitled"));
+
+        let export_res = (|| -> Result<CloudSnapshotExport, StorageError> {
+            let staging_dir = StagedProjectDir::create()?;
+            let staging_path = staging_dir.db_path();
+            let mut db = SaierProjectDb::open(&staging_path)?;
+            let stats = db.save_store(store)?;
+            if include_timelapse {
+                persist_tab_timelapse_and_trajectory(&mut db, timelapse, trajectory)
+                    .map_err(|e| StorageError::Io(std::io::Error::other(e)))?;
+            }
+            if let Some((tw, th, ref png_bytes)) =
+                capture_store_preview_png(store, canvas_width, canvas_height)
+            {
+                db.save_preview_png(tw, th, png_bytes)?;
+            }
+            db.checkpoint_and_close()?;
+
+            let size_bytes = std::fs::metadata(&staging_path)?.len();
+            let sha256 = crate::updater::sha256_file_hex(&staging_path)
+                .map_err(|e| StorageError::Io(std::io::Error::other(e)))?;
+            let dir_path = staging_dir.into_path();
+            Ok(CloudSnapshotExport {
+                ok: true,
+                error: None,
+                staging_dir: dir_path.to_string_lossy().into_owned(),
+                staging_path: staging_path.to_string_lossy().into_owned(),
+                suggested_title: suggested_title.clone(),
+                canvas_width,
+                canvas_height,
+                size_bytes,
+                sha256,
+                included_timelapse: include_timelapse,
+                written_tiles: stats.written_tiles,
+            })
+        })();
+
+        match export_res {
+            Ok(res) => res,
+            Err(err) => err_result(format!(
+                "{}: {err}",
+                loc.pick(
+                    "准备云端画稿失败",
+                    "Failed to prepare cloud artwork snapshot"
+                )
+            )),
+        }
+    }
+
+    /// Validates and opens a downloaded single-file `.saier` cloud snapshot without linking it to
+    /// the local temp path or adding temp paths to recent artworks. Always opens in a detached tab
+    /// when a document tab is already open so unsaved local work is never discarded.
+    pub fn open_cloud_project_snapshot(
+        &mut self,
+        path: &Path,
+        title: &str,
+        viewport: [f32; 2],
+        open_in_new_tab: bool,
+    ) -> bool {
+        self.last_cloud_open_succeeded = false;
+        let loc = self.locale;
+        let db = match SaierProjectDb::open_readonly(path) {
+            Ok(db) => db,
+            Err(e) => {
+                self.status_message = format!(
+                    "{}: {e}",
+                    loc.pick("无法打开云端画稿", "Cannot open cloud artwork")
+                );
+                return false;
+            }
+        };
+        let limits = ProjectLoadLimits::cloud_default(self.max_gpu_canvas_dim.max(1024));
+        let loaded = match db.load_store_bounded(&limits) {
+            Ok(store) => store,
+            Err(e) => {
+                self.status_message = format!(
+                    "{}: {e}",
+                    loc.pick("读取云端画稿失败", "Load cloud artwork failed")
+                );
+                return false;
+            }
+        };
+        let force_detached_tab = open_in_new_tab || !self.tabs.is_empty();
+        let ok = self.install_loaded_project_store(
+            loaded,
+            db,
+            LoadedProjectOrigin::Cloud { title },
+            Some(viewport),
+            force_detached_tab,
+        );
+        self.last_cloud_open_succeeded = ok;
+        ok
     }
 
     fn load_project_from_staged_path(
@@ -35909,6 +36181,42 @@ fn remove_tab_autosave_files(session_path: &Path, restored_path: &mut Option<Pat
     }
 }
 
+fn capture_store_preview_png(
+    store: &DocumentStore,
+    canvas_w: u32,
+    canvas_h: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let snap = store.snapshot("main").ok()?;
+    let pool = store.pool();
+    if canvas_w > TILED_CANVAS_THRESHOLD || canvas_h > TILED_CANVAS_THRESHOLD {
+        let max_edge = canvas_w.max(canvas_h).max(1);
+        let scale = (256.0_f64 / f64::from(max_edge)).min(1.0);
+        let tw = ((f64::from(canvas_w) * scale).round() as u32).clamp(1, 256);
+        let th = ((f64::from(canvas_h) * scale).round() as u32).clamp(1, 256);
+        let mut out = vec![0u8; (tw as usize) * (th as usize) * 4];
+        for gy in 0..th {
+            let py = ((((gy as f64) + 0.5) / f64::from(th)) * f64::from(canvas_h)).floor() as u32;
+            let py = py.min(canvas_h.saturating_sub(1));
+            for gx in 0..tw {
+                let px =
+                    ((((gx as f64) + 0.5) / f64::from(tw)) * f64::from(canvas_w)).floor() as u32;
+                let px = px.min(canvas_w.saturating_sub(1));
+                let sample = composite_roi(&snap, pool, RectU32::new(px, py, 1, 1));
+                if sample.len() >= 4 {
+                    let dst = ((gy as usize) * (tw as usize) + (gx as usize)) * 4;
+                    out[dst..dst + 4].copy_from_slice(&sample[..4]);
+                }
+            }
+        }
+        let png_bytes = encode_rgba_to_png_bytes(tw, th, &out)?;
+        return Some((tw, th, png_bytes));
+    }
+    let full = composite_roi(&snap, pool, RectU32::new(0, 0, canvas_w, canvas_h));
+    let (tw, th, rgba) = build_aspect_thumbnail_rgba(canvas_w, canvas_h, &full, 256)?;
+    let png_bytes = encode_rgba_to_png_bytes(tw, th, &rgba)?;
+    Some((tw, th, png_bytes))
+}
+
 fn persist_tab_timelapse_and_trajectory(
     db: &mut SaierProjectDb,
     timelapse: &TimelapseRecorder,
@@ -36609,6 +36917,53 @@ pub struct PendingCoordinatedSave {
     pub tl_frames: usize,
     pub traj_bytes: usize,
     pub captured: Option<(u32, u32, Vec<u8>, Vec<u8>)>,
+}
+
+/// Compacted single-file `.saier` snapshot descriptor produced by
+/// [`StudioController::export_cloud_snapshot`] for host cloud upload.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct CloudSnapshotExport {
+    pub ok: bool,
+    pub error: Option<String>,
+    pub staging_dir: String,
+    pub staging_path: String,
+    pub suggested_title: String,
+    pub canvas_width: u32,
+    pub canvas_height: u32,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub included_timelapse: bool,
+    pub written_tiles: usize,
+}
+
+enum LoadedProjectOrigin<'a> {
+    Disk {
+        display_path: &'a Path,
+        io_path: PathBuf,
+        loaded_meta: Option<ProjectDiskMeta>,
+        loaded_fp: Option<(u64, u64)>,
+    },
+    Cloud {
+        title: &'a str,
+    },
+}
+
+fn sanitize_cloud_snapshot_title(raw: &str, fallback: &str) -> String {
+    let mut trimmed = raw.trim();
+    loop {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.ends_with(".saier") {
+            let new_len = trimmed.len().saturating_sub(".saier".len());
+            trimmed = trimmed[..new_len].trim();
+        } else {
+            break;
+        }
+    }
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 /// Serializable descriptor returned by [`StudioController::prepare_coordinated_save`] so an external

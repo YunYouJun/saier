@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saier.yunyoujun.cn/schemas/studio-cloud-sync.v1.json",
+  "title": "Saier Studio Cloud Sync & Membership Contract v1",
+  "description": "Cross-platform contract shared by YunLeFun Auth/API/Storage, Rust native storage/studio snapshot export, and native desktop shells (macOS first, Windows/Linux next) for multi-resource OAuth (single saier-macos client_id), universal YunLeFun membership quota, desktop .saier cloud artwork sync (kind: studio-project), and member-gated external cloud providers.",
+  "type": "object",
+  "schemaVersion": 2,
+  "issuer": "https://auth.yunle.fun/api/auth",
+  "oauthClient": {
+    "clientId": "saier-macos",
+    "appId": "saier",
+    "applicationType": "native",
+    "publicClient": true,
+    "redirectUri": "https://saier.yunle.fun/auth/macos/callback",
+    "resourceGrants": {
+      "platform": {
+        "resource": "https://api.yunle.fun",
+        "scopes": ["openid", "profile", "offline_access"],
+        "storageNamespace": "saier.production.macos.platform"
+      },
+      "storage": {
+        "resource": "https://storage.yunle.fun",
+        "scopes": ["openid", "offline_access", "storage:read", "storage:write"],
+        "storageNamespace": "saier.production.macos.storage",
+        "prompt": "consent",
+        "requireSameSubjectAsPlatform": true
+      }
+    }
+  },
+  "storageGateway": {
+    "endpoint": "https://api.yunle.fun/v1/storage",
+    "actions": [
+      "getStorageQuota",
+      "listStorageFiles",
+      "reserveStorageUpload",
+      "finalizeStorageUpload",
+      "downloadStorageFile",
+      "renameStorageFile",
+      "deleteStorageFile"
+    ]
+  },
+  "storagePolicy": {
+    "appId": "saier",
+    "kind": "studio-project",
+    "fileExtension": ".saier",
+    "contentType": "application/vnd.saier.project",
+    "acceptedDownloadContentTypes": [
+      "application/vnd.saier.project",
+      "application/octet-stream"
+    ],
+    "singleFileLimitAuthority": "quota.singleFileLimitBytes",
+    "fallbackSingleFileLimitBytes": 209715200,
+    "sqliteMagicHeader": "SQLite format 3\u0000",
+    "isolatedFromWebProjectKind": "project"
+  },
+  "cloudProviders": {
+    "yunlefun-storage": {
+      "kind": "yunlefun-storage",
+      "requiresActiveMembership": false,
+      "usesUniversalYunlefunQuota": true,
+      "gatewayEndpoint": "https://api.yunle.fun/v1/storage"
+    },
+    "google-drive": {
+      "kind": "google-drive",
+      "requiresActiveMembership": true,
+      "usesUniversalYunlefunQuota": false,
+      "scopes": ["https://www.googleapis.com/auth/drive.file"],
+      "isolation": "dedicated-provider-credentials-never-share-yunlefun-tokens"
+    }
+  },
+  "membership": {
+    "endpoint": "https://api.yunle.fun/v1/account/membership",
+    "method": "GET",
+    "resource": "https://api.yunle.fun"
+  },
+  "$defs": {
+    "CloudSnapshotExport": {
+      "type": "object",
+      "required": [
+        "ok",
+        "staging_dir",
+        "staging_path",
+        "suggested_title",
+        "canvas_width",
+        "canvas_height",
+        "size_bytes",
+        "sha256",
+        "included_timelapse",
+        "written_tiles"
+      ],
+      "properties": {
+        "ok": { "type": "boolean" },
+        "error": { "type": ["string", "null"] },
+        "staging_dir": { "type": "string" },
+        "staging_path": { "type": "string" },
+        "suggested_title": { "type": "string" },
+        "canvas_width": { "type": "integer", "minimum": 0 },
+        "canvas_height": { "type": "integer", "minimum": 0 },
+        "size_bytes": { "type": "integer", "minimum": 0 },
+        "sha256": { "type": "string", "pattern": "^([0-9a-f]{64})?$" },
+        "included_timelapse": { "type": "boolean" },
+        "written_tiles": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "OpenCloudProjectSnapshotCommand": {
+      "type": "object",
+      "required": ["type", "path", "title"],
+      "properties": {
+        "type": { "const": "open_cloud_project_snapshot" },
+        "path": { "type": "string", "minLength": 1 },
+        "title": { "type": "string", "minLength": 1 },
+        "open_in_new_tab": { "type": "boolean", "default": true }
+      },
+      "additionalProperties": false
+    }
+  }
+}

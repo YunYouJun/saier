@@ -8,11 +8,13 @@ struct OperationHelpTopic: Identifiable, Sendable {
     }
 
     enum Menu {
-        case view, file
+        case view, file, tools, native
 
         func title(isZh: Bool) -> String {
             switch self {
+            case .native: ""
             case .view: L10n.pick(isZh, "视图", "View")
+            case .tools: L10n.pick(isZh, "工具与协同", "Tools & Studio")
             case .file: L10n.pick(isZh, "文件", "File")
             }
         }
@@ -22,16 +24,21 @@ struct OperationHelpTopic: Identifiable, Sendable {
     let menu: Menu
     let zh: Copy
     let en: Copy
+    var command: OperationMenu?
+    var shortcut = ""
     var execute: (@MainActor @Sendable (StudioModel) -> Bool)? = nil
     var actionLabel: (@MainActor @Sendable (StudioModel) -> String)? = nil
 
     func copy(isZh: Bool) -> Copy { isZh ? zh : en }
-    func menuPath(isZh: Bool) -> String { "\(menu.title(isZh: isZh)) → \(copy(isZh: isZh).title)" }
+    func menuPath(isZh: Bool) -> String {
+        if let command { return command.path.joined(separator: " → ") }
+        return "\(menu.title(isZh: isZh)) → \(copy(isZh: isZh).title)"
+    }
 
     static let resetRotation = Self(
         id: "reset_rotation", menu: .view,
         zh: Copy(title: "重置旋转角度", details: "也可以点导航器里的 0°，或在画布上按默认快捷键 R。仅把视图角度归零。",
-                 aliases: ["回正", "旋转归零", "画布转歪了", "角度复位", "重置画布旋转", "0°", "R"]),
+                 aliases: ["回正", "摆正", "转正", "斜了", "歪了", "扶正", "旋转归零", "画布转歪了", "角度复位", "重置画布旋转", "0°", "R"]),
         en: Copy(title: "Reset Rotation", details: "Click 0° in the Navigator or press the default key R on the canvas. This resets the view angle to zero.",
                  aliases: ["canvas is tilted", "canvas is crooked", "straighten canvas", "reset canvas rotation", "upright", "0°", "R"]),
         execute: { $0.resetRotation() }
@@ -39,19 +46,19 @@ struct OperationHelpTopic: Identifiable, Sendable {
 
     static let fitToWindow = Self(
         id: "fit_to_window", menu: .view,
-        zh: Copy(title: "适应窗口居中", details: "按 ⌘1 将整张画布缩放到窗口并居中，同时复位旋转和镜像预览。",
-                 aliases: ["画布居中", "重置视图", "看全画布", "画布移出屏幕", "适合屏幕", "缩放到合适大小", "⌘1"]),
-        en: Copy(title: "Fit to Window", details: "Press ⌘1 to fit and center the whole canvas and reset view rotation and mirroring.",
-                 aliases: ["fit canvas", "center canvas", "reset view", "canvas is offscreen", "show whole canvas", "⌘1"]),
+        zh: Copy(title: "适应窗口居中", details: "将整张画布缩放到窗口并居中，同时复位旋转和镜像预览。",
+                 aliases: ["画布居中", "重置视图", "看全画布", "画布移出屏幕", "适合屏幕", "缩放到合适大小", "居中"]),
+        en: Copy(title: "Fit to Window", details: "Fit and center the whole canvas and reset view rotation and mirroring.",
+                 aliases: ["fit canvas", "center canvas", "reset view", "canvas is offscreen", "show whole canvas"]),
         execute: { $0.resetView() }
     )
 
     static let actualPixels = Self(
         id: "actual_pixels", menu: .view,
-        zh: Copy(title: "实际像素 (100%)", details: "按 ⌘0 或点导航器里的 100%，按实际像素查看画布。",
-                 aliases: ["原始大小", "原始比例", "实际大小", "百分百缩放", "100%", "⌘0"]),
-        en: Copy(title: "Actual Pixels (100%)", details: "Press ⌘0 or click 100% in the Navigator to see the canvas at actual pixel size.",
-                 aliases: ["actual size", "original size", "zoom to 100%", "100%", "⌘0"]),
+        zh: Copy(title: "实际像素 (100%)", details: "点导航器里的 100%，按实际像素查看画布。",
+                 aliases: ["原始大小", "原始比例", "实际大小", "百分百缩放", "100%"]),
+        en: Copy(title: "Actual Pixels (100%)", details: "Click 100% in the Navigator to see the canvas at actual pixel size.",
+                 aliases: ["actual size", "original size", "zoom to 100%", "100%"]),
         execute: { $0.zoomActualPixels() }
     )
 
@@ -69,9 +76,9 @@ struct OperationHelpTopic: Identifiable, Sendable {
 
     static let grid = Self(
         id: "toggle_grid", menu: .view,
-        zh: Copy(title: "显示/隐藏参考网格", details: "用工具栏的网格按钮或 ⌘' 切换参考网格。",
+        zh: Copy(title: "显示/隐藏参考网格", details: "用工具栏的网格按钮切换参考网格。",
                  aliases: ["显示网格", "隐藏网格", "去掉格子", "方格线", "参考线格子"]),
-        en: Copy(title: "Toggle Grid", details: "Use the toolbar’s grid button or ⌘' to show or hide the reference grid.",
+        en: Copy(title: "Toggle Grid", details: "Use the toolbar’s grid button to show or hide the reference grid.",
                  aliases: ["show grid", "hide grid", "turn off grid", "grid lines", "square guides"]),
         execute: { $0.toggleGrid() },
         actionLabel: { model in
@@ -81,9 +88,9 @@ struct OperationHelpTopic: Identifiable, Sendable {
 
     static let exportPNG = Self(
         id: "export_png", menu: .file,
-        zh: Copy(title: "导出 PNG…", details: "按 ⇧⌘E，然后选择 PNG 的名称和保存位置。",
+        zh: Copy(title: "导出 PNG…", details: "选择 PNG 的名称和保存位置。",
                  aliases: ["保存为图片", "导出图片", "存成图片", "导出成品", "PNG"]),
-        en: Copy(title: "Export PNG…", details: "Press ⇧⌘E, then choose a name and location for the PNG.",
+        en: Copy(title: "Export PNG…", details: "Choose a name and location for the PNG.",
                  aliases: ["save as an image", "export picture", "download image", "PNG"])
     )
 
@@ -108,37 +115,140 @@ struct OperationHelpTopic: Identifiable, Sendable {
     ]
 
     static func search(_ question: String) -> [Self] {
-        let query = normalize(question)
-        guard !query.isEmpty else { return [] }
-        let queryTerms = terms(query)
+        OperationIndex.standard.search(question)
+    }
+}
 
-        return index.compactMap { entry -> (topic: Self, score: Int)? in
-            let phraseScore = entry.phrases.map { phrase in
-                if phrase == query { return 100 + min(phrase.count, 30) }
-                let embedded = phrase.utf8.allSatisfy { $0 < 128 }
-                    ? " \(query) ".contains(" \(phrase) ")
-                    : query.contains(phrase)
-                return phrase.count > 1 && embedded ? 60 + min(phrase.count, 30) : 0
-            }.max() ?? 0
-            let termScore = queryTerms.intersection(entry.terms).count * 4
-            let score = phraseScore + termScore
-            return score > 0 ? (entry.topic, score) : nil
+struct OperationIndex: Sendable {
+    typealias Topic = OperationHelpTopic
+    static let standard = OperationIndex(commands: [], shortcuts: [:])
+    private let entries: [IndexEntry]
+
+    private static let toolAliases: [String: [String]] = [
+        "eyedropper": ["取色", "吸色", "pick color", "colour picker"],
+        "eraser": ["橡皮擦", "擦掉", "rubber"],
+        "flood_fill": ["填充", "倒色", "paint bucket"],
+        "select_lasso": ["圈选", "自由选区"],
+        "pen": ["画笔", "勾线", "brush"],
+    ]
+
+    private static let menuAliases: [String: [String]] = [
+        "新建栅格图层": ["新建图层", "加一层", "new layer"],
+        "向下合并图层": ["合并图层", "merge down"],
+        "撤销": ["撤回", "上一步", "undo"],
+        "锁定透明像素": ["锁透明", "透明度锁定", "lock alpha"],
+        "New Raster Layer": ["new layer", "新建图层"],
+        "Merge Down": ["合并图层", "merge layers"],
+        "Undo": ["撤回", "撤销"],
+        "Lock Alpha": ["锁透明", "锁定透明像素"],
+    ]
+
+    init(commands: [OperationMenu], shortcuts: [String: String]) {
+        var topics = Topic.catalog
+        for tool in ToolDescriptor.railTools {
+            let zh = Topic.Copy(title: tool.nameZh, details: "", aliases: Self.toolAliases[tool.id] ?? [])
+            let en = Topic.Copy(title: tool.nameEn, details: "", aliases: [])
+            topics.append(Topic(id: "tool." + tool.id, menu: .tools, zh: zh, en: en,
+                                shortcut: shortcuts[tool.id] ?? tool.shortcut,
+                                execute: { $0.selectTool(tool.id) }))
         }
-        .sorted { $0.score > $1.score }
-        .prefix(4)
-        .map(\.topic)
+        for command in commands {
+            guard let title = command.path.last else { continue }
+            if let i = Topic.catalog.firstIndex(where: { $0.zh.title == title || $0.en.title == title }) {
+                topics[i].command = command
+                topics[i].shortcut = command.shortcut
+                continue
+            }
+            let copy = Topic.Copy(title: title, details: "", aliases: Self.menuAliases[title] ?? [])
+            topics.append(Topic(id: "menu." + command.path.joined(separator: "\u{1f}"),
+                                menu: .native, zh: copy, en: copy, command: command, shortcut: command.shortcut))
+        }
+        entries = topics.map(IndexEntry.init)
     }
 
-    private struct IndexEntry {
-        let topic: OperationHelpTopic
-        let phrases: [String]
+    private struct IndexEntry: Sendable {
+        let topic: Topic
+        let phrases: Set<String>
         let terms: Set<String>
+        let context: String
+        let shortcut: String
+
+        init(_ topic: Topic) {
+            self.topic = topic
+            shortcut = shortcutKey(topic.shortcut)
+            phrases = Set(([topic.zh.title, topic.en.title] + topic.zh.aliases + topic.en.aliases)
+                .map(normalize).filter { !$0.isEmpty })
+            terms = Set(phrases.flatMap { OperationIndex.terms($0) })
+            context = normalize(topic.command?.path.dropLast().joined(separator: " ") ?? "")
+        }
     }
 
-    private static let index = catalog.map { topic in
-        let phrases = ([topic.zh.title, topic.en.title] + topic.zh.aliases + topic.en.aliases)
-            .map(normalize).filter { !$0.isEmpty }
-        return IndexEntry(topic: topic, phrases: phrases, terms: Set(phrases.flatMap { terms($0) }))
+    private static func shortcutKey(_ text: String) -> String {
+        var key = text.lowercased().filter { !$0.isWhitespace }
+        for (name, symbol) in [("command", "⌘"), ("cmd", "⌘"), ("shift", "⇧"), ("option", "⌥"), ("alt", "⌥"), ("ctrl", "⌃")] {
+            key = key.replacingOccurrences(of: name + "+", with: symbol)
+        }
+        let modifiers = "⌃⌥⇧⌘"
+        return String(modifiers.filter { key.contains($0) }) + key.filter { !modifiers.contains($0) }
+    }
+
+    static func requestsGridDrawing(_ question: String) -> Bool {
+        let text = question.lowercased()
+        return (text.contains("网格") || text.contains("grid"))
+            && ["画进", "画到", "写入", "绘制", "图层", "layer", "bake", "draw grid"].contains(where: text.contains)
+    }
+
+    func search(_ question: String, suggestions: [Topic] = []) -> [Topic] {
+        let text = String(question.prefix(500)).lowercased()
+        if text.isEmpty { return entries.prefix(4).map(\.topic) }
+        let key = Self.shortcutKey(text)
+        let exact = entries.filter { !key.isEmpty && $0.shortcut == key }
+        if !exact.isEmpty { return exact.map(\.topic) }
+        if key.count == 1 && key.first?.isASCII == true {
+            return entries.filter { $0.phrases.contains(key) }.map(\.topic)
+        }
+        if key.contains(where: { "⌃⌥⇧⌘".contains($0) }) { return [] }
+
+        let clauses = text.replacingOccurrences(of: #"(不是要|不要|别|只想|只要|不改变|保持|without |do not |don't )"#,
+                                               with: "，$1", options: .regularExpression)
+            .split(whereSeparator: { "，,。；;".contains($0) })
+        let positive = clauses.filter { clause in
+            !["不是要", "不要", "别", "不改变", "保持", "without ", "do not ", "don't "].contains { clause.trimmingCharacters(in: .whitespaces).hasPrefix($0) }
+        }
+        let query = Self.normalize(positive.joined(separator: " "))
+        guard !query.isEmpty else { return [] }
+        if Self.requestsGridDrawing(text) { return [] }
+        let queryTerms = Self.terms(query)
+        let constrained = clauses.count != positive.count
+        let preserveView = constrained && ["缩放", "位置", "放大", "居中", "zoom", "position", "center"].contains(where: text.contains)
+        let ranked = entries.compactMap { entry -> (topic: Topic, score: Int)? in
+            let topic = entry.topic
+            if preserveView && topic.id == "fit_to_window" { return nil }
+            var score = 0
+            for phrase in entry.phrases {
+                if phrase == query {
+                    score = 200
+                    break
+                }
+                guard phrase.count > 1 else { continue }
+                let embedded = phrase.allSatisfy(\.isASCII) ? " \(query) ".contains(" \(phrase) ") : query.contains(phrase)
+                if embedded { score = max(score, 80 + phrase.count) }
+                if phrase.contains(query) { score = max(score, 50) }
+                if query.count >= 5, query.count <= 40, abs(query.count - phrase.count) <= 1,
+                   query.difference(from: phrase).count <= 2 {
+                    score = max(score, 40)
+                }
+            }
+            score += min(30, queryTerms.intersection(entry.terms).count * 5)
+            if !constrained, let rank = suggestions.firstIndex(where: { $0.id == topic.id }) {
+                score += 130 - rank
+            }
+            if entry.context.contains(query) { score += 3 }
+            if !entry.context.isEmpty, query.contains(entry.context), score > 0 { score += 10 }
+            return score > 0 ? (topic, score) : nil
+        }.sorted { $0.score > $1.score }
+        let threshold = min(40, ranked.first?.score ?? 0)
+        return ranked.prefix { $0.score >= threshold }.map(\.topic)
     }
 
     private static func normalize(_ text: String) -> String {

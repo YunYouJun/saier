@@ -180,6 +180,11 @@ bool saier_studio_finalize_coordinated_save_json(
     SaierStudioHandle *handle,
     const char *req_json);
 
+/** Exports a read-only compact `.saier` cloud snapshot. Caller owns `staging_dir` in the returned JSON and must delete it after upload or on failure. */
+char *saier_studio_export_cloud_snapshot_json(
+    SaierStudioHandle *handle,
+    const char *req_json);
+
 void saier_studio_free_string(char *ptr);
 
 #ifdef __cplusplus

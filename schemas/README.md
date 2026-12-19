@@ -9,4 +9,5 @@
 - [`brush-package.v1.json`](./brush-package.v1.json)：自包含的 `.saierbrush` / `.saierbrushes` 便携笔刷资源包格式契约（含灰度资产、确定性预览与完整性摘要）。
 - [`blender-bridge.v1.json`](./blender-bridge.v1.json)：Blender 5.2 LTS 实时桥接插件与 Saier Studio 之间通信的数据契约。
 - [`app-release-manifest.v1.json`](./app-release-manifest.v1.json)：跨端桌面客户端分发清单 v1 契约（主分发源为 `https://dl.yunle.fun/saier/studio-latest.json` 等对象存储 CDN 通道，过渡期兼容 `release-meta` 分支镜像，供落地页下载指引、`/download` 与桌面客户端检查更新统一消费）。
+- [`studio-cloud-sync.v1.json`](./studio-cloud-sync.v1.json)：桌面端（macOS 首发，后续 Win/Linux 复用）云乐坊账号与云端 `.saier` 画稿同步契约（复用单 `saier-macos` 多资源授权、遵循通用云乐坊会员 `quota.singleFileLimitBytes`、支持云乐坊 COS 默认空间与会员专属 Google Drive 抽象提供方，以及 Rust 单文件紧凑快照导出/只读载入边界）。
 - [`golden/brush-algorithms.v1.json`](./golden/brush-algorithms.v1.json)：跨端笔刷核心算法黄金测试夹具（SAI2 23 档防抖器、向心 Catmull-Rom 细分、Dab 间距/半径包络）。其中 Rust `BrushPreset::spacing` 以**直径**为基准，而 TS `SimpleBrushEngine` `spacingRatio` 以**半径**为基准，单位换算遵循 `tsSpacingRatio = 2 * rustSpacing`（各自平台保留独立的下限与压感取样策略：Rust 最小间距 `0.5px` 且取段平均压感，TS 最小间距 `1.0px` 且每段首步取上一段终点压感、段内后续步取上一 Dab 压感）。

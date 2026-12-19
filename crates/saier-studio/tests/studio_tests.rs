@@ -4097,3 +4097,241 @@ fn m13_02_long_session() {
         serde_json::json!({"canvas":[6144,8192],"checkpoints":checkpoints})
     );
 }
+
+#[test]
+fn cloud_snapshot_export_is_compact_clean_and_non_mutating() {
+    let root = DraftTestDir::new("cloud-export");
+    let mut ctrl = StudioController::new();
+    ctrl.set_autosave_dir_for_test(root.0.join("drafts"));
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 256,
+            height: 256,
+        },
+        1200.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1200.0, 900.0);
+    ctrl.apply_action(StudioAction::SetRadius(8.0), 1200.0, 900.0);
+    ctrl.apply_action(StudioAction::SetColor([0.2, 0.4, 0.8, 1.0]), 1200.0, 900.0);
+    let [sx0, sy0] = ctrl.doc_to_screen(40.0, 40.0);
+    let [sx1, sy1] = ctrl.doc_to_screen(120.0, 120.0);
+    ctrl.begin_pointer(sx0, sy0, 0.9, 10.0);
+    ctrl.move_pointer(sx1, sy1, 0.9, 24.0);
+    ctrl.end_pointer();
+    ctrl.flush_timelapse_count();
+
+    let vm_before = ctrl.view_model();
+    assert!(ctrl.has_unsaved_changes());
+    assert!(vm_before.current_project_path.is_none());
+    let recent_before = vm_before.recent_artworks.len();
+
+    let export_no_tl = ctrl.export_cloud_snapshot(None, None, false);
+    assert!(export_no_tl.ok, "error: {:?}", export_no_tl.error);
+    let staging_path = std::path::PathBuf::from(&export_no_tl.staging_path);
+    let staging_dir = std::path::PathBuf::from(&export_no_tl.staging_dir);
+    assert!(staging_path.is_file());
+    assert_eq!(export_no_tl.canvas_width, 256);
+    assert_eq!(export_no_tl.canvas_height, 256);
+    assert!(!export_no_tl.included_timelapse);
+    assert_eq!(export_no_tl.sha256.len(), 64);
+    assert!(export_no_tl.size_bytes > 0);
+    assert!(!staging_path.with_file_name("project.saier-wal").exists());
+    assert!(!staging_path.with_file_name("project.saier-shm").exists());
+
+    let db_no_tl = saier_storage::SaierProjectDb::open_readonly(&staging_path).unwrap();
+    assert_eq!(db_no_tl.load_autosave_meta().unwrap(), None);
+    assert!(db_no_tl.load_timelapse_frames().unwrap().is_empty());
+    assert!(db_no_tl.load_trajectory_blob().unwrap().is_none());
+    assert!(db_no_tl.load_preview_png().unwrap().is_some());
+    drop(db_no_tl);
+
+    let vm_after = ctrl.view_model();
+    assert!(ctrl.has_unsaved_changes());
+    assert_eq!(
+        vm_after.current_project_path,
+        vm_before.current_project_path
+    );
+    assert_eq!(vm_after.recent_artworks.len(), recent_before);
+
+    let export_with_tl = ctrl.export_cloud_snapshot(None, None, true);
+    assert!(export_with_tl.ok);
+    assert!(export_with_tl.included_timelapse);
+    let db_with_tl =
+        saier_storage::SaierProjectDb::open_readonly(&export_with_tl.staging_path).unwrap();
+    assert!(!db_with_tl.load_timelapse_frames().unwrap().is_empty());
+    drop(db_with_tl);
+
+    let _ = std::fs::remove_dir_all(&staging_dir);
+    let _ = std::fs::remove_dir_all(&export_with_tl.staging_dir);
+}
+
+#[test]
+fn open_cloud_project_snapshot_opens_detached_tab_and_rejects_corrupt_files() {
+    let root = DraftTestDir::new("cloud-open");
+    let mut writer = StudioController::new();
+    writer.set_autosave_dir_for_test(root.0.join("drafts-writer"));
+    writer.apply_action(
+        StudioAction::NewCanvas {
+            width: 192,
+            height: 160,
+        },
+        1200.0,
+        900.0,
+    );
+    writer.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1200.0, 900.0);
+    writer.apply_action(StudioAction::SetRadius(10.0), 1200.0, 900.0);
+    writer.apply_action(StudioAction::SetColor([0.9, 0.2, 0.1, 1.0]), 1200.0, 900.0);
+    let [sx0, sy0] = writer.doc_to_screen(96.0, 80.0);
+    writer.begin_pointer(sx0, sy0, 1.0, 5.0);
+    writer.end_pointer();
+    let expected_snap = writer.store().snapshot("main").unwrap();
+    let expected_rgba = composite_roi(
+        &expected_snap,
+        writer.store().pool(),
+        RectU32::new(0, 0, 192, 160),
+    );
+
+    let exported = writer.export_cloud_snapshot(None, None, false);
+    assert!(exported.ok);
+
+    let mut reader = StudioController::new();
+    reader.set_autosave_dir_for_test(root.0.join("drafts-reader"));
+    let initial_tabs = reader.view_model().tabs.len();
+    let initial_recent = reader.view_model().recent_artworks.len();
+
+    // Corrupt file must fail cleanly without creating a tab or touching active canvas.
+    let bad_path = root.0.join("corrupt.saier");
+    std::fs::write(&bad_path, b"not an sqlite database").unwrap();
+    reader.apply_action(
+        StudioAction::OpenCloudProjectSnapshot {
+            path: bad_path,
+            title: "Bad".to_owned(),
+            open_in_new_tab: true,
+        },
+        1200.0,
+        900.0,
+    );
+    assert!(!reader.last_cloud_open_succeeded());
+    assert_eq!(reader.view_model().tabs.len(), initial_tabs);
+
+    // Valid cloud snapshot opens in a new tab detached from temp path and recent artworks.
+    reader.apply_action(
+        StudioAction::OpenCloudProjectSnapshot {
+            path: std::path::PathBuf::from(&exported.staging_path),
+            title: "My Cloud Painting.saier".to_owned(),
+            open_in_new_tab: true,
+        },
+        1200.0,
+        900.0,
+    );
+    assert!(reader.last_cloud_open_succeeded());
+    let vm = reader.view_model();
+    assert_eq!(vm.tabs.len(), initial_tabs + 1);
+    assert!(vm.current_project_path.is_none());
+    assert!(!reader.has_unsaved_changes());
+    assert_eq!(vm.recent_artworks.len(), initial_recent);
+    assert_eq!(vm.tabs[vm.active_tab_index].title, "My Cloud Painting");
+
+    // Removing the temp staging dir afterwards leaves the in-memory document intact.
+    let _ = std::fs::remove_dir_all(&exported.staging_dir);
+    let actual_snap = reader.store().snapshot("main").unwrap();
+    let actual_rgba = composite_roi(
+        &actual_snap,
+        reader.store().pool(),
+        RectU32::new(0, 0, 192, 160),
+    );
+    assert_eq!(actual_rgba, expected_rgba);
+}
+
+#[test]
+fn cloud_export_does_not_mutate_active_text_or_inactive_tabs_and_open_preserves_dirty_canvas() {
+    let root = DraftTestDir::new("cloud-nonmut");
+    let mut ctrl = StudioController::new();
+    ctrl.set_autosave_dir_for_test(root.0.join("drafts"));
+
+    // Tab 0: painted canvas
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 128,
+            height: 128,
+        },
+        1200.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), 1200.0, 900.0);
+    ctrl.apply_action(StudioAction::SetRadius(8.0), 1200.0, 900.0);
+    let [sx0, sy0] = ctrl.doc_to_screen(32.0, 32.0);
+    ctrl.begin_pointer(sx0, sy0, 0.8, 1.0);
+    ctrl.end_pointer();
+    let tab0_id = ctrl.view_model().tabs[0].id;
+    let tab0_gen = ctrl.view_model().tabs[0].document_generation;
+
+    // Tab 1 (active): uncommitted text edit session
+    ctrl.apply_action(
+        StudioAction::NewDocumentTab {
+            width: 256,
+            height: 256,
+        },
+        1200.0,
+        900.0,
+    );
+    let active_idx_before = ctrl.view_model().active_tab_index;
+    assert_eq!(active_idx_before, 1);
+    ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Text), 1200.0, 900.0);
+    let [tx, ty] = ctrl.doc_to_screen(40.0, 40.0);
+    ctrl.begin_pointer(tx, ty, 1.0, 2.0);
+    ctrl.end_pointer();
+    ctrl.apply_action(
+        StudioAction::TextEditInsert("Uncommitted".to_owned()),
+        1200.0,
+        900.0,
+    );
+    let doc_gen_before = ctrl.view_model().tabs[1].document_generation;
+    let layers_before = ctrl.view_model().layers.len();
+    assert!(ctrl.view_model().text_edit_overlay.is_some());
+
+    // 1. Exporting the active tab with uncommitted text must fail cleanly without committing or clearing it.
+    let active_export = ctrl.export_cloud_snapshot(None, None, false);
+    assert!(!active_export.ok);
+    assert!(ctrl.view_model().text_edit_overlay.is_some());
+    assert_eq!(
+        ctrl.view_model().tabs[1].document_generation,
+        doc_gen_before
+    );
+    assert_eq!(ctrl.view_model().layers.len(), layers_before);
+
+    // 2. Exporting inactive Tab 0 succeeds without switching tabs or disturbing Tab 1's active text edit.
+    let tab0_export = ctrl.export_cloud_snapshot(Some(tab0_id), Some(tab0_gen), false);
+    assert!(tab0_export.ok, "error: {:?}", tab0_export.error);
+    assert_eq!(tab0_export.canvas_width, 128);
+    assert_eq!(ctrl.view_model().active_tab_index, 1);
+    assert!(ctrl.view_model().text_edit_overlay.is_some());
+
+    // 3. Cancel text edit, make Tab 1 dirty, then open cloud snapshot with open_in_new_tab = false:
+    // Tab 1 must stay preserved and cloud artwork opens in a detached new tab (tab 2).
+    ctrl.apply_action(StudioAction::CancelTextEdit, 1200.0, 900.0);
+    ctrl.apply_action(StudioAction::AddRasterLayer, 1200.0, 900.0);
+    assert!(ctrl.has_unsaved_changes());
+    let tabs_before_open = ctrl.view_model().tabs.len();
+
+    ctrl.apply_action(
+        StudioAction::OpenCloudProjectSnapshot {
+            path: std::path::PathBuf::from(&tab0_export.staging_path),
+            title: "Detached".to_owned(),
+            open_in_new_tab: false,
+        },
+        1200.0,
+        900.0,
+    );
+    assert!(ctrl.last_cloud_open_succeeded());
+    let vm_after = ctrl.view_model();
+    assert_eq!(vm_after.tabs.len(), tabs_before_open + 1);
+    assert_eq!(vm_after.active_tab_index, tabs_before_open);
+    assert_eq!(vm_after.tabs[vm_after.active_tab_index].title, "Detached");
+    // Dirty state on Tab 1 remains preserved when switching back.
+    ctrl.apply_action(StudioAction::SwitchDocumentTab(1), 1200.0, 900.0);
+    assert!(ctrl.has_unsaved_changes());
+
+    let _ = std::fs::remove_dir_all(&tab0_export.staging_dir);
+}

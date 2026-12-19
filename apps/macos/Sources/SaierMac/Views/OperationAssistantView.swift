@@ -4,6 +4,7 @@ struct OperationAssistantView: View {
     var model: StudioModel
     @Environment(\.dismiss) private var dismiss
     @FocusState private var searchFocused: Bool
+    @State private var confirmation: OperationMenu?
     @State private var question = ""
     @State private var suggestions: [OperationHelpTopic] = []
     @State private var feedback: String?
@@ -18,10 +19,20 @@ struct OperationAssistantView: View {
     private var query: String { question.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private var results: [OperationHelpTopic] {
-        if query.isEmpty { return Array(OperationHelpTopic.catalog.prefix(4)) }
-        let local = OperationHelpTopic.search(String(query.prefix(500)))
-        let remoteIDs = Set(suggestions.map(\.id))
-        return Array((suggestions + local.filter { !remoteIDs.contains($0.id) }).prefix(4))
+        (model.operationIndex ?? .standard).search(query, suggestions: suggestions)
+    }
+
+    private func run(_ topic: OperationHelpTopic) {
+        guard topic.command?.enabled != false else { return }
+        cancelLookup()
+        if let execute = topic.execute {
+            let operation = topic.actionLabel?(model) ?? topic.copy(isZh: isZh).title
+            feedback = execute(model)
+                ? L10n.pick(isZh, "已执行「\(operation)」。", "Ran \(operation).")
+                : L10n.pick(isZh, "当前无法执行该操作。", "This operation is currently unavailable.")
+        } else if let command = topic.command {
+            confirmation = command
+        }
     }
 
     var body: some View {
@@ -33,12 +44,18 @@ struct OperationAssistantView: View {
             TextField(L10n.pick(isZh, "例如：画布旋转了，怎么回正？", "Try: How do I straighten my canvas?"), text: $question)
                 .textFieldStyle(.roundedBorder)
                 .focused($searchFocused)
+                .onSubmit {
+                    if !query.isEmpty, let first = results.first { run(first) }
+                }
                 .accessibilityLabel(L10n.pick(isZh, "搜索操作", "Search operations"))
 
             ScrollView {
-                VStack(alignment: .leading, spacing: MacSpacing.md) {
+                LazyVStack(alignment: .leading, spacing: MacSpacing.md) {
                     let topics = results
-                    if topics.isEmpty {
+                    if OperationIndex.requestsGridDrawing(query) {
+                        Text(L10n.pick(isZh, "参考网格只用于预览。助手暂不支持将网格画入图层。", "The reference grid is a preview. Drawing it onto a layer is currently unsupported."))
+                            .foregroundStyle(.secondary)
+                    } else if topics.isEmpty {
                         Text(L10n.pick(isZh, "没有找到相关操作。可以换个关键词，或问 DeepSeek。", "No matching operations. Try a different keyword or ask DeepSeek."))
                             .foregroundStyle(.secondary)
                     }
@@ -51,6 +68,7 @@ struct OperationAssistantView: View {
                 .padding(.trailing, MacSpacing.xs)
             }
             .frame(height: 224)
+            .id(query)
 
             if let feedback {
                 Text(feedback)
@@ -83,6 +101,15 @@ struct OperationAssistantView: View {
             suggestions = []
             feedback = nil
         }
+        .alert(confirmation?.path.joined(separator: " → ") ?? "",
+               isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }),
+               presenting: confirmation) { command in
+            Button(L10n.pick(isZh, "取消", "Cancel"), role: .cancel) {}
+            Button(L10n.pick(isZh, "执行", "Run")) {
+                model.pendingOperation = command
+                dismiss()
+            }
+        }
         .onDisappear { cancelLookup() }
     }
 
@@ -91,21 +118,22 @@ struct OperationAssistantView: View {
             VStack(alignment: .leading, spacing: MacSpacing.xxs) {
                 Text(topic.menuPath(isZh: isZh))
                     .font(MacTypography.captionMedium)
-                Text(topic.copy(isZh: isZh).details)
-                    .font(MacTypography.caption)
-                    .foregroundStyle(.secondary)
+                if !topic.copy(isZh: isZh).details.isEmpty {
+                    Text(topic.copy(isZh: isZh).details)
+                        .font(MacTypography.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            if let execute = topic.execute {
+            if !topic.shortcut.isEmpty {
+                Text(topic.shortcut).font(MacTypography.monoValue)
+            }
+            if topic.execute != nil || topic.command != nil {
                 let label = topic.actionLabel?(model) ?? L10n.pick(isZh, "执行", "Run")
-                let operation = topic.actionLabel == nil ? topic.copy(isZh: isZh).title : label
-                Button(label) {
-                    feedback = execute(model)
-                        ? L10n.pick(isZh, "已执行「\(operation)」。", "Ran \(operation).")
-                        : L10n.pick(isZh, "当前无法执行该操作。", "This operation is currently unavailable.")
-                }
-                .accessibilityLabel(topic.actionLabel == nil ? "\(label) \(topic.copy(isZh: isZh).title)" : label)
+                Button(label) { run(topic) }
+                    .disabled(topic.command?.enabled == false)
+                    .accessibilityLabel("\(label) \(topic.copy(isZh: isZh).title)")
             }
         }
     }

@@ -47,6 +47,38 @@ struct AccountSettingsSection: View {
                     }
                 }
             }
+
+            if account.status == .authenticated {
+                Divider()
+                LabeledContent(L10n.pick(isZh, "会员权益", "Membership")) {
+                    HStack(spacing: MacSpacing.xs) {
+                        Text(membershipBadgeLabel)
+                            .font(MacTypography.captionMedium)
+                            .foregroundStyle(membershipColor)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(membershipColor.opacity(0.14), in: Capsule())
+
+                        if account.isRefreshingMembership {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Button(L10n.pick(isZh, "刷新权益", "Refresh")) {
+                                Task { await account.refreshMembership() }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+
+                if let detail = membershipDetailText {
+                    Text(detail)
+                        .font(MacTypography.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
     }
 
@@ -67,9 +99,56 @@ struct AccountSettingsSection: View {
         }
         return switch account.status {
         case .guest: L10n.pick(isZh, "无需登录即可绘画和保存本地作品。", "Paint and save locally without an account.")
-        case .authenticated: L10n.pick(isZh, "已登录。登录不会自动上传作品。", "Signed in. Your work stays local.")
+        case .authenticated: L10n.pick(isZh, "已登录。作品默认保存在本机，可按需手动同步。", "Signed in. Your work stays local unless you sync.")
         case .reauthRequired: L10n.pick(isZh, "请重新验证账号。", "Please verify your account again.")
         }
+    }
+
+    private var membershipBadgeLabel: String {
+        let m = account.membership
+        switch m.status {
+        case .active:
+            if let level = m.level, !level.isEmpty {
+                return L10n.pick(isZh, "会员有效 · \(level)", "Active · \(level)")
+            }
+            return L10n.pick(isZh, "会员有效", "Active Member")
+        case .expired:
+            return L10n.pick(isZh, "会员已到期", "Expired")
+        case .none:
+            return L10n.pick(isZh, "普通账号", "Free Plan")
+        case .forbidden:
+            return L10n.pick(isZh, "暂未开放查询", "Access Restricted")
+        case .unavailable:
+            return L10n.pick(isZh, "查询暂不可用", "Unavailable")
+        case .unknown:
+            return L10n.pick(isZh, "未查询", "Unknown")
+        }
+    }
+
+    private var membershipColor: Color {
+        switch account.membership.status {
+        case .active: MacSurfaceRole.statusPositive
+        case .expired, .forbidden, .unavailable: MacSurfaceRole.statusWarning
+        case .none, .unknown: .secondary
+        }
+    }
+
+    private var membershipDetailText: String? {
+        let m = account.membership
+        let fmt = DateFormatter()
+        fmt.dateStyle = .medium
+        fmt.timeStyle = .short
+        var parts: [String] = []
+        if let expireAt = m.expireAt {
+            let label = m.status == .active
+                ? L10n.pick(isZh, "有效期至", "Expires")
+                : L10n.pick(isZh, "到期时间", "Expired")
+            parts.append("\(label): \(fmt.string(from: expireAt))")
+        }
+        if let updatedAt = m.updatedAt {
+            parts.append("\(L10n.pick(isZh, "更新于", "Updated")): \(fmt.string(from: updatedAt))")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private func message(for issue: SaierAccountStore.Issue) -> String {

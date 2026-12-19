@@ -38,13 +38,13 @@ function read<T>(storage: Storage, key: string): T | undefined {
 }
 
 /** One browser tab's PKCE flow and rotating storage credentials. */
-export function createStorageOAuth(endpoint: string, issuer: string, storage: Storage, onAccount: (uid: string | undefined) => void) {
+export function createStorageOAuth(endpoint: string, issuer: string, storage: Storage, onAccount: (uid: string | undefined) => void, clientId = 'saier-web') {
   const api = secureUrl(endpoint).href
   const authority = secureUrl(issuer).href.replace(/\/$/, '')
   const resource = 'https://storage.yunle.fun'
-  const clientId = 'saier-storage-web'
+  const resolvedClientId = clientId.trim() || 'saier-web'
   const redirectUri = `${location.origin}/auth/storage/callback`
-  const base = `saier.storage.v1:${authority}:${api}:`
+  const base = `saier.storage.v1:${authority}:${api}:${resolvedClientId}:`
   const pendingKey = `${base}pending`
   const sessionKey = `${base}session`
   let session = read<StorageSession>(storage, sessionKey)
@@ -77,7 +77,7 @@ export function createStorageOAuth(endpoint: string, issuer: string, storage: St
   }
 
   async function exchange(params: Record<string, string>) {
-    const result = await fetch(`${authority}/oauth2/token`, { method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store', body: new URLSearchParams({ ...params, client_id: clientId, resource }) })
+    const result = await fetch(`${authority}/oauth2/token`, { method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store', body: new URLSearchParams({ ...params, client_id: resolvedClientId, resource }) })
     if (!result.ok)
       throw new Error(result.status >= 500 || result.status === 429 ? 'storage_unavailable' : 'not_authenticated')
     const body = await result.json()
@@ -127,7 +127,7 @@ export function createStorageOAuth(endpoint: string, issuer: string, storage: St
       const path = location.pathname + location.search + location.hash
       storage.setItem(pendingKey, JSON.stringify({ state, verifier, expectedUid, started: Date.now(), path } satisfies PendingLogin))
       const url = new URL(`${authority}/oauth2/authorize`)
-      url.search = new URLSearchParams({ client_id: clientId, redirect_uri: redirectUri, resource, response_type: 'code', scope: 'openid offline_access storage:read storage:write', prompt: 'login consent select_account', code_challenge_method: 'S256', code_challenge: await derivePkceChallenge(verifier), state, nonce: randomSecret() }).toString()
+      url.search = new URLSearchParams({ client_id: resolvedClientId, redirect_uri: redirectUri, resource, response_type: 'code', scope: 'openid offline_access storage:read storage:write', prompt: 'login consent select_account', code_challenge_method: 'S256', code_challenge: await derivePkceChallenge(verifier), state, nonce: randomSecret() }).toString()
       location.assign(url.href)
     },
     async complete(expectedUid?: string): Promise<string> {

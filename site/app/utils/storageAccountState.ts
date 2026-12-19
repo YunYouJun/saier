@@ -23,6 +23,6 @@ export function reconcileStorageAccount(uid: string): void {
     clearStorageAccount()
 }
 
-export function getStorageBrowser(endpoint: string, issuer: string): ReturnType<typeof createStorageOAuth> {
-  return browser ??= createStorageOAuth(endpoint, issuer, sessionStorage, uid => subject.value = uid)
+export function getStorageBrowser(endpoint: string, issuer: string, clientId = 'saier-web'): ReturnType<typeof createStorageOAuth> {
+  return browser ??= createStorageOAuth(endpoint, issuer, sessionStorage, uid => subject.value = uid, clientId)
 }

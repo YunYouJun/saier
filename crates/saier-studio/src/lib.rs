@@ -13,6 +13,7 @@ pub mod ai_cleanup;
 pub mod blender_runtime;
 pub mod bridge;
 pub mod controller;
+pub use controller::CloudSnapshotExport;
 pub mod cursor;
 pub mod diagnostics;
 pub mod display_metrics;
@@ -37,6 +38,11 @@ pub mod text_edit;
 pub mod text_render;
 pub mod theme;
 pub mod updater;
+
+/// Removes stale temporary staged project directories left behind by crashed processes.
+pub fn cleanup_stale_cloud_staging(max_age: std::time::Duration) -> usize {
+    saier_storage::StagedProjectDir::cleanup_stale_in_temp(max_age)
+}
 
 /// Returns the active Saier Studio version string, preferring `SAIER_STUDIO_VERSION` at build time.
 #[must_use]

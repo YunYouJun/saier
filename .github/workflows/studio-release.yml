@@ -112,8 +112,10 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Verify native sign-in profile policy (no signing secrets)
-        run: python3 -B test/macos_account_entitlements.py
+      - name: Verify native sign-in profile & Google Drive plist policy (no signing secrets)
+        run: |
+          python3 -B test/macos_account_entitlements.py
+          python3 -B test/macos_google_drive_plist.py
 
       - name: Build flagship native SwiftUI binary (no signing secrets)
         env:
@@ -141,6 +143,8 @@ jobs:
         shell: bash
         env:
           SAIER_MACOS_PROFILE_BASE64: ${{ secrets.SAIER_MACOS_PROFILE_BASE64 }}
+          SAIER_GOOGLE_DRIVE_CLIENT_ID: ${{ vars.SAIER_GOOGLE_DRIVE_CLIENT_ID }}
+          SAIER_GOOGLE_DRIVE_REDIRECT_URI: ${{ vars.SAIER_GOOGLE_DRIVE_REDIRECT_URI }}
           RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
           CODESIGN_IDENTITY: ${{ steps.signing.outputs.identity }}
           CODESIGN_KEYCHAIN: ${{ steps.signing.outputs.keychain }}

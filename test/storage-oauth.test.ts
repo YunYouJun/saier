@@ -25,9 +25,10 @@ describe('storage OAuth across the full-page redirect', () => {
     await client().begin('Old-00.Mixed')
     const request = new URL(location.assign.mock.calls[0]![0])
     expect(request.searchParams.get('code_challenge_method')).toBe('S256')
-    expect(request.searchParams.get('client_id')).toBe('saier-storage-web')
+    expect(request.searchParams.get('client_id')).toBe('saier-web')
     expect(request.searchParams.get('resource')).toBe('https://storage.yunle.fun')
     expect(request.searchParams.get('scope')).toContain('storage:read storage:write')
+    expect(request.searchParams.get('prompt')).toBe('login consent select_account')
     expect(request.searchParams.get('redirect_uri')).toBe('https://saier.example/auth/storage/callback')
     const state = request.searchParams.get('state')!
     location.search = `?${new URLSearchParams({ state, code: 'once', iss: issuer })}`

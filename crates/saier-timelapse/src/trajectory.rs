@@ -1714,9 +1714,24 @@ impl Default for TrajectoryReplayOptions {
 pub struct TrajectoryRecorder {
     strokes: Vec<RecordedStroke>,
     next_seq: u64,
+    revision: u64,
     cached_stats: OnceLock<TrajectoryStats>,
     defined_tip_keys: HashSet<String>,
     defined_texture_keys: HashSet<String>,
+}
+
+impl TrajectoryRecorder {
+    #[inline]
+    fn mark_mutated(&mut self) {
+        self.cached_stats.take();
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Monotonic revision counter bumped whenever recorded strokes or metadata mutate.
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
 }
 
 fn dedup_bitmap_slot(
@@ -2034,7 +2049,7 @@ impl TrajectoryRecorder {
             dt_sub_ms: has_sub_ms.then_some(sub_dts),
             exact_points_xy: (preserve_exact_xy && has_sub_quarter_xy).then_some(exact_xy),
         });
-        self.cached_stats.take();
+        self.mark_mutated();
     }
 
     /// Appends a reference-layer flood fill event to the trajectory recorder.
@@ -2133,7 +2148,7 @@ impl TrajectoryRecorder {
             dt_sub_ms: None,
             exact_points_xy: None,
         });
-        self.cached_stats.take();
+        self.mark_mutated();
     }
 
     /// Appends a layer-clear event to the trajectory recorder.
@@ -2178,7 +2193,7 @@ impl TrajectoryRecorder {
             dt_sub_ms: None,
             exact_points_xy: None,
         });
-        self.cached_stats.take();
+        self.mark_mutated();
     }
 
     /// Appends a layer-deletion sentinel to the trajectory recorder.
@@ -2218,7 +2233,7 @@ impl TrajectoryRecorder {
             dt_sub_ms: None,
             exact_points_xy: None,
         });
-        self.cached_stats.take();
+        self.mark_mutated();
     }
 
     /// Appends a layer-drying event (`DryLayer`) to the trajectory recorder.
@@ -2258,7 +2273,7 @@ impl TrajectoryRecorder {
             dt_sub_ms: None,
             exact_points_xy: None,
         });
-        self.cached_stats.take();
+        self.mark_mutated();
     }
 
     /// Appends an impasto relief lighting update (`SetImpastoLighting`) to the trajectory recorder.
@@ -2302,7 +2317,7 @@ impl TrajectoryRecorder {
             dt_sub_ms: None,
             exact_points_xy: None,
         });
-        self.cached_stats.take();
+        self.mark_mutated();
     }
 
     /// Appends `delete_layer` sentinels for any currently live recorded layers that are missing
@@ -2363,7 +2378,7 @@ impl TrajectoryRecorder {
             .find(|s| !s.hover && s.impasto_lighting.is_none())
         {
             last.layer_meta = Some(meta);
-            self.cached_stats.take();
+            self.mark_mutated();
         }
     }
 
@@ -2397,7 +2412,7 @@ impl TrajectoryRecorder {
         }
         self.deduplicate_overrides(&mut overrides);
         self.strokes[idx].brush_overrides = Some(overrides);
-        self.cached_stats.take();
+        self.mark_mutated();
     }
 
     /// Attaches sub-millisecond delta timings to the most recently recorded non-hover brush stroke.
@@ -2412,7 +2427,7 @@ impl TrajectoryRecorder {
         }) {
             if dts.len() == last.deltas.len() {
                 last.dt_sub_ms = Some(dts);
-                self.cached_stats.take();
+                self.mark_mutated();
             }
         }
     }
@@ -2428,7 +2443,7 @@ impl TrajectoryRecorder {
                 && s.impasto_lighting.is_none()
         }) {
             last.selection_clip = clip;
-            self.cached_stats.take();
+            self.mark_mutated();
         }
     }
 
@@ -2443,7 +2458,7 @@ impl TrajectoryRecorder {
                 && s.impasto_lighting.is_none()
         }) {
             last.mix_op = Some(mix_op);
-            self.cached_stats.take();
+            self.mark_mutated();
         }
     }
 
@@ -2467,7 +2482,7 @@ impl TrajectoryRecorder {
             }
         }
         if changed {
-            self.cached_stats.take();
+            self.mark_mutated();
         }
     }
 
@@ -2491,7 +2506,7 @@ impl TrajectoryRecorder {
             }
         }
         if changed {
-            self.cached_stats.take();
+            self.mark_mutated();
         }
     }
 
@@ -2521,7 +2536,7 @@ impl TrajectoryRecorder {
                     s.commit_id = Some(new_commit_id);
                 }
             }
-            self.cached_stats.take();
+            self.mark_mutated();
         }
     }
 
@@ -2533,7 +2548,7 @@ impl TrajectoryRecorder {
         for s in &mut self.strokes[start_idx..] {
             s.commit_id = Some(new_commit_id);
         }
-        self.cached_stats.take();
+        self.mark_mutated();
     }
 
     /// Removes and returns all recorded strokes associated with `commit_id`.
@@ -2659,7 +2674,7 @@ impl TrajectoryRecorder {
 
         self.strokes = kept;
         self.rebuild_defined_bitmap_keys();
-        self.cached_stats.take();
+        self.mark_mutated();
         removed
     }
 
@@ -2669,7 +2684,7 @@ impl TrajectoryRecorder {
             self.strokes.truncate(len);
             self.next_seq = self.strokes.iter().map(|s| s.seq).max().unwrap_or(0);
             self.rebuild_defined_bitmap_keys();
-            self.cached_stats.take();
+            self.mark_mutated();
         }
     }
 
@@ -2767,7 +2782,7 @@ impl TrajectoryRecorder {
             dt_sub_ms: None,
             exact_points_xy: None,
         });
-        self.cached_stats.take();
+        self.mark_mutated();
         point_count
     }
 
@@ -2804,7 +2819,7 @@ impl TrajectoryRecorder {
         self.next_seq = strokes.iter().map(|s| s.seq).max().unwrap_or(0);
         self.strokes = strokes;
         self.rebuild_defined_bitmap_keys();
-        self.cached_stats.take();
+        self.mark_mutated();
     }
 
     /// Clears all recorded strokes and resets byte counters.
@@ -2825,7 +2840,7 @@ impl TrajectoryRecorder {
             added = true;
         }
         if added {
-            self.cached_stats.take();
+            self.mark_mutated();
         }
     }
 
@@ -2910,137 +2925,10 @@ impl TrajectoryRecorder {
         progress_01: f32,
         opts: TrajectoryReplayOptions,
     ) -> Vec<u8> {
-        let mut canvas = ReplayCanvas::new(canvas_w, canvas_h, &self.strokes);
-        let active: Vec<&RecordedStroke> = self
-            .strokes
-            .iter()
-            .filter(|s| opts.include_hover || !s.hover)
-            .collect();
-        let total_units: usize = active
-            .iter()
-            .map(|s| s.replay_units(opts.animate_fills))
-            .sum();
-        let mut cursor_state: Option<CursorOverlayState> = None;
-        let mut trail: Vec<([f32; 2], bool)> = Vec::with_capacity(TRAIL_CAPACITY);
-
-        if total_units > 0 && progress_01 > 0.0 {
-            let target_units = ((progress_01.clamp(0.0, 1.0) * (total_units as f32)).ceil()
-                as usize)
-                .min(total_units);
-            let mut cursor = 0usize;
-            for stroke in &active {
-                if cursor >= target_units {
-                    break;
-                }
-                let units = stroke.replay_units(opts.animate_fills);
-                let remaining = target_units - cursor;
-                cursor += units;
-
-                if stroke.hover {
-                    let pts = stroke.to_points();
-                    let take_n = pts.len().min(remaining);
-                    for &pt in &pts[..take_n] {
-                        push_trail(&mut trail, [pt.x, pt.y], false);
-                        cursor_state = Some(CursorOverlayState {
-                            pos: [pt.x, pt.y],
-                            pen_down: false,
-                            radius: 8.0,
-                            color_srgb: [90, 110, 145, 255],
-                            erase: false,
-                        });
-                    }
-                    continue;
-                }
-
-                if let Some(lighting) = stroke.impasto_lighting {
-                    canvas.set_impasto_lighting(lighting);
-                    continue;
-                }
-
-                if stroke.delete_layer {
-                    canvas.delete_layer(stroke.layer_id);
-                    continue;
-                }
-
-                if stroke.clear_layer {
-                    canvas.clear_layer(
-                        stroke.layer_id,
-                        stroke.layer_z,
-                        stroke.layer_meta.as_ref(),
-                        &stroke.excluded_tiles,
-                    );
-                    continue;
-                }
-
-                if stroke.dry_layer {
-                    canvas.dry_layer(stroke.layer_id);
-                    continue;
-                }
-
-                if let Some(fill) = &stroke.fill {
-                    let take_n = units.min(remaining);
-                    let fill_t = if !opts.animate_fills || take_n >= units {
-                        1.0
-                    } else {
-                        (take_n as f32) / (units as f32)
-                    };
-                    if let Some(spread) =
-                        canvas.prepare_flood_fill(stroke.layer_id, fill, &stroke.excluded_tiles)
-                    {
-                        let base_rect = canvas.snapshot_layer_rect(
-                            stroke.layer_id,
-                            stroke.layer_z,
-                            stroke.layer_meta.as_ref(),
-                            spread.bounds,
-                        );
-                        canvas.apply_flood_fill_progress(stroke, &spread, &base_rect, fill_t);
-                    }
-                    if let Some(&[sx, sy]) = fill.seeds.first() {
-                        let pos = [sx as f32, sy as f32];
-                        push_trail(&mut trail, pos, true);
-                        cursor_state = Some(CursorOverlayState {
-                            pos,
-                            pen_down: true,
-                            radius: if fill_t < 1.0 {
-                                8.0 + fill_t * 14.0
-                            } else {
-                                10.0
-                            },
-                            color_srgb: stroke.color_srgb,
-                            erase: false,
-                        });
-                    }
-                    continue;
-                }
-
-                let pts = stroke.to_points();
-                let take_n = pts.len().min(remaining);
-                let mut session = StrokeReplaySession::begin(stroke, &canvas);
-                for &pt in &pts[..take_n] {
-                    session.apply_point(&mut canvas, pt);
-                    push_trail(&mut trail, [pt.x, pt.y], true);
-                    cursor_state = Some(CursorOverlayState {
-                        pos: [pt.x, pt.y],
-                        pen_down: true,
-                        radius: session.preset.base_radius,
-                        color_srgb: stroke.color_srgb,
-                        erase: stroke.erase,
-                    });
-                }
-                if take_n == pts.len() {
-                    session.finish(&mut canvas);
-                }
-            }
-
-            let mut out = canvas.composite_over_paper(opts.paper_rgba);
-            if opts.show_cursor && target_units < total_units {
-                if let Some(cs) = cursor_state {
-                    draw_cursor_overlay(&mut out, canvas_w, canvas_h, &cs, &trail, 1.0);
-                }
-            }
-            return out;
-        }
-        canvas.composite_over_paper(opts.paper_rgba)
+        let mut player = TrajectoryReplayPlayer::new();
+        player
+            .render_progress(self, canvas_w, canvas_h, progress_01, opts)
+            .to_vec()
     }
 
     /// Exports progressive stroke-by-stroke replay video using FFmpeg streaming when available,
@@ -3353,10 +3241,11 @@ impl TrajectoryRecorder {
             let mut session = StrokeReplaySession::begin(stroke, &canvas);
 
             for &pt in &pts {
-                session.apply_point(&mut canvas, pt);
+                session.apply_point(stroke, &mut canvas, pt);
                 push_trail(&mut trail, [pt.x, pt.y], true);
                 current_unit += 1;
                 if pacer.should_emit(current_unit) {
+                    session.flush_mix_tiles_to_canvas(stroke, &mut canvas);
                     let cs = CursorOverlayState {
                         pos: [pt.x, pt.y],
                         pen_down: true,
@@ -3381,7 +3270,7 @@ impl TrajectoryRecorder {
                     pacer.mark_emitted(current_unit);
                 }
             }
-            session.finish(&mut canvas);
+            session.finish(stroke, &mut canvas);
         }
 
         let final_exact = render_scaled_replay_frame(&canvas, out_w, out_h, opts.paper_rgba, None);
@@ -3580,10 +3469,11 @@ impl TrajectoryRecorder {
             let mut session = StrokeReplaySession::begin(stroke, &canvas);
 
             for &pt in &pts {
-                session.apply_point(&mut canvas, pt);
+                session.apply_point(stroke, &mut canvas, pt);
                 push_trail(&mut trail, [pt.x, pt.y], true);
                 current_unit += 1;
                 if pacer.should_emit(current_unit) {
+                    session.flush_mix_tiles_to_canvas(stroke, &mut canvas);
                     let cs = CursorOverlayState {
                         pos: [pt.x, pt.y],
                         pen_down: true,
@@ -3607,7 +3497,7 @@ impl TrajectoryRecorder {
                     pacer.mark_emitted(current_unit);
                 }
             }
-            session.finish(&mut canvas);
+            session.finish(stroke, &mut canvas);
         }
 
         let final_frame = render_scaled_replay_frame(&canvas, out_w, out_h, opts.paper_rgba, None);
@@ -3813,12 +3703,383 @@ impl ReplayFramePacer {
 type TrailPoint = ([f32; 2], bool);
 type CursorOverlayInput<'a> = (&'a CursorOverlayState, &'a [TrailPoint], f32);
 
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct CursorOverlayState {
     pos: [f32; 2],
     pen_down: bool,
     radius: f32,
     color_srgb: [u8; 4],
     erase: bool,
+}
+
+struct ActiveStrokeReplay {
+    stroke_idx: usize,
+    pts: Vec<StrokePoint>,
+    pt_cursor: usize,
+    session: StrokeReplaySession,
+}
+
+struct ActiveHoverReplay {
+    stroke_idx: usize,
+    pts: Vec<StrokePoint>,
+    pt_cursor: usize,
+}
+
+struct ActiveFillReplay {
+    stroke_idx: usize,
+    units: usize,
+    unit_cursor: usize,
+    spread_state: Option<(FillSpreadField, Vec<u8>)>,
+}
+
+/// Stateful incremental stroke-by-stroke replay engine that advances only new units across frames,
+/// caches decoded brush tips/textures and composited base frames, and reuses per-stroke linear tile
+/// buffers for smooth watercolor playback and scrubbing.
+pub struct TrajectoryReplayPlayer {
+    source_key: Option<(u32, u32, u64, usize, u64)>,
+    opts_key: Option<(bool, bool)>,
+    total_units: usize,
+    canvas: Option<ReplayCanvas>,
+    current_unit: usize,
+    stroke_idx: usize,
+    active_stroke: Option<ActiveStrokeReplay>,
+    active_hover: Option<ActiveHoverReplay>,
+    active_fill: Option<ActiveFillReplay>,
+    trail: Vec<TrailPoint>,
+    cursor_state: Option<CursorOverlayState>,
+    base_rgba_cache: Vec<u8>,
+    base_rgba_unit: Option<usize>,
+    base_rgba_paper: [u8; 4],
+    frame_cache: Vec<u8>,
+    frame_cache_key: Option<(usize, bool, [u8; 4])>,
+}
+
+impl Default for TrajectoryReplayPlayer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TrajectoryReplayPlayer {
+    /// Creates an empty incremental replay player ready for [`Self::render_progress`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            source_key: None,
+            opts_key: None,
+            total_units: 0,
+            canvas: None,
+            current_unit: 0,
+            stroke_idx: 0,
+            active_stroke: None,
+            active_hover: None,
+            active_fill: None,
+            trail: Vec::with_capacity(TRAIL_CAPACITY),
+            cursor_state: None,
+            base_rgba_cache: Vec::new(),
+            base_rgba_unit: None,
+            base_rgba_paper: [0; 4],
+            frame_cache: Vec::new(),
+            frame_cache_key: None,
+        }
+    }
+
+    fn reset_progress_state(&mut self) {
+        if let Some(canvas) = self.canvas.as_mut() {
+            canvas.layers.clear();
+            canvas.impasto_lighting = ImpastoLighting::default();
+        }
+        self.current_unit = 0;
+        self.stroke_idx = 0;
+        self.active_stroke = None;
+        self.active_hover = None;
+        self.active_fill = None;
+        self.trail.clear();
+        self.cursor_state = None;
+        self.base_rgba_unit = None;
+        self.frame_cache_key = None;
+    }
+
+    /// Renders trajectory progress in `0.0..=1.0`, advancing incrementally when moving forward
+    /// on the same recording and reusing cached frames on repeated queries.
+    pub fn render_progress(
+        &mut self,
+        recorder: &TrajectoryRecorder,
+        canvas_w: u32,
+        canvas_h: u32,
+        progress_01: f32,
+        opts: TrajectoryReplayOptions,
+    ) -> &[u8] {
+        let last_seq = recorder.strokes.last().map_or(0, |s| s.seq);
+        let new_source_key = (
+            canvas_w,
+            canvas_h,
+            recorder.revision(),
+            recorder.strokes.len(),
+            last_seq,
+        );
+        let new_opts_key = (opts.include_hover, opts.animate_fills);
+
+        if self.source_key != Some(new_source_key) {
+            self.canvas = Some(ReplayCanvas::new(canvas_w, canvas_h, &recorder.strokes));
+            self.source_key = Some(new_source_key);
+            self.opts_key = Some(new_opts_key);
+            self.total_units = recorder
+                .strokes
+                .iter()
+                .filter(|s| opts.include_hover || !s.hover)
+                .map(|s| s.replay_units(opts.animate_fills))
+                .sum();
+            self.reset_progress_state();
+        } else if self.opts_key != Some(new_opts_key) {
+            self.opts_key = Some(new_opts_key);
+            self.total_units = recorder
+                .strokes
+                .iter()
+                .filter(|s| opts.include_hover || !s.hover)
+                .map(|s| s.replay_units(opts.animate_fills))
+                .sum();
+            self.reset_progress_state();
+        }
+
+        let target_units = if self.total_units > 0 && progress_01 > 0.0 {
+            ((progress_01.clamp(0.0, 1.0) * (self.total_units as f32)).ceil() as usize)
+                .min(self.total_units)
+        } else {
+            0
+        };
+
+        let show_cursor_now =
+            opts.show_cursor && target_units < self.total_units && target_units > 0;
+        let requested_frame_key = (target_units, show_cursor_now, opts.paper_rgba);
+        if self.frame_cache_key == Some(requested_frame_key) {
+            return if show_cursor_now && self.cursor_state.is_some() {
+                &self.frame_cache
+            } else {
+                &self.base_rgba_cache
+            };
+        }
+
+        if target_units < self.current_unit {
+            self.reset_progress_state();
+        }
+
+        let canvas = self.canvas.as_mut().expect("ReplayCanvas initialized");
+        while self.current_unit < target_units {
+            if let Some(mut active) = self.active_stroke.take() {
+                let stroke = &recorder.strokes[active.stroke_idx];
+                let remaining = target_units - self.current_unit;
+                let left = active.pts.len().saturating_sub(active.pt_cursor);
+                let take = left.min(remaining);
+                for &pt in &active.pts[active.pt_cursor..active.pt_cursor + take] {
+                    active.session.apply_point(stroke, canvas, pt);
+                    push_trail(&mut self.trail, [pt.x, pt.y], true);
+                    self.cursor_state = Some(CursorOverlayState {
+                        pos: [pt.x, pt.y],
+                        pen_down: true,
+                        radius: active.session.preset.base_radius,
+                        color_srgb: stroke.color_srgb,
+                        erase: stroke.erase,
+                    });
+                }
+                active.pt_cursor += take;
+                self.current_unit += take;
+                if active.pt_cursor >= active.pts.len() {
+                    active.session.finish(stroke, canvas);
+                    self.stroke_idx = active.stroke_idx + 1;
+                } else {
+                    active.session.flush_mix_tiles_to_canvas(stroke, canvas);
+                    self.active_stroke = Some(active);
+                }
+                continue;
+            }
+
+            if let Some(mut active) = self.active_hover.take() {
+                let remaining = target_units - self.current_unit;
+                let left = active.pts.len().saturating_sub(active.pt_cursor);
+                let take = left.min(remaining);
+                for &pt in &active.pts[active.pt_cursor..active.pt_cursor + take] {
+                    push_trail(&mut self.trail, [pt.x, pt.y], false);
+                    self.cursor_state = Some(CursorOverlayState {
+                        pos: [pt.x, pt.y],
+                        pen_down: false,
+                        radius: 8.0,
+                        color_srgb: [90, 110, 145, 255],
+                        erase: false,
+                    });
+                }
+                active.pt_cursor += take;
+                self.current_unit += take;
+                if active.pt_cursor >= active.pts.len() {
+                    self.stroke_idx = active.stroke_idx + 1;
+                } else {
+                    self.active_hover = Some(active);
+                }
+                continue;
+            }
+
+            if let Some(mut active) = self.active_fill.take() {
+                let stroke = &recorder.strokes[active.stroke_idx];
+                let fill = stroke.fill.as_ref().expect("active fill stroke has fill");
+                let remaining = target_units - self.current_unit;
+                let left = active.units.saturating_sub(active.unit_cursor);
+                let take = left.min(remaining);
+                let first_step = active.unit_cursor == 0;
+                active.unit_cursor += take;
+                self.current_unit += take;
+                let fill_t = if !opts.animate_fills || active.unit_cursor >= active.units {
+                    1.0
+                } else {
+                    (active.unit_cursor as f32) / (active.units as f32)
+                };
+                if let Some((spread, base_rect)) = active.spread_state.as_ref() {
+                    canvas.apply_flood_fill_progress(stroke, spread, base_rect, fill_t);
+                }
+                if let Some(&[sx, sy]) = fill.seeds.first() {
+                    let pos = [sx as f32, sy as f32];
+                    if first_step {
+                        push_trail(&mut self.trail, pos, true);
+                    }
+                    self.cursor_state = Some(CursorOverlayState {
+                        pos,
+                        pen_down: true,
+                        radius: if fill_t < 1.0 {
+                            8.0 + fill_t * 14.0
+                        } else {
+                            10.0
+                        },
+                        color_srgb: stroke.color_srgb,
+                        erase: false,
+                    });
+                }
+                if active.unit_cursor >= active.units {
+                    self.stroke_idx = active.stroke_idx + 1;
+                } else {
+                    self.active_fill = Some(active);
+                }
+                continue;
+            }
+
+            if self.stroke_idx >= recorder.strokes.len() {
+                break;
+            }
+            let idx = self.stroke_idx;
+            let stroke = &recorder.strokes[idx];
+            if !opts.include_hover && stroke.hover {
+                self.stroke_idx = idx + 1;
+                continue;
+            }
+            let units = stroke.replay_units(opts.animate_fills);
+
+            if stroke.hover {
+                let pts = stroke.to_points();
+                if pts.is_empty() {
+                    self.current_unit += units;
+                    self.stroke_idx = idx + 1;
+                } else {
+                    self.active_hover = Some(ActiveHoverReplay {
+                        stroke_idx: idx,
+                        pts,
+                        pt_cursor: 0,
+                    });
+                }
+                continue;
+            }
+
+            if let Some(lighting) = stroke.impasto_lighting {
+                canvas.set_impasto_lighting(lighting);
+                self.current_unit += units;
+                self.stroke_idx = idx + 1;
+                continue;
+            }
+
+            if stroke.delete_layer {
+                canvas.delete_layer(stroke.layer_id);
+                self.current_unit += units;
+                self.stroke_idx = idx + 1;
+                continue;
+            }
+
+            if stroke.clear_layer {
+                canvas.clear_layer(
+                    stroke.layer_id,
+                    stroke.layer_z,
+                    stroke.layer_meta.as_ref(),
+                    &stroke.excluded_tiles,
+                );
+                self.current_unit += units;
+                self.stroke_idx = idx + 1;
+                continue;
+            }
+
+            if stroke.dry_layer {
+                canvas.dry_layer(stroke.layer_id);
+                self.current_unit += units;
+                self.stroke_idx = idx + 1;
+                continue;
+            }
+
+            if let Some(fill) = &stroke.fill {
+                let spread_state = canvas
+                    .prepare_flood_fill(stroke.layer_id, fill, &stroke.excluded_tiles)
+                    .map(|spread| {
+                        let base_rect = canvas.snapshot_layer_rect(
+                            stroke.layer_id,
+                            stroke.layer_z,
+                            stroke.layer_meta.as_ref(),
+                            spread.bounds,
+                        );
+                        (spread, base_rect)
+                    });
+                self.active_fill = Some(ActiveFillReplay {
+                    stroke_idx: idx,
+                    units,
+                    unit_cursor: 0,
+                    spread_state,
+                });
+                continue;
+            }
+
+            let pts = stroke.to_points();
+            let mut session = StrokeReplaySession::begin(stroke, canvas);
+            if pts.is_empty() {
+                session.finish(stroke, canvas);
+                self.current_unit += units;
+                self.stroke_idx = idx + 1;
+            } else {
+                self.active_stroke = Some(ActiveStrokeReplay {
+                    stroke_idx: idx,
+                    pts,
+                    pt_cursor: 0,
+                    session,
+                });
+            }
+        }
+
+        if self.base_rgba_unit != Some(self.current_unit) || self.base_rgba_paper != opts.paper_rgba
+        {
+            self.base_rgba_cache = canvas.composite_over_paper(opts.paper_rgba);
+            self.base_rgba_unit = Some(self.current_unit);
+            self.base_rgba_paper = opts.paper_rgba;
+        }
+        self.frame_cache_key = Some(requested_frame_key);
+        if show_cursor_now {
+            if let Some(cs) = self.cursor_state {
+                self.frame_cache.clear();
+                self.frame_cache.extend_from_slice(&self.base_rgba_cache);
+                draw_cursor_overlay(
+                    &mut self.frame_cache,
+                    canvas_w,
+                    canvas_h,
+                    &cs,
+                    &self.trail,
+                    1.0,
+                );
+                return &self.frame_cache;
+            }
+        }
+        &self.base_rgba_cache
+    }
 }
 
 fn push_trail(trail: &mut Vec<TrailPoint>, pos: [f32; 2], pen_down: bool) {
@@ -3851,8 +4112,7 @@ struct ReplayCanvas {
     cached_textures: HashMap<String, Arc<CustomBrushTexture>>,
 }
 
-struct StrokeReplaySession<'a> {
-    stroke: &'a RecordedStroke,
+struct StrokeReplaySession {
     preset: BrushPreset,
     color: [f32; 4],
     secondary_color: Option<[f32; 4]>,
@@ -3865,6 +4125,9 @@ struct StrokeReplaySession<'a> {
     selection_mask: Option<SelectionMask>,
     dg: DabGenerator,
     mix_state: SmudgeState,
+    mix_tiles: HashMap<TileCoord, TileBuffer>,
+    mix_tiles_linear: Option<bool>,
+    mix_dirty_rects: HashMap<TileCoord, [u32; 4]>,
     wc_params: Option<MediaPhysicsParams>,
     wc_dirty_bounds: Option<[u32; 4]>,
 }
@@ -3883,8 +4146,8 @@ fn resolve_cached_tip(
         .or_else(|| asset_ref.and_then(|key| cached_tips.get(key).cloned()))
 }
 
-impl<'a> StrokeReplaySession<'a> {
-    fn begin(stroke: &'a RecordedStroke, canvas: &ReplayCanvas) -> Self {
+impl StrokeReplaySession {
+    fn begin(stroke: &RecordedStroke, canvas: &ReplayCanvas) -> Self {
         let preset = stroke.build_preset();
         let (color, secondary_color, color_is_linear) = stroke.resolve_replay_colors(&preset);
         let primary_tip = stroke
@@ -3984,7 +4247,6 @@ impl<'a> StrokeReplaySession<'a> {
                 texture_scale: preset.texture_scale.clamp(0.1, 16.0),
             });
         Self {
-            stroke,
             preset,
             color,
             secondary_color,
@@ -3997,45 +4259,91 @@ impl<'a> StrokeReplaySession<'a> {
             selection_mask,
             dg,
             mix_state: SmudgeState::default(),
+            mix_tiles: HashMap::new(),
+            mix_tiles_linear: None,
+            mix_dirty_rects: HashMap::new(),
             wc_params,
             wc_dirty_bounds: None,
         }
     }
 
-    fn apply_dab(&mut self, canvas: &mut ReplayCanvas, dab: &BrushDab) {
+    fn flush_mix_tiles_to_canvas(&mut self, stroke: &RecordedStroke, canvas: &mut ReplayCanvas) {
+        if self.mix_dirty_rects.is_empty() {
+            return;
+        }
+        let Some(use_linear_pigment) = self.mix_tiles_linear else {
+            self.mix_dirty_rects.clear();
+            return;
+        };
+        let w = canvas.width;
+        let h = canvas.height;
+        let layer =
+            canvas.ensure_layer_mut(stroke.layer_id, stroke.layer_z, stroke.layer_meta.as_ref());
+        for (coord, rect) in self.mix_dirty_rects.drain() {
+            if stroke.excluded_tiles.contains(&[coord.x, coord.y]) {
+                continue;
+            }
+            if let Some(buf) = self.mix_tiles.get(&coord) {
+                writeback_rgba_tile_rect(
+                    &mut layer.rgba,
+                    w,
+                    h,
+                    coord,
+                    buf,
+                    rect,
+                    use_linear_pigment,
+                );
+            }
+        }
+    }
+
+    fn apply_dab(&mut self, stroke: &RecordedStroke, canvas: &mut ReplayCanvas, dab: &BrushDab) {
         let mut dab = *dab;
         if self.binary_mode {
             dab.binary_mode = true;
         }
         let dab = &dab;
-        let selection = self.selection_mask.as_ref();
-        if let Some(mix_op) = &self.stroke.mix_op {
+        if let Some(mix_op) = &stroke.mix_op {
+            let use_linear_pigment = dab.pigment_mix > 1e-4
+                || dab.color_mix_space == ColorMixSpace::Srgb
+                || self.color_is_linear
+                || mix_op.uses_pressure_mix();
+            if let Some(prev_linear) = self.mix_tiles_linear {
+                if prev_linear != use_linear_pigment {
+                    self.flush_mix_tiles_to_canvas(stroke, canvas);
+                    self.mix_tiles.clear();
+                }
+            }
+            self.mix_tiles_linear = Some(use_linear_pigment);
             canvas.apply_mix_dab(
-                self.stroke.layer_id,
-                self.stroke.layer_z,
-                self.stroke.layer_meta.as_ref(),
+                stroke.layer_id,
+                stroke.layer_z,
+                stroke.layer_meta.as_ref(),
                 mix_op,
                 &mut self.mix_state,
+                &mut self.mix_tiles,
+                &mut self.mix_dirty_rects,
+                use_linear_pigment,
                 dab,
                 self.color_is_linear,
-                self.stroke.stamp_v2,
-                selection,
-                &self.stroke.excluded_tiles,
+                stroke.stamp_v2,
+                self.selection_mask.as_ref(),
+                &stroke.excluded_tiles,
                 self.primary_tip.as_deref(),
                 self.dual_tip.as_deref(),
                 self.custom_texture.as_deref(),
             );
         } else {
             canvas.stamp_dab(
-                self.stroke.layer_id,
-                self.stroke.layer_z,
-                self.stroke.layer_meta.as_ref(),
+                stroke.layer_id,
+                stroke.layer_z,
+                stroke.layer_meta.as_ref(),
                 dab,
                 self.color_is_linear,
-                self.stroke.erase,
-                self.stroke.stamp_v2,
-                selection,
-                &self.stroke.excluded_tiles,
+                stroke.erase,
+                stroke.stamp_v2,
+                self.selection_mask.as_ref(),
+                &stroke.excluded_tiles,
                 self.primary_tip.as_deref(),
                 self.dual_tip.as_deref(),
                 self.custom_texture.as_deref(),
@@ -4043,22 +4351,24 @@ impl<'a> StrokeReplaySession<'a> {
         }
 
         let dab_media = MediaPhysicsParams::from_dab(dab, self.palette_knife);
-        let layer_has_media = canvas.layer_has_media(self.stroke.layer_id);
-        if (!self.stroke.erase && dab_media.is_any_active())
-            || (self.stroke.erase && layer_has_media)
-        {
+        let layer_has_media = canvas.layer_has_media(stroke.layer_id);
+        if (!stroke.erase && dab_media.is_any_active()) || (stroke.erase && layer_has_media) {
+            let preloaded_linear = (self.mix_tiles_linear == Some(true)
+                && !self.mix_tiles.is_empty())
+            .then_some(&self.mix_tiles);
             canvas.stamp_media_dab(
-                self.stroke.layer_id,
-                self.stroke.layer_meta.as_ref(),
+                stroke.layer_id,
+                stroke.layer_meta.as_ref(),
                 dab,
                 &dab_media,
-                self.stroke.erase,
+                stroke.erase,
+                preloaded_linear,
                 self.primary_tip.as_deref(),
                 self.dual_tip.as_deref(),
                 self.custom_texture.as_deref(),
-                selection,
-                &self.stroke.excluded_tiles,
-                self.stroke.stamp_v2,
+                self.selection_mask.as_ref(),
+                &stroke.excluded_tiles,
+                stroke.stamp_v2,
             );
         }
 
@@ -4083,35 +4393,64 @@ impl<'a> StrokeReplaySession<'a> {
         }
     }
 
-    fn apply_point(&mut self, canvas: &mut ReplayCanvas, pt: StrokePoint) {
+    fn apply_point(&mut self, stroke: &RecordedStroke, canvas: &mut ReplayCanvas, pt: StrokePoint) {
         let dabs =
             self.dg
                 .add_point_with_secondary(&self.preset, self.color, self.secondary_color, pt);
         for dab in dabs {
-            self.apply_dab(canvas, &dab);
+            self.apply_dab(stroke, canvas, &dab);
         }
     }
 
-    fn finish(&mut self, canvas: &mut ReplayCanvas) {
+    fn finish(&mut self, stroke: &RecordedStroke, canvas: &mut ReplayCanvas) {
         let dabs =
             self.dg
                 .finish_stroke_with_secondary(&self.preset, self.color, self.secondary_color);
         for dab in dabs {
-            self.apply_dab(canvas, &dab);
+            self.apply_dab(stroke, canvas, &dab);
         }
         if let (Some(wc_params), Some([x0, y0, x1, y1])) = (self.wc_params, self.wc_dirty_bounds) {
             if x1 > x0 && y1 > y0 {
+                if self.mix_tiles_linear == Some(true) && !self.mix_tiles.is_empty() {
+                    for &[tx, ty] in &stroke.excluded_tiles {
+                        let coord = TileCoord { x: tx, y: ty };
+                        self.mix_tiles.remove(&coord);
+                        self.mix_dirty_rects.remove(&coord);
+                    }
+                    let remaining_dirty = std::mem::take(&mut self.mix_dirty_rects);
+                    canvas.diffuse_watercolor_roi_with_tiles(
+                        stroke.layer_id,
+                        stroke.layer_meta.as_ref(),
+                        RectU32::new(x0, y0, x1 - x0, y1 - y0),
+                        &wc_params,
+                        self.selection_mask.as_ref(),
+                        &stroke.excluded_tiles,
+                        self.custom_texture.as_deref(),
+                        &mut self.mix_tiles,
+                        remaining_dirty,
+                    );
+                    self.mix_tiles.clear();
+                    self.mix_tiles_linear = None;
+                    return;
+                }
+                self.flush_mix_tiles_to_canvas(stroke, canvas);
+                self.mix_tiles.clear();
+                self.mix_tiles_linear = None;
                 canvas.diffuse_watercolor_roi(
-                    self.stroke.layer_id,
-                    self.stroke.layer_meta.as_ref(),
+                    stroke.layer_id,
+                    stroke.layer_meta.as_ref(),
                     RectU32::new(x0, y0, x1 - x0, y1 - y0),
                     &wc_params,
                     self.selection_mask.as_ref(),
-                    &self.stroke.excluded_tiles,
+                    &stroke.excluded_tiles,
                     self.custom_texture.as_deref(),
                 );
+                return;
             }
         }
+        self.flush_mix_tiles_to_canvas(stroke, canvas);
+        self.mix_tiles.clear();
+        self.mix_tiles_linear = None;
     }
 }
 
@@ -4280,6 +4619,9 @@ impl ReplayCanvas {
         layer_meta: Option<&RecordedLayerMeta>,
         mix_op: &RecordedMixOp,
         mix_state: &mut SmudgeState,
+        tiles: &mut HashMap<TileCoord, TileBuffer>,
+        dirty_rects: &mut HashMap<TileCoord, [u32; 4]>,
+        use_linear_pigment: bool,
         dab: &BrushDab,
         color_is_linear: bool,
         stamp_v2: bool,
@@ -4295,61 +4637,44 @@ impl ReplayCanvas {
             return;
         }
         let lock_alpha = layer_meta.is_some_and(|m| m.lock_alpha);
-        let use_linear_pigment = dab.pigment_mix > 1e-4
-            || dab.color_mix_space == ColorMixSpace::Srgb
-            || color_is_linear
-            || mix_op.uses_pressure_mix();
         let layer = self.ensure_layer_mut(layer_id, layer_z, layer_meta);
         let (min_tx, max_tx, min_ty, max_ty) =
             touched_tile_range_for_disk(dab.x, dab.y, dab.radius);
         let max_canvas_tx = ((w as i32) - 1).div_euclid(TILE_SIZE as i32);
         let max_canvas_ty = ((h as i32) - 1).div_euclid(TILE_SIZE as i32);
-        let mut tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
+        let pad = dab.radius.ceil() as i32 + 2;
+        let dab_x0 = (dab.x.floor() as i32 - pad).max(0);
+        let dab_y0 = (dab.y.floor() as i32 - pad).max(0);
+        let dab_x1 = (dab.x.ceil() as i32 + pad).min(w as i32);
+        let dab_y1 = (dab.y.ceil() as i32 + pad).min(h as i32);
+        let mut saved_excluded: Vec<(TileCoord, TileBuffer)> = Vec::new();
         for ty in min_ty.max(0)..=max_ty.min(max_canvas_ty) {
             for tx in min_tx.max(0)..=max_tx.min(max_canvas_tx) {
                 let coord = TileCoord { x: tx, y: ty };
-                let (ox, oy) = coord.pixel_origin();
-                let mut buf = TileBuffer::new_empty();
-                for ly in 0..TILE_SIZE {
-                    let py = oy + ly as i32;
-                    if py < 0 || py >= h as i32 {
-                        continue;
-                    }
-                    for lx in 0..TILE_SIZE {
-                        let px = ox + lx as i32;
-                        if px < 0 || px >= w as i32 {
-                            continue;
-                        }
-                        let idx = ((py as u32 * w + px as u32) as usize) * 4;
-                        let a = f32::from(layer.rgba[idx + 3]) / 255.0;
-                        if a > 1e-4 {
-                            let [r, g, b] = if use_linear_pigment {
-                                [
-                                    srgb_u8_to_linear(layer.rgba[idx]),
-                                    srgb_u8_to_linear(layer.rgba[idx + 1]),
-                                    srgb_u8_to_linear(layer.rgba[idx + 2]),
-                                ]
-                            } else {
-                                [
-                                    f32::from(layer.rgba[idx]) / 255.0,
-                                    f32::from(layer.rgba[idx + 1]) / 255.0,
-                                    f32::from(layer.rgba[idx + 2]) / 255.0,
-                                ]
-                            };
-                            buf.set_pixel(
-                                lx,
-                                ly,
-                                [
-                                    f32_to_u16(r * a),
-                                    f32_to_u16(g * a),
-                                    f32_to_u16(b * a),
-                                    f32_to_u16(a),
-                                ],
-                            );
-                        }
+                let buf = tiles.entry(coord).or_insert_with(|| {
+                    extract_rgba_tile(&layer.rgba, w, h, coord, use_linear_pigment)
+                        .unwrap_or_default()
+                });
+                if excluded_tiles.contains(&[coord.x, coord.y]) {
+                    saved_excluded.push((coord, buf.clone()));
+                } else {
+                    let (ox, oy) = coord.pixel_origin();
+                    let lx0 = (dab_x0 - ox).clamp(0, TILE_SIZE as i32) as u32;
+                    let ly0 = (dab_y0 - oy).clamp(0, TILE_SIZE as i32) as u32;
+                    let lx1 = (dab_x1 - ox).clamp(0, TILE_SIZE as i32) as u32;
+                    let ly1 = (dab_y1 - oy).clamp(0, TILE_SIZE as i32) as u32;
+                    if lx1 > lx0 && ly1 > ly0 {
+                        dirty_rects
+                            .entry(coord)
+                            .and_modify(|r| {
+                                r[0] = r[0].min(lx0);
+                                r[1] = r[1].min(ly0);
+                                r[2] = r[2].max(lx1);
+                                r[3] = r[3].max(ly1);
+                            })
+                            .or_insert([lx0, ly0, lx1, ly1]);
                     }
                 }
-                tiles.insert(coord, buf);
             }
         }
         match mix_op.kind {
@@ -4361,7 +4686,7 @@ impl ReplayCanvas {
                     (f32::from(mix_op.strength_u8) / 255.0).clamp(0.1, 1.0)
                 };
                 apply_blur_dab(
-                    &mut tiles,
+                    tiles,
                     dab.x,
                     dab.y,
                     dab.radius,
@@ -4428,7 +4753,7 @@ impl ReplayCanvas {
                     },
                 };
                 apply_mixing_dab_with_dual_tip_and_version(
-                    &mut tiles,
+                    tiles,
                     None,
                     mix_state,
                     &cfg,
@@ -4442,43 +4767,8 @@ impl ReplayCanvas {
                 );
             }
         }
-        for (coord, buf) in tiles {
-            if excluded_tiles.contains(&[coord.x, coord.y]) {
-                continue;
-            }
-            let (ox, oy) = coord.pixel_origin();
-            for ly in 0..TILE_SIZE {
-                let py = oy + ly as i32;
-                if py < 0 || py >= h as i32 {
-                    continue;
-                }
-                for lx in 0..TILE_SIZE {
-                    let px = ox + lx as i32;
-                    if px < 0 || px >= w as i32 {
-                        continue;
-                    }
-                    let raw = buf.get_pixel(lx, ly);
-                    let idx = ((py as u32 * w + px as u32) as usize) * 4;
-                    let a = u16_to_f32(raw[3]);
-                    if a <= 1e-4 {
-                        layer.rgba[idx..idx + 4].fill(0);
-                    } else {
-                        let r = u16_to_f32(raw[0]) / a;
-                        let g = u16_to_f32(raw[1]) / a;
-                        let b = u16_to_f32(raw[2]) / a;
-                        if use_linear_pigment {
-                            layer.rgba[idx] = linear_to_srgb_u8(r.clamp(0.0, 1.0));
-                            layer.rgba[idx + 1] = linear_to_srgb_u8(g.clamp(0.0, 1.0));
-                            layer.rgba[idx + 2] = linear_to_srgb_u8(b.clamp(0.0, 1.0));
-                        } else {
-                            layer.rgba[idx] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
-                            layer.rgba[idx + 1] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
-                            layer.rgba[idx + 2] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
-                        }
-                        layer.rgba[idx + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
-                    }
-                }
-            }
+        for (coord, prev) in saved_excluded {
+            tiles.insert(coord, prev);
         }
     }
 
@@ -4490,6 +4780,7 @@ impl ReplayCanvas {
         dab: &BrushDab,
         params: &MediaPhysicsParams,
         erase: bool,
+        preloaded_linear_color: Option<&HashMap<TileCoord, TileBuffer>>,
         primary_tip: Option<&CustomBrushTip>,
         dual_tip: Option<&CustomBrushTip>,
         custom_texture: Option<&CustomBrushTexture>,
@@ -4521,7 +4812,9 @@ impl ReplayCanvas {
         let base_media = |_coord: TileCoord| -> Option<TileBuffer> { None };
         let base_color = |coord: TileCoord| -> Option<TileBuffer> {
             if lock_alpha {
-                extract_rgba_tile(rgba, w, h, coord, true)
+                preloaded_linear_color
+                    .and_then(|m| m.get(&coord).cloned())
+                    .or_else(|| extract_rgba_tile(rgba, w, h, coord, true))
             } else {
                 None
             }
@@ -4572,6 +4865,33 @@ impl ReplayCanvas {
         excluded_tiles: &[[i32; 2]],
         custom_texture: Option<&CustomBrushTexture>,
     ) {
+        let mut color_tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
+        self.diffuse_watercolor_roi_with_tiles(
+            layer_id,
+            layer_meta,
+            roi,
+            params,
+            selection,
+            excluded_tiles,
+            custom_texture,
+            &mut color_tiles,
+            HashMap::new(),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn diffuse_watercolor_roi_with_tiles(
+        &mut self,
+        layer_id: u64,
+        layer_meta: Option<&RecordedLayerMeta>,
+        roi: RectU32,
+        params: &MediaPhysicsParams,
+        selection: Option<&SelectionMask>,
+        excluded_tiles: &[[i32; 2]],
+        custom_texture: Option<&CustomBrushTexture>,
+        color_tiles: &mut HashMap<TileCoord, TileBuffer>,
+        mut remaining_dirty: HashMap<TileCoord, [u32; 4]>,
+    ) {
         let w = self.width;
         let h = self.height;
         if w == 0 || h == 0 || roi.width == 0 || roi.height == 0 {
@@ -4595,7 +4915,6 @@ impl ReplayCanvas {
                 })
                 .collect()
         };
-        let mut color_tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
         let mut touched_color = HashSet::new();
         let mut touched_media = HashSet::new();
         // Replay layer buffers store sRGB-encoded RGBA; always decode to linear premultiplied
@@ -4604,7 +4923,7 @@ impl ReplayCanvas {
             |coord: TileCoord| -> Option<TileBuffer> { extract_rgba_tile(rgba, w, h, coord, true) };
         let base_media = |_coord: TileCoord| -> Option<TileBuffer> { None };
         diffuse_watercolor_tiles(
-            &mut color_tiles,
+            color_tiles,
             media_tiles,
             &base_color,
             &base_media,
@@ -4628,11 +4947,20 @@ impl ReplayCanvas {
             }
         }
         for coord in touched_color {
+            remaining_dirty.remove(&coord);
             if excluded_tiles.contains(&[coord.x, coord.y]) {
                 continue;
             }
             if let Some(buf) = color_tiles.get(&coord) {
                 writeback_rgba_tile(rgba, w, h, coord, buf, true);
+            }
+        }
+        for (coord, rect) in remaining_dirty {
+            if excluded_tiles.contains(&[coord.x, coord.y]) {
+                continue;
+            }
+            if let Some(buf) = color_tiles.get(&coord) {
+                writeback_rgba_tile_rect(rgba, w, h, coord, buf, rect, true);
             }
         }
     }
@@ -5098,24 +5426,27 @@ fn extract_rgba_tile(
     use_linear_pigment: bool,
 ) -> Option<TileBuffer> {
     let (ox, oy) = coord.pixel_origin();
-    if ox >= w as i32 || oy >= h as i32 || ox + TILE_SIZE as i32 <= 0 || oy + TILE_SIZE as i32 <= 0
-    {
+    let ly0 = (-oy).clamp(0, TILE_SIZE as i32) as u32;
+    let ly1 = (h as i32 - oy).clamp(0, TILE_SIZE as i32) as u32;
+    let lx0 = (-ox).clamp(0, TILE_SIZE as i32) as u32;
+    let lx1 = (w as i32 - ox).clamp(0, TILE_SIZE as i32) as u32;
+    if lx0 >= lx1 || ly0 >= ly1 {
         return None;
     }
     let mut buf = TileBuffer::new_empty();
     let mut any = false;
-    for ly in 0..TILE_SIZE {
-        let py = oy + ly as i32;
-        if py < 0 || py >= h as i32 {
-            continue;
-        }
-        for lx in 0..TILE_SIZE {
-            let px = ox + lx as i32;
-            if px < 0 || px >= w as i32 {
+    let w_us = w as usize;
+    for ly in ly0..ly1 {
+        let py = (oy + ly as i32) as usize;
+        let row_off = py * w_us;
+        for lx in lx0..lx1 {
+            let px = (ox + lx as i32) as usize;
+            let idx = (row_off + px) * 4;
+            let a_u8 = rgba[idx + 3];
+            if a_u8 == 0 {
                 continue;
             }
-            let idx = ((py as u32 * w + px as u32) as usize) * 4;
-            let a = f32::from(rgba[idx + 3]) / 255.0;
+            let a = f32::from(a_u8) / 255.0;
             if a > 1e-4 {
                 let [r, g, b] = if use_linear_pigment {
                     [
@@ -5147,27 +5478,31 @@ fn extract_rgba_tile(
     any.then_some(buf)
 }
 
-fn writeback_rgba_tile(
+fn writeback_rgba_tile_rect(
     rgba: &mut [u8],
     w: u32,
     h: u32,
     coord: TileCoord,
     buf: &TileBuffer,
+    rect: [u32; 4],
     use_linear_pigment: bool,
 ) {
     let (ox, oy) = coord.pixel_origin();
-    for ly in 0..TILE_SIZE {
-        let py = oy + ly as i32;
-        if py < 0 || py >= h as i32 {
-            continue;
-        }
-        for lx in 0..TILE_SIZE {
-            let px = ox + lx as i32;
-            if px < 0 || px >= w as i32 {
-                continue;
-            }
+    let ly0 = rect[1].max((-oy).clamp(0, TILE_SIZE as i32) as u32);
+    let ly1 = rect[3].min((h as i32 - oy).clamp(0, TILE_SIZE as i32) as u32);
+    let lx0 = rect[0].max((-ox).clamp(0, TILE_SIZE as i32) as u32);
+    let lx1 = rect[2].min((w as i32 - ox).clamp(0, TILE_SIZE as i32) as u32);
+    if lx0 >= lx1 || ly0 >= ly1 {
+        return;
+    }
+    let w_us = w as usize;
+    for ly in ly0..ly1 {
+        let py = (oy + ly as i32) as usize;
+        let row_off = py * w_us;
+        for lx in lx0..lx1 {
+            let px = (ox + lx as i32) as usize;
             let raw = buf.get_pixel(lx, ly);
-            let idx = ((py as u32 * w + px as u32) as usize) * 4;
+            let idx = (row_off + px) * 4;
             let a = u16_to_f32(raw[3]);
             if a <= 1e-4 {
                 rgba[idx..idx + 4].fill(0);
@@ -5188,6 +5523,25 @@ fn writeback_rgba_tile(
             }
         }
     }
+}
+
+fn writeback_rgba_tile(
+    rgba: &mut [u8],
+    w: u32,
+    h: u32,
+    coord: TileCoord,
+    buf: &TileBuffer,
+    use_linear_pigment: bool,
+) {
+    writeback_rgba_tile_rect(
+        rgba,
+        w,
+        h,
+        coord,
+        buf,
+        [0, 0, TILE_SIZE, TILE_SIZE],
+        use_linear_pigment,
+    );
 }
 
 fn sample_replay_layer_media(
@@ -5338,6 +5692,64 @@ fn blend_premul_onto_root(dst: &mut [u8], src_lin: [f32; 4], blend_mode: BlendMo
     dst[2] = linear_to_srgb_u8(out_lin[2].clamp(0.0, 1.0));
 }
 
+fn replay_thread_count(work_units: usize) -> usize {
+    if work_units < 4 {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(8)
+        .min(work_units)
+}
+
+#[inline]
+fn blend_premul_group_root(dst: &mut [u8], src_lin: [f32; 4], scale: f32, blend_mode: BlendMode) {
+    let src_a = src_lin[3].clamp(0.0, 1.0);
+    let sa = (src_a * scale).clamp(0.0, 1.0);
+    if src_a <= 1e-6 || sa <= 1e-6 {
+        return;
+    }
+    if matches!(blend_mode, BlendMode::Normal | BlendMode::PassThrough) {
+        let src_rgb = [
+            linear_to_srgb_u8((src_lin[0] / src_a).clamp(0.0, 1.0)),
+            linear_to_srgb_u8((src_lin[1] / src_a).clamp(0.0, 1.0)),
+            linear_to_srgb_u8((src_lin[2] / src_a).clamp(0.0, 1.0)),
+        ];
+        blend_srgb_lerp(dst, src_rgb, sa);
+    } else {
+        let scaled_lin = [
+            src_lin[0] * scale,
+            src_lin[1] * scale,
+            src_lin[2] * scale,
+            sa,
+        ];
+        blend_premul_onto_root(dst, scaled_lin, blend_mode);
+    }
+}
+
+#[inline]
+fn blend_srgb_leaf_root(
+    dst: &mut [u8],
+    src: &[u8],
+    sa: f32,
+    blend_mode: BlendMode,
+    linear_over_paper: bool,
+) {
+    if (!linear_over_paper || sa >= 1.0)
+        && matches!(blend_mode, BlendMode::Normal | BlendMode::PassThrough)
+    {
+        blend_srgb_lerp(dst, [src[0], src[1], src[2]], sa);
+    } else {
+        let src_lin = [
+            srgb_u8_to_linear(src[0]) * sa,
+            srgb_u8_to_linear(src[1]) * sa,
+            srgb_u8_to_linear(src[2]) * sa,
+            sa,
+        ];
+        blend_premul_onto_root(dst, src_lin, blend_mode);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn composite_replay_slice(
     dst: &mut ReplayCompositeTarget<'_>,
@@ -5394,15 +5806,101 @@ fn composite_replay_slice(
                         canvas_h,
                         impasto_lighting,
                     );
-                    for (px_idx, src_lin) in group_buf.into_iter().enumerate() {
-                        let mut scale = grp_op;
-                        if let Some(m) = &mask {
-                            scale *= m[px_idx];
+                    let mask_ref = mask.as_deref();
+                    let threads = if pixel_count >= 65_536 {
+                        replay_thread_count(pixel_count / 16_384)
+                    } else {
+                        1
+                    };
+                    if threads > 1 {
+                        let chunk_px = pixel_count.div_ceil(threads);
+                        let blend_mode = grp.blend_mode;
+                        match dst {
+                            ReplayCompositeTarget::RootSrgb(out) => {
+                                std::thread::scope(|s| {
+                                    for (ci, out_chunk) in out.chunks_mut(chunk_px * 4).enumerate()
+                                    {
+                                        let px_start = ci * chunk_px;
+                                        let n_px = out_chunk.len() / 4;
+                                        let src_chunk = &group_buf[px_start..px_start + n_px];
+                                        let m_chunk =
+                                            mask_ref.map(|m| &m[px_start..px_start + n_px]);
+                                        s.spawn(move || {
+                                            for (i, (dst_px, &src_lin)) in out_chunk
+                                                .as_chunks_mut::<4>()
+                                                .0
+                                                .iter_mut()
+                                                .zip(src_chunk.iter())
+                                                .enumerate()
+                                            {
+                                                let scale = match m_chunk {
+                                                    Some(m) => grp_op * m[i],
+                                                    None => grp_op,
+                                                };
+                                                if scale <= 1e-6 {
+                                                    continue;
+                                                }
+                                                blend_premul_group_root(
+                                                    dst_px, src_lin, scale, blend_mode,
+                                                );
+                                            }
+                                        });
+                                    }
+                                });
+                            }
+                            ReplayCompositeTarget::GroupLinear(buf) => {
+                                std::thread::scope(|s| {
+                                    for (ci, dst_chunk) in buf.chunks_mut(chunk_px).enumerate() {
+                                        let px_start = ci * chunk_px;
+                                        let n_px = dst_chunk.len();
+                                        let src_chunk = &group_buf[px_start..px_start + n_px];
+                                        let m_chunk =
+                                            mask_ref.map(|m| &m[px_start..px_start + n_px]);
+                                        s.spawn(move || {
+                                            for (i, (dst_px, &src_lin)) in dst_chunk
+                                                .iter_mut()
+                                                .zip(src_chunk.iter())
+                                                .enumerate()
+                                            {
+                                                let scale = match m_chunk {
+                                                    Some(m) => grp_op * m[i],
+                                                    None => grp_op,
+                                                };
+                                                if scale <= 1e-6 {
+                                                    continue;
+                                                }
+                                                let src_a = src_lin[3].clamp(0.0, 1.0);
+                                                let sa = (src_a * scale).clamp(0.0, 1.0);
+                                                if src_a <= 1e-6 || sa <= 1e-6 {
+                                                    continue;
+                                                }
+                                                *dst_px = blend_premul_pixel(
+                                                    *dst_px,
+                                                    [
+                                                        src_lin[0] * scale,
+                                                        src_lin[1] * scale,
+                                                        src_lin[2] * scale,
+                                                        sa,
+                                                    ],
+                                                    blend_mode,
+                                                );
+                                            }
+                                        });
+                                    }
+                                });
+                            }
                         }
-                        if scale <= 1e-6 {
-                            continue;
+                    } else {
+                        for (px_idx, src_lin) in group_buf.into_iter().enumerate() {
+                            let mut scale = grp_op;
+                            if let Some(m) = mask_ref {
+                                scale *= m[px_idx];
+                            }
+                            if scale <= 1e-6 {
+                                continue;
+                            }
+                            dst.blend_premul_group(px_idx, src_lin, scale, grp.blend_mode);
                         }
-                        dst.blend_premul_group(px_idx, src_lin, scale, grp.blend_mode);
                     }
                 }
             }
@@ -5502,18 +6000,104 @@ fn composite_replay_slice(
             }
         }
 
-        for (px_idx, src) in layer.rgba.as_chunks::<4>().0.iter().enumerate() {
-            if src[3] == 0 {
-                continue;
+        let threads = if pixel_count >= 65_536 {
+            replay_thread_count(pixel_count / 16_384)
+        } else {
+            1
+        };
+        if threads > 1 {
+            let chunk_px = pixel_count.div_ceil(threads);
+            let blend_mode = layer.blend_mode;
+            let linear_over_paper = layer.linear_over_paper;
+            let src_rgba = &layer.rgba;
+            match dst {
+                ReplayCompositeTarget::RootSrgb(out) => {
+                    std::thread::scope(|s| {
+                        for (ci, out_chunk) in out.chunks_mut(chunk_px * 4).enumerate() {
+                            let px_start = ci * chunk_px;
+                            let n_px = out_chunk.len() / 4;
+                            let src_chunk = &src_rgba[px_start * 4..(px_start + n_px) * 4];
+                            let m_chunk = clip_mask.map(|m| &m[px_start..px_start + n_px]);
+                            s.spawn(move || {
+                                for (i, (dst_px, src)) in out_chunk
+                                    .as_chunks_mut::<4>()
+                                    .0
+                                    .iter_mut()
+                                    .zip(src_chunk.as_chunks::<4>().0.iter())
+                                    .enumerate()
+                                {
+                                    if src[3] == 0 {
+                                        continue;
+                                    }
+                                    let mut sa = (f32::from(src[3]) / 255.0) * opacity;
+                                    if let Some(m) = m_chunk {
+                                        sa *= m[i];
+                                    }
+                                    if sa <= 1e-6 {
+                                        continue;
+                                    }
+                                    blend_srgb_leaf_root(
+                                        dst_px,
+                                        src,
+                                        sa,
+                                        blend_mode,
+                                        linear_over_paper,
+                                    );
+                                }
+                            });
+                        }
+                    });
+                }
+                ReplayCompositeTarget::GroupLinear(buf) => {
+                    std::thread::scope(|s| {
+                        for (ci, dst_chunk) in buf.chunks_mut(chunk_px).enumerate() {
+                            let px_start = ci * chunk_px;
+                            let n_px = dst_chunk.len();
+                            let src_chunk = &src_rgba[px_start * 4..(px_start + n_px) * 4];
+                            let m_chunk = clip_mask.map(|m| &m[px_start..px_start + n_px]);
+                            s.spawn(move || {
+                                for (i, (dst_px, src)) in dst_chunk
+                                    .iter_mut()
+                                    .zip(src_chunk.as_chunks::<4>().0.iter())
+                                    .enumerate()
+                                {
+                                    if src[3] == 0 {
+                                        continue;
+                                    }
+                                    let mut sa = (f32::from(src[3]) / 255.0) * opacity;
+                                    if let Some(m) = m_chunk {
+                                        sa *= m[i];
+                                    }
+                                    if sa <= 1e-6 {
+                                        continue;
+                                    }
+                                    let src_lin = [
+                                        srgb_u8_to_linear(src[0]) * sa,
+                                        srgb_u8_to_linear(src[1]) * sa,
+                                        srgb_u8_to_linear(src[2]) * sa,
+                                        sa,
+                                    ];
+                                    *dst_px = blend_premul_pixel(*dst_px, src_lin, blend_mode);
+                                }
+                            });
+                        }
+                    });
+                }
             }
-            let mut sa = (f32::from(src[3]) / 255.0) * opacity;
-            if let Some(mask) = clip_mask {
-                sa *= mask[px_idx];
+        } else {
+            for (px_idx, src) in layer.rgba.as_chunks::<4>().0.iter().enumerate() {
+                if src[3] == 0 {
+                    continue;
+                }
+                let mut sa = (f32::from(src[3]) / 255.0) * opacity;
+                if let Some(mask) = clip_mask {
+                    sa *= mask[px_idx];
+                }
+                if sa <= 1e-6 {
+                    continue;
+                }
+                dst.blend_srgb_leaf(px_idx, src, sa, layer.blend_mode, layer.linear_over_paper);
             }
-            if sa <= 1e-6 {
-                continue;
-            }
-            dst.blend_srgb_leaf(px_idx, src, sa, layer.blend_mode, layer.linear_over_paper);
         }
     }
 }

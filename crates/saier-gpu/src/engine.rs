@@ -1365,28 +1365,74 @@ fn dabs_dirty_bounds(dabs: &[GpuLiveDab], canvas_w: u32, canvas_h: u32) -> Optio
     (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
 }
 
+static PREMUL_SRGB_LUT: std::sync::OnceLock<Box<[u8; 65536]>> = std::sync::OnceLock::new();
+
+#[inline]
+fn premultiply_srgb_lut() -> &'static [u8; 65536] {
+    PREMUL_SRGB_LUT.get_or_init(|| {
+        let mut lut = vec![0u8; 65536].into_boxed_slice();
+        for a in 0..=255usize {
+            let af = (a as f32) / 255.0;
+            let row = a << 8;
+            for c in 0..=255usize {
+                lut[row | c] = if a == 255 {
+                    c as u8
+                } else if a == 0 {
+                    0
+                } else {
+                    linear_to_srgb_u8(srgb_u8_to_linear(c as u8) * af)
+                };
+            }
+        }
+        lut.try_into().expect("LUT length matches 65536")
+    })
+}
+
 fn premultiply_srgb_rgba8(rgba: &[u8], out: &mut Vec<u8>) {
     out.clear();
     out.resize(rgba.len(), 0);
-    for (src, dst) in rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(out.as_chunks_mut::<4>().0.iter_mut())
-    {
-        let a = src[3];
-        if a == 255 {
-            dst.copy_from_slice(src);
-        } else if a == 0 {
-            dst.copy_from_slice(&[0, 0, 0, 0]);
-        } else {
-            let af = f32::from(a) / 255.0;
-            dst[0] = linear_to_srgb_u8(srgb_u8_to_linear(src[0]) * af);
-            dst[1] = linear_to_srgb_u8(srgb_u8_to_linear(src[1]) * af);
-            dst[2] = linear_to_srgb_u8(srgb_u8_to_linear(src[2]) * af);
-            dst[3] = a;
+    let lut = premultiply_srgb_lut();
+    let convert_slice = |src_bytes: &[u8], dst_bytes: &mut [u8]| {
+        for (src, dst) in src_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst_bytes.as_chunks_mut::<4>().0.iter_mut())
+        {
+            let a = src[3];
+            if a == 255 {
+                *dst = *src;
+            } else if a == 0 {
+                *dst = [0, 0, 0, 0];
+            } else {
+                let row = usize::from(a) << 8;
+                *dst = [
+                    lut[row | usize::from(src[0])],
+                    lut[row | usize::from(src[1])],
+                    lut[row | usize::from(src[2])],
+                    a,
+                ];
+            }
+        }
+    };
+    if rgba.len() >= 1_048_576 {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(8);
+        if threads > 1 {
+            let pixels = rgba.len() / 4;
+            let chunk_bytes = pixels.div_ceil(threads) * 4;
+            std::thread::scope(|s| {
+                for (src_chunk, dst_chunk) in
+                    rgba.chunks(chunk_bytes).zip(out.chunks_mut(chunk_bytes))
+                {
+                    s.spawn(move || convert_slice(src_chunk, dst_chunk));
+                }
+            });
+            return;
         }
     }
+    convert_slice(rgba, out);
 }
 
 #[repr(C)]
@@ -5047,5 +5093,59 @@ mod tests {
         assert!((srgb_col.r - f64::from(srgb_to_linear_f32(srgb[0]))).abs() < 1e-6);
         assert!(srgb_col.r < unorm_col.r);
         assert_eq!(srgb_col.a, 1.0);
+    }
+
+    #[test]
+    fn premultiply_srgb_lut_matches_exact_formula_for_all_pairs() {
+        let mut rgba = Vec::with_capacity(256 * 256 * 4);
+        let mut expected = Vec::with_capacity(256 * 256 * 4);
+        for a in 0..=255u8 {
+            let af = f32::from(a) / 255.0;
+            for c in 0..=255u8 {
+                rgba.extend_from_slice(&[c, c.wrapping_add(17), c ^ 0x55, a]);
+                if a == 255 {
+                    expected.extend_from_slice(&[c, c.wrapping_add(17), c ^ 0x55, a]);
+                } else if a == 0 {
+                    expected.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    expected.push(linear_to_srgb_u8(srgb_u8_to_linear(c) * af));
+                    expected.push(linear_to_srgb_u8(
+                        srgb_u8_to_linear(c.wrapping_add(17)) * af,
+                    ));
+                    expected.push(linear_to_srgb_u8(srgb_u8_to_linear(c ^ 0x55) * af));
+                    expected.push(a);
+                }
+            }
+        }
+        let mut actual = Vec::new();
+        premultiply_srgb_rgba8(&rgba, &mut actual);
+        assert_eq!(actual, expected);
+
+        // Also exercise the parallel path (> 1_048_576 bytes) with an uneven pixel count.
+        let big_pixels = 262_147usize;
+        let mut big_rgba = Vec::with_capacity(big_pixels * 4);
+        let mut big_expected = Vec::with_capacity(big_pixels * 4);
+        for i in 0..big_pixels {
+            let r = (i.wrapping_mul(37) & 0xff) as u8;
+            let g = (i.wrapping_mul(73) & 0xff) as u8;
+            let b = (i.wrapping_mul(19) & 0xff) as u8;
+            let a = (i % 256) as u8;
+            big_rgba.extend_from_slice(&[r, g, b, a]);
+            if a == 255 {
+                big_expected.extend_from_slice(&[r, g, b, a]);
+            } else if a == 0 {
+                big_expected.extend_from_slice(&[0, 0, 0, 0]);
+            } else {
+                let af = f32::from(a) / 255.0;
+                big_expected.push(linear_to_srgb_u8(srgb_u8_to_linear(r) * af));
+                big_expected.push(linear_to_srgb_u8(srgb_u8_to_linear(g) * af));
+                big_expected.push(linear_to_srgb_u8(srgb_u8_to_linear(b) * af));
+                big_expected.push(a);
+            }
+        }
+        assert!(big_rgba.len() > 1_048_576);
+        let mut big_actual = Vec::new();
+        premultiply_srgb_rgba8(&big_rgba, &mut big_actual);
+        assert_eq!(big_actual, big_expected);
     }
 }

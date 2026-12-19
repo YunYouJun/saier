@@ -6,6 +6,7 @@
 //! (`K/S = (1 - R)^2 / (2 R)`) over 6 broadband primary reflectance spectra whose
 //! rows sum strictly to `1.0` so pure white `(1, 1, 1)` maps identically to `[1; 6]`.
 
+use saier_scene::{linear_to_srgb_f32, srgb_to_linear_f32};
 use serde::{Deserialize, Serialize};
 
 /// Color space used for non-optical RGB color mixing and dab compositing.
@@ -22,23 +23,24 @@ pub enum ColorMixSpace {
 #[inline]
 #[must_use]
 fn srgb_to_linear_channel(c: f32) -> f32 {
-    let x = c.clamp(0.0, 1.0);
-    if x <= 0.04045 {
-        x / 12.92
-    } else {
-        ((x + 0.055) / 1.055).powf(2.4)
-    }
+    srgb_to_linear_f32(c)
 }
 
 #[inline]
 #[must_use]
 fn linear_to_srgb_channel(c: f32) -> f32 {
-    let x = c.clamp(0.0, 1.0);
-    if x <= 0.003_130_8 {
-        12.92 * x
-    } else {
-        1.055 * x.powf(1.0 / 2.4) - 0.055
-    }
+    linear_to_srgb_f32(c)
+}
+
+/// Converts a straight linear-RGB color `[0.0, 1.0]` to gamma-encoded sRGB.
+#[inline]
+#[must_use]
+pub fn linear_rgb_to_srgb(rgb: [f32; 3]) -> [f32; 3] {
+    [
+        linear_to_srgb_channel(rgb[0]),
+        linear_to_srgb_channel(rgb[1]),
+        linear_to_srgb_channel(rgb[2]),
+    ]
 }
 
 /// Mixes two linear-RGB colors (`a`, `b`) at weight `t` in `[0.0, 1.0]` inside
@@ -75,14 +77,14 @@ pub fn mix_srgb_linear_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     ]
 }
 
-/// Composites a straight linear-RGB source with coverage `src_alpha` over a
-/// premultiplied linear-RGB destination pixel `dst_premul`, interpolating color
-/// in gamma-encoded sRGB space to match PaintTool SAI / SAI2.
+/// Composites a straight linear-RGB source with precomputed sRGB encoding `src_srgb`
+/// and coverage `src_alpha` over a premultiplied linear-RGB destination pixel `dst_premul`.
 #[inline]
 #[must_use]
-pub fn composite_srgb_over_premul(
+pub fn composite_srgb_over_premul_with_src_srgb(
     dst_premul: [f32; 4],
     src_straight_rgb: [f32; 3],
+    src_srgb: [f32; 3],
     src_alpha: f32,
     lock_alpha: bool,
 ) -> [f32; 4] {
@@ -124,24 +126,50 @@ pub fn composite_srgb_over_premul(
         (dst_premul[2] * inv_dst_a).clamp(0.0, 1.0),
     ];
     if lock_alpha {
-        let mixed = mix_srgb_linear_rgb(dst_straight, src_rgb, sa);
+        let inv_t = 1.0 - sa;
+        let sr = linear_to_srgb_channel(dst_straight[0]) * inv_t + src_srgb[0] * sa;
+        let sg = linear_to_srgb_channel(dst_straight[1]) * inv_t + src_srgb[1] * sa;
+        let sb = linear_to_srgb_channel(dst_straight[2]) * inv_t + src_srgb[2] * sa;
         return [
-            (mixed[0] * dst_a).clamp(0.0, 1.0),
-            (mixed[1] * dst_a).clamp(0.0, 1.0),
-            (mixed[2] * dst_a).clamp(0.0, 1.0),
+            (srgb_to_linear_channel(sr) * dst_a).clamp(0.0, 1.0),
+            (srgb_to_linear_channel(sg) * dst_a).clamp(0.0, 1.0),
+            (srgb_to_linear_channel(sb) * dst_a).clamp(0.0, 1.0),
             dst_premul[3],
         ];
     }
 
     let out_a = (sa + dst_a * (1.0 - sa)).clamp(0.0, 1.0);
     let t_srgb = (sa / out_a).clamp(0.0, 1.0);
-    let mixed = mix_srgb_linear_rgb(dst_straight, src_rgb, t_srgb);
+    let inv_t = 1.0 - t_srgb;
+    let sr = linear_to_srgb_channel(dst_straight[0]) * inv_t + src_srgb[0] * t_srgb;
+    let sg = linear_to_srgb_channel(dst_straight[1]) * inv_t + src_srgb[1] * t_srgb;
+    let sb = linear_to_srgb_channel(dst_straight[2]) * inv_t + src_srgb[2] * t_srgb;
     [
-        (mixed[0] * out_a).clamp(0.0, 1.0),
-        (mixed[1] * out_a).clamp(0.0, 1.0),
-        (mixed[2] * out_a).clamp(0.0, 1.0),
+        (srgb_to_linear_channel(sr) * out_a).clamp(0.0, 1.0),
+        (srgb_to_linear_channel(sg) * out_a).clamp(0.0, 1.0),
+        (srgb_to_linear_channel(sb) * out_a).clamp(0.0, 1.0),
         out_a,
     ]
+}
+
+/// Composites a straight linear-RGB source with coverage `src_alpha` over a
+/// premultiplied linear-RGB destination pixel `dst_premul`, interpolating color
+/// in gamma-encoded sRGB space to match PaintTool SAI / SAI2.
+#[inline]
+#[must_use]
+pub fn composite_srgb_over_premul(
+    dst_premul: [f32; 4],
+    src_straight_rgb: [f32; 3],
+    src_alpha: f32,
+    lock_alpha: bool,
+) -> [f32; 4] {
+    let src_rgb = [
+        src_straight_rgb[0].clamp(0.0, 1.0),
+        src_straight_rgb[1].clamp(0.0, 1.0),
+        src_straight_rgb[2].clamp(0.0, 1.0),
+    ];
+    let src_srgb = linear_rgb_to_srgb(src_rgb);
+    composite_srgb_over_premul_with_src_srgb(dst_premul, src_rgb, src_srgb, src_alpha, lock_alpha)
 }
 
 /// Default Rec.709 luminance preservation factor for pigment mixing (`0.0..=1.0`).

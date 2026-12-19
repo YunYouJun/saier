@@ -1195,7 +1195,7 @@ fn query_window_metrics(window: &sdl3::video::Window) -> DisplayMetrics {
 fn handle_sdl_event(
     event: Event,
     sdl: &sdl3::Sdl,
-    window: &sdl3::video::Window,
+    metrics: DisplayMetrics,
     egui_ctx: &egui::Context,
     ctrl: &mut StudioController,
     pacer: &mut DesktopFramePacer,
@@ -1207,7 +1207,6 @@ fn handle_sdl_event(
     suppress_sdl_pen: bool,
     defer_wintab_mouse_down: bool,
 ) {
-    let metrics = query_window_metrics(window);
     let vw = metrics.logical_w;
     let vh = metrics.logical_h;
     let canvas_bounds = to_rect_bounds(canvas_rect);
@@ -3111,8 +3110,14 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             } else {
                 None
             };
+        const EVENT_DRAIN_BUDGET: Duration = Duration::from_millis(12);
+        let mut cached_metrics = query_window_metrics(&window);
+        let drain_start = Instant::now();
+        let mut drained_events = 0u32;
+        let mut drain_truncated = false;
         for event in first_event.into_iter().chain(event_pump.poll_iter()) {
             let now_ms = start_instant.elapsed().as_millis() as u64;
+            drained_events = drained_events.saturating_add(1);
             if single_instance_wake_type != 0 {
                 if let Event::User { type_, .. } = event {
                     if type_ == single_instance_wake_type {
@@ -3130,14 +3135,13 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
                 if wake_type != 0 && type_ == wake_type {
                     let seq =
                         crate::windows_tablet::WindowsTabletHost::decode_wake_seq(code, data1);
-                    let metrics = query_window_metrics(&window);
                     if dispatch_windows_tablet_events(
                         Some(seq),
                         &mut windows_tablet,
                         &mut tablet_events,
                         &mut last_synced_stylus_info,
                         &sdl,
-                        metrics,
+                        cached_metrics,
                         &egui_ctx,
                         &mut ctrl,
                         &mut pacer,
@@ -3147,8 +3151,45 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
                     ) {
                         had_events = true;
                     }
+                    let drain_active = ctrl.is_drawing()
+                        || continuously_active
+                        || input.panning
+                        || input.rotating
+                        || input.scrub_zooming
+                        || input.resizing_brush;
+                    if drained_events >= 8
+                        && drain_active
+                        && drain_start.elapsed() >= EVENT_DRAIN_BUDGET
+                    {
+                        drain_truncated = true;
+                        pacer.request_redraw();
+                        break;
+                    }
                     continue;
                 }
+            }
+            let refreshes_metrics = matches!(
+                event,
+                Event::Window {
+                    win_event: WindowEvent::Resized(_, _)
+                        | WindowEvent::PixelSizeChanged(_, _)
+                        | WindowEvent::DisplayChanged(_)
+                        | WindowEvent::Moved(_, _)
+                        | WindowEvent::Restored
+                        | WindowEvent::Maximized
+                        | WindowEvent::Shown,
+                    ..
+                } | Event::Display {
+                    display_event: DisplayEvent::ContentScaleChanged,
+                    ..
+                }
+            ) || matches!(
+                event,
+                Event::Unknown { type_, .. }
+                    if type_ == sdl3::sys::events::SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED.0
+            );
+            if refreshes_metrics {
+                cached_metrics = query_window_metrics(&window);
             }
             #[cfg(target_os = "windows")]
             let (suppress_sdl_pen, defer_wintab_mouse_down) = {
@@ -3156,7 +3197,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
                     &windows_tablet,
                     &ctrl,
                     &egui_ctx,
-                    query_window_metrics(&window).scale_factor,
+                    cached_metrics.scale_factor,
                     ui_state.last_canvas_rect,
                 );
                 (
@@ -3178,13 +3219,27 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
                         | Event::PenProximityOut { .. }
                 )
             {
+                let drain_active = ctrl.is_drawing()
+                    || continuously_active
+                    || input.panning
+                    || input.rotating
+                    || input.scrub_zooming
+                    || input.resizing_brush;
+                if drained_events >= 8
+                    && drain_active
+                    && drain_start.elapsed() >= EVENT_DRAIN_BUDGET
+                {
+                    drain_truncated = true;
+                    pacer.request_redraw();
+                    break;
+                }
                 continue;
             }
             had_events = true;
             handle_sdl_event(
                 event,
                 &sdl,
-                &window,
+                cached_metrics,
                 &egui_ctx,
                 &mut ctrl,
                 &mut pacer,
@@ -3196,6 +3251,17 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
                 suppress_sdl_pen,
                 defer_wintab_mouse_down,
             );
+            let drain_active = ctrl.is_drawing()
+                || continuously_active
+                || input.panning
+                || input.rotating
+                || input.scrub_zooming
+                || input.resizing_brush;
+            if drained_events >= 8 && drain_active && drain_start.elapsed() >= EVENT_DRAIN_BUDGET {
+                drain_truncated = true;
+                pacer.request_redraw();
+                break;
+            }
         }
         if let Some(ref host) = single_instance_host {
             let metrics = query_window_metrics(&window);
@@ -3222,20 +3288,22 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
         {
             let metrics = query_window_metrics(&window);
             let now_ms = start_instant.elapsed().as_millis() as u64;
-            if dispatch_windows_tablet_events(
-                None,
-                &mut windows_tablet,
-                &mut tablet_events,
-                &mut last_synced_stylus_info,
-                &sdl,
-                metrics,
-                &egui_ctx,
-                &mut ctrl,
-                &mut pacer,
-                &mut input,
-                ui_state.last_canvas_rect,
-                now_ms,
-            ) {
+            if !drain_truncated
+                && dispatch_windows_tablet_events(
+                    None,
+                    &mut windows_tablet,
+                    &mut tablet_events,
+                    &mut last_synced_stylus_info,
+                    &sdl,
+                    metrics,
+                    &egui_ctx,
+                    &mut ctrl,
+                    &mut pacer,
+                    &mut input,
+                    ui_state.last_canvas_rect,
+                    now_ms,
+                )
+            {
                 had_events = true;
             }
             let current_pref = ctrl.stylus_backend();
@@ -3306,46 +3374,48 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             pacer.request_redraw();
         }
         let loop_now_ms = start_instant.elapsed().as_millis() as u64;
-        if reconcile_live_modifiers(&sdl, &mut input, &mut ctrl, loop_now_ms) {
-            pacer.request_redraw();
-        }
-        if let Some((px, py, pts)) = input.pointer_guard.take_pending_pen_down() {
-            let m = query_window_metrics(&window);
-            let saved = input.pending_pen_down_sample.take();
-            flush_pending_pen_start(
-                (px, py, pts),
-                saved,
-                m.logical_w,
-                m.logical_h,
-                &mut ctrl,
-                &mut input,
-            );
-            pacer.request_redraw();
-        } else {
-            input.pending_pen_down_sample = None;
-        }
-        for slot in 0..3 {
-            if input.pending_wintab_mouse_downs[slot]
-                .as_ref()
-                .is_some_and(|p| p.is_expired(loop_now_ms))
-            {
-                if let Some(pending) = input.pending_wintab_mouse_downs[slot].take() {
-                    if !(pending.button == WintabMouseButton::Left
-                        && pending.canvas_eligible
-                        && input.pointer_guard.pen_in_contact())
-                    {
-                        let m = query_window_metrics(&window);
-                        commit_pending_wintab_mouse_down(
-                            pending,
-                            &sdl,
-                            m.logical_w,
-                            m.logical_h,
-                            &mut ctrl,
-                            &mut pacer,
-                            &mut input,
-                            loop_now_ms,
-                        );
-                        pacer.request_redraw();
+        if !drain_truncated {
+            if reconcile_live_modifiers(&sdl, &mut input, &mut ctrl, loop_now_ms) {
+                pacer.request_redraw();
+            }
+            if let Some((px, py, pts)) = input.pointer_guard.take_pending_pen_down() {
+                let m = query_window_metrics(&window);
+                let saved = input.pending_pen_down_sample.take();
+                flush_pending_pen_start(
+                    (px, py, pts),
+                    saved,
+                    m.logical_w,
+                    m.logical_h,
+                    &mut ctrl,
+                    &mut input,
+                );
+                pacer.request_redraw();
+            } else {
+                input.pending_pen_down_sample = None;
+            }
+            for slot in 0..3 {
+                if input.pending_wintab_mouse_downs[slot]
+                    .as_ref()
+                    .is_some_and(|p| p.is_expired(loop_now_ms))
+                {
+                    if let Some(pending) = input.pending_wintab_mouse_downs[slot].take() {
+                        if !(pending.button == WintabMouseButton::Left
+                            && pending.canvas_eligible
+                            && input.pointer_guard.pen_in_contact())
+                        {
+                            let m = query_window_metrics(&window);
+                            commit_pending_wintab_mouse_down(
+                                pending,
+                                &sdl,
+                                m.logical_w,
+                                m.logical_h,
+                                &mut ctrl,
+                                &mut pacer,
+                                &mut input,
+                                loop_now_ms,
+                            );
+                            pacer.request_redraw();
+                        }
                     }
                 }
             }
@@ -3549,12 +3619,23 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
                 frame.upload_committed(&gpu.queue, rgba);
                 dirty_rects_uploaded.push((0, 0, cw, ch));
             }
-            ctrl.refresh_layer_thumbnails();
-            ctrl.refresh_navigator_thumbnail();
-            ctrl.refresh_bridge_export_cache_if_needed();
-            sync_ui_textures(&egui_ctx, &mut ui_state, &ctrl);
-            ctrl.thumbnails_dirty = false;
-            last_thumb_refresh = Instant::now();
+            if ctrl.is_replay_mode() {
+                // Layers do not change during replay; avoid rebuilding layer thumbnails and bridge
+                // export caches on every frame and throttle navigator/UI sync.
+                if last_thumb_refresh.elapsed() >= Duration::from_millis(250) {
+                    ctrl.refresh_navigator_thumbnail();
+                    sync_ui_textures(&egui_ctx, &mut ui_state, &ctrl);
+                    ctrl.thumbnails_dirty = false;
+                    last_thumb_refresh = Instant::now();
+                }
+            } else {
+                ctrl.refresh_layer_thumbnails();
+                ctrl.refresh_navigator_thumbnail();
+                ctrl.refresh_bridge_export_cache_if_needed();
+                sync_ui_textures(&egui_ctx, &mut ui_state, &ctrl);
+                ctrl.thumbnails_dirty = false;
+                last_thumb_refresh = Instant::now();
+            }
         } else if canvas_textures_ready && ctrl.has_live_dirty() {
             for (rect, roi_rgba) in ctrl.flush_live_dirty_rects() {
                 frame.upload_committed_subrect(
@@ -3656,6 +3737,7 @@ pub fn run(initial_file: Option<PathBuf>) -> Result<(), Box<dyn std::error::Erro
             ui_state.hw_brush_ring_active = false;
         }
 
+        ctrl.flush_selection_contours_if_dirty();
         let screen_key = (
             surface_config.width,
             surface_config.height,

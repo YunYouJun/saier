@@ -77,7 +77,7 @@ YunLeFun 共享存储底座（`https://storage.yunle.fun/v1/storage`）承接通
 ### 认证与存储约定
 
 - Web 认证使用 `@yunlefun/auth`（OAuth 2.1 + PKCE，`https://auth.yunle.fun/api/auth`，客户端 `saier-web`）。
-- 云工程与笔刷库统一走 `https://storage.yunle.fun/v1/storage`（客户端 `saier-storage-web`，回调 `/auth/storage/callback`）。
+- 云工程与笔刷库统一走 `https://api.yunle.fun/v1/storage`（OAuth `resource`：`https://storage.yunle.fun`，复用 `saier-web` 多资源授权，原 `saier-storage-web` 已退役；回调 `/auth/storage/callback`）。
 - 本地联调使用登记的 `https://saier.yunle.localhost:3452/`；普通 `http://localhost:8080` 仅用于不需要统一登录的开发。
 
 ## Out of scope

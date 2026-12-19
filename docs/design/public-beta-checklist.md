@@ -18,7 +18,7 @@ title: Public Beta Checklist
 - [x] **YunLeFun 共享存储后端 gate**：云端项目与笔刷库统一走 `storage.yunle.fun` 通用存储动作与 `kind/slotKey` policy：`listStorageFiles` 可按 `kind: 'brush-library'` + `slotKey: 'default'` 过滤，`reserveStorageUpload` 按 app/kind 限制 `brush-library` 为 JSON 且不超过 256KiB，`finalizeStorageUpload` 支持同一 `userId + appId + kind + slotKey` 的 singleton replacement；`getStorageQuota` 并发冲突已读回同步结果兜底；下载走通用 `downloadStorageFile`，后端只校验 owner / active / maxBytes，不解析 Saier 业务格式。
 - [x] **YunLeFun 云同步真实账号 smoke**：使用真实普通账号验证 50MiB 上传成功、120MiB 因 100MiB 配额失败；使用真实会员账号验证 150MiB 上传、刷新列表、下载导入、删除；使用绕过前端的请求验证 `>200MiB`、伪造 `storageKey`、伪造 `fileID` 均被后端拒绝。P10 scoped 浏览器 smoke 与大文件/权限 smoke 均已通过，测试文件已清理且 `usedBytes` / `reservedBytes` 回到 0。
 - [x] **YunLeFun 测试账号机制**：建立 [YunLeFun Test Accounts](./test-accounts) 规范，固定 `ylf_test_` 用户名前缀、owner/editor/viewer/member 四个槽位、`yunlefun.test-account.v1` marker、E2E secret 环境变量和重置策略。
-- [x] **云存储路线定稿**：统一使用 `https://storage.yunle.fun/v1/storage`（PostgreSQL + 对象存储）的后端预留 / 确认 / 删除状态机与 OAuth 2.1 短期存储令牌（`saier-storage-web`），不直接向浏览器暴露存储凭据；扩容购买以后再做，quota 预留 `addonQuotaBytes`。
+- [x] **云存储路线定稿**：统一使用 `https://api.yunle.fun/v1/storage`（OAuth `resource` / JWT `aud`：`https://storage.yunle.fun`，PostgreSQL + 对象存储）的后端预留 / 确认 / 删除状态机与 OAuth 2.1 短期存储令牌（已由 `saier-storage-web` 合并入 `saier-web` / `saier-macos` 多资源授权），不直接向浏览器暴露存储凭据；扩容购买以后再做，quota 预留 `addonQuotaBytes`。
 - [x] **笔刷云同步路线定稿**：自定义笔刷库作为 `saier.brush-library.v1` JSON 文件进入 YunLeFun shared storage，共用项目文件 quota，单个笔刷库额外限制 256KiB；前端使用通用 storage actions + `kind: 'brush-library'` + `slotKey: 'default'`，项目列表按 `kind: 'project'` 过滤，避免笔刷库混入工程文件列表。
 
 ## Should

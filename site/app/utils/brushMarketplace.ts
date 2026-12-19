@@ -11,14 +11,12 @@ import type {
   SaierBrushPackageV1,
 } from '@saier/core'
 import {
+  computeBrushPackageDigest,
   createBrushPackage,
   filterMarketplaceEntries,
   parseBrushPackage,
   serializeBrushPackage,
 } from '@saier/core'
-
-const COMMUNITY_BRUSHES_STORAGE_KEY = 'saier:marketplace:published:v1'
-const INSTALLED_COUNTS_STORAGE_KEY = 'saier:marketplace:installs:v1'
 
 export const CURATED_OPEN_SOURCE_CATALOG_URL = '/brushes/catalog.json'
 
@@ -570,7 +568,13 @@ export function createBuiltInOpenSourceCatalog(): BrushMarketplaceCatalog {
   }
 }
 
-export function createOpenSourceBrushMarketplaceProvider(): BrushMarketplaceProvider {
+interface MarketSession {
+  uid: () => string | undefined
+  token: () => Promise<string>
+}
+
+/** Anonymous catalog reads and account-bound writes use the YunLeFun storage service. */
+export function createOpenSourceBrushMarketplaceProvider(session?: MarketSession): BrushMarketplaceProvider {
   let staticCatalogPromise: Promise<BrushMarketplaceCatalog> | null = null
 
   const loadStaticCatalog = async (): Promise<BrushMarketplaceCatalog> => {
@@ -597,43 +601,91 @@ export function createOpenSourceBrushMarketplaceProvider(): BrushMarketplaceProv
     return staticCatalogPromise
   }
 
-  const readAllEntries = async (): Promise<BrushMarketplaceEntry[]> => {
-    const base = await loadStaticCatalog()
-    const published = readPublishedCommunityEntries()
-    const installCounts = readInstallCounts()
-    const merged = new Map<string, BrushMarketplaceEntry>()
-
-    for (const entry of [...base.entries, ...published]) {
-      const extraDownloads = installCounts[entry.slug] ?? 0
-      merged.set(entry.slug, {
-        ...entry,
-        downloads: entry.downloads + extraDownloads,
-      })
-    }
-    return [...merged.values()]
+  async function request<T>(body: Record<string, unknown>): Promise<T> {
+    if (!session)
+      throw new Error('offline')
+    const expectedUid = session.uid()
+    if (!expectedUid && body.action !== 'list')
+      throw new Error('401')
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    if (expectedUid)
+      headers.Authorization = `Bearer ${await session.token().catch(() => { throw new Error('401') })}`
+    if (session.uid() !== expectedUid)
+      throw new Error('401')
+    const response = await fetch('https://api.yunle.fun/v1/storage/brush-market', {
+      method: 'POST',
+      headers,
+      redirect: 'error',
+      credentials: 'omit',
+      signal: AbortSignal.timeout(15000),
+      body: JSON.stringify({ ...body, expectedUid }),
+    })
+    if (!response.ok)
+      throw new Error(String(response.status))
+    const value = await response.json()
+    if (session.uid() !== expectedUid)
+      throw new Error('401')
+    return value
   }
 
-  return {
+  const provider: BrushMarketplaceProvider = {
     async listEntries(filter?: BrushMarketplaceFilter) {
-      const entries = await readAllEntries()
+      const base = await loadStaticCatalog()
+      let entries = base.entries.map(item => ({ ...item, downloads: 0, likes: 0 }))
+      try {
+        let cursor: string | null = null
+        do {
+          const page: { entries: BrushMarketplaceEntry[], next: string | null, curated: Record<string, Partial<BrushMarketplaceEntry>> } = await request({ action: 'list', cursor })
+          if (!cursor)
+            entries = entries.map(item => ({ ...item, ...page.curated[item.slug] }))
+          for (const item of page.entries) {
+            try {
+              if (item.package.integrity?.digest !== computeBrushPackageDigest(item.package))
+                continue
+              parseBrushPackage(JSON.stringify(item.package))
+              entries.push(item)
+            }
+            catch {
+              // An incompatible contribution must not prevent browsing other packages.
+            }
+          }
+          if (page.next && page.next === cursor)
+            throw new Error('invalid_cursor')
+          cursor = page.next
+        } while (cursor)
+        provider.offline = false
+        provider.needsLogin = false
+      }
+      catch (error) {
+        provider.needsLogin = error instanceof Error && error.message === '401'
+        provider.offline = true
+        entries = base.entries.map(item => ({ ...item, downloads: 0, likes: 0 }))
+      }
       return filterMarketplaceEntries(entries, filter)
     },
-    async getEntry(slug: string) {
-      const entries = await readAllEntries()
-      return entries.find(item => item.slug === slug)
+    async getEntry(slug) {
+      return (await provider.listEntries()).find(entry => entry.slug === slug)
     },
-    async publishEntry(entry: BrushMarketplaceEntry) {
-      const normalized = normalizePublishedEntry(entry)
-      const existing = readPublishedCommunityEntries().filter(item => item.slug !== normalized.slug)
-      writePublishedCommunityEntries([normalized, ...existing])
-      return normalized
+    async publishEntry(entry) {
+      const result = await request<BrushMarketplaceEntry>({
+        action: 'publish',
+        slug: entry.revision ? entry.slug : '',
+        revision: entry.revision,
+        entry: { package: entry.package, category: entry.category },
+      })
+      if (!result.revision || !result.mine)
+        throw new Error('invalid_response')
+      return result
     },
-    async recordInstall(slug: string) {
-      const counts = readInstallCounts()
-      counts[slug] = (counts[slug] ?? 0) + 1
-      writeInstallCounts(counts)
+    async change(action, entry, enabled) {
+      await request({ action, slug: entry.slug, revision: entry.revision, enabled })
+    },
+    async recordInstall(slug) {
+      if (session?.uid())
+        await request({ action: 'install', slug })
     },
   }
+  return provider
 }
 
 export function createMarketplaceEntryFromPreset(
@@ -666,8 +718,8 @@ export function createMarketplaceEntryFromPreset(
     tags: preset.tags?.length ? [...preset.tags] : ['community'],
     author,
     license,
-    downloads: 1,
-    likes: 1,
+    downloads: 0,
+    likes: 0,
     createdAt: now,
     updatedAt: now,
     package: pkg,
@@ -678,66 +730,6 @@ export function formatMarketplaceContributionJson(entry: BrushMarketplaceEntry):
   // Validate package integrity before exporting PR snippet
   parseBrushPackage(serializeBrushPackage(entry.package))
   return JSON.stringify(entry, null, 2)
-}
-
-function normalizePublishedEntry(entry: BrushMarketplaceEntry): BrushMarketplaceEntry {
-  const parsed = parseBrushPackage(entry.package)
-  return {
-    ...entry,
-    package: parsed.pkg,
-  }
-}
-
-function readPublishedCommunityEntries(): BrushMarketplaceEntry[] {
-  if (typeof window === 'undefined' || typeof localStorage === 'undefined')
-    return []
-  try {
-    const raw = localStorage.getItem(COMMUNITY_BRUSHES_STORAGE_KEY)
-    if (!raw)
-      return []
-    const parsed = JSON.parse(raw)
-    return Array.isArray(parsed) ? parsed as BrushMarketplaceEntry[] : []
-  }
-  catch {
-    return []
-  }
-}
-
-function writePublishedCommunityEntries(entries: BrushMarketplaceEntry[]): void {
-  if (typeof window === 'undefined' || typeof localStorage === 'undefined')
-    return
-  try {
-    localStorage.setItem(COMMUNITY_BRUSHES_STORAGE_KEY, JSON.stringify(entries.slice(0, 50)))
-  }
-  catch {
-    // Ignore quota errors on local storage
-  }
-}
-
-function readInstallCounts(): Record<string, number> {
-  if (typeof window === 'undefined' || typeof localStorage === 'undefined')
-    return {}
-  try {
-    const raw = localStorage.getItem(INSTALLED_COUNTS_STORAGE_KEY)
-    if (!raw)
-      return {}
-    const parsed = JSON.parse(raw)
-    return typeof parsed === 'object' && parsed !== null ? parsed as Record<string, number> : {}
-  }
-  catch {
-    return {}
-  }
-}
-
-function writeInstallCounts(counts: Record<string, number>): void {
-  if (typeof window === 'undefined' || typeof localStorage === 'undefined')
-    return
-  try {
-    localStorage.setItem(INSTALLED_COUNTS_STORAGE_KEY, JSON.stringify(counts))
-  }
-  catch {
-    // Ignore
-  }
 }
 
 function slugifyName(name: string): string {

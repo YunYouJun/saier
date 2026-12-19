@@ -29,7 +29,7 @@ import {
   unpremultiplyRgba,
 } from '@saier/core'
 import type { BrushMarketplaceLabels } from '../types/brush'
-import { computed, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, ref, shallowRef, watch } from 'vue'
 import '../styles/tokens.css'
 
 export type { BrushMarketplaceLabels }
@@ -75,6 +75,8 @@ const DEFAULT_LABELS: BrushMarketplaceLabels = {
 }
 
 const props = withDefaults(defineProps<{
+  accountId?: string
+  draft?: BrushPreset
   open: boolean
   provider: BrushMarketplaceProvider
   userPresets: BrushPreset[]
@@ -88,6 +90,7 @@ const props = withDefaults(defineProps<{
 })
 
 const emit = defineEmits<{
+  'login': []
   'close': []
   'copyPrJson': [entry: BrushMarketplaceEntry]
   'copyShareLink': [payload: string, preset: BrushPreset]
@@ -116,7 +119,7 @@ const cardCanvases = new Map<string, HTMLCanvasElement>()
 const previewCache = new Map<string, Uint8ClampedArray>()
 
 // Upload / share state
-const shareablePresets = computed(() => props.userPresets)
+const shareablePresets = computed(() => props.draft ? [props.draft, ...props.userPresets.filter(item => item.id !== props.draft?.id)] : props.userPresets)
 const selectedShareId = shallowRef(props.userPresets[0]?.id ?? '')
 const uploadCategory = shallowRef<Exclude<BrushMarketplaceCategory, 'all'>>('community')
 const uploadDescription = ref('')
@@ -153,35 +156,103 @@ const UPLOAD_CATEGORIES = computed(() => CATEGORIES.value.filter(c => c.id !== '
 
 const LICENSES: BrushLicense[] = ['CC0-1.0', 'CC-BY-4.0', 'CC-BY-SA-4.0', 'CC-BY-NC-4.0', 'MPL-2.0']
 
-const filteredEntries = computed(() => filterMarketplaceEntries(entries.value, {
+const zh = computed(() => props.locale === 'zh')
+const busy = shallowRef(false)
+const failure = shallowRef('')
+const offline = shallowRef(false)
+const needsLogin = shallowRef(false)
+const scope = shallowRef('all')
+const publisher = computed(() => entries.value.find(entry => entry.publisherId === scope.value))
+const updateSlug = shallowRef('')
+const owned = computed(() => entries.value.filter(item => item.mine && !item.hidden))
+const visible = computed(() => entries.value.filter(item => {
+  if (scope.value === 'mine')
+    return item.mine
+  if (scope.value === 'saved')
+    return item.saved
+  if (scope.value === 'review')
+    return item.moderator && (item.reports || item.hidden)
+  return !item.hidden && (scope.value === 'all' || item.publisherId === scope.value)
+}))
+const filteredEntries = computed(() => filterMarketplaceEntries(visible.value, {
   query: query.value,
   category: selectedCategory.value,
   license: selectedLicense.value,
   sort: selectedSort.value,
 }))
 
+let generation = 0
 async function refreshEntries(): Promise<void> {
+  const current = ++generation
   loading.value = true
   try {
-    entries.value = await props.provider.listEntries()
+    const result = await props.provider.listEntries()
+    if (current === generation) {
+      entries.value = result
+      if (!['all', 'mine', 'saved', 'review'].includes(scope.value) && !publisher.value)
+        scope.value = 'all'
+      offline.value = !!props.provider.offline
+      needsLogin.value = !!props.provider.needsLogin
+    }
+  }
+  catch {
+    if (current === generation)
+      offline.value = true
   }
   finally {
-    loading.value = false
+    if (current === generation)
+      loading.value = false
   }
+}
+
+async function mutate(task: () => Promise<void>): Promise<void> {
+  if (busy.value)
+    return
+  busy.value = true
+  failure.value = ''
+  try {
+    await task()
+    await refreshEntries()
+  }
+  catch (error) {
+    const code = error instanceof Error ? error.message : ''
+    if (code === '409') {
+      failure.value = zh.value ? '版本已变化，请检查最新版本后再更新。' : 'Version changed. Review the latest version before updating.'
+      updateSlug.value = ''
+      await refreshEntries()
+    }
+    else if (code === '401') {
+      needsLogin.value = true
+      failure.value = zh.value ? '请重新登录云乐坊。' : 'Please sign in again.'
+    }
+    else {
+      failure.value = zh.value ? '操作失败，请检查笔刷包、权限和网络后重试。' : 'Request failed. Check the package, permissions and connection.'
+    }
+  }
+  finally {
+    busy.value = false
+  }
+}
+
+function change(action: 'like' | 'save' | 'report' | 'remove' | 'hide' | 'restore', entry: BrushMarketplaceEntry, enabled?: boolean): void {
+  if (['report', 'remove', 'hide', 'restore'].includes(action)
+    && !window.confirm(zh.value ? `确认对「${entry.name}」执行此操作？` : `Confirm ${action}: ${entry.name}?`))
+    return
+  void mutate(async () => props.provider.change?.(action, entry, enabled))
 }
 
 watch(() => props.open, (open) => {
   if (open) {
-    if (!selectedShareId.value && props.userPresets[0])
-      selectedShareId.value = props.userPresets[0].id
-    refreshEntries()
+    previewCache.clear()
+    activeTab.value = props.draft ? 'upload' : 'explore'
+    selectedShareId.value = shareablePresets.value[0]?.id ?? ''
+    updateSlug.value = ''
+    failure.value = ''
+    scope.value = 'all'
+    trialEntry.value = null
+    void refreshEntries()
   }
 }, { immediate: true })
-
-onMounted(() => {
-  if (props.open)
-    refreshEntries()
-})
 
 function registerEntryAssets(entry: BrushMarketplaceEntry): BrushPreset {
   const parsed = parseBrushPackage(entry.package)
@@ -217,7 +288,8 @@ function drawEntryCardPreview(entry: BrushMarketplaceEntry, canvas: HTMLCanvasEl
   if (canvas.height !== h)
     canvas.height = h
 
-  let pixels = previewCache.get(entry.slug)
+  const cacheKey = `${entry.slug}:${entry.revision ?? 0}`
+  let pixels = previewCache.get(cacheKey)
   if (!pixels) {
     const preset = registerEntryAssets(entry)
     pixels = renderBrushPreview(preset, {
@@ -226,7 +298,7 @@ function drawEntryCardPreview(entry: BrushMarketplaceEntry, canvas: HTMLCanvasEl
       color: { r: 0.94, g: 0.96, b: 1, a: 1 },
       secondaryColor: { r: 0.96, g: 0.48, b: 0.36, a: 1 },
     }).pixels
-    previewCache.set(entry.slug, pixels)
+    previewCache.set(cacheKey, pixels)
   }
   ctx.clearRect(0, 0, w, h)
   ctx.putImageData(new ImageData(new Uint8ClampedArray(pixels), w, h), 0, 0)
@@ -383,7 +455,6 @@ function onTrialUp(e: PointerEvent): void {
 
 function handleInstall(entry: BrushMarketplaceEntry): void {
   emit('install', entry)
-  props.provider.recordInstall?.(entry.slug)
 }
 
 function handleRemix(entry: BrushMarketplaceEntry): void {
@@ -428,8 +499,8 @@ function buildEntryFromShareForm(): BrushMarketplaceEntry | undefined {
     tags: preset.tags?.length ? [...preset.tags] : ['community'],
     author: preset.author!,
     license: uploadLicense.value,
-    downloads: 1,
-    likes: 1,
+    downloads: 0,
+    likes: 0,
     createdAt: now,
     updatedAt: now,
     package: pkg,
@@ -437,13 +508,26 @@ function buildEntryFromShareForm(): BrushMarketplaceEntry | undefined {
 }
 
 async function handlePublish(): Promise<void> {
-  const entry = buildEntryFromShareForm()
-  if (!entry || !props.provider.publishEntry)
-    return
-  const saved = await props.provider.publishEntry(entry)
-  await refreshEntries()
-  activeTab.value = 'explore'
-  emit('published', saved)
+  await mutate(async () => {
+    const entry = buildEntryFromShareForm()
+    if (!entry || !props.provider.publishEntry)
+      return
+    if (updateSlug.value) {
+      const target = owned.value.find(item => item.slug === updateSlug.value)
+      if (!target)
+        throw new Error('409')
+      entry.slug = target.slug
+      entry.revision = target.revision
+    }
+    const saved = await props.provider.publishEntry(entry)
+    updateSlug.value = ''
+    activeTab.value = 'explore'
+    scope.value = saved.mine ? 'mine' : 'all'
+    query.value = ''
+    selectedCategory.value = 'all'
+    selectedLicense.value = 'all'
+    emit('published', saved)
+  })
 }
 
 function handleDownloadPack(): void {
@@ -535,6 +619,21 @@ function entryDescription(entry: BrushMarketplaceEntry): string {
           <span class="i-ph-x" aria-hidden="true" />
         </button>
       </header>
+      <div class="brush-market__status">
+        <button v-if="provider.change && (!accountId || needsLogin)" class="brush-market__btn" @click="emit('login')">
+          {{ zh ? '登录云乐坊以发布、点赞和收藏' : 'Sign in to publish, like and save' }}
+        </button>
+        <select v-if="(accountId || publisher) && activeTab === 'explore'" v-model="scope" class="brush-market__select" :aria-label="zh ? '浏览范围' : 'Collection'">
+          <option value="all">{{ zh ? '全部笔刷' : 'All brushes' }}</option>
+          <option v-if="publisher" :value="publisher.publisherId">{{ publisher.author.name }}</option>
+          <option v-if="accountId" value="mine">{{ zh ? '我的发布' : 'Published by me' }}</option>
+          <option v-if="accountId" value="saved">{{ zh ? '我的收藏' : 'Saved' }}</option>
+          <option v-if="entries.some(e => e.moderator)" value="review">{{ zh ? '举报与下架' : 'Review reports' }}</option>
+        </select>
+        <span v-if="failure" role="alert">{{ failure }}</span>
+        <span v-if="offline" role="status">{{ zh ? '社区暂不可用，仅显示内置目录' : 'Community unavailable. Built-in brushes only.' }}</span>
+        <button class="brush-market__btn" :disabled="loading || busy" @click="refreshEntries">{{ zh ? '刷新' : 'Refresh' }}</button>
+      </div>
 
       <div v-if="activeTab === 'explore'" class="brush-market__explore">
         <div class="brush-market__filters">
@@ -609,11 +708,29 @@ function entryDescription(entry: BrushMarketplaceEntry): string {
                 {{ entryDescription(entry) }}
               </p>
               <div class="brush-market__card-meta">
-                <span>{{ entry.author.name }}</span>
+                <button v-if="entry.publisherId" class="brush-market__btn" :title="entry.publisherId" @click="scope = entry.publisherId">
+                  {{ entry.author.name }} · v{{ entry.revision }}
+                </button>
+                <span v-else>{{ entry.author.name }}</span>
                 <span>{{ entry.downloads }} {{ text.downloads }}</span>
               </div>
             </div>
             <div class="brush-market__card-actions">
+              <template v-if="accountId && provider.change">
+                <button class="brush-market__btn" :disabled="busy || entry.hidden" :aria-pressed="!!entry.liked" @click="change('like', entry, !entry.liked)">
+                  {{ entry.liked ? '♥' : '♡' }} {{ entry.likes }}
+                </button>
+                <button class="brush-market__btn" :disabled="busy || entry.hidden" :aria-pressed="!!entry.saved" @click="change('save', entry, !entry.saved)">
+                  {{ entry.saved ? (zh ? '已收藏' : 'Saved') : (zh ? '收藏' : 'Save') }}
+                </button>
+                <button v-if="entry.mine" class="brush-market__btn" :disabled="busy" @click="change('remove', entry)">{{ zh ? '撤下' : 'Remove' }}</button>
+                <button v-else-if="entry.revision" class="brush-market__btn" :disabled="busy || !!entry.reported || entry.hidden" @click="change('report', entry)">
+                  {{ entry.reported ? (zh ? '已举报' : 'Reported') : (zh ? '举报' : 'Report') }}
+                </button>
+                <button v-if="entry.moderator" class="brush-market__btn" :disabled="busy" @click="change(entry.hidden ? 'restore' : 'hide', entry)">
+                  {{ entry.hidden ? (zh ? '恢复' : 'Restore') : (zh ? '下架' : 'Hide') }} ({{ entry.reports }})
+                </button>
+              </template>
               <button type="button" class="brush-market__btn" @click="openTryLive(entry)">
                 {{ text.tryLive }}
               </button>
@@ -681,8 +798,12 @@ function entryDescription(entry: BrushMarketplaceEntry): string {
           <div class="brush-market__upload-preview">
             <canvas ref="uploadPreviewCanvasEl" width="280" height="64" />
           </div>
+          <select v-if="owned.length" v-model="updateSlug" class="brush-market__select" :aria-label="zh ? '发布方式' : 'Publish mode'">
+            <option value="">{{ zh ? '发布新笔刷' : 'New brush' }}</option>
+            <option v-for="item in owned" :key="item.slug" :value="item.slug">{{ zh ? '更新' : 'Update' }} {{ item.name }} · v{{ item.revision }}</option>
+          </select>
           <div class="brush-market__upload-actions">
-            <button type="button" class="brush-market__btn brush-market__btn--accent" :disabled="!selectedSharePreset" @click="handlePublish">
+            <button type="button" class="brush-market__btn brush-market__btn--accent" :disabled="!selectedSharePreset || busy || loading || offline || (!!provider.change && !accountId)" @click="handlePublish">
               {{ text.publishBtn }}
             </button>
             <button type="button" class="brush-market__btn" :disabled="!selectedSharePreset" @click="handleDownloadPack">
@@ -720,7 +841,7 @@ function entryDescription(entry: BrushMarketplaceEntry): string {
   display: grid;
   width: min(920px, 100%);
   max-height: min(720px, calc(100vh - 32px));
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr);
   overflow: hidden;
   border: 1px solid var(--saier-color-border-strong, rgb(255 255 255 / 16%));
   border-radius: var(--saier-radius-panel, 10px);
@@ -786,10 +907,22 @@ function entryDescription(entry: BrushMarketplaceEntry): string {
   cursor: pointer;
 }
 
+.brush-market__status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 14px;
+}
+
 .brush-market__explore {
   display: grid;
   min-height: 0;
-  grid-template-rows: auto auto auto minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr);
+
+  &:has(.brush-market__trial) {
+    grid-template-rows: auto auto auto minmax(0, 1fr);
+  }
   gap: 10px;
   padding: 12px 14px;
 }

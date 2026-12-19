@@ -43,5 +43,23 @@ TS（`@saier/core`）与 Rust（`crates/saier-brush`）共享 [`schemas/brush-pr
    - **分享卡片 PNG**：生成带 S 形真实笔触、笔尖缩略图、作者、开源协议、核心参数与二维码的卡片图，同时内置 PNG `tEXt` 离线数据包；
    - **Web 即时试画链接（`?tryBrush=...` / `?brush=...`）**：打开网页即可在交互沙盒里直接试画并一键安装，无需先下载客户端。
 3. **开源笔刷市场（Open-Source Marketplace）**：
-   - 采用可插拔 `BrushMarketplaceProvider` 契约：默认内置 Git/静态目录（`site/public/brushes/catalog.json`）+ 本地发布扩展，无需重型服务端即可通过 PR 贡献开源笔刷，也可无缝对接 YunLeFun 云端市场 HTTP 接口。
+   - Web 的 `BrushMarketplaceProvider` 合并 Git 目录（`site/public/brushes/catalog.json`）和云乐坊统一社区服务。离线时仅显示内置目录。旧浏览器的本地投稿保留在原存储中，不会自动公开或绑定到当前账号。
    - **Remix 溯源**：基于任意市场笔刷二改时自动记录 `remixedFrom`（原笔刷 ID、名称、作者与包摘要），显式遵循 `CC0-1.0` / `CC-BY-4.0` / `CC-BY-SA-4.0` / `MPL-2.0` 等开源协议。
+
+## Web 社区市场部署和验收
+
+[云绘主站](https://saier.yunle.fun/) 由腾讯云 EdgeOne Makers 项目 `yunlefun-saier` 发布。项目绑定 [GitHub 上的 YunYouJun/saier](https://github.com/YunYouJun/saier) 的 `main` 分支，在仓库根目录运行 `pnpm install` 和 `pnpm run generate`，发布目录为 `site/.output/public`。上线时核对 EdgeOne 的 Production 部署记录、提交哈希与自定义域名。Cloudflare Pages 镜像有独立的构建记录。
+
+云绘静态站点直接请求 `POST https://api.yunle.fun/v1/storage/brush-market`。市场代码位于 YunLeFun/api 的 `services/storage/src/brush-market.ts`。生产发布和回退见该仓库的 `services/storage/README.md`。个人云存储权限与公共市场权限分离，公开投稿不会暴露个人笔刷库。
+
+- 浏览可匿名。写入使用云乐坊平台令牌，由服务端校验用户和应用，发布时通过 UserInfo 确认署名。作者作品按随机公开 ID 聚合。
+- 每个账号最多保有 100 个投稿，单个包不超过 4 MiB。更新覆盖当前版本，版本冲突返回 409。撤下会删除投稿和互动记录并排队回收对象。安装按已登录账号与投稿去重。
+- 审核员通过「举报与下架」隐藏或恢复，恢复时清除举报。服务不可用时仅显示内置目录，不会将本地数据自动公开。
+
+### 受管账号验收
+
+通过 YunLeFun/admin 的 `scripts/test-accounts.mjs run --login-mode=oidc` 向 `tsx e2e/market-release.ts <action> <YYYYMMDD-runid> --live` 传入单个已获授权的生产测试身份。每轮使用唯一标记。脚本通过真实登录表单操作，关闭浏览器后不保存会话。仅在上线前验证本地静态产物时使用 `--candidate`，它在登录完成后为隔离浏览器提供本地构建的首页和 Nuxt 资源，认证、回调、市场和云存储仍使用线上服务。
+
+1. A 执行 `publish`，然后 `update`。
+2. B 执行 `reader`，验证无撤下权限、收藏、点赞、安装和重新打开后的状态。仅有一个账号时 `owner-install` 可检查作者自己的安装流程，不覆盖跨账号隔离。
+3. A 执行 `remove`，B 执行 `absent`。即使中途失败也要撤下本轮测试投稿。

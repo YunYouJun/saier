@@ -49,7 +49,7 @@ Signing in never uploads artwork automatically. When you want to back up or open
 
 To straighten the canvas, press the default key `R` while the canvas has focus or click `0°` in the Navigator. In the native macOS app, you can also choose **View → Reset Rotation**. Press `⌘1` in the native app to fit and center the canvas as well.
 
-Open **Help → Operation Assistant** in the native macOS app with the toolbar question mark or the default shortcut `⌘K`. Search by tool, menu title or keyboard shortcut, such as “Eyedropper”, “Tone Curves” or `Cmd+Shift+N`. Press Return to choose the first result or click **Run** beside another result. For menu actions, confirm the full menu path before the assistant closes and runs the command.
+Open **Help → Operation Assistant** in the native macOS app with the toolbar question mark or the default shortcut `⌘K`. Search by tool, menu title or keyboard shortcut, such as “Eyedropper”, “Tone Curves” or `Cmd+Shift+N`. Use ↑ and ↓ to select a result, Return to run it, and Esc to close the assistant. Deleting, clearing, and merging require confirmation. Leave the search field empty to see up to four available commands recently used on this Mac.
 
 Local search works offline. For more conversational phrasing, use **Configure DeepSeek** to store your API key in Keychain, then click **Ask DeepSeek**. Saier sends the current question and its built-in operation catalog to DeepSeek Flash to find matching entries. Review the steps in the results or use an available action button.
 

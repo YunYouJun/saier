@@ -3,8 +3,9 @@ import SwiftUI
 struct OperationAssistantView: View {
     var model: StudioModel
     @Environment(\.dismiss) private var dismiss
-    @FocusState private var searchFocused: Bool
     @State private var confirmation: OperationMenu?
+    @State private var selectedID: String?
+    @State private var recentIDs = RecentOperations.read()
     @State private var question = ""
     @State private var suggestions: [OperationHelpTopic] = []
     @State private var feedback: String?
@@ -18,54 +19,82 @@ struct OperationAssistantView: View {
     private var isZh: Bool { model.isZh }
     private var query: String { question.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    private var results: [OperationHelpTopic] {
-        (model.operationIndex ?? .standard).search(query, suggestions: suggestions)
+    private func dispatchMenu(_ command: OperationMenu) {
+        model.pendingOperation = command
+        dismiss()
     }
 
     private func run(_ topic: OperationHelpTopic) {
-        guard topic.command?.enabled != false else { return }
+        guard topic.canRun else { return }
         cancelLookup()
         if let execute = topic.execute {
             let operation = topic.actionLabel?(model) ?? topic.copy(isZh: isZh).title
-            feedback = execute(model)
-                ? L10n.pick(isZh, "已执行「\(operation)」。", "Ran \(operation).")
-                : L10n.pick(isZh, "当前无法执行该操作。", "This operation is currently unavailable.")
+            if execute(model) {
+                RecentOperations.record(topic.id)
+                recentIDs = RecentOperations.read()
+                selectedID = topic.id
+                feedback = L10n.pick(isZh, "已执行「\(operation)」。", "Ran \(operation).")
+            } else {
+                feedback = L10n.pick(isZh, "当前无法执行该操作。", "This operation is currently unavailable.")
+            }
         } else if let command = topic.command {
-            confirmation = command
+            if command.requiresConfirmation {
+                confirmation = command
+            } else {
+                dispatchMenu(command)
+            }
         }
     }
 
     var body: some View {
+        let index = model.operationIndex ?? .standard
+        let recent = query.isEmpty ? index.recent(recentIDs) : []
+        let topics = recent.isEmpty ? index.search(query, suggestions: suggestions) : recent
+        let selected = topics.selection(from: selectedID)
         VStack(alignment: .leading, spacing: MacSpacing.md) {
             Text(Self.title(isZh: isZh))
                 .font(MacTypography.panelTitle)
                 .accessibilityAddTraits(.isHeader)
 
-            TextField(L10n.pick(isZh, "例如：画布旋转了，怎么回正？", "Try: How do I straighten my canvas?"), text: $question)
-                .textFieldStyle(.roundedBorder)
-                .focused($searchFocused)
-                .onSubmit {
-                    if !query.isEmpty, let first = results.first { run(first) }
-                }
-                .accessibilityLabel(L10n.pick(isZh, "搜索操作", "Search operations"))
+            OperationSearchField(
+                text: $question,
+                placeholder: L10n.pick(isZh, "例如：画布旋转了，怎么回正？", "Try: How do I straighten my canvas?"),
+                label: L10n.pick(isZh, "搜索操作", "Search operations"),
+                move: { selectedID = topics.selection(from: selectedID, moving: $0)?.id },
+                submit: { if let selected { run(selected) } },
+                cancel: { dismiss() }
+            )
 
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: MacSpacing.md) {
-                    let topics = results
-                    if OperationIndex.requestsGridDrawing(query) {
-                        Text(L10n.pick(isZh, "参考网格只用于预览。助手暂不支持将网格画入图层。", "The reference grid is a preview. Drawing it onto a layer is currently unsupported."))
-                            .foregroundStyle(.secondary)
-                    } else if topics.isEmpty {
-                        Text(L10n.pick(isZh, "没有找到相关操作。可以换个关键词，或问 DeepSeek。", "No matching operations. Try a different keyword or ask DeepSeek."))
-                            .foregroundStyle(.secondary)
+            if !recent.isEmpty {
+                Text(L10n.pick(isZh, "最近使用", "Recently Used"))
+                    .font(MacTypography.captionMedium)
+            }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: MacSpacing.md) {
+                        if OperationIndex.requestsGridDrawing(query) {
+                            Text(L10n.pick(isZh, "参考网格只用于预览。助手暂不支持将网格画入图层。", "The reference grid is a preview. Drawing it onto a layer is currently unsupported."))
+                                .foregroundStyle(.secondary)
+                        } else if topics.isEmpty {
+                            Text(L10n.pick(isZh, "没有找到相关操作。可以换个关键词，或问 DeepSeek。", "No matching operations. Try a different keyword or ask DeepSeek."))
+                                .foregroundStyle(.secondary)
+                        }
+                        ForEach(topics) { topic in
+                            resultRow(topic)
+                                .padding(MacSpacing.xs)
+                                .background(selected?.id == topic.id ? Color.accentColor.opacity(0.14) : .clear,
+                                            in: RoundedRectangle(cornerRadius: MacRadius.sm))
+                                .accessibilityAddTraits(selected?.id == topic.id ? .isSelected : [])
+                                .id(topic.id)
+                            Divider()
+                        }
                     }
-                    ForEach(topics) { topic in
-                        resultRow(topic)
-                        Divider()
-                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.trailing, MacSpacing.xs)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.trailing, MacSpacing.xs)
+                .onChange(of: selected?.id) { _, id in
+                    if let id { proxy.scrollTo(id) }
+                }
             }
             .frame(height: 224)
             .id(query)
@@ -94,9 +123,9 @@ struct OperationAssistantView: View {
         .frame(width: 520)
         .onAppear {
             hasKey = DeepSeekKeychain.read() != nil
-            searchFocused = true
         }
         .onChange(of: question) { _, _ in
+            selectedID = nil
             cancelLookup()
             suggestions = []
             feedback = nil
@@ -105,9 +134,8 @@ struct OperationAssistantView: View {
                isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }),
                presenting: confirmation) { command in
             Button(L10n.pick(isZh, "取消", "Cancel"), role: .cancel) {}
-            Button(L10n.pick(isZh, "执行", "Run")) {
-                model.pendingOperation = command
-                dismiss()
+            Button(L10n.pick(isZh, "确认执行", "Confirm"), role: .destructive) {
+                dispatchMenu(command)
             }
         }
         .onDisappear { cancelLookup() }
@@ -223,6 +251,63 @@ struct OperationAssistantView: View {
                     feedback = L10n.pick(isZh, "DeepSeek 查询失败，仍可使用本地搜索。", "DeepSeek lookup failed. Local search is still available.")
                 }
             }
+        }
+    }
+}
+
+// Handle editing commands after the input method has had a chance to consume the key.
+private struct OperationSearchField: NSViewRepresentable {
+    @Binding var text: String
+    let placeholder: String
+    let label: String
+    let move: (Int) -> Void
+    let submit: () -> Void
+    let cancel: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField()
+        field.bezelStyle = .roundedBezel
+        field.usesSingleLineMode = true
+        field.delegate = context.coordinator
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        DispatchQueue.main.async { [weak field] in
+            field?.window?.makeFirstResponder(field)
+        }
+        return field
+    }
+
+    func updateNSView(_ field: NSTextField, context: Context) {
+        context.coordinator.parent = self
+        field.placeholderString = placeholder
+        field.setAccessibilityLabel(label)
+        if field.stringValue != text && field.currentEditor() == nil {
+            field.stringValue = text
+        }
+    }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: OperationSearchField
+
+        init(_ parent: OperationSearchField) { self.parent = parent }
+
+        func controlTextDidChange(_ notification: Notification) {
+            guard let field = notification.object as? NSTextField else { return }
+            parent.text = field.stringValue
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
+            guard !textView.hasMarkedText() else { return false }
+            switch command {
+            case #selector(NSResponder.moveUp(_:)): parent.move(-1)
+            case #selector(NSResponder.moveDown(_:)): parent.move(1)
+            case #selector(NSResponder.insertNewline(_:)): parent.submit()
+            case #selector(NSResponder.cancelOperation(_:)): parent.cancel()
+            default: return false
+            }
+            return true
         }
     }
 }

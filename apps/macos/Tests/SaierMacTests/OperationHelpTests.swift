@@ -136,3 +136,46 @@ final class OperationIndexTests: XCTestCase {
         XCTAssertTrue(OperationIndex.standard.search("帮我把网格画进图层", suggestions: [.grid]).isEmpty)
     }
 }
+
+final class OperationExperienceTests: XCTestCase {
+    func testKeyboardSkipsDisabledAndWraps() {
+        let disabled = OperationMenu(path: ["Edit", "Undo"], shortcut: "⌘Z", enabled: false)
+        let index = OperationIndex(commands: [disabled], shortcuts: [:])
+        let results = [OperationHelpTopic.grid] + index.search("⌘Z") + [.resetRotation]
+        XCTAssertEqual(results.selection(from: nil)?.id, "toggle_grid")
+        XCTAssertEqual(results.selection(from: "toggle_grid", moving: 1)?.id, "reset_rotation")
+        XCTAssertEqual(results.selection(from: "toggle_grid", moving: -1)?.id, "reset_rotation")
+        XCTAssertEqual(results.selection(from: "reset_rotation", moving: 1)?.id, "toggle_grid")
+        XCTAssertNil(index.search("⌘Z").selection(from: nil))
+        XCTAssertNil([OperationHelpTopic]().selection(from: nil))
+    }
+
+    func testRecentOperationsRespectCurrentAvailability() throws {
+        let suite = "saier.recent.tests." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let export = OperationMenu(path: ["File", "Export PNG…"], shortcut: "⇧⌘E", enabled: true)
+        let disabled = OperationMenu(path: ["Edit", "Undo"], shortcut: "⌘Z", enabled: false)
+        let index = OperationIndex(commands: [disabled, export], shortcuts: [:])
+        for id in ["tool.pen", "reset_rotation", export.id, "missing", disabled.id, "tool.pen"] {
+            RecentOperations.record(id, in: defaults)
+        }
+        let ids = RecentOperations.read(from: defaults)
+        XCTAssertEqual(ids.count, 5)
+        XCTAssertEqual(index.recent(ids).map(\.id), ["tool.pen", "export_png", "reset_rotation"])
+        for tool in ToolDescriptor.railTools {
+            RecentOperations.record("tool." + tool.id, in: defaults)
+        }
+        XCTAssertEqual(RecentOperations.read(from: defaults).count, 10)
+        XCTAssertEqual(index.recent(RecentOperations.read(from: defaults)).count, 4)
+    }
+
+    func testDestructiveMenuConfirmation() {
+        for title in ["删除当前图层", "清空当前图层", "向下合并图层", "Delete Layer", "Clear Selection", "Merge Down", "Crop to Selection"] {
+            XCTAssertTrue(OperationMenu(path: ["Layer", title], shortcut: "", enabled: true).requiresConfirmation, title)
+        }
+        for title in ["新建栅格图层", "撤销", "New Group", "Export PNG…"] {
+            XCTAssertFalse(OperationMenu(path: ["Layer", title], shortcut: "", enabled: true).requiresConfirmation, title)
+        }
+    }
+}

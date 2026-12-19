@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import SaierMac
 
@@ -50,5 +51,88 @@ final class OperationHelpTests: XCTestCase {
         XCTAssertEqual(messages.last?["content"], question)
         XCTAssertTrue(messages.first?["content"]?.contains("reset_rotation") == true)
         XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("test-key"))
+    }
+}
+
+@MainActor
+final class OperationIndexTests: XCTestCase {
+    private var runs = 0
+
+    @objc private func runCommand(_ sender: NSMenuItem) {
+        runs += 1
+    }
+
+    private final class LazyMenu: NSObject, NSMenuDelegate {
+        func menuNeedsUpdate(_ menu: NSMenu) {
+            guard menu.items.isEmpty else { return }
+            menu.addItem(withTitle: "New Adjustment", action: #selector(OperationIndexTests.runCommand(_:)), keyEquivalent: "")
+        }
+    }
+
+    func testUnopenedMenuIsIndexed() {
+        _ = NSApplication.shared
+        let main = NSMenu()
+        let menu = NSMenu(title: "Layer")
+        let delegate = LazyMenu()
+        menu.delegate = delegate
+        main.addItem(withTitle: "Layer", action: nil, keyEquivalent: "").submenu = menu
+        withExtendedLifetime(delegate) {
+            XCTAssertEqual(OperationMenu.read(main).first?.path, ["Layer", "New Adjustment"])
+        }
+    }
+
+    func testDynamicMenuLookupAndRevalidation() throws {
+        _ = NSApplication.shared
+        let main = NSMenu()
+        func submenu(_ title: String, in parent: NSMenu) -> NSMenu {
+            parent.autoenablesItems = false
+            let item = parent.addItem(withTitle: title, action: nil, keyEquivalent: "")
+            let child = NSMenu(title: title)
+            child.autoenablesItems = false
+            item.submenu = child
+            return child
+        }
+        _ = submenu("图层", in: main)
+        let layer = submenu("图层", in: main)
+        let adjustments = submenu("新建调整图层", in: layer)
+        let item = adjustments.addItem(withTitle: "色调曲线", action: #selector(runCommand(_:)), keyEquivalent: "m")
+        item.target = self
+        item.keyEquivalentModifierMask = [.command, .shift]
+        let index = OperationIndex(commands: OperationMenu.read(main), shortcuts: [:])
+        let command = try XCTUnwrap(index.search("曲线").first(where: { $0.command != nil })?.command)
+        XCTAssertEqual(command.path, ["图层", "新建调整图层", "色调曲线"])
+        XCTAssertEqual(index.search("cmd+shift+m").first?.command, command)
+        XCTAssertTrue(command.perform(in: main))
+        XCTAssertEqual(runs, 1)
+        item.isEnabled = false
+        XCTAssertFalse(command.perform(in: main))
+        XCTAssertEqual(OperationMenu.read(main).first?.enabled, false)
+        item.isEnabled = true
+        item.title = "新功能"
+        XCTAssertFalse(command.perform(in: main))
+        XCTAssertEqual(runs, 1)
+        XCTAssertEqual(OperationMenu.read(main).first?.path.last, "新功能")
+    }
+
+    func testRailToolsAndShortcutOverrides() {
+        let index = OperationIndex(commands: [], shortcuts: ["eraser": "⌥E"])
+        for tool in ToolDescriptor.railTools {
+            for name in [tool.nameZh, tool.nameEn] {
+                let topic = index.search(name).first
+                XCTAssertEqual(topic?.id, "tool." + tool.id, name)
+                XCTAssertNotNil(topic?.execute)
+            }
+        }
+        XCTAssertEqual(index.search("⌥E").first?.id, "tool.eraser")
+        XCTAssertNotEqual(index.search("E").first?.id, "tool.eraser")
+        XCTAssertEqual(index.search("取色").first?.id, "tool.eyedropper")
+        XCTAssertEqual(index.search("eyedroppr").first?.id, "tool.eyedropper")
+    }
+
+    func testRespectExplicitConstraints() {
+        for query in ["画面斜了，别动我放大的那一块", "不是要画布居中，我只想把画面摆正", "只回正画面，不改变缩放和位置"] {
+            XCTAssertEqual(OperationIndex.standard.search(query, suggestions: [.fitToWindow]).map(\.id), ["reset_rotation"])
+        }
+        XCTAssertTrue(OperationIndex.standard.search("帮我把网格画进图层", suggestions: [.grid]).isEmpty)
     }
 }

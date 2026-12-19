@@ -7,9 +7,10 @@ import { useYunlefunAuth } from './useYunlefunAuth'
 export function useStorageAccount() {
   const original = useYunlefunAuth()
   const config = useRuntimeConfig().public
-  const endpoint = String(config.saierStorageApi || 'https://storage.yunle.fun/v1/storage').trim()
+  const endpoint = String(config.saierStorageApi || 'https://api.yunle.fun/v1/storage').trim()
   const issuer = String(config.saierStorageIssuer || 'https://auth.yunle.fun/api/auth').trim()
-  const browser = import.meta.client && endpoint ? getStorageBrowser(endpoint, issuer) : undefined
+  const clientId = String(config.yunlefunAuthClientId || config.yunlefunSsoClientId || 'saier-web').trim() || 'saier-web'
+  const browser = import.meta.client && endpoint ? getStorageBrowser(endpoint, issuer, clientId) : undefined
   if (original.account.value)
     reconcileStorageAccount(original.account.value.uid)
   const account = computed(() => subject.value ? { uid: subject.value } : null)

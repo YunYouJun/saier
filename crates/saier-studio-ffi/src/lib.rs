@@ -475,6 +475,7 @@ impl SaierStudioHandle {
 /// Allocates and initializes a new [`SaierStudioHandle`].
 #[no_mangle]
 pub extern "C" fn saier_studio_create() -> *mut SaierStudioHandle {
+    let _ = saier_studio::cleanup_stale_cloud_staging(std::time::Duration::from_secs(6 * 3600));
     Box::into_raw(Box::new(SaierStudioHandle::new_internal()))
 }
 
@@ -1449,6 +1450,14 @@ struct FinalizeCoordinatedSaveReq {
     error_message: Option<String>,
 }
 
+#[derive(serde::Deserialize)]
+struct ExportCloudSnapshotReq {
+    tab_id: Option<u64>,
+    expected_generation: Option<u64>,
+    #[serde(default)]
+    include_timelapse: bool,
+}
+
 /// Phase 1 of two-phase coordinated save: snapshots the document into an app-local staging file.
 ///
 /// The returned JSON string must be freed via [`saier_studio_free_string`].
@@ -1567,6 +1576,44 @@ pub unsafe extern "C" fn saier_studio_finalize_coordinated_save_json(
     );
     studio.bump_revision();
     ok
+}
+
+/// Exports a compacted, WAL-checkpointed single-file `.saier` snapshot for cloud upload.
+///
+/// The returned JSON string must be freed via [`saier_studio_free_string`].
+///
+/// # Safety
+///
+/// `handle` must be a valid pointer from [`saier_studio_create`] and `req_json` must be a valid
+/// NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_export_cloud_snapshot_json(
+    handle: *mut SaierStudioHandle,
+    req_json: *const c_char,
+) -> *mut c_char {
+    let Some(studio) = (unsafe { handle.as_mut() }) else {
+        return std::ptr::null_mut();
+    };
+    if req_json.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Ok(raw) = (unsafe { CStr::from_ptr(req_json) }).to_str() else {
+        return std::ptr::null_mut();
+    };
+    let Ok(req) = serde_json::from_str::<ExportCloudSnapshotReq>(raw) else {
+        return std::ptr::null_mut();
+    };
+    let export = studio.ctrl.export_cloud_snapshot(
+        req.tab_id,
+        req.expected_generation,
+        req.include_timelapse,
+    );
+    let Ok(json) = serde_json::to_string(&export) else {
+        return std::ptr::null_mut();
+    };
+    CString::new(json)
+        .map(CString::into_raw)
+        .unwrap_or(std::ptr::null_mut())
 }
 
 #[cfg(test)]
@@ -3367,6 +3414,81 @@ mod tests {
             ));
             assert!(export_path.is_file());
 
+            run_cmd(handle, r#"{"type":"discard_owned_autosaves"}"#);
+            saier_studio_destroy(handle);
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn ffi_cloud_snapshot_export_and_open_round_trip() {
+        let _env = IsolatedAppDataDirGuard::enter("cloud_snapshot");
+        let tmp_dir = std::env::temp_dir().join(format!("saier_ffi_cloud_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let run_cmd = |handle: *mut SaierStudioHandle, json: &str| -> bool {
+            let cstr = std::ffi::CString::new(json).unwrap();
+            unsafe { saier_studio_dispatch_command_json(handle, cstr.as_ptr()) }
+        };
+        let read_snapshot = |handle: *mut SaierStudioHandle| -> serde_json::Value {
+            unsafe {
+                let ptr = saier_studio_copy_state_json(handle);
+                let val = serde_json::from_str(CStr::from_ptr(ptr).to_str().unwrap()).unwrap();
+                saier_studio_free_string(ptr);
+                val
+            }
+        };
+
+        unsafe {
+            let handle = saier_studio_create();
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"new_canvas","width":320,"height":240}"#
+            ));
+            assert!(run_cmd(handle, r#"{"type":"add_raster_layer"}"#));
+
+            let req = CString::new(r#"{"include_timelapse":false}"#).unwrap();
+            let export_ptr = saier_studio_export_cloud_snapshot_json(handle, req.as_ptr());
+            assert!(!export_ptr.is_null());
+            let export_val: serde_json::Value =
+                serde_json::from_str(CStr::from_ptr(export_ptr).to_str().unwrap()).unwrap();
+            saier_studio_free_string(export_ptr);
+
+            assert_eq!(export_val["ok"], true);
+            assert_eq!(export_val["canvas_width"], 320);
+            assert_eq!(export_val["canvas_height"], 240);
+            assert_eq!(export_val["included_timelapse"], false);
+            let staging_path = export_val["staging_path"].as_str().unwrap().to_owned();
+            let staging_dir = export_val["staging_dir"].as_str().unwrap().to_owned();
+            assert!(std::path::Path::new(&staging_path).is_file());
+
+            // Corrupt file fails without adding a tab.
+            let bad_path = tmp_dir.join("invalid.saier");
+            std::fs::write(&bad_path, b"bad").unwrap();
+            assert!(!run_cmd(
+                handle,
+                &format!(
+                    r#"{{"type":"open_cloud_project_snapshot","path":{},"title":"Invalid","open_in_new_tab":true}}"#,
+                    serde_json::to_string(&bad_path.to_string_lossy().into_owned()).unwrap()
+                )
+            ));
+            assert_eq!(read_snapshot(handle)["tabs"].as_array().unwrap().len(), 1);
+
+            // Valid file opens in a second tab with no local path.
+            assert!(run_cmd(
+                handle,
+                &format!(
+                    r#"{{"type":"open_cloud_project_snapshot","path":{},"title":"Cloud Study.saier","open_in_new_tab":true}}"#,
+                    serde_json::to_string(&staging_path).unwrap()
+                )
+            ));
+            let after = read_snapshot(handle);
+            assert_eq!(after["tabs"].as_array().unwrap().len(), 2);
+            assert!(after["current_project_path"].is_null());
+            assert_eq!(after["tabs"][1]["title"], "Cloud Study");
+
+            let _ = std::fs::remove_dir_all(&staging_dir);
             run_cmd(handle, r#"{"type":"discard_owned_autosaves"}"#);
             saier_studio_destroy(handle);
         }

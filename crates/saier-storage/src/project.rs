@@ -29,6 +29,46 @@ const FORMAT_VERSION: &str = "saier.native.v2";
 const LEGACY_FORMAT_VERSION: &str = "saier.native.v1";
 const MAX_VECTOR_ASSET_DIM: u32 = 4096;
 const MAX_VECTOR_ASSET_BYTES: usize = 16 * 1024 * 1024;
+const MAX_COMPRESSED_HISTORY_DECODED_BYTES: usize = 256 * 1024 * 1024;
+
+/// Resource budgets enforced when loading untrusted / cloud `.saier` databases.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectLoadLimits {
+    pub max_canvas_dim: u32,
+    pub max_tile_count: usize,
+    pub max_total_decoded_bytes: usize,
+    pub max_commit_count: usize,
+    pub max_vector_asset_count: usize,
+    pub max_vector_asset_bytes: usize,
+}
+
+impl ProjectLoadLimits {
+    /// Conservative budgets sized for remote/cloud `.saier` snapshots.
+    #[must_use]
+    pub fn cloud_default(max_canvas_dim: u32) -> Self {
+        Self {
+            max_canvas_dim: max_canvas_dim.max(1024),
+            max_tile_count: 8_192,
+            max_total_decoded_bytes: 2 * 1024 * 1024 * 1024,
+            max_commit_count: 50_000,
+            max_vector_asset_count: 10_000,
+            max_vector_asset_bytes: 512 * 1024 * 1024,
+        }
+    }
+}
+
+fn zstd_decode_bounded(compressed: &[u8], max_bytes: usize) -> Result<Vec<u8>, StorageError> {
+    let decoder = zstd::stream::read::Decoder::new(Cursor::new(compressed))?;
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut out = Vec::with_capacity(max_bytes.min(64 * 1024));
+    decoder.take(limit).read_to_end(&mut out)?;
+    if out.len() > max_bytes {
+        return Err(StorageError::CorruptData(format!(
+            "compressed payload exceeded {max_bytes}-byte decode limit"
+        )));
+    }
+    Ok(out)
+}
 
 fn validated_vector_asset_len(key: &str, width: u32, height: u32) -> Result<usize, String> {
     if width == 0 || height == 0 || width > MAX_VECTOR_ASSET_DIM || height > MAX_VECTOR_ASSET_DIM {
@@ -916,6 +956,21 @@ impl SaierProjectDb {
 
     /// Loads the complete [`DocumentStore`] (pool, history DAG, branches, counters) from disk.
     pub fn load_store(&self) -> Result<DocumentStore, StorageError> {
+        self.load_store_with_limits(None)
+    }
+
+    /// Loads [`DocumentStore`] while enforcing strict tile, memory, commit, asset, and canvas budgets.
+    pub fn load_store_bounded(
+        &self,
+        limits: &ProjectLoadLimits,
+    ) -> Result<DocumentStore, StorageError> {
+        self.load_store_with_limits(Some(limits))
+    }
+
+    fn load_store_with_limits(
+        &self,
+        limits: Option<&ProjectLoadLimits>,
+    ) -> Result<DocumentStore, StorageError> {
         let meta_json: String = self.conn.query_row(
             "SELECT value FROM meta WHERE key = 'project_meta'",
             [],
@@ -933,6 +988,30 @@ impl SaierProjectDb {
             )));
         }
 
+        if let Some(lim) = limits {
+            let tile_count_raw: i64 =
+                self.conn
+                    .query_row("SELECT COUNT(*) FROM tiles", [], |row| row.get(0))?;
+            let tile_count = usize::try_from(tile_count_raw)
+                .map_err(|_| StorageError::CorruptData("negative tile count".to_owned()))?;
+            if tile_count > lim.max_tile_count {
+                return Err(StorageError::CorruptData(format!(
+                    "tile count {tile_count} exceeds limit {}",
+                    lim.max_tile_count
+                )));
+            }
+            if tile_count
+                .checked_mul((TILE_SIZE as usize) * (TILE_SIZE as usize) * 8)
+                .is_none_or(|b| b > lim.max_total_decoded_bytes)
+            {
+                return Err(StorageError::CorruptData(format!(
+                    "declared tile memory for {tile_count} tiles exceeds budget"
+                )));
+            }
+        }
+
+        let max_tile_raw_bytes = (TILE_SIZE as usize) * (TILE_SIZE as usize) * 8;
+        let mut cumulative_decoded_bytes: usize = 0;
         let mut entries = Vec::new();
         {
             let mut stmt = self
@@ -947,7 +1026,20 @@ impl SaierProjectDb {
             })?;
             for row in rows {
                 let (id, hash, compressed) = row?;
-                let raw = zstd::decode_all(compressed.as_slice())?;
+                let raw = zstd_decode_bounded(&compressed, max_tile_raw_bytes)?;
+                if let Some(lim) = limits {
+                    cumulative_decoded_bytes = cumulative_decoded_bytes
+                        .checked_add(raw.len())
+                        .ok_or_else(|| {
+                            StorageError::CorruptData("decoded tile byte overflow".to_owned())
+                        })?;
+                    if cumulative_decoded_bytes > lim.max_total_decoded_bytes {
+                        return Err(StorageError::CorruptData(format!(
+                            "decoded tile memory {cumulative_decoded_bytes} exceeds limit {}",
+                            lim.max_total_decoded_bytes
+                        )));
+                    }
+                }
                 let buf = decode_tile_bytes(&raw)?;
                 entries.push(TileEntry {
                     id: TileId(id),
@@ -959,12 +1051,12 @@ impl SaierProjectDb {
         }
         let pool = TilePool::from_entries(meta.next_tile_id, entries);
 
-        let vector_assets = self.load_vector_assets()?;
+        let vector_assets = self.load_vector_assets_with_limits(limits)?;
         let mut inline_intern = HashMap::new();
         let mut commits = if legacy {
-            self.load_legacy_commits(&vector_assets, &mut inline_intern)?
+            self.load_legacy_commits_with_limits(&vector_assets, &mut inline_intern, limits)?
         } else {
-            self.load_compressed_commits(&vector_assets, &mut inline_intern)?
+            self.load_compressed_commits_with_limits(&vector_assets, &mut inline_intern, limits)?
         };
         if !meta.color_managed {
             for commit in commits.values_mut() {
@@ -999,7 +1091,7 @@ impl SaierProjectDb {
             }
         }
 
-        Ok(DocumentStore::from_persisted(
+        let store = DocumentStore::from_persisted(
             pool,
             commits,
             branches,
@@ -1009,13 +1101,42 @@ impl SaierProjectDb {
                 next_stroke_id: meta.next_stroke_id,
                 next_revision_id: meta.next_revision_id,
             },
-        ))
+        );
+        if let Some(lim) = limits {
+            let snap = store.snapshot("main").map_err(|_| {
+                StorageError::CorruptData("missing main snapshot in project".to_owned())
+            })?;
+            let (cw, ch) = snap.canvas_size;
+            if cw == 0 || ch == 0 || cw > lim.max_canvas_dim || ch > lim.max_canvas_dim {
+                return Err(StorageError::CorruptData(format!(
+                    "canvas dimensions {cw}x{ch} exceed limit {}",
+                    lim.max_canvas_dim
+                )));
+            }
+        }
+        Ok(store)
     }
 
-    fn load_vector_assets(&self) -> Result<VectorAssetMap, StorageError> {
+    fn load_vector_assets_with_limits(
+        &self,
+        limits: Option<&ProjectLoadLimits>,
+    ) -> Result<VectorAssetMap, StorageError> {
         let mut assets = HashMap::new();
         if !self.table_exists("vector_assets")? {
             return Ok(assets);
+        }
+        if let Some(lim) = limits {
+            let asset_count_raw: i64 =
+                self.conn
+                    .query_row("SELECT COUNT(*) FROM vector_assets", [], |row| row.get(0))?;
+            let asset_count = usize::try_from(asset_count_raw)
+                .map_err(|_| StorageError::CorruptData("negative vector asset count".to_owned()))?;
+            if asset_count > lim.max_vector_asset_count {
+                return Err(StorageError::CorruptData(format!(
+                    "vector asset count {asset_count} exceeds limit {}",
+                    lim.max_vector_asset_count
+                )));
+            }
         }
         let mut stmt = self
             .conn
@@ -1028,6 +1149,7 @@ impl SaierProjectDb {
                 row.get::<_, Vec<u8>>(3)?,
             ))
         })?;
+        let mut cumulative_asset_bytes: usize = 0;
         for row in rows {
             let (key, w_i, h_i, compressed) = row?;
             let width = u32::try_from(w_i).map_err(|_| {
@@ -1038,18 +1160,25 @@ impl SaierProjectDb {
             })?;
             let expected = validated_vector_asset_len(&key, width, height)
                 .map_err(StorageError::CorruptData)?;
-            let decoder = zstd::stream::read::Decoder::new(Cursor::new(compressed.as_slice()))?;
-            let limit = (expected as u64).saturating_add(1);
-            let mut alpha = Vec::with_capacity(expected.min(64 * 1024));
-            decoder.take(limit).read_to_end(&mut alpha)?;
+            if let Some(lim) = limits {
+                cumulative_asset_bytes =
+                    cumulative_asset_bytes
+                        .checked_add(expected)
+                        .ok_or_else(|| {
+                            StorageError::CorruptData("vector asset byte overflow".to_owned())
+                        })?;
+                if cumulative_asset_bytes > lim.max_vector_asset_bytes {
+                    return Err(StorageError::CorruptData(format!(
+                        "vector asset memory {cumulative_asset_bytes} exceeds limit {}",
+                        lim.max_vector_asset_bytes
+                    )));
+                }
+            }
+            let alpha = zstd_decode_bounded(&compressed, expected)?;
             if alpha.len() != expected {
                 return Err(StorageError::CorruptData(format!(
                     "vector asset '{key}' byte length mismatch: expected {expected}, got {}",
-                    if alpha.len() > expected {
-                        format!(">{expected}")
-                    } else {
-                        alpha.len().to_string()
-                    }
+                    alpha.len()
                 )));
             }
             assets.insert(key, (width, height, Arc::new(alpha)));
@@ -1057,10 +1186,11 @@ impl SaierProjectDb {
         Ok(assets)
     }
 
-    fn load_compressed_commits(
+    fn load_compressed_commits_with_limits(
         &self,
         vector_assets: &VectorAssetMap,
         inline_intern: &mut VectorAssetMap,
+        limits: Option<&ProjectLoadLimits>,
     ) -> Result<HashMap<CommitId, CommitNode>, StorageError> {
         let history_zstd: Vec<u8> =
             self.conn
@@ -1068,7 +1198,10 @@ impl SaierProjectDb {
                     row.get(0)
                 })?;
         let history_decoder = zstd::stream::read::Decoder::new(Cursor::new(history_zstd))?;
-        let mut reader = BufReader::new(history_decoder);
+        let bounded =
+            history_decoder.take((MAX_COMPRESSED_HISTORY_DECODED_BYTES as u64).saturating_add(1));
+        let mut reader = BufReader::new(bounded);
+        let mut total_history_bytes: usize = 0;
         let mut commits = HashMap::new();
         let mut line = String::new();
         loop {
@@ -1077,9 +1210,23 @@ impl SaierProjectDb {
             if read_bytes == 0 {
                 break;
             }
+            total_history_bytes = total_history_bytes.saturating_add(read_bytes);
+            if total_history_bytes > MAX_COMPRESSED_HISTORY_DECODED_BYTES {
+                return Err(StorageError::CorruptData(format!(
+                    "decoded commit history exceeded {MAX_COMPRESSED_HISTORY_DECODED_BYTES} bytes"
+                )));
+            }
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
+            }
+            if let Some(lim) = limits {
+                if commits.len() >= lim.max_commit_count {
+                    return Err(StorageError::CorruptData(format!(
+                        "commit count exceeds limit {}",
+                        lim.max_commit_count
+                    )));
+                }
             }
             let pc: PersistedCommit = serde_json::from_str(trimmed)?;
             commits.insert(
@@ -1098,11 +1245,25 @@ impl SaierProjectDb {
         Ok(commits)
     }
 
-    fn load_legacy_commits(
+    fn load_legacy_commits_with_limits(
         &self,
         vector_assets: &VectorAssetMap,
         inline_intern: &mut VectorAssetMap,
+        limits: Option<&ProjectLoadLimits>,
     ) -> Result<HashMap<CommitId, CommitNode>, StorageError> {
+        if let Some(lim) = limits {
+            let count_raw: i64 =
+                self.conn
+                    .query_row("SELECT COUNT(*) FROM commits", [], |row| row.get(0))?;
+            let count = usize::try_from(count_raw)
+                .map_err(|_| StorageError::CorruptData("negative commit count".to_owned()))?;
+            if count > lim.max_commit_count {
+                return Err(StorageError::CorruptData(format!(
+                    "commit count {count} exceeds limit {}",
+                    lim.max_commit_count
+                )));
+            }
+        }
         let mut stmt = self.conn.prepare(
             "SELECT commit_id, parent_id, second_parent_id, label, author_json, command_json, snapshot_json
              FROM commits",
@@ -2970,7 +3131,7 @@ fn local_storage_dir(subdir: &str) -> Result<PathBuf, StorageError> {
 /// Owned, exclusively created machine-local staging directory for writing `.saier` SQLite WAL
 /// bundles outside user/cloud-synced directories. Automatically removes all staging artifacts on drop.
 pub struct StagedProjectDir {
-    dir: PathBuf,
+    dir: Option<PathBuf>,
 }
 
 impl StagedProjectDir {
@@ -2998,7 +3159,11 @@ impl StagedProjectDir {
                 builder.mode(0o700);
             }
             match builder.create(&candidate) {
-                Ok(()) => return Ok(Self { dir: candidate }),
+                Ok(()) => {
+                    return Ok(Self {
+                        dir: Some(candidate),
+                    })
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(err) => return Err(StorageError::Io(err)),
             }
@@ -3013,19 +3178,72 @@ impl StagedProjectDir {
     /// Returns the path of the staged `.saier` SQLite database inside this directory.
     #[must_use]
     pub fn db_path(&self) -> PathBuf {
-        self.dir.join("project.saier")
+        self.path().join("project.saier")
     }
 
     /// Returns the root path of this private staging directory.
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.dir
+        self.dir
+            .as_deref()
+            .expect("StagedProjectDir path accessed after into_path")
+    }
+
+    /// Transfers ownership of the private `0o700` staging directory to the caller without deleting it on drop.
+    #[must_use]
+    pub fn into_path(mut self) -> PathBuf {
+        self.dir
+            .take()
+            .expect("StagedProjectDir path already taken")
+    }
+
+    /// Best-effort cleanup of abandoned staging directories older than `max_age`.
+    pub fn cleanup_stale_in_temp(max_age: std::time::Duration) -> usize {
+        let Ok(root) = local_storage_dir("staging") else {
+            return 0;
+        };
+        Self::cleanup_stale_in_root(&root, max_age)
+    }
+
+    /// Sweeps stale `stage-*` subdirectories under `root` older than `max_age`.
+    pub fn cleanup_stale_in_root(root: &Path, max_age: std::time::Duration) -> usize {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return 0;
+        };
+        let now = std::time::SystemTime::now();
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name_ok = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("stage-"));
+            if !name_ok {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            let elapsed = now.duration_since(modified).unwrap_or_default();
+            if elapsed >= max_age && std::fs::remove_dir_all(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
     }
 }
 
 impl Drop for StagedProjectDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if let Some(dir) = self.dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 

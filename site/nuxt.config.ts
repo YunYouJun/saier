@@ -58,7 +58,7 @@ export default defineNuxtConfig({
       saierRealtimeUrl: process.env.NUXT_PUBLIC_SAIER_REALTIME_URL || '',
       saierCloudFileMaxBytes: Number(process.env.NUXT_PUBLIC_SAIER_CLOUD_FILE_MAX_BYTES || 200 * 1024 * 1024),
       saierRoomsApi: process.env.NUXT_PUBLIC_SAIER_ROOMS_API || '',
-      saierStorageApi: process.env.NUXT_PUBLIC_SAIER_STORAGE_API || process.env.NUXT_PUBLIC_SAIER_FILES_API || 'https://storage.yunle.fun/v1/storage',
+      saierStorageApi: process.env.NUXT_PUBLIC_SAIER_STORAGE_API || process.env.NUXT_PUBLIC_SAIER_FILES_API || 'https://api.yunle.fun/v1/storage',
       saierStorageIssuer: process.env.NUXT_PUBLIC_SAIER_STORAGE_ISSUER || process.env.NUXT_PUBLIC_SAIER_FILES_ISSUER || 'https://auth.yunle.fun/api/auth',
       yunlefunAuthClientId: process.env.NUXT_PUBLIC_YUNLEFUN_AUTH_CLIENT_ID || process.env.NUXT_PUBLIC_YUNLEFUN_SSO_CLIENT_ID || 'saier-web',
       yunlefunAuthIssuer: process.env.NUXT_PUBLIC_YUNLEFUN_AUTH_ISSUER || 'https://auth.yunle.fun/api/auth',

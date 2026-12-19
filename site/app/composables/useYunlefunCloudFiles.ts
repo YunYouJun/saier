@@ -3,6 +3,11 @@ import { SAIER_PROJECT_FORMAT } from '@saier/core'
 import { computed, readonly, watch } from 'vue'
 import { useRuntimeConfig, useState } from '#imports'
 import { isSaierProjectStorageFile, normalizeSaierCloudStorageFileKind } from '../utils/cloudFileKind'
+import {
+  isOwnedSaierProjectFile,
+  resolveCloudFileMaxBytes,
+  SAIER_CLOUD_FALLBACK_MAX_BYTES,
+} from '../utils/cloudQuota'
 import { uploadReservedFile } from '../utils/storageUpload'
 import {
   isYunlefunQuotaExceededMessage,
@@ -11,7 +16,7 @@ import {
 } from '../utils/yunlefunCloudErrors'
 import { useStorageAccount } from './useStorageAccount'
 
-export const SAIER_CLOUD_FILE_MAX_BYTES = 200 * 1024 * 1024
+export const SAIER_CLOUD_FILE_MAX_BYTES = SAIER_CLOUD_FALLBACK_MAX_BYTES
 
 const SAIER_APP_ID = 'saier'
 const PROJECT_KIND = 'project'
@@ -181,13 +186,9 @@ export function useYunlefunCloudFiles() {
     quota.value = null
   }, { flush: 'sync' })
 
-  const maxBytes = computed(() => {
-    const configured = config.public.saierCloudFileMaxBytes
-    const configuredMax = typeof configured === 'number' && Number.isFinite(configured) && configured > 0
-      ? Math.round(configured)
-      : SAIER_CLOUD_FILE_MAX_BYTES
-    return Math.min(configuredMax, quota.value?.singleFileLimitBytes ?? SAIER_CLOUD_FILE_MAX_BYTES, SAIER_CLOUD_FILE_MAX_BYTES)
-  })
+  const maxBytes = computed(() =>
+    resolveCloudFileMaxBytes(quota.value?.singleFileLimitBytes, config.public.saierCloudFileMaxBytes),
+  )
   const isBusy = computed(() => status.value !== 'idle' && status.value !== 'error')
   const isMember = computed(() => Boolean(quota.value?.membership.isActive))
 
@@ -247,7 +248,7 @@ export function useYunlefunCloudFiles() {
 
       quota.value = parsedQuota
       files.value = parsedList.items
-        .map(file => parseCloudFileRecord(file, account.value!.uid, maxBytes.value))
+        .map(file => parseCloudFileRecord(file, account.value!.uid))
         .filter(isCloudFile)
         .sort((a, b) => b.updatedAt - a.updatedAt)
       status.value = 'idle'
@@ -267,6 +268,23 @@ export function useYunlefunCloudFiles() {
 
     const payload = JSON.stringify(project)
     const blob = new Blob([payload], { type: 'application/json' })
+    if (!quota.value && blob.size > maxBytes.value) {
+      status.value = 'loading'
+      lastFailure.value = null
+      lastError.value = ''
+      try {
+        const snapshot = await callStorageApi('getStorageQuota', {})
+        const parsedQuota = parseQuotaSnapshot(snapshot)
+        if (!parsedQuota)
+          throw createFailureError('database_unavailable')
+        quota.value = parsedQuota
+      }
+      catch (error) {
+        const reason = mapStorageError(error, 'database_unavailable')
+        setFailure(reason, error)
+        return failureResult(reason, error)
+      }
+    }
     if (blob.size > maxBytes.value) {
       setFailure('too_large')
       return failureResult('too_large')
@@ -310,7 +328,7 @@ export function useYunlefunCloudFiles() {
         throw createFailureError('database_unavailable')
 
       quota.value = finalized.quota
-      const cloudFile = parseCloudFileRecord(finalized.file, account.value!.uid, maxBytes.value)
+      const cloudFile = parseCloudFileRecord(finalized.file, account.value!.uid)
       if (!cloudFile)
         throw createFailureError('database_unavailable')
 
@@ -338,6 +356,8 @@ export function useYunlefunCloudFiles() {
     try {
       if (!isCurrentAccountFile(file, account.value!.uid))
         throw createFailureError('download_failed')
+      if (file.size > maxBytes.value)
+        throw createFailureError('too_large')
 
       const downloaded = parseDownloadStorageFileResult(await callStorageApi('downloadStorageFile', {
         maxBytes: maxBytes.value,
@@ -345,6 +365,8 @@ export function useYunlefunCloudFiles() {
       }))
       if (!downloaded)
         throw createFailureError('database_unavailable')
+      if (downloaded.file.reservationId !== file.reservationId || downloaded.file.userId !== account.value!.uid)
+        throw createFailureError('download_failed')
       quota.value = downloaded.quota
 
       const text = await readDownloadedStorageText(downloaded, maxBytes.value)
@@ -416,7 +438,7 @@ export function useYunlefunCloudFiles() {
         throw createFailureError('rename_failed')
 
       quota.value = renamed.quota
-      const cloudFile = parseCloudFileRecord(renamed.file, account.value!.uid, maxBytes.value)
+      const cloudFile = parseCloudFileRecord(renamed.file, account.value!.uid)
       if (!cloudFile)
         throw createFailureError('rename_failed')
 
@@ -629,7 +651,7 @@ function parseStorageFileSummary(value: unknown): StorageFileSummary | undefined
   }
 }
 
-function parseCloudFileRecord(value: unknown, expectedUserId: string, maxBytes: number): YunlefunCloudFile | undefined {
+function parseCloudFileRecord(value: unknown, expectedUserId: string): YunlefunCloudFile | undefined {
   const record = parseStorageFileSummary(value)
   if (!record)
     return undefined
@@ -643,7 +665,6 @@ function parseCloudFileRecord(value: unknown, expectedUserId: string, maxBytes: 
     || record.status !== 'active'
     || record.userId !== expectedUserId
     || record.sizeBytes < 0
-    || record.sizeBytes > maxBytes
     || !record.fileId
     || !createdAt
     || !updatedAt) {
@@ -676,18 +697,12 @@ function isStorageFileSummary(file: StorageFileSummary | undefined): file is Sto
 }
 
 function isCurrentAccountFile(file: YunlefunCloudFile, userId: string): boolean {
-  return file.app === 'saier'
-    && file.contentType === 'application/json'
-    && file.format === SAIER_PROJECT_FORMAT
-    && file.userId === userId
-    && file.size >= 0
-    && file.size <= SAIER_CLOUD_FILE_MAX_BYTES
-    && Boolean(file.reservationId)
+  return isOwnedSaierProjectFile(file, userId, SAIER_PROJECT_FORMAT)
 }
 
 async function readDownloadedStorageText(result: DownloadStorageFileResult, maxBytes: number): Promise<string> {
   if (result.text !== undefined) {
-    if (new Blob([result.text]).size > maxBytes)
+    if (new TextEncoder().encode(result.text).byteLength > maxBytes)
       throw createFailureError('too_large')
     return result.text
   }
@@ -697,14 +712,47 @@ async function readDownloadedStorageText(result: DownloadStorageFileResult, maxB
   const response = await fetch(result.downloadUrl)
   if (!response.ok)
     throw createFailureError('download_failed')
-  const blob = await response.blob()
-  if (blob.size > maxBytes)
+
+  const declaredLengthHeader = response.headers.get('content-length')
+  if (declaredLengthHeader) {
+    const declaredLength = Number(declaredLengthHeader)
+    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+      await response.body?.cancel().catch(() => {})
+      throw createFailureError('too_large')
+    }
+  }
+
+  if (response.body) {
+    const reader = response.body.getReader()
+    const chunks: Uint8Array[] = []
+    let totalBytes = 0
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done)
+        break
+      if (value) {
+        totalBytes += value.byteLength
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {})
+          throw createFailureError('too_large')
+        }
+        chunks.push(value)
+      }
+    }
+    const merged = new Uint8Array(totalBytes)
+    let offset = 0
+    for (const chunk of chunks) {
+      merged.set(chunk, offset)
+      offset += chunk.byteLength
+    }
+    return new TextDecoder().decode(merged)
+  }
+
+  const buffer = await response.arrayBuffer()
+  if (buffer.byteLength > maxBytes)
     throw createFailureError('too_large')
 
-  const text = await blob.text()
-  if (new Blob([text]).size > maxBytes)
-    throw createFailureError('too_large')
-  return text
+  return new TextDecoder().decode(buffer)
 }
 
 function parseProject(text: string): SaierProjectFile | undefined {

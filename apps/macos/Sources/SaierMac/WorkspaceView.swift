@@ -4,6 +4,8 @@ struct WorkspaceView: View {
     let windowID: UUID
     var registry: WorkspaceRegistry
     @Bindable var model: StudioModel
+    var account: SaierAccountStore
+    var cloudArtworks: SaierCloudArtworkStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var liveLeftDockWidth: CGFloat? = nil
     @State private var liveRightDockWidth: CGFloat? = nil
@@ -375,7 +377,7 @@ struct WorkspaceView: View {
 
                 ToolbarItemGroup(placement: .primaryAction) {
                     Button {
-                        model.showOperationAssistant = true
+                        model.openOperationAssistant()
                     } label: {
                         Image(systemName: "questionmark.circle")
                     }
@@ -485,6 +487,10 @@ struct WorkspaceView: View {
                         Button(L10n.pick(isZh, "保存工程 (⌘S)", "Save Project (⌘S)")) {
                             model.saveProject()
                         }
+                        Button(L10n.pick(isZh, "云端画稿库…", "Cloud Artworks…")) {
+                            model.showCloudArtworksSheet = true
+                        }
+                        Divider()
                         Button(L10n.pick(isZh, "导出 PNG…", "Export PNG…")) {
                             model.exportPngPanel()
                         }
@@ -649,8 +655,16 @@ struct WorkspaceView: View {
         .sheet(isPresented: $model.showAiCleanupSheet) {
             AiCleanupSheet(model: model)
         }
-        .sheet(isPresented: $model.showOperationAssistant) {
+        .sheet(isPresented: $model.showOperationAssistant, onDismiss: model.finishOperationAssistant) {
             OperationAssistantView(model: model)
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { model.showCloudArtworksSheet },
+                set: { model.showCloudArtworksSheet = $0 }
+            )
+        ) {
+            CloudArtworksSheet(model: model, account: account, cloudArtworks: cloudArtworks)
         }
         .onChange(of: snap.workspaceLayout) { _, _ in
             if registry.activeModel === model {

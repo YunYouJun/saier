@@ -53,7 +53,6 @@ import {
   parseBrushPresetImportBytes,
 } from '~/utils/brushImport'
 import {
-  createMarketplaceEntryFromPreset,
   createOpenSourceBrushMarketplaceProvider,
   formatMarketplaceContributionJson,
 } from '~/utils/brushMarketplace'
@@ -242,7 +241,7 @@ const workspaceMount = useTemplateRef<HTMLDivElement>('workspaceMount')
 const brushStudioOpen = shallowRef(false)
 const brushStudioPreset = shallowRef<BrushPreset>({ ...DEFAULT_BRUSH_PRESETS[0]! })
 const brushMarketplaceOpen = shallowRef(false)
-const brushMarketplaceProvider = createOpenSourceBrushMarketplaceProvider()
+const marketDraft = shallowRef<BrushPreset>()
 const toolbarStack = useTemplateRef<HTMLDivElement>('toolbarStack')
 const canScrollToolbarRight = useToolbarScrollFade(toolbarStack)
 const strokeReplayCanvas = useTemplateRef<HTMLCanvasElement>('strokeReplayCanvas')
@@ -256,6 +255,8 @@ const {
   showAt: showStrokeReplayAt,
 } = useStrokeReplayPreview({ canvas: strokeReplayCanvas })
 const {
+  account: marketAccount,
+  getRuntimeAccessToken,
   displayName: yunlefunDisplayName,
   errorMessage: yunlefunErrorMessage,
   inNativeApp: isInYunlefunApp,
@@ -264,6 +265,10 @@ const {
   status: yunlefunStatus,
   syncSilently: syncYunlefunSilently,
 } = useYunlefunAuth()
+const brushMarketplaceProvider = createOpenSourceBrushMarketplaceProvider({
+  uid: () => marketAccount.value?.uid,
+  token: getRuntimeAccessToken,
+})
 const storageAccount = useStorageAccount()
 const { isAuthenticated: storageAuthenticated } = storageAccount
 
@@ -1203,6 +1208,7 @@ function openBrushStudio(preset?: BrushPreset): void {
 }
 
 function openBrushMarketplace(): void {
+  marketDraft.value = undefined
   brushMarketplaceOpen.value = true
 }
 
@@ -1252,6 +1258,9 @@ async function installMarketplaceEntry(entry: BrushMarketplaceEntry): Promise<vo
   p.useTool('brush')
   brushMarketplaceOpen.value = false
   await saveBrushLibraryNow(p)
+  void brushMarketplaceProvider.recordInstall?.(entry.slug).catch(() => {
+    // Installation is local and must survive a statistics outage.
+  })
   showSiteNotice('info', text.value.notices.brushImportSucceeded, result.presets[0]?.name ?? entry.name)
 }
 
@@ -1299,10 +1308,10 @@ async function handleCopyBrushShareLink(payload: string): Promise<void> {
   showSiteNotice('info', text.value.notices.brushShareLinkCopied)
 }
 
-async function handlePublishFromStudio(preset: BrushPreset): Promise<void> {
-  const entry = createMarketplaceEntryFromPreset(preset)
-  await brushMarketplaceProvider.publishEntry?.(entry)
-  showSiteNotice('info', text.value.notices.brushPublishedToMarketplace, entry.name)
+function handlePublishFromStudio(preset: BrushPreset): void {
+  marketDraft.value = preset
+  brushStudioOpen.value = false
+  brushMarketplaceOpen.value = true
 }
 
 async function handleCopyMarketplacePrJson(entry: BrushMarketplaceEntry): Promise<void> {
@@ -3127,7 +3136,11 @@ installSiteCloudRoomE2eBridge()
   />
 
   <BrushMarketplaceDialog
+    :key="marketAccount?.uid ?? 'guest'"
+    :account-id="marketAccount?.uid"
+    :draft="marketDraft"
     :open="brushMarketplaceOpen"
+    @login="signInWithYunlefunPreservingDraft()"
     :provider="brushMarketplaceProvider"
     :user-presets="painter ? painter.brush.listPresets().filter(item => item.custom) : []"
     :installed-preset-ids="painter ? painter.brush.listPresets().map(item => item.id) : []"

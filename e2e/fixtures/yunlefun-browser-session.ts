@@ -28,7 +28,7 @@ export async function signedInYunlefunSitePage(
     await expect(signInButton).toBeVisible({ timeout: 30_000 })
     await signInButton.click()
 
-    const usernameInput = page.locator('input[name="username"], input[autocomplete="username"], input[type="email"], input[type="text"]').first()
+    const usernameInput = page.locator('input[name="identifier"], input[name="username"], input[autocomplete="username"], input[type="email"], input[type="text"]').first()
     const passwordInput = page.locator('input[type="password"]').first()
 
     await Promise.race([
@@ -38,6 +38,8 @@ export async function signedInYunlefunSitePage(
 
     if (!await signedInIndicator.isVisible().catch(() => false)) {
       await expect(usernameInput).toBeVisible({ timeout: 30_000 })
+      if (siteOrigin === 'https://saier.yunle.fun')
+        await expect(page).toHaveURL(/^https:\/\/auth\.yunle\.fun\/login(?:\?|$)/)
       await usernameInput.fill(credentials.username)
       await passwordInput.fill(credentials.password)
       await page.locator('button[type="submit"]').first().click()

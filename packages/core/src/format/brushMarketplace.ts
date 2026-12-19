@@ -28,6 +28,15 @@ export interface BrushMarketplaceEntry {
   likes: number
   createdAt: number
   updatedAt: number
+  publisherId?: string
+  revision?: number
+  mine?: boolean
+  liked?: number
+  saved?: number
+  reported?: number
+  moderator?: boolean
+  hidden?: boolean
+  reports?: number
   featured?: boolean
   package: SaierBrushPackageV1
 }
@@ -50,6 +59,9 @@ export interface BrushMarketplaceProvider {
   listEntries: (filter?: BrushMarketplaceFilter) => Promise<BrushMarketplaceEntry[]>
   getEntry: (slug: string) => Promise<BrushMarketplaceEntry | undefined>
   publishEntry?: (entry: BrushMarketplaceEntry) => Promise<BrushMarketplaceEntry>
+  needsLogin?: boolean
+  offline?: boolean
+  change?: (action: 'like' | 'save' | 'report' | 'remove' | 'hide' | 'restore', entry: BrushMarketplaceEntry, enabled?: boolean) => Promise<void>
   recordInstall?: (slug: string) => Promise<void>
 }
 

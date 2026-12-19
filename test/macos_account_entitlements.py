@@ -18,9 +18,9 @@ class NativeProfileTests(unittest.TestCase):
     def setUp(self):
         self.association = json.loads((ROOT / "site/public/.well-known/apple-app-site-association").read_text())
         self.base = plistlib.loads((ROOT / "scripts/macos-entitlements.plist").read_bytes())
-        self.info = {"CFBundleIdentifier": "fun.yunle.saier.native"}
+        self.info = {"CFBundleIdentifier": "fun.yunle.saier"}
         self.grants = {
-            "com.apple.application-identifier": "QT792GAY4C.fun.yunle.saier.native",
+            "com.apple.application-identifier": "QT792GAY4C.fun.yunle.saier",
             "com.apple.developer.team-identifier": "QT792GAY4C",
             DOMAIN_KEY: ["*"],
         }
@@ -53,7 +53,7 @@ class NativeProfileTests(unittest.TestCase):
 
     def test_requires_native_app_and_site_approval(self):
         with self.assertRaises(ValueError):
-            generate(self.profile, {"CFBundleIdentifier": "fun.yunle.saier"}, self.base, self.association)
+            generate(self.profile, {"CFBundleIdentifier": "fun.yunle.saier.sdl"}, self.base, self.association)
         with self.assertRaises(ValueError):
             generate(self.profile, self.info, self.base, {"webcredentials": {"apps": []}})
         self.grants[DOMAIN_KEY] = ["webcredentials:other.example"]

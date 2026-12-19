@@ -10,15 +10,15 @@ title: 云乐坊统一账号与客户端登录
 
 ## 已有能力与缺口 {#baseline}
 
-2026-12-18 只读核对了[认证元数据](https://auth.yunle.fun/api/auth/.well-known/openid-configuration)、[公开客户端目录](https://auth.yunle.fun/v1/auth/clients)、[AASA](https://saier.yunle.fun/.well-known/apple-app-site-association) 与 `/auth/macos/callback`：目录已包含 `saier-web` 与 `saier-macos`，AASA（`QT792GAY4C.fun.yunle.saier.native`）与单回调页均返回预期响应。不再维护独立 `saier-storage-macos` 客户端与 `/auth/macos/storage/callback`。
+2026-12-18 只读核对了[认证元数据](https://auth.yunle.fun/api/auth/.well-known/openid-configuration)、[公开客户端目录](https://auth.yunle.fun/v1/auth/clients)、[AASA](https://saier.yunle.fun/.well-known/apple-app-site-association) 与 `/auth/macos/callback`：目录已包含 `saier-web` 与 `saier-macos`，AASA（已由 `QT792GAY4C.fun.yunle.saier.native` 升级为主 ID `QT792GAY4C.fun.yunle.saier`）与单回调页均返回预期响应。不再维护独立 `saier-storage-macos` 客户端与 `/auth/macos/storage/callback`。
 
-| 范围           | 现状                                                                                                                                                         | 建议                                                                                                        |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------- |
-| 云乐坊认证中心 | 支持公共客户端、授权码、PKCE S256、刷新和回调 `iss`                                                                                                          | 升级单客户端多受众（允许 `saier-macos` 请求 `storage.yunle.fun`）；复用统一页面                             |
-| 云绘 Web       | `useYunlefunAuth` 已用 `@yunlefun/auth`，`storageOAuth.ts` 与 `useYunlefunCloudFiles` 已接入公共 COS 并完全遵循 `quota.singleFileLimitBytes`                 | 保留现有回调和用户数据。与桌面 `studio-project` 保持 `kind` 隔离                                            |
-| macOS 原生版   | macOS 15 起，`fun.yunle.saier.native`，SwiftPM 锁定 `ylf 0.5.0`；已实现单 `saier-macos` 多资源授权、`YunleStorageClient`、COS + 会员 Google Drive 抽象提供方 | 在 `YunLeFun/api` 为 `saier-macos` 放开 `storage.yunle.fun` 与 `studio-project` 策略；Developer ID 真机验收 |
-| SDL3 桌面版    | 覆盖 Windows、Linux 与另一套 macOS 壳。云乐坊公共仓库的 `packages/rs` 是 CLI                                                                                 | 先确认登录需求，届时补 Rust 认证包，独立登记各端                                                            |
-| 云端 AI        | Web 水印分析已有专用入口。macOS 操作助手原型由用户自配 DeepSeek Key                                                                                          | 会员托管服务单独评测、授权和计费，保留原型与托管服务的边界                                                  |
+| 范围           | 现状                                                                                                                                                  | 建议                                                                                                        |
+| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| 云乐坊认证中心 | 支持公共客户端、授权码、PKCE S256、刷新和回调 `iss`                                                                                                   | 升级单客户端多受众（允许 `saier-macos` 请求 `storage.yunle.fun`）；复用统一页面                             |
+| 云绘 Web       | `useYunlefunAuth` 已用 `@yunlefun/auth`，`storageOAuth.ts` 与 `useYunlefunCloudFiles` 已接入公共 COS 并完全遵循 `quota.singleFileLimitBytes`          | 保留现有回调和用户数据。与桌面 `studio-project` 保持 `kind` 隔离                                            |
+| macOS 原生版   | macOS 15 起，`fun.yunle.saier`，SwiftPM 锁定 `ylf 0.5.0`；已实现单 `saier-macos` 多资源授权、`YunleStorageClient`、COS + 会员 Google Drive 抽象提供方 | 在 `YunLeFun/api` 为 `saier-macos` 放开 `storage.yunle.fun` 与 `studio-project` 策略；Developer ID 真机验收 |
+| SDL3 桌面版    | 覆盖 Windows、Linux 与另一套 macOS 壳。云乐坊公共仓库的 `packages/rs` 是 CLI                                                                          | 先确认登录需求，届时补 Rust 认证包，独立登记各端                                                            |
+| 云端 AI        | Web 水印分析已有专用入口。macOS 操作助手原型由用户自配 DeepSeek Key                                                                                   | 会员托管服务单独评测、授权和计费，保留原型与托管服务的边界                                                  |
 
 ## SDK 应该统一什么 {#sdk}
 
@@ -64,7 +64,7 @@ title: 云乐坊统一账号与客户端登录
 
 ### 各端如何接收回调
 
-- **macOS 原生版**用 `ASWebAuthenticationSession` 的 [HTTPS 回调](https://developer.apple.com/documentation/authenticationservices/aswebauthenticationsession/callback/https%28host%3Apath%3A%29)。为原生包单独配置 [Associated Domains](https://developer.apple.com/documentation/xcode/supporting-associated-domains) 的 `webcredentials:saier.yunle.fun`、匹配的签名描述文件和站点 `/.well-known/apple-app-site-association`。用实际签名的应用标识核对 AASA，避免给 `fun.yunle.saier` 兼容壳附加同一权限。回调页不加载统计或第三方资源，禁缓存、禁外发 Referer，边缘日志移除查询串。
+- **macOS 原生版**用 `ASWebAuthenticationSession` 的 [HTTPS 回调](https://developer.apple.com/documentation/authenticationservices/aswebauthenticationsession/callback/https%28host%3Apath%3A%29)。为主包 `fun.yunle.saier` 单独配置 [Associated Domains](https://developer.apple.com/documentation/xcode/supporting-associated-domains) 的 `webcredentials:saier.yunle.fun`、匹配的签名描述文件和站点 `/.well-known/apple-app-site-association`。用实际签名的应用标识核对 AASA，避免给 `fun.yunle.saier.sdl`（SDL3 兼容壳）附加同一权限。回调页不加载统计或第三方资源，禁缓存、禁外发 Referer，边缘日志移除查询串。
 - **Windows、Linux 及兼容壳**按平台分配 ID。能验证应用归属时优先使用受系统保护的 HTTPS 回调。其他桌面环境建议系统浏览器加临时回环端口。当前签发器精确匹配完整回调，尚不能直接使用动态端口。先在授权与换票两端落实 [RFC 8252 §7.3](https://www.rfc-editor.org/rfc/rfc8252.html#section-7.3)，仅对登记的回环 IP 允许端口变化，换票时精确匹配本次 URI。只监听回环地址，完成、取消或超时即关闭。
 - **兼容方案**可为无法关联域名的平台另行登记反向域名私有 scheme，要求明确同意和 PKCE。任何回调失败都不自动换协议。现有 `/desktop-auth` 是独立设备授权和 DPoP 通道，不能互换令牌。仅在无合适浏览器或输入受限时另评估[设备授权](https://www.rfc-editor.org/rfc/rfc8628.html)和 [DPoP](https://www.rfc-editor.org/rfc/rfc9449.html)。
 
@@ -120,7 +120,7 @@ let client = YunleAuthClient(config: config, loadOnInit: false)
 
 **macOS 开放前检查**
 
-1. `saier-macos`、AASA（`QT792GAY4C.fun.yunle.saier.native`）与单一 `/auth/macos/callback`（含 `no-store`、`no-referrer`、`CSP default-src 'none'`）已上线；开放云画稿前，需在 `YunLeFun/api` 为 `saier-macos` 允许 `resource=https://storage.yunle.fun`（无需新增第二个 `client_id`），并配置 `kind: "studio-project"`（`application/vnd.saier.project`，与 Web `kind: "project"` 严格隔离，单文件上限由通用会员 `quota.singleFileLimitBytes` 裁决）。
+1. `saier-macos`、AASA（`QT792GAY4C.fun.yunle.saier`）与单一 `/auth/macos/callback`（含 `no-store`、`no-referrer`、`CSP default-src 'none'`）已上线；开放云画稿前，需在 `YunLeFun/api` 为 `saier-macos` 允许 `resource=https://storage.yunle.fun`（无需新增第二个 `client_id`），并配置 `kind: "studio-project"`（`application/vnd.saier.project`，与 Web `kind: "project"` 严格隔离，单文件上限由通用会员 `quota.singleFileLimitBytes` 裁决）。
 2. 平台凭据仅访问 Auth 与 `GET https://api.yunle.fun/v1/account/membership`，COS 存储凭据（通过自包含抽象 `YunleStorageClient`）仅访问 Auth 与 `https://api.yunle.fun/v1/storage`（OAuth `resource` / JWT `aud` 仍为 `https://storage.yunle.fun`）；签名直传 URL 禁止携带云乐坊 `Authorization` 头且拦截重定向与非 HTTPS 目标。外部云盘（如会员专属 Google Drive，使用 `SaierGoogleDriveClientID` / `SaierGoogleDriveRedirectURI` 与 PKCE S256 + `uploadType=resumable`）仅向有效云乐坊会员开放，使用独立凭据：冷启动或网络暂不可用时保留 Keychain 凭据并暂挂访问，仅在确认会员失效、过期、主动断开或换号退出时彻底清理。
 3. 按[发布说明](./release-engineering#native-login)配置 Developer ID 描述文件。应用只有读到自身签名内的 `webcredentials:saier.yunle.fun` 才启用登录与云画稿。无关联域名的构建保留完整离线游客绘画功能。
 4. `SaierAccountStoreTests`（含会员状态、401 单次刷新、同 UID `reauthRequired` 失效隔离、A/B 切号期刷新代次隔离与会员变更钩子）、`SaierCloudArtworkStoreTests`（含单 `saier-macos` 多资源隔离、`subjectValidator` 跨账号拦截、锁屏防复活、通用会员 >200 MiB 动态与未缓存配额预取、降级后超大旧稿保留与删除、Google Drive PKCE/刷新/流式上传/401 下载重试/会员门禁、串行操作锁与并发取消箱）与 Rust 存储/工作台有界解压及非破坏只读导出测试共同构成回归防线。签名包另用[受管测试账号](./test-accounts)完成首次同意、取消、重启恢复、切号、断网退出与云画稿实测。

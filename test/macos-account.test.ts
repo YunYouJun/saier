@@ -20,7 +20,7 @@ function headers(path: string) {
 describe('native macOS sign-in on the public site', () => {
   it('associates only the native bundle with the HTTPS callback host', () => {
     const path = '/.well-known/apple-app-site-association'
-    expect(JSON.parse(read(`site/public${path}`)).webcredentials.apps).toEqual(['QT792GAY4C.fun.yunle.saier.native'])
+    expect(JSON.parse(read(`site/public${path}`)).webcredentials.apps).toEqual(['QT792GAY4C.fun.yunle.saier'])
     expect(headers(path)['content-type']).toBe('application/json')
   })
 

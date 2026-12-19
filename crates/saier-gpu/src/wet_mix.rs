@@ -6,8 +6,8 @@ use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
 use saier_brush::{
-    touched_tile_range_for_dab, touched_tile_range_for_disk, BrushDab, CustomBrushTexture,
-    CustomBrushTip, SmudgeConfig, SmudgeState,
+    touched_tile_range_for_dab, touched_tile_range_for_disk, BrushDab, ColorMixSpace,
+    CustomBrushTexture, CustomBrushTip, SmudgeConfig, SmudgeState,
 };
 use saier_scene::{
     clamp_watercolor_fringe_radius, RectU32, TileBuffer, TileCoord,
@@ -63,7 +63,7 @@ struct WetMixParamsGpu {
     pressure_color_load: f32,
     pressure_blending: f32,
     pressure_dilution: f32,
-    _pad5: u32,
+    color_mix_space: u32,
 }
 
 const _: () = {
@@ -702,7 +702,7 @@ impl GpuWetMixSession {
             pressure_color_load: config.pressure_color_load.clamp(0.0, 1.0),
             pressure_blending: config.pressure_blending.clamp(0.0, 1.0),
             pressure_dilution: config.pressure_dilution.clamp(0.0, 1.0),
-            _pad5: 0,
+            color_mix_space: u32::from(config.color_mix_space == ColorMixSpace::Srgb),
         };
         let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("saier-wet-mix-params"),

@@ -165,6 +165,8 @@ pub struct BrushPackagePresetV1 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pigment_mix: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_mix_space: Option<crate::pigment::ColorMixSpace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pigment_luminance_preserve: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub water_amount: Option<f32>,
@@ -766,6 +768,7 @@ pub fn parse_brush_package_json(json: &str) -> Result<DecodedBrushPackage, Brush
                         || tool_hint.as_deref().is_some_and(id_implies_binary_mode)
                 }),
                 pigment_mix: p.pigment_mix.unwrap_or(0.0).clamp(0.0, 1.0),
+                color_mix_space: p.color_mix_space.unwrap_or_default(),
                 pigment_luminance_preserve: p
                     .pigment_luminance_preserve
                     .unwrap_or(DEFAULT_PIGMENT_LUMINANCE_PRESERVE)
@@ -936,6 +939,8 @@ fn preset_to_package_v1(preset: &BrushPreset) -> BrushPackagePresetV1 {
             None
         },
         pigment_mix: (preset.pigment_mix > 0.0).then_some(preset.pigment_mix.clamp(0.0, 1.0)),
+        color_mix_space: (preset.color_mix_space != crate::pigment::ColorMixSpace::Linear)
+            .then_some(preset.color_mix_space),
         pigment_luminance_preserve: (preset.pigment_mix > 0.0
             || (preset.pigment_luminance_preserve - DEFAULT_PIGMENT_LUMINANCE_PRESERVE).abs()
                 > 1e-4)

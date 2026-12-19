@@ -1,9 +1,148 @@
 //! 6-band smooth visible-spectrum Kubelka-Munk optical pigment mixing with
-//! linear residual preservation and Rec.709 relative luminance correction.
+//! linear residual preservation and Rec.709 relative luminance correction,
+//! plus optional gamma-encoded sRGB mixing matching PaintTool SAI / SAI2.
 //!
 //! Zero third-party dependencies; uses public-domain Kubelka-Munk equations
 //! (`K/S = (1 - R)^2 / (2 R)`) over 6 broadband primary reflectance spectra whose
 //! rows sum strictly to `1.0` so pure white `(1, 1, 1)` maps identically to `[1; 6]`.
+
+use serde::{Deserialize, Serialize};
+
+/// Color space used for non-optical RGB color mixing and dab compositing.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorMixSpace {
+    /// Physically linear light RGB interpolation.
+    #[default]
+    Linear,
+    /// Gamma-encoded sRGB interpolation matching PaintTool SAI / SAI2.
+    Srgb,
+}
+
+#[inline]
+#[must_use]
+fn srgb_to_linear_channel(c: f32) -> f32 {
+    let x = c.clamp(0.0, 1.0);
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+#[must_use]
+fn linear_to_srgb_channel(c: f32) -> f32 {
+    let x = c.clamp(0.0, 1.0);
+    if x <= 0.003_130_8 {
+        12.92 * x
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Mixes two linear-RGB colors (`a`, `b`) at weight `t` in `[0.0, 1.0]` inside
+/// gamma-encoded sRGB space (matching PaintTool SAI / SAI2 digital mixing),
+/// returning linear RGB.
+#[inline]
+#[must_use]
+pub fn mix_srgb_linear_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let a = [
+        a[0].clamp(0.0, 1.0),
+        a[1].clamp(0.0, 1.0),
+        a[2].clamp(0.0, 1.0),
+    ];
+    let b = [
+        b[0].clamp(0.0, 1.0),
+        b[1].clamp(0.0, 1.0),
+        b[2].clamp(0.0, 1.0),
+    ];
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return a;
+    }
+    if t >= 1.0 {
+        return b;
+    }
+    let inv_t = 1.0 - t;
+    let sr = linear_to_srgb_channel(a[0]) * inv_t + linear_to_srgb_channel(b[0]) * t;
+    let sg = linear_to_srgb_channel(a[1]) * inv_t + linear_to_srgb_channel(b[1]) * t;
+    let sb = linear_to_srgb_channel(a[2]) * inv_t + linear_to_srgb_channel(b[2]) * t;
+    [
+        srgb_to_linear_channel(sr).clamp(0.0, 1.0),
+        srgb_to_linear_channel(sg).clamp(0.0, 1.0),
+        srgb_to_linear_channel(sb).clamp(0.0, 1.0),
+    ]
+}
+
+/// Composites a straight linear-RGB source with coverage `src_alpha` over a
+/// premultiplied linear-RGB destination pixel `dst_premul`, interpolating color
+/// in gamma-encoded sRGB space to match PaintTool SAI / SAI2.
+#[inline]
+#[must_use]
+pub fn composite_srgb_over_premul(
+    dst_premul: [f32; 4],
+    src_straight_rgb: [f32; 3],
+    src_alpha: f32,
+    lock_alpha: bool,
+) -> [f32; 4] {
+    let sa = src_alpha.clamp(0.0, 1.0);
+    if sa <= 0.0 {
+        return dst_premul;
+    }
+    let dst_a = dst_premul[3].clamp(0.0, 1.0);
+    if lock_alpha && dst_a <= 1e-5 {
+        return dst_premul;
+    }
+    let src_rgb = [
+        src_straight_rgb[0].clamp(0.0, 1.0),
+        src_straight_rgb[1].clamp(0.0, 1.0),
+        src_straight_rgb[2].clamp(0.0, 1.0),
+    ];
+    if dst_a <= 1e-5 || sa >= 1.0 {
+        let inv_sa = 1.0 - sa;
+        if lock_alpha {
+            return [
+                (src_rgb[0] * sa * dst_a + dst_premul[0] * inv_sa).clamp(0.0, 1.0),
+                (src_rgb[1] * sa * dst_a + dst_premul[1] * inv_sa).clamp(0.0, 1.0),
+                (src_rgb[2] * sa * dst_a + dst_premul[2] * inv_sa).clamp(0.0, 1.0),
+                dst_premul[3],
+            ];
+        }
+        return [
+            (src_rgb[0] * sa + dst_premul[0] * inv_sa).clamp(0.0, 1.0),
+            (src_rgb[1] * sa + dst_premul[1] * inv_sa).clamp(0.0, 1.0),
+            (src_rgb[2] * sa + dst_premul[2] * inv_sa).clamp(0.0, 1.0),
+            (sa + dst_a * inv_sa).clamp(0.0, 1.0),
+        ];
+    }
+
+    let inv_dst_a = 1.0 / dst_a;
+    let dst_straight = [
+        (dst_premul[0] * inv_dst_a).clamp(0.0, 1.0),
+        (dst_premul[1] * inv_dst_a).clamp(0.0, 1.0),
+        (dst_premul[2] * inv_dst_a).clamp(0.0, 1.0),
+    ];
+    if lock_alpha {
+        let mixed = mix_srgb_linear_rgb(dst_straight, src_rgb, sa);
+        return [
+            (mixed[0] * dst_a).clamp(0.0, 1.0),
+            (mixed[1] * dst_a).clamp(0.0, 1.0),
+            (mixed[2] * dst_a).clamp(0.0, 1.0),
+            dst_premul[3],
+        ];
+    }
+
+    let out_a = (sa + dst_a * (1.0 - sa)).clamp(0.0, 1.0);
+    let t_srgb = (sa / out_a).clamp(0.0, 1.0);
+    let mixed = mix_srgb_linear_rgb(dst_straight, src_rgb, t_srgb);
+    [
+        (mixed[0] * out_a).clamp(0.0, 1.0),
+        (mixed[1] * out_a).clamp(0.0, 1.0),
+        (mixed[2] * out_a).clamp(0.0, 1.0),
+        out_a,
+    ]
+}
 
 /// Default Rec.709 luminance preservation factor for pigment mixing (`0.0..=1.0`).
 pub const DEFAULT_PIGMENT_LUMINANCE_PRESERVE: f32 = 0.35;
@@ -608,5 +747,81 @@ mod tests {
             );
             assert_eq!(opaque, [1.0, 1.0, 1.0, 1.0]);
         }
+    }
+
+    #[test]
+    fn srgb_mix_identity_endpoints_symmetry_and_blue_yellow_neutral() {
+        let palette = [
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 1.0, 0.0],
+        ];
+        for &c in &palette {
+            for &t in &[0.0, 0.25, 0.5, 0.75, 1.0] {
+                let m = mix_srgb_linear_rgb(c, c, t);
+                for ch in 0..3 {
+                    assert!((m[ch] - c[ch]).abs() < 1e-5);
+                }
+            }
+        }
+        for &a in &palette {
+            for &b in &palette {
+                let m0 = mix_srgb_linear_rgb(a, b, 0.0);
+                let m1 = mix_srgb_linear_rgb(a, b, 1.0);
+                for ch in 0..3 {
+                    assert!((m0[ch] - a[ch]).abs() < 1e-5);
+                    assert!((m1[ch] - b[ch]).abs() < 1e-5);
+                }
+                let ab = mix_srgb_linear_rgb(a, b, 0.35);
+                let ba = mix_srgb_linear_rgb(b, a, 0.65);
+                for ch in 0..3 {
+                    assert!((ab[ch] - ba[ch]).abs() < 1e-5);
+                }
+            }
+        }
+
+        // Pure blue + pure yellow at 50% mixes to exact sRGB (0.5, 0.5, 0.5) => linear ~0.214041.
+        let by = mix_srgb_linear_rgb([0.0, 0.0, 1.0], [1.0, 1.0, 0.0], 0.5);
+        let expected_lin = srgb_to_linear_channel(0.5);
+        for ch in 0..3 {
+            assert!(
+                (by[ch] - expected_lin).abs() < 1e-5,
+                "expected neutral sRGB mid-grey linear {expected_lin}, got {by:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn composite_srgb_over_premul_opaque_semi_and_lock_alpha() {
+        let yellow = [1.0, 1.0, 0.0, 1.0];
+        let blue = [0.0, 0.0, 1.0];
+        let opaque_mix = composite_srgb_over_premul(yellow, blue, 0.5, false);
+        let expected_lin = srgb_to_linear_channel(0.5);
+        assert!((opaque_mix[3] - 1.0).abs() < 1e-6);
+        for &c in opaque_mix.iter().take(3) {
+            assert!((c - expected_lin).abs() < 1e-5);
+        }
+
+        // Semi-transparent dst_a = 0.5, src_a = 0.5 => out_a = 0.75, t_srgb = 0.5 / 0.75 = 2/3.
+        let semi_dst = [0.5, 0.5, 0.0, 0.5];
+        let semi_out = composite_srgb_over_premul(semi_dst, blue, 0.5, false);
+        assert!((semi_out[3] - 0.75).abs() < 1e-6);
+        let expected_semi = mix_srgb_linear_rgb([1.0, 1.0, 0.0], blue, 0.5 / 0.75);
+        for ch in 0..3 {
+            assert!((semi_out[ch] - expected_semi[ch] * 0.75).abs() < 1e-5);
+            assert!(semi_out[ch] <= semi_out[3] + 1e-6);
+        }
+
+        let locked = composite_srgb_over_premul(semi_dst, blue, 0.5, true);
+        assert!((locked[3] - 0.5).abs() < 1e-6);
+        for &c in locked.iter().take(3) {
+            assert!((c - expected_lin * 0.5).abs() < 1e-5);
+        }
+
+        let locked_empty = composite_srgb_over_premul([0.0; 4], blue, 0.5, true);
+        assert_eq!(locked_empty, [0.0; 4]);
     }
 }

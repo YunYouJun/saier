@@ -83,6 +83,7 @@
     "binaryMode": { "type": "boolean" },
     "density": { "type": "number", "minimum": 0, "maximum": 1 },
     "pigmentMix": { "type": "number", "minimum": 0, "maximum": 1 },
+    "colorMixSpace": { "type": "string", "enum": ["linear", "srgb"] },
     "pigmentLuminancePreserve": { "type": "number", "minimum": 0, "maximum": 1 },
     "waterAmount": { "type": "number", "minimum": 0, "maximum": 1 },
     "waterDiffusion": { "type": "number", "minimum": 0, "maximum": 1 },

@@ -9,8 +9,8 @@ use egui::{
 };
 
 use saier_brush::{
-    BrushTextureKind, DualBrushBlendMode, GlobalPressureCurve, LiquifyMode, PressureCurvePreset,
-    VectorEraseMode,
+    BrushTextureKind, ColorMixSpace, DualBrushBlendMode, GlobalPressureCurve, LiquifyMode,
+    PressureCurvePreset, VectorEraseMode,
 };
 use saier_scene::{
     build_curve_lut, linear_to_srgb_u8, AdjustmentSpec, BlendMode, ColorGamut, NodeId,
@@ -152,6 +152,7 @@ pub struct UiRuntimeState {
     pub brush_icons_rev: u64,
     pub brush_icon_picker_open: bool,
     pub wet_mix_pro: bool,
+    pub last_optical_pigment_mix: f32,
     pub custom_icon_glyph_input: String,
     pub custom_icon_path_input: String,
     pub rename_preset_buf: String,
@@ -230,6 +231,7 @@ impl Default for UiRuntimeState {
             brush_icons_rev: 0,
             brush_icon_picker_open: false,
             wet_mix_pro: false,
+            last_optical_pigment_mix: 1.0,
             custom_icon_glyph_input: String::new(),
             custom_icon_path_input: String::new(),
             rename_preset_buf: String::new(),
@@ -3080,6 +3082,76 @@ fn render_brush_properties_section(
             |v| actions.push(StudioAction::SetWatercolorPersistence(v)),
         );
 
+        if vm.brush_pigment_mix > 1e-4 {
+            state.last_optical_pigment_mix = vm.brush_pigment_mix.clamp(0.15, 1.0);
+        }
+        let is_optical = vm.brush_pigment_mix > 1e-4;
+        let is_srgb = !is_optical && vm.brush_color_mix_space == ColorMixSpace::Srgb;
+        let is_linear = !is_optical && vm.brush_color_mix_space == ColorMixSpace::Linear;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(loc.pick("混色模式", "Mix Mode"))
+                    .size(10.5)
+                    .color(p.text_muted),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .selectable_label(is_optical, loc.pick("光学 KM", "Optical"))
+                    .on_hover_text(loc.pick(
+                        "6 波段光谱减色混色（蓝+黄 → 绿）",
+                        "6-band Kubelka-Munk optical pigment mix (blue + yellow -> green)",
+                    ))
+                    .clicked()
+                    && !is_optical
+                {
+                    actions.push(StudioAction::SetBrushPigmentMix(
+                        state.last_optical_pigment_mix.clamp(0.15, 1.0),
+                    ));
+                }
+                if ui
+                    .selectable_label(is_linear, loc.pick("线性 RGB", "Linear"))
+                    .on_hover_text(loc.pick(
+                        "物理线性光 RGB 插值（不偏绿、过渡通透）",
+                        "Physically linear-light RGB mixing (neutral, clean gradients)",
+                    ))
+                    .clicked()
+                    && !is_linear
+                {
+                    actions.push(StudioAction::SetBrushPigmentMix(0.0));
+                    actions.push(StudioAction::SetBrushColorMixSpace(ColorMixSpace::Linear));
+                }
+                if ui
+                    .selectable_label(is_srgb, loc.pick("SAI2 经典", "SAI2 sRGB"))
+                    .on_hover_text(loc.pick(
+                        "sRGB gamma 空间混色，匹配 PaintTool SAI2（蓝+黄 → 柔和灰）",
+                        "Gamma-encoded sRGB mixing matching PaintTool SAI2 (blue + yellow -> soft neutral)",
+                    ))
+                    .clicked()
+                    && !is_srgb
+                {
+                    actions.push(StudioAction::SetBrushPigmentMix(0.0));
+                    actions.push(StudioAction::SetBrushColorMixSpace(ColorMixSpace::Srgb));
+                }
+            });
+        });
+        if is_optical {
+            let mut pigment_mix = vm.brush_pigment_mix;
+            slider_row(
+                ui,
+                p,
+                loc.pick("光学强度", "Optical Mix"),
+                &format!("{:.0}%", pigment_mix * 100.0),
+                &mut pigment_mix,
+                0.0..=1.0,
+                |v| {
+                    if v > 1e-4 {
+                        state.last_optical_pigment_mix = v.clamp(0.15, 1.0);
+                    }
+                    actions.push(StudioAction::SetBrushPigmentMix(v));
+                },
+            );
+        }
+
         if vm.sai2_compact_brush_panel {
             let mut keep_op = vm.brush_keep_opacity;
             if ui
@@ -3182,16 +3254,6 @@ fn render_brush_properties_section(
                         |v| actions.push(StudioAction::SetWatercolorWetEdge(v)),
                     );
                 }
-                let mut pigment_mix = vm.brush_pigment_mix;
-                slider_row(
-                    ui,
-                    p,
-                    loc.pick("光学颜料混色 (KM)", "Optical Pigment Mix (KM)"),
-                    &format!("{:.0}%", pigment_mix * 100.0),
-                    &mut pigment_mix,
-                    0.0..=1.0,
-                    |v| actions.push(StudioAction::SetBrushPigmentMix(v)),
-                );
                 if vm.brush_pigment_mix > 1e-4 {
                     let mut lum_preserve = vm.brush_pigment_luminance_preserve;
                     slider_row(

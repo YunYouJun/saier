@@ -185,3 +185,76 @@ fn composite_pigment_over_premul(
         out_a,
     );
 }
+
+fn mix_srgb_linear_rgb(a_in: vec3<f32>, b_in: vec3<f32>, t_in: f32) -> vec3<f32> {
+    let a = clamp(a_in, vec3<f32>(0.0), vec3<f32>(1.0));
+    let b = clamp(b_in, vec3<f32>(0.0), vec3<f32>(1.0));
+    let t = clamp(t_in, 0.0, 1.0);
+    if (t <= 0.0) {
+        return a;
+    }
+    if (t >= 1.0) {
+        return b;
+    }
+    let inv_t = 1.0 - t;
+    let sr = linear_to_srgb_channel(a.r) * inv_t + linear_to_srgb_channel(b.r) * t;
+    let sg = linear_to_srgb_channel(a.g) * inv_t + linear_to_srgb_channel(b.g) * t;
+    let sb = linear_to_srgb_channel(a.b) * inv_t + linear_to_srgb_channel(b.b) * t;
+    return clamp(
+        vec3<f32>(
+            srgb_to_linear_channel(sr),
+            srgb_to_linear_channel(sg),
+            srgb_to_linear_channel(sb),
+        ),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+}
+
+fn composite_srgb_over_premul(
+    dst_premul: vec4<f32>,
+    src_straight_rgb: vec3<f32>,
+    src_alpha: f32,
+    lock_alpha: bool,
+) -> vec4<f32> {
+    let sa = clamp(src_alpha, 0.0, 1.0);
+    if (sa <= 0.0) {
+        return dst_premul;
+    }
+    let dst_a = clamp(dst_premul.a, 0.0, 1.0);
+    if (lock_alpha && dst_a <= 1e-5) {
+        return dst_premul;
+    }
+    let src_rgb = clamp(src_straight_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    if (dst_a <= 1e-5 || sa >= 1.0) {
+        let inv_sa = 1.0 - sa;
+        if (lock_alpha) {
+            return vec4<f32>(
+                clamp(src_rgb * (sa * dst_a) + dst_premul.rgb * inv_sa, vec3<f32>(0.0), vec3<f32>(1.0)),
+                dst_premul.a,
+            );
+        }
+        return vec4<f32>(
+            clamp(src_rgb * sa + dst_premul.rgb * inv_sa, vec3<f32>(0.0), vec3<f32>(1.0)),
+            clamp(sa + dst_a * inv_sa, 0.0, 1.0),
+        );
+    }
+
+    let inv_dst_a = 1.0 / dst_a;
+    let dst_straight = clamp(dst_premul.rgb * inv_dst_a, vec3<f32>(0.0), vec3<f32>(1.0));
+    if (lock_alpha) {
+        let mixed = mix_srgb_linear_rgb(dst_straight, src_rgb, sa);
+        return vec4<f32>(
+            clamp(mixed * dst_a, vec3<f32>(0.0), vec3<f32>(1.0)),
+            dst_premul.a,
+        );
+    }
+
+    let out_a = clamp(sa + dst_a * (1.0 - sa), 0.0, 1.0);
+    let t_srgb = clamp(sa / out_a, 0.0, 1.0);
+    let mixed = mix_srgb_linear_rgb(dst_straight, src_rgb, t_srgb);
+    return vec4<f32>(
+        clamp(mixed * out_a, vec3<f32>(0.0), vec3<f32>(1.0)),
+        out_a,
+    );
+}

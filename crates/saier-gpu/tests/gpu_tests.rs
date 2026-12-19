@@ -5078,3 +5078,170 @@ fn m12_04_codex_round10_gpu_binary_1px_subpixel_anchor_parity() {
         );
     }
 }
+
+#[test]
+fn srgb_color_mix_space_matches_cpu_on_brush_stamp_and_wet_mix() {
+    use saier_brush::{
+        apply_mixing_dab, rasterize_dab_into_tile_with_tip, BrushDab, ColorMixSpace, SmudgeConfig,
+        SmudgeState,
+    };
+
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+    let coord = TileCoord { x: 0, y: 0 };
+    let yellow_base = fill_solid_tile([1.0, 1.0, 0.0, 1.0]);
+
+    let dab_srgb = BrushDab {
+        x: 128.0,
+        y: 128.0,
+        radius: 28.0,
+        opacity: 0.5,
+        hardness: 0.75,
+        color: [0.0, 0.0, 1.0, 1.0],
+        pigment_mix: 0.0,
+        color_mix_space: ColorMixSpace::Srgb,
+        ..BrushDab::default()
+    };
+    let packed = GpuLiveDab::from_brush_dab(&dab_srgb);
+    assert_ne!(packed.flags & 0x80, 0, "expected sRGB mix flag bit 7 set");
+
+    let mut cpu_stamp = yellow_base.clone();
+    rasterize_dab_into_tile_with_tip(
+        &mut cpu_stamp,
+        coord,
+        &dab_srgb,
+        false,
+        false,
+        None,
+        None,
+        None,
+    );
+    let gpu_stamp = engine
+        .dispatch_brush_dabs_on_tile(&yellow_base, coord, &[dab_srgb], false, false)
+        .expect("WGSL brush_stamp sRGB mix dispatch");
+    assert_tile_parity(&cpu_stamp, &gpu_stamp, 257, "brush_stamp_srgb_mix");
+
+    let semi_yellow = fill_solid_tile([1.0, 1.0, 0.0, 0.5]);
+    let mut cpu_lock = semi_yellow.clone();
+    rasterize_dab_into_tile_with_tip(
+        &mut cpu_lock,
+        coord,
+        &dab_srgb,
+        false,
+        true,
+        None,
+        None,
+        None,
+    );
+    let gpu_lock = engine
+        .dispatch_brush_dabs_on_tile(&semi_yellow, coord, &[dab_srgb], false, true)
+        .expect("WGSL brush_stamp sRGB lock_alpha dispatch");
+    assert_tile_parity(&cpu_lock, &gpu_lock, 257, "brush_stamp_srgb_lock_alpha");
+
+    // Wet-mix compute parity for ColorMixSpace::Srgb.
+    let cfg = SmudgeConfig {
+        persistence: 0.72,
+        strength: 0.82,
+        hardness: 0.5,
+        blending: 0.55,
+        dilution: 0.42,
+        pigment_mix: 0.0,
+        color_mix_space: ColorMixSpace::Srgb,
+        paint_load: [0.0, 0.0, 1.0, 0.8],
+        ..SmudgeConfig::default()
+    };
+    let dabs = vec![
+        BrushDab {
+            x: 112.0,
+            y: 128.0,
+            radius: 18.0,
+            opacity: 0.8,
+            hardness: 0.5,
+            color: [0.0, 0.0, 1.0, 1.0],
+            color_mix_space: ColorMixSpace::Srgb,
+            ..BrushDab::default()
+        },
+        BrushDab {
+            x: 132.0,
+            y: 128.0,
+            radius: 18.0,
+            opacity: 0.8,
+            hardness: 0.5,
+            color: [0.0, 0.0, 1.0, 1.0],
+            color_mix_space: ColorMixSpace::Srgb,
+            ..BrushDab::default()
+        },
+    ];
+    let mut cpu_tiles = std::collections::HashMap::new();
+    cpu_tiles.insert(coord, yellow_base.clone());
+    let mut cpu_state = SmudgeState::new();
+    for dab in &dabs {
+        apply_mixing_dab(
+            &mut cpu_tiles,
+            None,
+            &mut cpu_state,
+            &cfg,
+            dab,
+            false,
+            None,
+            None,
+            None,
+        );
+    }
+    let mut session = engine.begin_wet_mix_session(256, 256, cfg, false, false, None, None);
+    assert!(session.ensure_tile_uploaded(coord, Some(&yellow_base), None, None));
+    session.submit_dabs(&dabs);
+    let (gpu_tiles_vec, _final_state) = session
+        .finish_and_readback()
+        .expect("readback sRGB wet-mix");
+    let gpu_tiles: HashMap<TileCoord, TileBuffer> = gpu_tiles_vec.into_iter().collect();
+    let gpu_wet = gpu_tiles.get(&coord).expect("wet-mix tile present");
+    assert_tile_parity(
+        cpu_tiles.get(&coord).unwrap(),
+        gpu_wet,
+        257,
+        "wet_mix_srgb_mix",
+    );
+}
+
+#[test]
+fn present_renderer_lazily_allocates_and_shrinks_aux_layer_textures() {
+    let engine = match GpuEngine::new_headless(GpuConfig::default()) {
+        Ok(e) => e,
+        Err(GpuError::NoAdapter) => return,
+        Err(err) => panic!("unexpected GPU init error: {err}"),
+    };
+    let (w, h) = (1024u32, 1024u32);
+    let mut renderer = engine
+        .create_present_renderer(wgpu::TextureFormat::Bgra8UnormSrgb, w, h)
+        .expect("create renderer");
+
+    // Only committed_tex allocates full canvas dimensions initially.
+    assert_eq!(
+        renderer.allocated_layer_dimensions_for_test(),
+        [(w, h), (1, 1), (1, 1), (1, 1)]
+    );
+
+    // Zero-filled proposal upload must stay 1x1.
+    let zero_buf = vec![0u8; (w as usize) * (h as usize) * 4];
+    renderer.upload_proposal_for_test(&engine.queue, &zero_buf);
+    assert_eq!(renderer.allocated_layer_dimensions_for_test()[2], (1, 1));
+
+    // Non-zero proposal upload promotes proposal_tex to (w, h).
+    let mut non_zero = zero_buf.clone();
+    non_zero[3] = 255;
+    renderer.upload_proposal_for_test(&engine.queue, &non_zero);
+    assert_eq!(renderer.allocated_layer_dimensions_for_test()[2], (w, h));
+
+    // Clearing proposal back to all-zero releases back to 1x1 placeholder.
+    renderer.upload_proposal_for_test(&engine.queue, &zero_buf);
+    assert_eq!(renderer.allocated_layer_dimensions_for_test()[2], (1, 1));
+
+    // Drawing a live dab lazily promotes live_stroke to (w, h).
+    let dab = GpuLiveDab::from_brush_dab(&saier_brush::BrushDab::default());
+    let _ = renderer.exercise_live_stroke_for_test(&engine.device, &engine.queue, &[dab]);
+    assert_eq!(renderer.allocated_layer_dimensions_for_test()[3], (w, h));
+}

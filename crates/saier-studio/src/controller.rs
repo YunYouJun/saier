@@ -15,11 +15,11 @@ use saier_brush::{
     simplify_polyline_rdp, split_vector_stroke_at_anchor, stamp_media_dab_with_tips_and_alpha_lock,
     touched_tile_range_for_dab, touched_tile_range_for_disk, transform_tilt_to_doc,
     transform_vector_stroke, try_vectorize_rgba_to_strokes, try_vectorize_tiles_to_strokes,
-    AbrExtractOptions, BrushDab, BrushPreset, BrushTextureKind, CustomBrushTexture, CustomBrushTip,
-    DabGenerator, DualBrushBlendMode, GlobalPressureCurve, LiquifyMode, LiquifyParams,
-    MediaPhysicsParams, PressureCurve, PressureCurvePreset, SmudgeConfig, SmudgeState, Stabilizer,
-    StrokePoint, StrokePredictor, VectorEraseMode, VectorRasterLimits, VectorizeOptions,
-    DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+    AbrExtractOptions, BrushDab, BrushPreset, BrushTextureKind, ColorMixSpace, CustomBrushTexture,
+    CustomBrushTip, DabGenerator, DualBrushBlendMode, GlobalPressureCurve, LiquifyMode,
+    LiquifyParams, MediaPhysicsParams, PressureCurve, PressureCurvePreset, SmudgeConfig,
+    SmudgeState, Stabilizer, StrokePoint, StrokePredictor, VectorEraseMode, VectorRasterLimits,
+    VectorizeOptions, DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
 };
 use saier_command::{
     AuthorKind, CommitId, DocumentStore, KernelCommand, LiveStrokeSession, NodeKind,
@@ -640,6 +640,7 @@ pub struct StudioViewModel {
     pub can_adjust_pressure_mix: bool,
     pub brush_keep_opacity: bool,
     pub brush_pigment_mix: f32,
+    pub brush_color_mix_space: ColorMixSpace,
     pub brush_pigment_luminance_preserve: f32,
     pub brush_water_amount: f32,
     pub brush_water_diffusion: f32,
@@ -990,6 +991,7 @@ pub enum StudioAction {
     SetBrushColorAmount(f32),
     SetBrushKeepOpacity(bool),
     SetBrushPigmentMix(f32),
+    SetBrushColorMixSpace(ColorMixSpace),
     SetBrushPigmentLuminancePreserve(f32),
     SetBrushWaterAmount(f32),
     SetBrushWaterDiffusion(f32),
@@ -2827,6 +2829,7 @@ struct ToolBrushProfile {
     keep_opacity: bool,
     binary_mode: bool,
     pigment_mix: f32,
+    color_mix_space: ColorMixSpace,
     pigment_luminance_preserve: f32,
     water_amount: f32,
     water_diffusion: f32,
@@ -2900,6 +2903,7 @@ impl ToolBrushProfile {
                     keep_opacity: false,
                     binary_mode: false,
                     pigment_mix: p.pigment_mix,
+                    color_mix_space: p.color_mix_space,
                     pigment_luminance_preserve: p.pigment_luminance_preserve,
                     water_amount: p.water_amount,
                     water_diffusion: p.water_diffusion,
@@ -2970,6 +2974,7 @@ impl ToolBrushProfile {
                     keep_opacity: false,
                     binary_mode: false,
                     pigment_mix: p.pigment_mix,
+                    color_mix_space: p.color_mix_space,
                     pigment_luminance_preserve: p.pigment_luminance_preserve,
                     water_amount: p.water_amount,
                     water_diffusion: p.water_diffusion,
@@ -3044,6 +3049,7 @@ impl ToolBrushProfile {
                     keep_opacity: p.keep_opacity,
                     binary_mode: false,
                     pigment_mix: p.pigment_mix,
+                    color_mix_space: p.color_mix_space,
                     pigment_luminance_preserve: p.pigment_luminance_preserve,
                     water_amount: p.water_amount,
                     water_diffusion: p.water_diffusion,
@@ -3114,6 +3120,7 @@ impl ToolBrushProfile {
                     keep_opacity: false,
                     binary_mode: false,
                     pigment_mix: p.pigment_mix,
+                    color_mix_space: p.color_mix_space,
                     pigment_luminance_preserve: p.pigment_luminance_preserve,
                     water_amount: p.water_amount,
                     water_diffusion: p.water_diffusion,
@@ -3184,6 +3191,7 @@ impl ToolBrushProfile {
                     keep_opacity: false,
                     binary_mode: false,
                     pigment_mix: 0.0,
+                    color_mix_space: ColorMixSpace::Linear,
                     pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
                     water_amount: 0.0,
                     water_diffusion: 0.0,
@@ -3254,6 +3262,7 @@ impl ToolBrushProfile {
                     keep_opacity: false,
                     binary_mode: false,
                     pigment_mix: 0.0,
+                    color_mix_space: ColorMixSpace::Linear,
                     pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
                     water_amount: 0.0,
                     water_diffusion: 0.0,
@@ -3322,6 +3331,7 @@ impl ToolBrushProfile {
                 keep_opacity: false,
                 binary_mode: false,
                 pigment_mix: 0.0,
+                color_mix_space: ColorMixSpace::Linear,
                 pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
                 water_amount: 0.0,
                 water_diffusion: 0.0,
@@ -3389,6 +3399,7 @@ impl ToolBrushProfile {
                 keep_opacity: false,
                 binary_mode: false,
                 pigment_mix: 0.0,
+                color_mix_space: ColorMixSpace::Linear,
                 pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
                 water_amount: 0.0,
                 water_diffusion: 0.0,
@@ -3458,6 +3469,7 @@ impl ToolBrushProfile {
                     keep_opacity: false,
                     binary_mode: true,
                     pigment_mix: 0.0,
+                    color_mix_space: ColorMixSpace::Linear,
                     pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
                     water_amount: 0.0,
                     water_diffusion: 0.0,
@@ -3526,6 +3538,7 @@ impl ToolBrushProfile {
                 keep_opacity: false,
                 binary_mode: false,
                 pigment_mix: 0.0,
+                color_mix_space: ColorMixSpace::Linear,
                 pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
                 water_amount: 0.0,
                 water_diffusion: 0.0,
@@ -3962,6 +3975,7 @@ pub struct StudioController {
     brush_keep_opacity: bool,
     brush_binary_mode: bool,
     brush_pigment_mix: f32,
+    brush_color_mix_space: ColorMixSpace,
     brush_pigment_luminance_preserve: f32,
     brush_water_amount: f32,
     brush_water_diffusion: f32,
@@ -4497,6 +4511,7 @@ impl StudioController {
             brush_keep_opacity: false,
             brush_binary_mode: false,
             brush_pigment_mix: 0.0,
+            brush_color_mix_space: ColorMixSpace::Linear,
             brush_pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
             brush_water_amount: 0.0,
             brush_water_diffusion: 0.0,
@@ -5427,6 +5442,7 @@ impl StudioController {
                 keep_opacity: self.brush_keep_opacity,
                 binary_mode: self.brush_binary_mode,
                 pigment_mix: self.brush_pigment_mix,
+                color_mix_space: self.brush_color_mix_space,
                 pigment_luminance_preserve: self.brush_pigment_luminance_preserve,
                 water_amount: self.brush_water_amount,
                 water_diffusion: self.brush_water_diffusion,
@@ -5499,6 +5515,7 @@ impl StudioController {
             self.brush_keep_opacity = prof.keep_opacity;
             self.brush_binary_mode = prof.binary_mode;
             self.brush_pigment_mix = prof.pigment_mix;
+            self.brush_color_mix_space = prof.color_mix_space;
             self.brush_pigment_luminance_preserve = prof.pigment_luminance_preserve;
             self.brush_water_amount = prof.water_amount;
             self.brush_water_diffusion = prof.water_diffusion;
@@ -8785,6 +8802,7 @@ impl StudioController {
                 ) && self.has_wet_blending()),
             brush_keep_opacity: self.brush_keep_opacity,
             brush_pigment_mix: self.brush_pigment_mix,
+            brush_color_mix_space: self.brush_color_mix_space,
             brush_pigment_luminance_preserve: self.brush_pigment_luminance_preserve,
             brush_water_amount: self.brush_water_amount,
             brush_water_diffusion: self.brush_water_diffusion,
@@ -9432,6 +9450,10 @@ impl StudioController {
             }
             StudioAction::SetBrushPigmentMix(v) => {
                 self.brush_pigment_mix = v.clamp(0.0, 1.0);
+                self.save_active_tool_profile();
+            }
+            StudioAction::SetBrushColorMixSpace(space) => {
+                self.brush_color_mix_space = space;
                 self.save_active_tool_profile();
             }
             StudioAction::SetBrushPigmentLuminancePreserve(v) => {
@@ -17687,6 +17709,7 @@ impl StudioController {
                 dilution: self.watercolor_dilution.clamp(0.0, 1.0),
                 keep_opacity: self.brush_keep_opacity,
                 pigment_mix,
+                color_mix_space: self.brush_color_mix_space,
                 pigment_luminance_preserve,
                 paint_load: [0.0, 0.0, 0.0, 0.0],
                 ..SmudgeConfig::default()
@@ -17711,6 +17734,7 @@ impl StudioController {
                 dilution: self.watercolor_dilution,
                 keep_opacity: self.brush_keep_opacity,
                 pigment_mix,
+                color_mix_space: self.brush_color_mix_space,
                 pigment_luminance_preserve,
                 paint_load: [paint_color[0], paint_color[1], paint_color[2], load_a],
             }
@@ -17792,6 +17816,7 @@ impl StudioController {
         self.brush_keep_opacity = preset.keep_opacity;
         self.brush_binary_mode = self.tool == ActiveTool::BinaryPen || preset.binary_mode;
         self.brush_pigment_mix = preset.pigment_mix.clamp(0.0, 1.0);
+        self.brush_color_mix_space = preset.color_mix_space;
         self.brush_pigment_luminance_preserve = preset.pigment_luminance_preserve.clamp(0.0, 1.0);
         self.brush_water_amount = preset.water_amount.clamp(0.0, 1.0);
         self.brush_water_diffusion = preset.water_diffusion.clamp(0.0, 1.0);
@@ -18492,6 +18517,7 @@ impl StudioController {
         preset.color_amount = self.brush_color_amount;
         preset.keep_opacity = self.brush_keep_opacity;
         preset.pigment_mix = self.brush_pigment_mix.clamp(0.0, 1.0);
+        preset.color_mix_space = self.brush_color_mix_space;
         preset.pigment_luminance_preserve = self.brush_pigment_luminance_preserve.clamp(0.0, 1.0);
         preset.water_amount = self.brush_water_amount.clamp(0.0, 1.0);
         preset.water_diffusion = self.brush_water_diffusion.clamp(0.0, 1.0);
@@ -18857,6 +18883,7 @@ impl StudioController {
         let tex_scale_diff = (eff_preset.texture_scale - base.texture_scale).abs() > 1e-3;
         let tex_strength_diff = (eff_preset.texture_strength - base.texture_strength).abs() > 1e-3;
         let pigment_mix = pinned.map_or(self.brush_pigment_mix, |p| p.pigment_mix);
+        let color_mix_space = pinned.map_or(self.brush_color_mix_space, |p| p.color_mix_space);
         let pigment_luminance = pinned.map_or(self.brush_pigment_luminance_preserve, |p| {
             p.pigment_luminance_preserve
         });
@@ -18985,6 +19012,7 @@ impl StudioController {
                 .then(|| encode_u8_unit(self.brush_tilt_texture_density)),
             pigment_mix: ((pigment_mix - base.pigment_mix).abs() > 1e-5)
                 .then(|| pigment_mix.clamp(0.0, 1.0)),
+            color_mix_space: (color_mix_space != base.color_mix_space).then_some(color_mix_space),
             pigment_luminance_preserve: ((pigment_luminance - base.pigment_luminance_preserve)
                 .abs()
                 > 1e-5)
@@ -35005,6 +35033,7 @@ impl StudioController {
             )
             || self.has_wet_blending()
             || self.brush_pigment_mix > 1e-4
+            || self.brush_color_mix_space == ColorMixSpace::Srgb
             || self.has_active_m9_media_brush()
             || self.brush_radius < 16.0
         {

@@ -15,7 +15,7 @@ REDIRECT_URI_KEY = "SaierGoogleDriveRedirectURI"
 
 class GoogleDrivePlistTests(unittest.TestCase):
     def setUp(self):
-        self.info = {"CFBundleIdentifier": "fun.yunle.saier.native"}
+        self.info = {"CFBundleIdentifier": "fun.yunle.saier"}
         self.client_id = "1234567890-example.apps.googleusercontent.com"
         self.redirect_uri = "com.googleusercontent.apps.1234567890-example:/oauth2redirect"
 
@@ -35,7 +35,7 @@ class GoogleDrivePlistTests(unittest.TestCase):
             [
                 {
                     "CFBundleTypeRole": "Viewer",
-                    "CFBundleURLName": "fun.yunle.saier.native.google-drive-oauth",
+                    "CFBundleURLName": "fun.yunle.saier.google-drive-oauth",
                     "CFBundleURLSchemes": ["com.googleusercontent.apps.1234567890-example"],
                 }
             ],

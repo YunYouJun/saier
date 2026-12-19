@@ -218,7 +218,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <string>AppIcon</string>
 ${ICON_NAME_PLIST}
   <key>CFBundleIdentifier</key>
-  <string>fun.yunle.saier.native</string>
+  <string>fun.yunle.saier</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>CFBundleLocalizations</key>

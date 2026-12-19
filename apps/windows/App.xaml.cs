@@ -30,7 +30,11 @@ public partial class App : Application
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
-        _window = new MainWindow();
+        var startupPaths = Environment.GetCommandLineArgs()
+            .Skip(1)
+            .Where(a => !string.IsNullOrWhiteSpace(a) && !a.StartsWith('-') && System.IO.File.Exists(a))
+            .ToArray();
+        _window = new MainWindow(startupPaths);
         _window.Activate();
     }
 }

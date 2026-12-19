@@ -547,8 +547,8 @@ pub(crate) fn tab_frame(p: &ThemePalette, active: bool) -> Frame {
 /// Unified compact pill button: borderless `control_bg` when inactive, `accent_fill` + 1px `accent`
 /// stroke when active.
 ///
-/// Only for dock / panel surfaces (`panel_bg`). On `modal_bg` or card surfaces the inactive fill
-/// would vanish (`modal_bg == opaque(control_bg)`), so use [`pill_button_on_modal`] there.
+/// Only for dock / panel surfaces (`panel_bg`). On `modal_bg` or card surfaces use
+/// [`StudioButton`] with [`ButtonVariant::Subtle`], [`preset_tile_button`], or [`action_row_button`].
 pub(crate) fn pill_button<'a>(
     text: impl Into<egui::WidgetText>,
     p: &ThemePalette,
@@ -561,26 +561,6 @@ pub(crate) fn pill_button<'a>(
         } else {
             Stroke::NONE
         })
-        .corner_radius(CornerRadius::same(p.control_radius))
-}
-
-/// [`pill_button`] variant for `modal_bg` / card surfaces: inactive pills use the opaque
-/// `subtle_bg` fill + 1px `border_subtle` stroke so they stay visible on white cards; active pills
-/// match [`pill_button`] (`accent_fill` + 1px `accent`).
-#[allow(dead_code)]
-pub(crate) fn pill_button_on_modal<'a>(
-    text: impl Into<egui::WidgetText>,
-    p: &ThemePalette,
-    active: bool,
-) -> egui::Button<'a> {
-    let (fill, stroke) = if active {
-        (p.accent_fill, Stroke::new(1.0, p.accent))
-    } else {
-        (p.subtle_bg, Stroke::new(1.0, p.border_subtle))
-    };
-    egui::Button::new(text)
-        .fill(fill)
-        .stroke(stroke)
         .corner_radius(CornerRadius::same(p.control_radius))
 }
 
@@ -1264,19 +1244,6 @@ pub(crate) fn studio_button(
     text: impl Into<WidgetText>,
 ) -> Response {
     ui.add(StudioButton::new(p, variant, size, text))
-}
-
-/// [`StudioButton`] text button with a minimum outer width (e.g. full-width hero actions).
-#[allow(dead_code)]
-pub(crate) fn studio_button_min_width(
-    ui: &mut Ui,
-    p: &ThemePalette,
-    variant: ButtonVariant,
-    size: ButtonSize,
-    text: impl Into<WidgetText>,
-    min_w: f32,
-) -> Response {
-    ui.add(StudioButton::new(p, variant, size, text).min_width(min_w))
 }
 
 /// Square [`StudioButton`] icon button (edge = [`ButtonSize::min_height`]) with a tooltip.

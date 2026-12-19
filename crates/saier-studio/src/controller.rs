@@ -1584,6 +1584,7 @@ pub enum StudioAction {
         left: Option<bool>,
         right: Option<bool>,
     },
+    SetToolStripSide(DockSide),
     TogglePanelSide(StudioPanelId),
     DockPanelToSide {
         panel: StudioPanelId,
@@ -13123,6 +13124,10 @@ impl StudioController {
                 if let Some(show) = right {
                     self.show_right_dock = show;
                 }
+                self.save_user_preferences_if_loaded();
+            }
+            StudioAction::SetToolStripSide(side) => {
+                self.workspace_layout.tool_strip_side = side;
                 self.save_user_preferences_if_loaded();
             }
             StudioAction::TogglePanelSide(panel) => {

@@ -1,6 +1,8 @@
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.WindowsRuntime;
 using System.Text;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media.Imaging;
 
 namespace SaierWin.Interop;
 
@@ -17,6 +19,21 @@ internal struct SaierViewportState
 
     public readonly bool FlipH => FlipHRaw != 0;
     public readonly bool HasViewportOverlays => HasViewportOverlaysRaw != 0;
+}
+
+internal readonly record struct BgraImageBuffer(byte[] Pixels, int Width, int Height)
+{
+    public WriteableBitmap ToWriteableBitmap(WriteableBitmap? existing = null)
+    {
+        var bmp = existing is not null && existing.PixelWidth == Width && existing.PixelHeight == Height
+            ? existing
+            : new WriteableBitmap(Width, Height);
+        using var stream = bmp.PixelBuffer.AsStream();
+        stream.Position = 0;
+        stream.Write(Pixels, 0, Pixels.Length);
+        bmp.Invalidate();
+        return bmp;
+    }
 }
 
 internal static partial class StudioFfi
@@ -107,15 +124,13 @@ internal static partial class StudioFfi
     internal static partial void saier_studio_zoom_at(nint handle, float sx, float sy, float factor);
 
     [LibraryImport(LibName)]
-    internal static partial void saier_studio_center_canvas(nint handle);
+    internal static partial void saier_studio_rotate_by(nint handle, float deltaRad);
 
     [LibraryImport(LibName)]
-    [return: MarshalAs(UnmanagedType.U1)]
-    internal static partial bool saier_studio_sample_color_at(
-        nint handle,
-        float sx,
-        float sy,
-        out float outRgba4);
+    internal static partial void saier_studio_set_rotation(nint handle, float rad);
+
+    [LibraryImport(LibName)]
+    internal static partial void saier_studio_center_canvas(nint handle);
 
     [LibraryImport(LibName)]
     internal static partial ulong saier_studio_get_state_revision(nint handle);
@@ -137,6 +152,23 @@ internal static partial class StudioFfi
 
     [LibraryImport(LibName)]
     [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool saier_studio_request_autosave_if_dirty(nint handle);
+
+    [LibraryImport(LibName)]
+    internal static partial void saier_studio_autosave_if_dirty(nint handle);
+
+    [LibraryImport(LibName)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool saier_studio_copy_layer_thumbnail_rgba(
+        nint handle,
+        ulong layerId,
+        nint outBuf,
+        nuint bufLen,
+        out uint outW,
+        out uint outH);
+
+    [LibraryImport(LibName)]
+    [return: MarshalAs(UnmanagedType.U1)]
     internal static partial bool saier_studio_copy_navigator_rgba(
         nint handle,
         nint outBuf,
@@ -145,37 +177,39 @@ internal static partial class StudioFfi
         out uint outH);
 
     [LibraryImport(LibName)]
-    internal static partial void saier_studio_free_string(nint ptr);
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool saier_studio_get_reference_image_size(
+        nint handle,
+        out uint outW,
+        out uint outH);
 
-    internal static (byte[] Bgra, int Width, int Height)? CopyNavigatorBgra(nint handle)
-    {
-        const int maxBytes = 256 * 256 * 4;
-        nint buf = Marshal.AllocHGlobal(maxBytes);
-        try
-        {
-            if (!saier_studio_copy_navigator_rgba(handle, buf, (nuint)maxBytes, out uint w, out uint h) || w == 0 || h == 0)
-            {
-                return null;
-            }
-            int byteCount = checked((int)(w * h * 4));
-            if (byteCount > maxBytes)
-            {
-                return null;
-            }
-            byte[] pixels = new byte[byteCount];
-            Marshal.Copy(buf, pixels, 0, byteCount);
-            // Convert RGBA8 from Rust engine into BGRA8 expected by WinUI 3 WriteableBitmap.
-            for (int i = 0; i < byteCount; i += 4)
-            {
-                (pixels[i], pixels[i + 2]) = (pixels[i + 2], pixels[i]);
-            }
-            return (pixels, (int)w, (int)h);
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(buf);
-        }
-    }
+    [LibraryImport(LibName)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool saier_studio_copy_reference_image_rgba(
+        nint handle,
+        nint outBuf,
+        nuint bufLen,
+        out uint outW,
+        out uint outH);
+
+    [LibraryImport(LibName)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool saier_studio_get_split_preview_size(
+        nint handle,
+        out uint outW,
+        out uint outH);
+
+    [LibraryImport(LibName)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool saier_studio_copy_split_preview_rgba(
+        nint handle,
+        nint outBuf,
+        nuint bufLen,
+        out uint outW,
+        out uint outH);
+
+    [LibraryImport(LibName)]
+    internal static partial void saier_studio_free_string(nint ptr);
 
     internal static bool AttachSwapChainPanel(
         nint handle,
@@ -232,7 +266,6 @@ internal static partial class StudioFfi
         {
             return null;
         }
-
         try
         {
             return Marshal.PtrToStringUTF8(ptr);
@@ -261,5 +294,82 @@ internal static partial class StudioFfi
         {
             Marshal.FreeHGlobal(ptr);
         }
+    }
+
+    private delegate bool RgbaCopyFunc(nint buf, nuint len, out uint outW, out uint outH);
+
+    /// <summary>
+    /// Shared RGBA8-to-BGRA8 conversion helper used by Navigator, Layer Thumbnails,
+    /// Reference Image, and Split Preview bitmaps.
+    /// </summary>
+    private static BgraImageBuffer? CopyRgbaAsBgra(int maxBytes, RgbaCopyFunc copier)
+    {
+        if (maxBytes <= 0)
+        {
+            return null;
+        }
+
+        nint buf = Marshal.AllocHGlobal(maxBytes);
+        try
+        {
+            if (!copier(buf, (nuint)maxBytes, out uint w, out uint h) || w == 0 || h == 0)
+            {
+                return null;
+            }
+            int byteCount = checked((int)((ulong)w * h * 4UL));
+            if (byteCount > maxBytes)
+            {
+                return null;
+            }
+            byte[] pixels = new byte[byteCount];
+            Marshal.Copy(buf, pixels, 0, byteCount);
+            for (int i = 0; i < byteCount; i += 4)
+            {
+                (pixels[i], pixels[i + 2]) = (pixels[i + 2], pixels[i]);
+            }
+            return new BgraImageBuffer(pixels, (int)w, (int)h);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buf);
+        }
+    }
+
+    internal static BgraImageBuffer? CopyNavigatorBgra(nint handle)
+        => CopyRgbaAsBgra(256 * 256 * 4, (nint b, nuint l, out uint w, out uint h) =>
+            saier_studio_copy_navigator_rgba(handle, b, l, out w, out h));
+
+    internal static BgraImageBuffer? CopyLayerThumbnailBgra(nint handle, ulong layerId)
+        => CopyRgbaAsBgra(128 * 128 * 4, (nint b, nuint l, out uint w, out uint h) =>
+            saier_studio_copy_layer_thumbnail_rgba(handle, layerId, b, l, out w, out h));
+
+    internal static BgraImageBuffer? CopyReferenceImageBgra(nint handle)
+    {
+        if (!saier_studio_get_reference_image_size(handle, out uint w, out uint h) || w == 0 || h == 0)
+        {
+            return null;
+        }
+        ulong bytes = (ulong)w * h * 4UL;
+        if (bytes > 32UL * 1024UL * 1024UL)
+        {
+            return null;
+        }
+        return CopyRgbaAsBgra((int)bytes, (nint b, nuint l, out uint ow, out uint oh) =>
+            saier_studio_copy_reference_image_rgba(handle, b, l, out ow, out oh));
+    }
+
+    internal static BgraImageBuffer? CopySplitPreviewBgra(nint handle)
+    {
+        if (!saier_studio_get_split_preview_size(handle, out uint w, out uint h) || w == 0 || h == 0)
+        {
+            return null;
+        }
+        ulong bytes = (ulong)w * h * 4UL;
+        if (bytes > 16UL * 1024UL * 1024UL)
+        {
+            return null;
+        }
+        return CopyRgbaAsBgra((int)bytes, (nint b, nuint l, out uint ow, out uint oh) =>
+            saier_studio_copy_split_preview_rgba(handle, b, l, out ow, out oh));
     }
 }

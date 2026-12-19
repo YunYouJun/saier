@@ -1,7 +1,5 @@
 using System.Collections.ObjectModel;
 using System.IO;
-using System.Runtime.InteropServices.WindowsRuntime;
-using System.Text.Json;
 using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -10,13 +8,16 @@ using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
+using SaierWin.Controls;
+using SaierWin.Dialogs;
 using SaierWin.Interop;
 using SaierWin.Models;
+using SaierWin.Services;
+using Windows.ApplicationModel.DataTransfer;
+using Windows.Foundation;
 using Windows.Graphics;
-using Windows.Storage.Pickers;
 using Windows.System;
 using Windows.UI;
-using WinRT.Interop;
 
 namespace SaierWin;
 
@@ -24,58 +25,271 @@ internal sealed class LayerRowViewModel
 {
     public ulong Id { get; init; }
     public string Name { get; init; } = "";
+    public string KindId { get; init; } = "raster";
+    public int Depth { get; init; }
     public bool Visible { get; init; }
     public float Opacity { get; init; }
     public string BlendMode { get; init; } = "normal";
     public bool LockAlpha { get; init; }
     public bool ClippingMask { get; init; }
+    public bool Locked { get; init; }
+    public bool HasMask { get; init; }
+    public WriteableBitmap? Thumbnail { get; init; }
+
+    public string DisplayTitle
+    {
+        get
+        {
+            string indent = Depth > 0 ? new string(' ', Math.Min(Depth, 4) * 2) : "";
+            string mask = HasMask ? " [M]" : "";
+            return $"{indent}{Name}{mask}";
+        }
+    }
+
     public string MetaText => $"{BlendMode} · {Math.Round(Opacity * 100f)}%";
 }
 
 public sealed partial class MainWindow : Window
 {
-    private nint _handle;
-    private bool _surfaceAttached;
+    private static readonly Color[] IllustrationSwatches =
+    [
+        Color.FromArgb(255, 23, 26, 36),
+        Color.FromArgb(255, 250, 250, 250),
+        Color.FromArgb(255, 37, 99, 235),
+        Color.FromArgb(255, 6, 182, 212),
+        Color.FromArgb(255, 34, 197, 94),
+        Color.FromArgb(255, 250, 204, 21),
+        Color.FromArgb(255, 255, 107, 74),
+        Color.FromArgb(255, 236, 72, 153),
+        Color.FromArgb(255, 139, 92, 246),
+        Color.FromArgb(255, 245, 208, 186),
+        Color.FromArgb(255, 164, 108, 91),
+        Color.FromArgb(255, 96, 110, 139),
+    ];
+
+    private readonly StudioSession _session;
+    private readonly CanvasInputController _canvasInput;
+    private readonly ObservableCollection<LayerRowViewModel> _layerRows = [];
+    private readonly Dictionary<ulong, WriteableBitmap> _layerThumbs = [];
+    private readonly Dictionary<string, StudioDockPanel> _panels = [];
+    private readonly List<MenuFlyoutItemBase> _dynamicCustomWorkspaceItems = [];
+    private readonly List<(float DiameterPx, ToggleButton Button, Microsoft.UI.Xaml.Shapes.Ellipse Dot)> _quickSizeButtons = [];
+    private readonly string[] _startupPaths;
+
+    private bool _initialized;
     private bool _renderingHooked;
-    private bool _suppressUiEvents;
-    private bool _isPanning;
-    private bool _spaceHeld;
-    private bool _isDrawing;
+    private bool _suppressUiEvents = true;
     private bool _focusMode;
     private bool _allowClose;
     private bool _closingPromptOpen;
-    private bool _hasUnsavedChanges;
-    private string? _currentProjectPath;
-    private ulong _lastStateRevision;
-    private ulong _lastViewportRevision;
-    private ulong _lastNavigatorRevision;
-    private ulong? _activeLayerId;
+    private StudioSnapshot? _snapshot;
+    private ulong _lastNavigatorRev;
+    private ulong _lastThumbnailsRev;
+    private ulong _lastRefRev;
+    private ulong _lastSplitRev;
+    private int _lastUserSwatchesCount = -1;
+    private string _activeBrushShelfTab = "classic";
+    private string? _lastSyncedBuiltinPreset;
+    private string? _lastSyncedCustomPreset;
+    private string _lastBrushShelfSignature = "";
+    private string _lastCustomTexturesSignature = "";
+    private string _lastLayoutSignature = "";
+    private string _lastCustomWorkspacesSignature = "";
     private float _currentBrushRadius = 8f;
-    private double _lastPanX;
-    private double _lastPanY;
-    private long _lastBackgroundPollTick;
     private WriteableBitmap? _navigatorBitmap;
+    private WriteableBitmap? _referenceBitmap;
+    private WriteableBitmap? _splitBitmap;
 
-    private readonly ObservableCollection<LayerRowViewModel> _layerRows = [];
+    // Floating panel drag & z-order
+    private StudioDockPanel? _draggingPanel;
+    private Point _dragOffset;
+    private int _nextFloatingZ = 10;
 
-    public MainWindow()
+    // Dock splitter resize state
+    private bool _draggingLeftSplitter;
+    private bool _draggingRightSplitter;
+    private bool _draggingLeftVSplitter;
+    private bool _draggingRightVSplitter;
+    private bool _draggingNavigator;
+    private double _splitterStartX;
+    private double _splitterStartWidth;
+    private double _vSplitterStartY;
+    private double _vSplitterStartHeight;
+
+    // Contextual card drag state
+    private bool _draggingRefCard;
+    private Point _refDragStart;
+    private Point _refStartTranslate;
+    private bool _draggingSplitCard;
+    private Point _splitDragStart;
+    private Point _splitStartTranslate;
+
+    public MainWindow(string[]? startupPaths = null)
     {
+        _startupPaths = startupPaths ?? [];
         InitializeComponent();
         LayerListView.ItemsSource = _layerRows;
 
+        RegisterDockPanels();
+        PopulateBuiltinSwatches();
+        PopulateQuickBrushSizes();
+
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(TitleDragArea);
-        AppWindow.Resize(new SizeInt32(1360, 860));
+        AppWindow.Resize(new SizeInt32(1420, 880));
+        string iconPath = Path.Combine(AppContext.BaseDirectory, "AppIcon.ico");
+        if (File.Exists(iconPath))
+        {
+            AppWindow.SetIcon(iconPath);
+        }
         AppWindow.Closing += OnAppWindowClosing;
         Closed += OnWindowClosed;
 
-        _handle = StudioFfi.saier_studio_create();
-        SyncStateFromEngine(force: true);
+        _session = new StudioSession();
+        _session.StateChanged += ApplySnapshot;
+        _session.ViewportChanged += ApplyViewportState;
+        _canvasInput = new CanvasInputController(CanvasPanel, _session)
+        {
+            GetBrushRadius = () => _currentBrushRadius,
+            OnLiveBrushRadiusDrag = r =>
+            {
+                _currentBrushRadius = r;
+                BrushSizeValueText.Text = $"{Math.Round(r * 2f)} px";
+                _session.SetBrushRadius(r);
+            },
+        };
+
+        _session.SyncState(force: true);
+        foreach (string path in _startupPaths)
+        {
+            _session.DropFile(path);
+        }
+        _initialized = true;
+    }
+
+    private void PopulateQuickBrushSizes()
+    {
+        QuickBrushSizesGrid.Children.Clear();
+        QuickBrushSizesGrid.ColumnDefinitions.Clear();
+        _quickSizeButtons.Clear();
+        for (int i = 0; i < BrushCatalog.QuickBrushDiameters.Length; i++)
+        {
+            var (diam, dotR) = BrushCatalog.QuickBrushDiameters[i];
+            QuickBrushSizesGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var dot = new Microsoft.UI.Xaml.Shapes.Ellipse
+            {
+                Width = dotR * 2.0,
+                Height = dotR * 2.0,
+                Fill = new SolidColorBrush(Color.FromArgb(220, 128, 132, 144)),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            float capturedDiam = diam;
+            var btn = new ToggleButton
+            {
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                VerticalAlignment = VerticalAlignment.Stretch,
+                MinWidth = 0,
+                Padding = new Thickness(0),
+                BorderThickness = new Thickness(0),
+                CornerRadius = new CornerRadius(4),
+                Content = dot,
+            };
+            ToolTipService.SetToolTip(btn, $"{diam:0} px");
+            btn.Click += (_, _) => _session.SetBrushRadius(capturedDiam * 0.5f);
+            Grid.SetColumn(btn, i);
+            QuickBrushSizesGrid.Children.Add(btn);
+            _quickSizeButtons.Add((diam, btn, dot));
+        }
+    }
+
+    private void RegisterDockPanels()
+    {
+        StudioDockPanel[] all = [ColorDockPanel, BrushDockPanel, NavigatorDockPanel, LayersDockPanel];
+        foreach (var panel in all)
+        {
+            _panels[panel.PanelId] = panel;
+            panel.SetDragCoordinateSpace(WorkspaceGrid);
+            panel.Activated += BringPanelToFront;
+            panel.DragStarted += OnPanelDragStarted;
+            panel.DragMoved += OnPanelDragMoved;
+            panel.DragCompleted += OnPanelDragCompleted;
+            panel.ResizeCompleted += OnPanelResizeCompleted;
+            panel.CollapseToggled += p => _session.TogglePanelCollapsed(p.PanelId);
+            panel.FloatToggled += p => _session.TogglePanelFloating(p.PanelId);
+            panel.DockSideRequested += (p, side) => _session.DockPanelToSide(p.PanelId, side);
+            panel.HideRequested += p => _session.SetPanelHidden(p.PanelId, true);
+        }
+    }
+
+    private void PopulateBuiltinSwatches()
+    {
+        BuiltinSwatchesGrid.ColumnDefinitions.Clear();
+        BuiltinSwatchesGrid.RowDefinitions.Clear();
+        for (int c = 0; c < 6; c++) BuiltinSwatchesGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        for (int r = 0; r < 2; r++) BuiltinSwatchesGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(24) });
+        for (int i = 0; i < IllustrationSwatches.Length; i++)
+        {
+            var color = IllustrationSwatches[i];
+            var btn = CreateSwatchButton(color);
+            Grid.SetRow(btn, i / 6);
+            Grid.SetColumn(btn, i % 6);
+            BuiltinSwatchesGrid.Children.Add(btn);
+        }
+    }
+
+    private void RebuildUserSwatches(List<float[]> swatches)
+    {
+        UserSwatchesGrid.Children.Clear();
+        UserSwatchesGrid.ColumnDefinitions.Clear();
+        UserSwatchesGrid.RowDefinitions.Clear();
+        if (swatches.Count == 0) return;
+        const int cols = 6;
+        int rows = (swatches.Count + cols - 1) / cols;
+        for (int c = 0; c < cols; c++) UserSwatchesGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        for (int r = 0; r < rows; r++) UserSwatchesGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(24) });
+        for (int i = 0; i < swatches.Count; i++)
+        {
+            float[] rgba = swatches[i];
+            if (rgba.Length < 3) continue;
+            var color = FloatRgbToColor(rgba[0], rgba[1], rgba[2]);
+            var btn = CreateSwatchButton(color);
+            Grid.SetRow(btn, i / cols);
+            Grid.SetColumn(btn, i % cols);
+            UserSwatchesGrid.Children.Add(btn);
+        }
+    }
+
+    private Button CreateSwatchButton(Color c)
+    {
+        var btn = new Button
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch,
+            Padding = new Thickness(0),
+            CornerRadius = new CornerRadius(4),
+            Background = new SolidColorBrush(c),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(48, 0, 0, 0)),
+            BorderThickness = new Thickness(1),
+        };
+        ToolTipService.SetToolTip(btn, $"#{c.R:X2}{c.G:X2}{c.B:X2}");
+        btn.Click += (_, _) => _session.SetColor(c.R / 255f, c.G / 255f, c.B / 255f);
+        return btn;
+    }
+
+    private (uint PixelW, uint PixelH, float LogicalW, float LogicalH) MeasureCanvas()
+    {
+        float lw = (float)Math.Max(1.0, CanvasPanel.ActualWidth);
+        float lh = (float)Math.Max(1.0, CanvasPanel.ActualHeight);
+        uint pw = (uint)Math.Max(1.0, Math.Round(lw * CanvasPanel.CompositionScaleX));
+        uint ph = (uint)Math.Max(1.0, Math.Round(lh * CanvasPanel.CompositionScaleY));
+        return (pw, ph, lw, lh);
     }
 
     private void OnCanvasLoaded(object sender, RoutedEventArgs e)
     {
-        EnsureSurfaceAttached();
+        var (pw, ph, lw, lh) = MeasureCanvas();
+        _session.AttachSwapChainPanel(CanvasPanel, pw, ph, lw, lh);
         if (!_renderingHooked)
         {
             CompositionTarget.Rendering += OnCompositionRendering;
@@ -83,121 +297,29 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnCanvasSizeChanged(object sender, SizeChangedEventArgs e)
-    {
-        UpdateCanvasSize();
-    }
-
-    private void OnCanvasScaleChanged(SwapChainPanel sender, object args)
-    {
-        UpdateCanvasSize();
-    }
-
-    private void EnsureSurfaceAttached()
-    {
-        if (_surfaceAttached || _handle == 0)
-        {
-            return;
-        }
-
-        float logicalW = (float)Math.Max(1.0, CanvasPanel.ActualWidth);
-        float logicalH = (float)Math.Max(1.0, CanvasPanel.ActualHeight);
-        uint pixelW = (uint)Math.Max(1.0, Math.Round(logicalW * CanvasPanel.CompositionScaleX));
-        uint pixelH = (uint)Math.Max(1.0, Math.Round(logicalH * CanvasPanel.CompositionScaleY));
-        if (logicalW < 2f || logicalH < 2f)
-        {
-            return;
-        }
-
-        _surfaceAttached = StudioFfi.AttachSwapChainPanel(_handle, CanvasPanel, pixelW, pixelH, logicalW, logicalH);
-        if (_surfaceAttached)
-        {
-            StudioFfi.saier_studio_render_frame(_handle);
-            SyncStateFromEngine(force: true);
-        }
-    }
+    private void OnCanvasSizeChanged(object sender, SizeChangedEventArgs e) => UpdateCanvasSize();
+    private void OnCanvasScaleChanged(SwapChainPanel sender, object args) => UpdateCanvasSize();
 
     private void UpdateCanvasSize()
     {
-        if (_handle == 0)
-        {
-            return;
-        }
-
-        if (!_surfaceAttached)
-        {
-            EnsureSurfaceAttached();
-            return;
-        }
-
-        float logicalW = (float)Math.Max(1.0, CanvasPanel.ActualWidth);
-        float logicalH = (float)Math.Max(1.0, CanvasPanel.ActualHeight);
-        uint pixelW = (uint)Math.Max(1.0, Math.Round(logicalW * CanvasPanel.CompositionScaleX));
-        uint pixelH = (uint)Math.Max(1.0, Math.Round(logicalH * CanvasPanel.CompositionScaleY));
-        StudioFfi.saier_studio_resize_viewport(_handle, pixelW, pixelH, logicalW, logicalH);
+        var (pw, ph, lw, lh) = MeasureCanvas();
+        if (_session.IsSurfaceAttached) _session.ResizeViewport(pw, ph, lw, lh);
+        else _session.AttachSwapChainPanel(CanvasPanel, pw, ph, lw, lh);
     }
 
-    private void OnCompositionRendering(object? sender, object e)
+    private void OnCompositionRendering(object? sender, object e) => _session.RenderTick();
+
+    private void ApplyViewportState(SaierViewportState vp)
     {
-        if (_handle == 0 || !_surfaceAttached)
-        {
-            return;
-        }
-
-        long now = Environment.TickCount64;
-        if (now - _lastBackgroundPollTick >= 100)
-        {
-            _lastBackgroundPollTick = now;
-            StudioFfi.saier_studio_poll_background(_handle);
-        }
-
-        StudioFfi.saier_studio_render_frame(_handle);
-
-        ulong stateRev = StudioFfi.saier_studio_get_state_revision(_handle);
-        if (stateRev != _lastStateRevision)
-        {
-            SyncStateFromEngine(force: false);
-        }
-        else if (StudioFfi.saier_studio_get_viewport_state(_handle, out var vp) && vp.ViewportRevision != _lastViewportRevision)
-        {
-            _lastViewportRevision = vp.ViewportRevision;
-            ZoomTextButton.Content = $"{Math.Round(vp.Zoom * 100f)}%";
-            _suppressUiEvents = true;
-            FlipHButton.IsChecked = vp.FlipH;
-            _suppressUiEvents = false;
-        }
+        ZoomTextButton.Content = $"{Math.Round(vp.Zoom * 100f)}%";
+        _suppressUiEvents = true;
+        try { FlipHButton.IsChecked = vp.FlipH; }
+        finally { _suppressUiEvents = false; }
     }
 
-    private void SyncStateFromEngine(bool force)
+    private void ApplySnapshot(StudioSnapshot snap)
     {
-        if (_handle == 0)
-        {
-            return;
-        }
-
-        ulong rev = StudioFfi.saier_studio_get_state_revision(_handle);
-        if (!force && rev == _lastStateRevision)
-        {
-            return;
-        }
-
-        string? json = StudioFfi.CopyStateJson(_handle);
-        if (string.IsNullOrEmpty(json))
-        {
-            return;
-        }
-
-        StudioSnapshot? snap = JsonSerializer.Deserialize<StudioSnapshot>(json);
-        if (snap is null)
-        {
-            return;
-        }
-
-        _lastStateRevision = rev;
-        _hasUnsavedChanges = snap.HasUnsavedChanges;
-        _currentProjectPath = snap.CurrentProjectPath;
-        _activeLayerId = snap.ActiveLayerId;
-
+        _snapshot = snap;
         _suppressUiEvents = true;
         try
         {
@@ -206,76 +328,1211 @@ public sealed partial class MainWindow : Window
                 : Path.GetFileName(snap.CurrentProjectPath);
             DocTitleText.Text = $"{docName}  ({snap.CanvasWidth}×{snap.CanvasHeight})";
             UnsavedDot.Visibility = snap.HasUnsavedChanges ? Visibility.Visible : Visibility.Collapsed;
-
             UndoButton.IsEnabled = snap.CanUndo;
             RedoButton.IsEnabled = snap.CanRedo;
+            StatusText.Text = snap.StatusMessage;
 
             RootGrid.RequestedTheme = snap.DarkTheme ? ElementTheme.Dark : ElementTheme.Light;
             ThemeIcon.Glyph = snap.DarkTheme ? "\uE706" : "\uE708";
             ApplyTitleBarTheme(snap.DarkTheme);
 
-            SelectToolToggle(snap.Tool);
-
-            _currentBrushRadius = Math.Clamp(snap.BrushRadius, 1f, 200f);
-            BrushSizeSlider.Value = _currentBrushRadius;
-            BrushSizeValueText.Text = $"{snap.BrushRadius:0.#} px";
-            BrushOpacitySlider.Value = Math.Clamp(snap.BrushOpacity * 100f, 1f, 100f);
-            BrushOpacityValueText.Text = $"{Math.Round(snap.BrushOpacity * 100f)}%";
-            BrushHardnessSlider.Value = Math.Clamp(snap.BrushHardness * 100f, 0f, 100f);
-            BrushHardnessValueText.Text = $"{Math.Round(snap.BrushHardness * 100f)}%";
-
-            if (snap.Color.Length >= 3)
-            {
-                StudioColorPicker.Color = Color.FromArgb(
-                    255,
-                    (byte)Math.Clamp(Math.Round(snap.Color[0] * 255f), 0, 255),
-                    (byte)Math.Clamp(Math.Round(snap.Color[1] * 255f), 0, 255),
-                    (byte)Math.Clamp(Math.Round(snap.Color[2] * 255f), 0, 255));
-            }
+            SyncToolButtons(snap.Tool);
+            SyncColorControls(snap);
+            SyncBrushControls(snap);
+            SyncTabs(snap);
+            SyncLayers(snap);
+            SyncWorkspaceLayout(snap.WorkspaceLayout);
+            SyncContextualOverlays(snap);
 
             ZoomTextButton.Content = $"{Math.Round(snap.Zoom * 100f)}%";
+            NavZoomButton.Content = $"{Math.Round(snap.Zoom * 100f)}%";
             FlipHButton.IsChecked = snap.FlipH;
+            NavFlipButton.IsChecked = snap.FlipH;
+            TimelapseRecButton.IsChecked = snap.TimelapseRecording;
+            NavDpiButton.Content = $"{Math.Round(snap.CanvasDpi)} DPI";
 
-            _layerRows.Clear();
-            int selectedIndex = -1;
-            for (int i = 0; i < snap.Layers.Count; i++)
+            float rotRounded = MathF.Round(snap.RotationDeg);
+            RotationTextButton.Visibility = MathF.Abs(rotRounded) >= 0.5f ? Visibility.Visible : Visibility.Collapsed;
+            RotationTextButton.Content = $"{rotRounded:+0;-0;0}°";
+
+            NavigatorMetaText.Text = (snap.FlipH, MathF.Abs(rotRounded) >= 0.5f) switch
             {
-                var l = snap.Layers[i];
-                _layerRows.Add(new LayerRowViewModel
+                (true, true) => $"镜像 · {rotRounded:+0;-0;0}°",
+                (true, false) => "已水平镜像",
+                (false, true) => $"旋转 {rotRounded:+0;-0;0}°",
+                _ => $"{snap.CanvasWidth}×{snap.CanvasHeight}",
+            };
+
+            if (snap.CursorDocPos is { Length: >= 2 } cp)
+            {
+                CursorCoordText.Text = $"({Math.Round(cp[0])}, {Math.Round(cp[1])})";
+            }
+            else
+            {
+                CursorCoordText.Text = "(--, --)";
+            }
+
+            var activeLayer = snap.Layers.FirstOrDefault(l => l.IsActive || (snap.ActiveLayerId.HasValue && l.Id == snap.ActiveLayerId.Value));
+            ActiveLayerStatusText.Text = activeLayer is null ? "" : $"图层：{activeLayer.Name} ({activeLayer.Kind})";
+
+            string gamutTag = snap.DocumentGamut switch
+            {
+                "display_p3" => "P3",
+                "adobe_rgb" => "AdobeRGB",
+                "rec2020" => "Rec.2020",
+                _ => "sRGB",
+            };
+            bool proofing = snap.SoftProofProfile != "none";
+            ColorGamutButton.Content = proofing
+                ? (snap.SoftProofGamutWarning ? $"{gamutTag} · CMYK⚠" : $"{gamutTag} · CMYK")
+                : (snap.SoftProofGamutWarning ? $"{gamutTag} · ⚠" : gamutTag);
+
+            if (snap.NavigatorRev != _lastNavigatorRev)
+            {
+                _lastNavigatorRev = snap.NavigatorRev;
+                if (_session.CopyNavigatorBgra() is { } nav)
                 {
-                    Id = l.Id,
-                    Name = l.Name,
-                    Visible = l.Visible,
-                    Opacity = l.Opacity,
-                    BlendMode = l.BlendMode,
-                    LockAlpha = l.LockAlpha,
-                    ClippingMask = l.ClippingMask,
-                });
-                if (l.IsActive || (snap.ActiveLayerId.HasValue && l.Id == snap.ActiveLayerId.Value))
-                {
-                    selectedIndex = i;
+                    _navigatorBitmap = nav.ToWriteableBitmap(_navigatorBitmap);
+                    NavigatorImage.Source = _navigatorBitmap;
                 }
-            }
-            if (selectedIndex >= 0 && selectedIndex < _layerRows.Count)
-            {
-                LayerListView.SelectedIndex = selectedIndex;
-                var active = _layerRows[selectedIndex];
-                LayerOpacitySlider.Value = Math.Clamp(active.Opacity * 100f, 0f, 100f);
-                LayerOpacityValueText.Text = $"{Math.Round(active.Opacity * 100f)}%";
-                LockAlphaButton.IsChecked = active.LockAlpha;
-                ClippingButton.IsChecked = active.ClippingMask;
-                SelectBlendMode(active.BlendMode);
-            }
-
-            if (force || snap.NavigatorRev != _lastNavigatorRevision)
-            {
-                _lastNavigatorRevision = snap.NavigatorRev;
-                RefreshNavigatorBitmap();
             }
         }
         finally
         {
             _suppressUiEvents = false;
+        }
+    }
+
+    private void SyncColorControls(StudioSnapshot snap)
+    {
+        string normalizedStyle = Sai2ColorWheel.NormalizeStyle(snap.ColorWheelStyle);
+        ColorWheel.WheelStyle = normalizedStyle;
+        ColorWheelStyleButton.Content = normalizedStyle switch
+        {
+            "procreate_disc" => "○",
+            "triangle" => "△",
+            _ => "□",
+        };
+        TransparentChipButton.IsChecked = snap.TransparentEraseMode;
+        ToolRailTransparentBtn.IsChecked = snap.TransparentEraseMode;
+
+        if (snap.Color.Length >= 3)
+        {
+            float r = Math.Clamp(snap.Color[0], 0f, 1f);
+            float g = Math.Clamp(snap.Color[1], 0f, 1f);
+            float b = Math.Clamp(snap.Color[2], 0f, 1f);
+            ColorWheel.SyncFromRgb(r, g, b);
+
+            var fg = FloatRgbToColor(r, g, b);
+            var fgBrush = new SolidColorBrush(fg);
+            FgColorChip.Background = fgBrush;
+            ToolRailFgChip.Background = fgBrush;
+            string hex = $"#{fg.R:X2}{fg.G:X2}{fg.B:X2}";
+            HexTriggerButton.Content = hex;
+            HexTabBox.Text = hex;
+
+            SliderH.Value = Math.Round(ColorWheel.Hue * 360f);
+            SliderS.Value = Math.Round(ColorWheel.Saturation * 100f);
+            SliderV.Value = Math.Round(ColorWheel.Value * 100f);
+            SliderHText.Text = $"{Math.Round(ColorWheel.Hue * 360f)}°";
+            SliderSText.Text = $"{Math.Round(ColorWheel.Saturation * 100f)}%";
+            SliderVText.Text = $"{Math.Round(ColorWheel.Value * 100f)}%";
+
+            SliderR.Value = fg.R;
+            SliderG.Value = fg.G;
+            SliderB.Value = fg.B;
+            SliderRText.Text = fg.R.ToString();
+            SliderGText.Text = fg.G.ToString();
+            SliderBText.Text = fg.B.ToString();
+        }
+
+        if (snap.SecondaryColor.Length >= 3)
+        {
+            var bg = FloatRgbToColor(snap.SecondaryColor[0], snap.SecondaryColor[1], snap.SecondaryColor[2]);
+            var bgBrush = new SolidColorBrush(bg);
+            BgColorChip.Background = bgBrush;
+            ToolRailBgChip.Background = bgBrush;
+        }
+
+        if (snap.UserSwatches.Count != _lastUserSwatchesCount)
+        {
+            _lastUserSwatchesCount = snap.UserSwatches.Count;
+            RebuildUserSwatches(snap.UserSwatches);
+        }
+    }
+
+    private void SyncWorkspaceLayout(WorkspaceLayoutDto layout)
+    {
+        if (layout.Panels.Count == 0)
+        {
+            return;
+        }
+
+        // Update dock widths only when not actively dragging a splitter
+        if (!_draggingLeftSplitter && layout.LeftDockWidth >= 200f)
+        {
+            LeftDock.Width = Math.Clamp(layout.LeftDockWidth, 220f, 380f);
+        }
+        if (!_draggingRightSplitter && layout.RightDockWidth >= 200f)
+        {
+            RightDock.Width = Math.Clamp(layout.RightDockWidth, 220f, 380f);
+        }
+
+        // Update menu checkmarks
+        DockMenuLeft.IsChecked = layout.ShowLeftDock;
+        DockMenuRight.IsChecked = layout.ShowRightDock;
+        ToolRailSideMenuItem.IsChecked = string.Equals(layout.ToolStripSide, "right", StringComparison.OrdinalIgnoreCase);
+        DeleteCustomWorkspaceItem.IsEnabled = !string.IsNullOrEmpty(layout.ActiveCustomWorkspace);
+
+        foreach (var p in layout.Panels)
+        {
+            switch (p.Id)
+            {
+                case "color_wheel": PanelMenuColor.IsChecked = !p.Hidden; break;
+                case "brush_props": PanelMenuBrush.IsChecked = !p.Hidden; break;
+                case "navigator": PanelMenuNavigator.IsChecked = !p.Hidden; break;
+                case "layers": PanelMenuLayers.IsChecked = !p.Hidden; break;
+            }
+        }
+
+        // Update dynamic custom workspaces submenu only when changed
+        string cwSig = string.Join("|", layout.CustomWorkspaces) + "#" + (layout.ActiveCustomWorkspace ?? "");
+        if (cwSig != _lastCustomWorkspacesSignature)
+        {
+            _lastCustomWorkspacesSignature = cwSig;
+            foreach (var oldItem in _dynamicCustomWorkspaceItems)
+            {
+                CustomWorkspacesMenu.Items.Remove(oldItem);
+            }
+            _dynamicCustomWorkspaceItems.Clear();
+            foreach (string name in layout.CustomWorkspaces)
+            {
+                string captured = name;
+                var item = new ToggleMenuFlyoutItem
+                {
+                    Text = name,
+                    IsChecked = layout.ActiveCustomWorkspace == name,
+                };
+                item.Click += (_, _) => _session.ApplyCustomWorkspace(captured);
+                CustomWorkspacesMenu.Items.Add(item);
+                _dynamicCustomWorkspaceItems.Add(item);
+            }
+        }
+
+        // Compute structural signature to avoid unnecessary reparenting
+        string sig = $"{layout.ToolStripSide}|{layout.ShowLeftDock}|{layout.ShowRightDock}|{_focusMode}|" +
+            string.Join(";", layout.Panels.Select(p => $"{p.Id}:{p.Side}:{p.Floating}:{p.Hidden}:{p.Collapsed}"));
+
+        if (sig != _lastLayoutSignature && _draggingPanel is null)
+        {
+            _lastLayoutSignature = sig;
+            ApplyLayoutStructure(layout);
+        }
+
+        // Update floating panel coordinates only when not actively dragging
+        if (_draggingPanel is null)
+        {
+            foreach (var state in layout.Panels)
+            {
+                if (!state.Floating || state.Hidden || !_panels.TryGetValue(state.Id, out var panel))
+                {
+                    continue;
+                }
+                if (state.FloatingRect is { } r)
+                {
+                    double maxX = Math.Max(40, WorkspaceGrid.ActualWidth - 80);
+                    double maxY = Math.Max(40, WorkspaceGrid.ActualHeight - 40);
+                    double x = Math.Clamp(r.X, 8, WorkspaceGrid.ActualWidth > 120 ? maxX : Math.Max(8, r.X));
+                    double y = Math.Clamp(r.Y, 8, WorkspaceGrid.ActualHeight > 120 ? maxY : Math.Max(8, r.Y));
+                    Canvas.SetLeft(panel, x);
+                    Canvas.SetTop(panel, y);
+                    panel.Width = Math.Clamp(r.Width, 216, 420);
+                    panel.Height = state.Collapsed ? double.NaN : Math.Clamp(r.Height, 180, 720);
+                }
+            }
+        }
+    }
+
+    private void ApplyLayoutStructure(WorkspaceLayoutDto layout)
+    {
+        // Tool rail side
+        bool railRight = string.Equals(layout.ToolStripSide, "right", StringComparison.OrdinalIgnoreCase);
+        Grid.SetColumn(ToolRail, railRight ? 6 : 0);
+        ToolRail.BorderThickness = railRight ? new Thickness(1, 0, 0, 0) : new Thickness(0, 0, 1, 0);
+
+        // Explicitly clear all dock/floating slots so panels are guaranteed detached even before Loaded
+        LeftDockStack.Children.Clear();
+        RightDockStack.Children.Clear();
+        LeftLayersSlot.Children.Clear();
+        RightLayersSlot.Children.Clear();
+        for (int i = FloatingOverlayCanvas.Children.Count - 1; i >= 0; i--)
+        {
+            if (FloatingOverlayCanvas.Children[i] is StudioDockPanel)
+            {
+                FloatingOverlayCanvas.Children.RemoveAt(i);
+            }
+        }
+        foreach (var panel in _panels.Values)
+        {
+            panel.Visibility = Visibility.Visible;
+            panel.Width = double.NaN;
+            panel.Height = double.NaN;
+        }
+
+        int leftDocked = 0;
+        int rightDocked = 0;
+        bool layersOnLeft = false;
+        bool layersOnRight = false;
+
+        foreach (var state in layout.Panels)
+        {
+            if (!_panels.TryGetValue(state.Id, out var panel)) continue;
+
+            panel.IsCollapsed = state.Collapsed;
+            panel.IsFloating = state.Floating;
+
+            if (state.Hidden || (_focusMode && !state.Floating))
+            {
+                panel.Visibility = Visibility.Collapsed;
+                continue;
+            }
+
+            if (state.Floating)
+            {
+                FloatingOverlayCanvas.Children.Add(panel);
+                if (double.IsNaN(Canvas.GetLeft(panel))) Canvas.SetLeft(panel, 310);
+                if (double.IsNaN(Canvas.GetTop(panel))) Canvas.SetTop(panel, 48);
+                panel.Width = state.FloatingRect is { Width: > 0 } fr ? Math.Clamp(fr.Width, 216, 420) : 244;
+                panel.Height = state.Collapsed ? double.NaN : (state.FloatingRect is { Height: > 0 } frh ? Math.Clamp(frh.Height, 180, 720) : 340);
+                panel.BodyFillsHeight = state.Id == "layers" && !state.Collapsed;
+                Canvas.SetZIndex(panel, _nextFloatingZ++);
+                continue;
+            }
+
+            bool isRight = string.Equals(state.Side, "right", StringComparison.OrdinalIgnoreCase);
+            if (state.Id == "layers" && !state.Collapsed)
+            {
+                panel.BodyFillsHeight = true;
+                if (isRight) { RightLayersSlot.Children.Add(panel); layersOnRight = true; rightDocked++; }
+                else { LeftLayersSlot.Children.Add(panel); layersOnLeft = true; leftDocked++; }
+            }
+            else
+            {
+                panel.BodyFillsHeight = false;
+                if (isRight) { RightDockStack.Children.Add(panel); rightDocked++; }
+                else { LeftDockStack.Children.Add(panel); leftDocked++; }
+            }
+        }
+
+        // Update dock row heights so layers fills remaining space cleanly and respects split ratios
+        bool hasUpperLeft = LeftDockStack.Children.Count > 0;
+        bool hasUpperRight = RightDockStack.Children.Count > 0;
+        double leftDockH = Math.Max(420.0, WorkspaceGrid.ActualHeight - 24.0);
+        double rightDockH = Math.Max(420.0, WorkspaceGrid.ActualHeight - 24.0);
+
+        LeftLayersSlot.Visibility = layersOnLeft ? Visibility.Visible : Visibility.Collapsed;
+        LeftVerticalSplitter.Visibility = layersOnLeft && hasUpperLeft ? Visibility.Visible : Visibility.Collapsed;
+        LeftVSplitRow.Height = layersOnLeft && hasUpperLeft ? new GridLength(5) : new GridLength(0);
+        if (layersOnLeft && hasUpperLeft)
+        {
+            if (!_draggingLeftVSplitter)
+            {
+                double h = Math.Clamp(leftDockH * Math.Clamp(layout.LeftSplitRatio, 0.2f, 0.72f), 140.0, 520.0);
+                LeftScrollRow.Height = new GridLength(h);
+            }
+            LeftLayersRow.Height = new GridLength(1, GridUnitType.Star);
+        }
+        else
+        {
+            LeftScrollRow.Height = layersOnLeft ? GridLength.Auto : new GridLength(1, GridUnitType.Star);
+            LeftLayersRow.Height = layersOnLeft ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
+        }
+
+        RightLayersSlot.Visibility = layersOnRight ? Visibility.Visible : Visibility.Collapsed;
+        RightVerticalSplitter.Visibility = layersOnRight && hasUpperRight ? Visibility.Visible : Visibility.Collapsed;
+        RightVSplitRow.Height = layersOnRight && hasUpperRight ? new GridLength(5) : new GridLength(0);
+        if (layersOnRight && hasUpperRight)
+        {
+            if (!_draggingRightVSplitter)
+            {
+                double h = Math.Clamp(rightDockH * Math.Clamp(layout.RightSplitRatio, 0.18f, 0.65f), 140.0, 460.0);
+                RightScrollRow.Height = new GridLength(h);
+            }
+            RightLayersRow.Height = new GridLength(1, GridUnitType.Star);
+        }
+        else
+        {
+            RightScrollRow.Height = layersOnRight ? GridLength.Auto : new GridLength(1, GridUnitType.Star);
+            RightLayersRow.Height = layersOnRight ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
+        }
+
+        bool showLeft = !_focusMode && layout.ShowLeftDock && leftDocked > 0;
+        bool showRight = !_focusMode && layout.ShowRightDock && rightDocked > 0;
+        LeftDock.Visibility = showLeft ? Visibility.Visible : Visibility.Collapsed;
+        LeftDockSplitter.Visibility = showLeft ? Visibility.Visible : Visibility.Collapsed;
+        RightDock.Visibility = showRight ? Visibility.Visible : Visibility.Collapsed;
+        RightDockSplitter.Visibility = showRight ? Visibility.Visible : Visibility.Collapsed;
+        BottomStatusBar.Visibility = _focusMode ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void DetachFromParent(FrameworkElement el)
+    {
+        LeftDockStack.Children.Remove(el);
+        RightDockStack.Children.Remove(el);
+        LeftLayersSlot.Children.Remove(el);
+        RightLayersSlot.Children.Remove(el);
+        FloatingOverlayCanvas.Children.Remove(el);
+    }
+
+    private void BringPanelToFront(StudioDockPanel panel)
+    {
+        if (panel.IsFloating)
+        {
+            Canvas.SetZIndex(panel, _nextFloatingZ++);
+        }
+    }
+
+    private void OnPanelDragStarted(StudioDockPanel panel, Point workspacePos, Point offsetInPanel)
+    {
+        _draggingPanel = panel;
+        _dragOffset = offsetInPanel;
+
+        if (!panel.IsFloating)
+        {
+            DetachFromParent(panel);
+            panel.IsFloating = true;
+            panel.BodyFillsHeight = panel.PanelId == "layers" && !panel.IsCollapsed;
+            panel.Width = Math.Clamp(panel.ActualWidth > 180 ? panel.ActualWidth : 244, 216, 360);
+            panel.Height = panel.IsCollapsed ? double.NaN : Math.Clamp(panel.ActualHeight > 120 ? panel.ActualHeight : 320, 180, 620);
+            FloatingOverlayCanvas.Children.Add(panel);
+            Canvas.SetZIndex(panel, _nextFloatingZ++);
+        }
+
+        UpdateDraggedPanelPosition(panel, workspacePos);
+        UpdateDropHints(workspacePos);
+    }
+
+    private void OnPanelDragMoved(StudioDockPanel panel, Point workspacePos)
+    {
+        if (_draggingPanel != panel) return;
+        UpdateDraggedPanelPosition(panel, workspacePos);
+        UpdateDropHints(workspacePos);
+    }
+
+    private void OnPanelDragCompleted(StudioDockPanel panel, Point workspacePos)
+    {
+        if (_draggingPanel != panel) return;
+        _draggingPanel = null;
+        LeftDropHint.Visibility = Visibility.Collapsed;
+        RightDropHint.Visibility = Visibility.Collapsed;
+
+        double w = Math.Max(1.0, WorkspaceGrid.ActualWidth);
+        if (workspacePos.X <= 52)
+        {
+            _lastLayoutSignature = "";
+            _session.DockPanelToSide(panel.PanelId, "left");
+            return;
+        }
+        if (workspacePos.X >= w - 52)
+        {
+            _lastLayoutSignature = "";
+            _session.DockPanelToSide(panel.PanelId, "right");
+            return;
+        }
+
+        float x = (float)Math.Clamp(Canvas.GetLeft(panel), 8, Math.Max(8, w - 80));
+        float y = (float)Math.Clamp(Canvas.GetTop(panel), 8, Math.Max(8, WorkspaceGrid.ActualHeight - 40));
+        float pw = (float)Math.Clamp(double.IsNaN(panel.Width) ? panel.ActualWidth : panel.Width, 216, 420);
+        float ph = (float)Math.Clamp(double.IsNaN(panel.Height) ? panel.ActualHeight : panel.Height, 180, 720);
+
+        _lastLayoutSignature = "";
+        _session.SetPanelFloating(panel.PanelId, true);
+        _session.SetFloatingPanelRect(panel.PanelId, x, y, pw, ph);
+    }
+
+    private void UpdateDraggedPanelPosition(StudioDockPanel panel, Point workspacePos)
+    {
+        double maxX = Math.Max(8, WorkspaceGrid.ActualWidth - 80);
+        double maxY = Math.Max(8, WorkspaceGrid.ActualHeight - 40);
+        Canvas.SetLeft(panel, Math.Clamp(workspacePos.X - _dragOffset.X, 4, maxX));
+        Canvas.SetTop(panel, Math.Clamp(workspacePos.Y - _dragOffset.Y, 4, maxY));
+    }
+
+    private void UpdateDropHints(Point workspacePos)
+    {
+        double w = WorkspaceGrid.ActualWidth;
+        double h = Math.Max(80, WorkspaceGrid.ActualHeight - 16);
+        bool nearLeft = workspacePos.X <= 52;
+        bool nearRight = workspacePos.X >= w - 52;
+
+        LeftDropHint.Visibility = nearLeft ? Visibility.Visible : Visibility.Collapsed;
+        if (nearLeft)
+        {
+            LeftDropHint.Height = h;
+            Canvas.SetLeft(LeftDropHint, 6);
+            Canvas.SetTop(LeftDropHint, 8);
+        }
+
+        RightDropHint.Visibility = nearRight ? Visibility.Visible : Visibility.Collapsed;
+        if (nearRight)
+        {
+            RightDropHint.Height = h;
+            Canvas.SetLeft(RightDropHint, Math.Max(6, w - 46));
+            Canvas.SetTop(RightDropHint, 8);
+        }
+    }
+
+    private void OnPanelResizeCompleted(StudioDockPanel panel, double width, double height)
+    {
+        float x = (float)(double.IsNaN(Canvas.GetLeft(panel)) ? 24 : Canvas.GetLeft(panel));
+        float y = (float)(double.IsNaN(Canvas.GetTop(panel)) ? 24 : Canvas.GetTop(panel));
+        _session.SetFloatingPanelRect(panel.PanelId, x, y, (float)width, (float)height);
+    }
+
+    // Dock resize splitters
+    private void OnSplitterPointerEntered(object sender, PointerRoutedEventArgs e)
+    {
+        if (sender is Border b && Application.Current.Resources.TryGetValue("AccentFillColorDefaultBrush", out object? br) && br is Brush brush)
+        {
+            b.Background = brush;
+            b.Opacity = 0.45;
+        }
+    }
+
+    private void OnSplitterPointerExited(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_draggingLeftSplitter && !_draggingRightSplitter && sender is Border b)
+        {
+            b.Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
+            b.Opacity = 1.0;
+        }
+    }
+
+    private void OnLeftSplitterPressed(object sender, PointerRoutedEventArgs e)
+    {
+        _draggingLeftSplitter = true;
+        _splitterStartX = e.GetCurrentPoint(WorkspaceGrid).Position.X;
+        _splitterStartWidth = LeftDock.ActualWidth;
+        LeftDockSplitter.CapturePointer(e.Pointer);
+        e.Handled = true;
+    }
+
+    private void OnLeftSplitterMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_draggingLeftSplitter) return;
+        double dx = e.GetCurrentPoint(WorkspaceGrid).Position.X - _splitterStartX;
+        LeftDock.Width = Math.Clamp(_splitterStartWidth + dx, 220, 380);
+        e.Handled = true;
+    }
+
+    private void OnLeftSplitterReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_draggingLeftSplitter) return;
+        _draggingLeftSplitter = false;
+        LeftDockSplitter.ReleasePointerCapture(e.Pointer);
+        LeftDockSplitter.Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
+        LeftDockSplitter.Opacity = 1.0;
+        _session.SetDockMetrics(leftWidth: (float)LeftDock.Width);
+        e.Handled = true;
+    }
+
+    private void OnRightSplitterPressed(object sender, PointerRoutedEventArgs e)
+    {
+        _draggingRightSplitter = true;
+        _splitterStartX = e.GetCurrentPoint(WorkspaceGrid).Position.X;
+        _splitterStartWidth = RightDock.ActualWidth;
+        RightDockSplitter.CapturePointer(e.Pointer);
+        e.Handled = true;
+    }
+
+    private void OnRightSplitterMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_draggingRightSplitter) return;
+        double dx = e.GetCurrentPoint(WorkspaceGrid).Position.X - _splitterStartX;
+        RightDock.Width = Math.Clamp(_splitterStartWidth - dx, 220, 380);
+        e.Handled = true;
+    }
+
+    private void OnRightSplitterReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_draggingRightSplitter) return;
+        _draggingRightSplitter = false;
+        RightDockSplitter.ReleasePointerCapture(e.Pointer);
+        RightDockSplitter.Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
+        RightDockSplitter.Opacity = 1.0;
+        _session.SetDockMetrics(rightWidth: (float)RightDock.Width);
+        e.Handled = true;
+    }
+
+    // Vertical dock splitters (upper panels vs layers)
+    private void OnLeftVSplitterPressed(object sender, PointerRoutedEventArgs e)
+    {
+        _draggingLeftVSplitter = true;
+        _vSplitterStartY = e.GetCurrentPoint(LeftDockGrid).Position.Y;
+        _vSplitterStartHeight = LeftDockScroll.ActualHeight;
+        LeftVerticalSplitter.CapturePointer(e.Pointer);
+        e.Handled = true;
+    }
+
+    private void OnLeftVSplitterMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_draggingLeftVSplitter) return;
+        double dy = e.GetCurrentPoint(LeftDockGrid).Position.Y - _vSplitterStartY;
+        double maxH = Math.Max(180.0, LeftDockGrid.ActualHeight - 160.0);
+        LeftScrollRow.Height = new GridLength(Math.Clamp(_vSplitterStartHeight + dy, 120.0, maxH));
+        e.Handled = true;
+    }
+
+    private void OnLeftVSplitterReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_draggingLeftVSplitter) return;
+        _draggingLeftVSplitter = false;
+        LeftVerticalSplitter.ReleasePointerCapture(e.Pointer);
+        LeftVerticalSplitter.Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
+        LeftVerticalSplitter.Opacity = 1.0;
+        float ratio = (float)Math.Clamp(LeftDockScroll.ActualHeight / Math.Max(1.0, LeftDockGrid.ActualHeight), 0.2, 0.72);
+        _session.SetDockMetrics(leftSplitRatio: ratio);
+        e.Handled = true;
+    }
+
+    private void OnRightVSplitterPressed(object sender, PointerRoutedEventArgs e)
+    {
+        _draggingRightVSplitter = true;
+        _vSplitterStartY = e.GetCurrentPoint(RightDockGrid).Position.Y;
+        _vSplitterStartHeight = RightDockScroll.ActualHeight;
+        RightVerticalSplitter.CapturePointer(e.Pointer);
+        e.Handled = true;
+    }
+
+    private void OnRightVSplitterMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_draggingRightVSplitter) return;
+        double dy = e.GetCurrentPoint(RightDockGrid).Position.Y - _vSplitterStartY;
+        double maxH = Math.Max(180.0, RightDockGrid.ActualHeight - 160.0);
+        RightScrollRow.Height = new GridLength(Math.Clamp(_vSplitterStartHeight + dy, 120.0, maxH));
+        e.Handled = true;
+    }
+
+    private void OnRightVSplitterReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_draggingRightVSplitter) return;
+        _draggingRightVSplitter = false;
+        RightVerticalSplitter.ReleasePointerCapture(e.Pointer);
+        RightVerticalSplitter.Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
+        RightVerticalSplitter.Opacity = 1.0;
+        float ratio = (float)Math.Clamp(RightDockScroll.ActualHeight / Math.Max(1.0, RightDockGrid.ActualHeight), 0.18, 0.65);
+        _session.SetDockMetrics(rightSplitRatio: ratio);
+        e.Handled = true;
+    }
+
+    // Interactive SAI2 Navigator pan & quick controls
+    private void OnNavigatorPointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        _draggingNavigator = true;
+        NavigatorPreviewBorder.CapturePointer(e.Pointer);
+        PanNavigatorFromPoint(e.GetCurrentPoint(NavigatorImage).Position);
+        e.Handled = true;
+    }
+
+    private void OnNavigatorPointerMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_draggingNavigator) return;
+        PanNavigatorFromPoint(e.GetCurrentPoint(NavigatorImage).Position);
+        e.Handled = true;
+    }
+
+    private void OnNavigatorPointerReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_draggingNavigator) return;
+        _draggingNavigator = false;
+        NavigatorPreviewBorder.ReleasePointerCapture(e.Pointer);
+        e.Handled = true;
+    }
+
+    private void PanNavigatorFromPoint(Point pt)
+    {
+        if (_snapshot is null || _snapshot.CanvasWidth == 0 || _snapshot.CanvasHeight == 0) return;
+        double w = NavigatorImage.ActualWidth;
+        double h = NavigatorImage.ActualHeight;
+        if (w <= 1.0 || h <= 1.0) return;
+        float u = (float)Math.Clamp(pt.X / w, 0.0, 1.0);
+        float v = (float)Math.Clamp(pt.Y / h, 0.0, 1.0);
+        _session.PanToDocPoint(u * _snapshot.CanvasWidth, v * _snapshot.CanvasHeight);
+    }
+
+    private void OnNavZoomOutClick(object sender, RoutedEventArgs e) => _session.ZoomBy(0.85f);
+    private void OnNavZoomInClick(object sender, RoutedEventArgs e) => _session.ZoomBy(1.18f);
+    private void OnNavRotateLeftClick(object sender, RoutedEventArgs e) => _session.RotateViewByDeg(-15f);
+    private void OnNavRotateRightClick(object sender, RoutedEventArgs e) => _session.RotateViewByDeg(15f);
+    private void OnCycleCanvasDpiClick(object sender, RoutedEventArgs e)
+    {
+        float cur = _snapshot?.CanvasDpi ?? 300f;
+        float next = cur < 140f ? 150f : cur < 290f ? 300f : cur < 590f ? 600f : 72f;
+        _session.SetCanvasDpi(next);
+    }
+    private void OnToggleSoftProofClick(object sender, RoutedEventArgs e) => _session.ToggleSoftProof();
+    private void OnToggleToolRailSideClick(object sender, RoutedEventArgs e)
+    {
+        bool currentlyRight = string.Equals(_snapshot?.WorkspaceLayout.ToolStripSide, "right", StringComparison.OrdinalIgnoreCase);
+        _lastLayoutSignature = "";
+        _session.SetToolStripSide(currentlyRight ? "left" : "right");
+    }
+
+    // Draggable Reference & Split Preview cards
+    private void OnRefHeaderPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (e.OriginalSource is DependencyObject d && IsInsideButton(d)) return;
+        _draggingRefCard = true;
+        _refDragStart = e.GetCurrentPoint(WorkspaceGrid).Position;
+        _refStartTranslate = new Point(ReferenceCardTransform.X, ReferenceCardTransform.Y);
+        ((UIElement)sender).CapturePointer(e.Pointer);
+        e.Handled = true;
+    }
+
+    private void OnRefHeaderMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_draggingRefCard) return;
+        Point cur = e.GetCurrentPoint(WorkspaceGrid).Position;
+        ReferenceCardTransform.X = _refStartTranslate.X + (cur.X - _refDragStart.X);
+        ReferenceCardTransform.Y = _refStartTranslate.Y + (cur.Y - _refDragStart.Y);
+        e.Handled = true;
+    }
+
+    private void OnRefHeaderReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_draggingRefCard) return;
+        _draggingRefCard = false;
+        ((UIElement)sender).ReleasePointerCapture(e.Pointer);
+        e.Handled = true;
+    }
+
+    private void OnSplitHeaderPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (e.OriginalSource is DependencyObject d && IsInsideButton(d)) return;
+        _draggingSplitCard = true;
+        _splitDragStart = e.GetCurrentPoint(WorkspaceGrid).Position;
+        _splitStartTranslate = new Point(SplitPreviewCardTransform.X, SplitPreviewCardTransform.Y);
+        ((UIElement)sender).CapturePointer(e.Pointer);
+        e.Handled = true;
+    }
+
+    private void OnSplitHeaderMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_draggingSplitCard) return;
+        Point cur = e.GetCurrentPoint(WorkspaceGrid).Position;
+        SplitPreviewCardTransform.X = _splitStartTranslate.X + (cur.X - _splitDragStart.X);
+        SplitPreviewCardTransform.Y = _splitStartTranslate.Y + (cur.Y - _splitDragStart.Y);
+        e.Handled = true;
+    }
+
+    private void OnSplitHeaderReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_draggingSplitCard) return;
+        _draggingSplitCard = false;
+        ((UIElement)sender).ReleasePointerCapture(e.Pointer);
+        e.Handled = true;
+    }
+
+    private static bool IsInsideButton(DependencyObject? node)
+    {
+        while (node is not null)
+        {
+            if (node is ButtonBase) return true;
+            node = VisualTreeHelper.GetParent(node);
+        }
+        return false;
+    }
+
+    private void SyncToolButtons(string tool)
+    {
+        ToolPen.IsChecked = tool == "pen";
+        ToolBinaryPen.IsChecked = tool == "binary_pen";
+        ToolPencil.IsChecked = tool == "pencil";
+        ToolMarker.IsChecked = tool == "marker";
+        ToolWatercolor.IsChecked = tool == "watercolor";
+        ToolAirbrush.IsChecked = tool == "airbrush";
+        ToolSmudge.IsChecked = tool == "smudge";
+        ToolBlur.IsChecked = tool == "blur";
+        ToolLiquify.IsChecked = tool == "liquify";
+        ToolEraser.IsChecked = tool == "eraser";
+        ToolFill.IsChecked = tool == "flood_fill";
+        ToolLassoFill.IsChecked = tool == "lasso_fill";
+        ToolGradient.IsChecked = tool == "gradient";
+        ToolEyedropper.IsChecked = tool == "eyedropper";
+        ToolText.IsChecked = tool == "text";
+        ToolSelectRect.IsChecked = tool == "select_rect";
+        ToolSelectEllipse.IsChecked = tool == "select_ellipse";
+        ToolSelectLasso.IsChecked = tool == "select_lasso";
+        ToolMagicWand.IsChecked = tool == "magic_wand";
+        ToolSelectionPen.IsChecked = tool == "selection_pen";
+        ToolSelectionEraser.IsChecked = tool == "selection_eraser";
+    }
+
+    private void SyncBrushControls(StudioSnapshot snap)
+    {
+        _currentBrushRadius = Math.Clamp(snap.BrushRadius, 0.5f, 256f);
+        float diameter = Math.Clamp(_currentBrushRadius * 2f, 1f, 512f);
+        BrushSizeSlider.Value = diameter;
+        BrushSizeValueText.Text = $"{Math.Round(diameter)} px";
+        BrushOpacitySlider.Value = Math.Clamp(snap.BrushOpacity * 100f, 1f, 100f);
+        BrushOpacityValueText.Text = $"{Math.Round(snap.BrushOpacity * 100f)}%";
+        BrushHardnessSlider.Value = Math.Clamp(snap.BrushHardness * 100f, 0f, 100f);
+        BrushHardnessValueText.Text = $"{Math.Round(snap.BrushHardness * 100f)}%";
+        StabilizerSlider.Value = Math.Clamp(snap.StabilizerLevel, (byte)0, (byte)22);
+        string stabMode = snap.StabilizerLevel == 0 ? "关闭" : (snap.StabilizerLevel <= 15 ? "平滑" : "牵引绳");
+        StabilizerValueText.Text = $"{snap.StabilizerLabel} · {stabMode}";
+        PressureSizeToggle.IsChecked = snap.PressureAffectsSize;
+        PressureOpacityToggle.IsChecked = snap.PressureAffectsOpacity;
+        KeepOpacityToggle.IsChecked = snap.BrushKeepOpacity;
+
+        LassoFillFeatherPanel.Visibility = snap.Tool == "lasso_fill" ? Visibility.Visible : Visibility.Collapsed;
+        LassoFillFeatherSlider.Value = Math.Clamp(snap.LassoFillFeatherPx, 0f, 32f);
+        LassoFillFeatherText.Text = $"{Math.Round(snap.LassoFillFeatherPx)} px";
+
+        CompactBrushMenuItem.IsChecked = snap.Sai2CompactBrushPanel;
+        var extraVis = snap.Sai2CompactBrushPanel ? Visibility.Collapsed : Visibility.Visible;
+        WetMediaExpander.Visibility = extraVis;
+        DynamicsExpander.Visibility = extraVis;
+
+        BrushMinSizeSlider.Value = Math.Clamp(snap.BrushMinSize * 100f, 0f, 100f);
+        BrushBlendingSlider.Value = Math.Clamp(snap.BrushBlending * 100f, 0f, 100f);
+        BrushPigmentSlider.Value = Math.Clamp(snap.BrushPigmentMix * 100f, 0f, 100f);
+        BrushWaterSlider.Value = Math.Clamp(snap.BrushWaterAmount * 100f, 0f, 100f);
+        BrushWetEdgeSlider.Value = Math.Clamp(snap.WatercolorWetEdge * 100f, 0f, 100f);
+        BrushImpastoSlider.Value = Math.Clamp(snap.BrushImpastoDepth * 100f, 0f, 100f);
+        BrushRoundnessSlider.Value = Math.Clamp(snap.BrushRoundness * 100f, 10f, 100f);
+        BrushScatterSlider.Value = Math.Clamp(snap.BrushScatter * 100f, 0f, 100f);
+        BrushSizeJitterSlider.Value = Math.Clamp(snap.BrushSizeJitter * 100f, 0f, 100f);
+        BrushTextureStrengthSlider.Value = Math.Clamp(snap.BrushTextureStrength * 100f, 0f, 100f);
+        SelectComboTag(BrushTextureCombo, snap.BrushTexture);
+
+        // Quick size dots highlight
+        var activeDotBrush = Application.Current.Resources.TryGetValue("AccentFillColorDefaultBrush", out object? ab) && ab is Brush accentBrush
+            ? accentBrush
+            : new SolidColorBrush(Color.FromArgb(255, 37, 99, 235));
+        var normalDotColor = snap.DarkTheme ? Color.FromArgb(220, 226, 230, 238) : Color.FromArgb(215, 42, 46, 54);
+        foreach (var (d, btn, dot) in _quickSizeButtons)
+        {
+            float tol = MathF.Max(0.75f, d * 0.12f);
+            bool active = MathF.Abs(diameter - d) <= tol;
+            btn.IsChecked = active;
+            dot.Fill = active ? activeDotBrush : new SolidColorBrush(normalDotColor);
+        }
+
+        // Active brush title
+        if (!string.IsNullOrEmpty(snap.ActiveCustomPresetId) &&
+            snap.CustomPresets.FirstOrDefault(p => p.Id == snap.ActiveCustomPresetId) is { } activeCustom)
+        {
+            ActiveBrushTitleText.Text = activeCustom.Name;
+        }
+        else if (BrushCatalog.FindById(snap.ActiveBuiltinPresetId) is { } activeBuiltin)
+        {
+            ActiveBrushTitleText.Text = activeBuiltin.Name;
+        }
+        else
+        {
+            ActiveBrushTitleText.Text = ToolDisplayName(snap.Tool);
+        }
+
+        // Auto-sync shelf tab on external preset change
+        if (snap.ActiveCustomPresetId != _lastSyncedCustomPreset)
+        {
+            _lastSyncedCustomPreset = snap.ActiveCustomPresetId;
+            if (!string.IsNullOrEmpty(snap.ActiveCustomPresetId)) _activeBrushShelfTab = BrushCatalog.CustomTabKey;
+        }
+        if (snap.ActiveBuiltinPresetId != _lastSyncedBuiltinPreset)
+        {
+            _lastSyncedBuiltinPreset = snap.ActiveBuiltinPresetId;
+            if (BrushCatalog.FindTabForPreset(snap.ActiveBuiltinPresetId) is { } tab &&
+                (BrushCatalog.FindGroup(_activeBrushShelfTab)?.Presets.Any(p => p.Id == snap.ActiveBuiltinPresetId) != true))
+            {
+                _activeBrushShelfTab = tab;
+            }
+        }
+
+        UpdateBrushShelfTabButtons();
+        string shelfSig = $"{_activeBrushShelfTab}|{snap.ActiveBuiltinPresetId}|{snap.ActiveCustomPresetId}|" +
+            string.Join(";", snap.CustomPresets.Select(p => $"{p.Id}:{p.Name}:{p.Group}:{p.Radius:0.#}:{p.BinaryMode}:{p.SortOrder}"));
+        if (shelfSig != _lastBrushShelfSignature)
+        {
+            _lastBrushShelfSignature = shelfSig;
+            RebuildBrushShelf(snap);
+        }
+
+        string texSig = $"{snap.ActiveCustomTextureId}|" + string.Join(";", snap.CustomTextures.Select(t => $"{t.Id}:{t.Name}"));
+        if (texSig != _lastCustomTexturesSignature)
+        {
+            _lastCustomTexturesSignature = texSig;
+            RebuildCustomTextures(snap);
+        }
+    }
+
+    private void UpdateBrushShelfTabButtons()
+    {
+        ShelfTabClassic.IsChecked = _activeBrushShelfTab == "classic";
+        ShelfTabSketch.IsChecked = _activeBrushShelfTab == "sketch";
+        ShelfTabWatercolor.IsChecked = _activeBrushShelfTab == "watercolor";
+        ShelfTabImpasto.IsChecked = _activeBrushShelfTab == "impasto";
+        ShelfTabEffects.IsChecked = _activeBrushShelfTab == "effects";
+        ShelfTabCustom.IsChecked = _activeBrushShelfTab == BrushCatalog.CustomTabKey;
+    }
+
+    private void RebuildBrushShelf(StudioSnapshot snap)
+    {
+        bool isCustom = _activeBrushShelfTab == BrushCatalog.CustomTabKey;
+        BrushShelfGrid.Visibility = isCustom ? Visibility.Collapsed : Visibility.Visible;
+        CustomPresetsPanel.Visibility = isCustom ? Visibility.Visible : Visibility.Collapsed;
+
+        if (!isCustom)
+        {
+            BrushShelfGrid.Children.Clear();
+            BrushShelfGrid.ColumnDefinitions.Clear();
+            BrushShelfGrid.RowDefinitions.Clear();
+            var group = BrushCatalog.FindGroup(_activeBrushShelfTab) ?? BrushCatalog.Groups[0];
+            BrushShelfGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            BrushShelfGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            int rows = (group.Presets.Length + 1) / 2;
+            for (int r = 0; r < rows; r++) BrushShelfGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            for (int i = 0; i < group.Presets.Length; i++)
+            {
+                var entry = group.Presets[i];
+                bool active = snap.ActiveCustomPresetId is null && snap.ActiveBuiltinPresetId == entry.Id;
+                string capturedId = entry.Id;
+                var btn = new ToggleButton
+                {
+                    Content = new TextBlock
+                    {
+                        Text = entry.Name,
+                        FontSize = 10.5,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                    },
+                    IsChecked = active,
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    HorizontalContentAlignment = HorizontalAlignment.Left,
+                    Padding = new Thickness(7, 4, 6, 4),
+                    MinWidth = 0,
+                    BorderThickness = new Thickness(active ? 1 : 0),
+                    CornerRadius = new CornerRadius(5),
+                };
+                ToolTipService.SetToolTip(btn, $"{entry.Name} · {entry.Trait}");
+                btn.Click += (_, _) => _session.SelectBuiltinBrushPreset(capturedId);
+                Grid.SetRow(btn, i / 2);
+                Grid.SetColumn(btn, i % 2);
+                BrushShelfGrid.Children.Add(btn);
+            }
+            return;
+        }
+
+        CustomPresetsPanel.Children.Clear();
+        if (snap.CustomPresets.Count == 0)
+        {
+            CustomPresetsPanel.Children.Add(new TextBlock
+            {
+                Text = "暂无自定义预设。点击上方 + 保存当前笔刷，或用 ⋯ 导入 .saierbrush / .abr / SAI2 目录。",
+                FontSize = 10.5,
+                Opacity = 0.62,
+                TextWrapping = TextWrapping.Wrap,
+            });
+            return;
+        }
+
+        var grouped = snap.CustomPresets
+            .GroupBy(p => string.IsNullOrWhiteSpace(p.Group) ? "未分组" : p.Group!)
+            .ToList();
+        foreach (var g in grouped)
+        {
+            CustomPresetsPanel.Children.Add(new TextBlock { Text = g.Key, FontSize = 10, Opacity = 0.58, Margin = new Thickness(2, 2, 0, 0) });
+            var items = g.ToList();
+            for (int i = 0; i < items.Count; i++)
+            {
+                var preset = items[i];
+                bool active = snap.ActiveCustomPresetId == preset.Id;
+                int pos = i;
+                int count = items.Count;
+                string label = $"{preset.Name} · {Math.Round(preset.Radius * 2f)}px{(preset.BinaryMode ? " · 二值" : "")}";
+                var btn = new ToggleButton
+                {
+                    Content = new TextBlock { Text = label, FontSize = 10.5, TextTrimming = TextTrimming.CharacterEllipsis },
+                    IsChecked = active,
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    HorizontalContentAlignment = HorizontalAlignment.Left,
+                    Padding = new Thickness(7, 4, 6, 4),
+                    MinWidth = 0,
+                    BorderThickness = new Thickness(active ? 1 : 0),
+                    CornerRadius = new CornerRadius(5),
+                    ContextFlyout = BuildCustomPresetContextMenu(preset, pos > 0, pos + 1 < count),
+                };
+                btn.Click += (_, _) => _session.SelectCustomBrushPreset(preset.Id);
+                CustomPresetsPanel.Children.Add(btn);
+            }
+        }
+    }
+
+    private MenuFlyout BuildCustomPresetContextMenu(CustomBrushPresetDto preset, bool canMoveUp, bool canMoveDown)
+    {
+        var menu = new MenuFlyout();
+        var rename = new MenuFlyoutItem { Text = "重命名…" };
+        rename.Click += async (_, _) =>
+        {
+            string? next = await TextInputDialog.ShowTextAsync(RootGrid.XamlRoot, "重命名笔刷预设", "预设名称", preset.Name);
+            if (!string.IsNullOrWhiteSpace(next)) _session.RenameCustomBrushPreset(preset.Id, next.Trim());
+        };
+        var setGroup = new MenuFlyoutItem { Text = "设置分组…" };
+        setGroup.Click += async (_, _) =>
+        {
+            string? next = await TextInputDialog.ShowTextAsync(RootGrid.XamlRoot, "设置笔刷分组", "留空则取消分组", preset.Group ?? "");
+            if (next is not null) _session.SetCustomBrushPresetGroup(preset.Id, string.IsNullOrWhiteSpace(next) ? null : next.Trim());
+        };
+        var dup = new MenuFlyoutItem { Text = "复制预设" };
+        dup.Click += (_, _) => _session.DuplicateCustomBrushPreset(preset.Id);
+        var up = new MenuFlyoutItem { Text = "上移", IsEnabled = canMoveUp };
+        up.Click += (_, _) => _session.ReorderCustomBrushPreset(preset.Id, -1);
+        var down = new MenuFlyoutItem { Text = "下移", IsEnabled = canMoveDown };
+        down.Click += (_, _) => _session.ReorderCustomBrushPreset(preset.Id, 1);
+        var del = new MenuFlyoutItem { Text = "删除" };
+        del.Click += (_, _) => _session.DeleteCustomBrushPreset(preset.Id);
+        menu.Items.Add(rename);
+        menu.Items.Add(setGroup);
+        menu.Items.Add(dup);
+        menu.Items.Add(new MenuFlyoutSeparator());
+        menu.Items.Add(up);
+        menu.Items.Add(down);
+        menu.Items.Add(new MenuFlyoutSeparator());
+        menu.Items.Add(del);
+        return menu;
+    }
+
+    private void RebuildCustomTextures(StudioSnapshot snap)
+    {
+        CustomTexturesPanel.Children.Clear();
+        CustomTexturesSection.Visibility = snap.CustomTextures.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var tex in snap.CustomTextures)
+        {
+            string id = tex.Id;
+            var btn = new ToggleButton
+            {
+                Content = tex.Name,
+                IsChecked = snap.ActiveCustomTextureId == id,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Left,
+                FontSize = 10.5,
+                Padding = new Thickness(7, 3, 6, 3),
+                BorderThickness = new Thickness(0),
+            };
+            btn.Click += (_, _) => _session.SelectCustomBrushTexture(id);
+            CustomTexturesPanel.Children.Add(btn);
+        }
+    }
+
+    private static string ToolDisplayName(string tool) => tool switch
+    {
+        "pen" => "钢笔",
+        "binary_pen" => "二值笔",
+        "pencil" => "铅笔",
+        "marker" => "马克笔",
+        "watercolor" => "水彩",
+        "airbrush" => "喷枪",
+        "smudge" => "涂抹 / 混色",
+        "blur" => "模糊",
+        "liquify" => "液化",
+        "eraser" => "橡皮",
+        "flood_fill" => "油漆桶",
+        "lasso_fill" => "套索填充",
+        "gradient" => "渐变",
+        "eyedropper" => "吸管",
+        "text" => "文字",
+        "select_rect" => "矩形选区",
+        "select_ellipse" => "椭圆选区",
+        "select_lasso" => "套索选区",
+        "magic_wand" => "魔棒",
+        "selection_pen" => "选区笔",
+        "selection_eraser" => "选区擦",
+        "vector_curve" => "矢量曲线",
+        "vector_line" => "矢量直线",
+        "vector_edit" => "控制点编辑",
+        "vector_pressure" => "矢量压感",
+        "vector_eraser" => "矢量交点橡皮",
+        _ => tool,
+    };
+
+    private void SyncTabs(StudioSnapshot snap)
+    {
+        TabsPanel.Children.Clear();
+        for (int i = 0; i < snap.Tabs.Count; i++)
+        {
+            var tab = snap.Tabs[i];
+            int idx = tab.Index;
+            string label = tab.Dirty ? $"{tab.Title} •" : tab.Title;
+            var container = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2 };
+            var switchBtn = new ToggleButton
+            {
+                Content = label,
+                IsChecked = tab.Active,
+                FontSize = 11.5,
+                Padding = new Thickness(10, 2, 8, 2),
+                Height = 24,
+                BorderThickness = new Thickness(0),
+            };
+            switchBtn.Click += (_, _) => _session.SwitchDocumentTab(idx);
+            container.Children.Add(switchBtn);
+            if (snap.Tabs.Count > 1)
+            {
+                var closeBtn = new Button
+                {
+                    Content = "×",
+                    FontSize = 11,
+                    Width = 20,
+                    Height = 22,
+                    Padding = new Thickness(0),
+                    Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0)),
+                    BorderThickness = new Thickness(0),
+                };
+                closeBtn.Click += async (_, _) => await CloseTabWithPromptAsync(tab);
+                container.Children.Add(closeBtn);
+            }
+            TabsPanel.Children.Add(container);
+        }
+    }
+
+    private void SyncLayers(StudioSnapshot snap)
+    {
+        bool refreshThumbs = snap.ThumbnailsRev != _lastThumbnailsRev;
+        if (refreshThumbs) _lastThumbnailsRev = snap.ThumbnailsRev;
+
+        var liveIds = snap.Layers.Select(l => l.Id).ToHashSet();
+        foreach (ulong stale in _layerThumbs.Keys.Where(id => !liveIds.Contains(id)).ToList())
+        {
+            _layerThumbs.Remove(stale);
+        }
+
+        _layerRows.Clear();
+        int selectedIndex = -1;
+        for (int i = 0; i < snap.Layers.Count; i++)
+        {
+            var l = snap.Layers[i];
+            if (refreshThumbs || !_layerThumbs.ContainsKey(l.Id))
+            {
+                if (_session.CopyLayerThumbnailBgra(l.Id) is { } thumb)
+                {
+                    _layerThumbs[l.Id] = thumb.ToWriteableBitmap(_layerThumbs.GetValueOrDefault(l.Id));
+                }
+            }
+            _layerRows.Add(new LayerRowViewModel
+            {
+                Id = l.Id,
+                Name = l.Name,
+                KindId = l.KindId,
+                Depth = l.Depth,
+                Visible = l.Visible,
+                Opacity = l.Opacity,
+                BlendMode = l.BlendMode,
+                LockAlpha = l.LockAlpha,
+                ClippingMask = l.ClippingMask,
+                Locked = l.Locked,
+                HasMask = l.HasMask,
+                Thumbnail = _layerThumbs.GetValueOrDefault(l.Id),
+            });
+            if (l.IsActive || (snap.ActiveLayerId.HasValue && l.Id == snap.ActiveLayerId.Value))
+            {
+                selectedIndex = i;
+            }
+        }
+
+        if (selectedIndex >= 0 && selectedIndex < _layerRows.Count)
+        {
+            LayerListView.SelectedIndex = selectedIndex;
+            var active = _layerRows[selectedIndex];
+            LayerOpacitySlider.Value = Math.Clamp(active.Opacity * 100f, 0f, 100f);
+            LayerOpacityValueText.Text = $"{Math.Round(active.Opacity * 100f)}%";
+            LockAlphaButton.IsChecked = active.LockAlpha;
+            ClippingButton.IsChecked = active.ClippingMask;
+            LayerLockedButton.IsChecked = active.Locked;
+            SelectComboTag(LayerBlendCombo, active.BlendMode);
+        }
+    }
+
+    private void SyncContextualOverlays(StudioSnapshot snap)
+    {
+        TransformBar.Visibility = snap.FreeTransformActive ? Visibility.Visible : Visibility.Collapsed;
+        ProposalBar.Visibility = snap.ActiveProposalId is not null ? Visibility.Visible : Visibility.Collapsed;
+
+        ReferenceCard.Visibility = snap.RefImage.Visible ? Visibility.Visible : Visibility.Collapsed;
+        if (snap.RefImage.Visible && snap.RefImage.Loaded && snap.RefImage.Rev != _lastRefRev)
+        {
+            _lastRefRev = snap.RefImage.Rev;
+            if (_session.CopyReferenceImageBgra() is { } img)
+            {
+                _referenceBitmap = img.ToWriteableBitmap(_referenceBitmap);
+                ReferenceImage.Source = _referenceBitmap;
+            }
+        }
+
+        bool showSplit = snap.SplitPreview.Mode != "off";
+        SplitPreviewCard.Visibility = showSplit ? Visibility.Visible : Visibility.Collapsed;
+        if (showSplit && snap.SplitPreview.Rev != _lastSplitRev)
+        {
+            _lastSplitRev = snap.SplitPreview.Rev;
+            if (_session.CopySplitPreviewBgra() is { } img)
+            {
+                _splitBitmap = img.ToWriteableBitmap(_splitBitmap);
+                SplitPreviewImage.Source = _splitBitmap;
+            }
+        }
+
+        if (snap.ReplayMode)
+        {
+            TimelineBar.Visibility = Visibility.Visible;
+            TimelineLabel.Text = $"回放 {Math.Round(snap.ReplayProgress * 100f)}%";
+            AnimAddFrameBtn.Visibility = Visibility.Collapsed;
+            AnimOnionBtn.Visibility = Visibility.Collapsed;
+            ReplaySlider.Visibility = Visibility.Visible;
+            ReplaySlider.Value = Math.Clamp(snap.ReplayProgress, 0f, 1f);
+        }
+        else if (snap.Animation.Enabled)
+        {
+            TimelineBar.Visibility = Visibility.Visible;
+            TimelineLabel.Text = $"动画 {snap.Animation.CurrentFrame + 1}/{Math.Max(1, snap.Animation.FrameCount)}";
+            AnimAddFrameBtn.Visibility = Visibility.Visible;
+            AnimOnionBtn.Visibility = Visibility.Visible;
+            ReplaySlider.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            TimelineBar.Visibility = Visibility.Collapsed;
+        }
+
+        if (!string.IsNullOrEmpty(snap.ExternalConflictPath))
+        {
+            ContextInfoBar.Severity = InfoBarSeverity.Warning;
+            ContextInfoBar.Title = "检测到外部文件修改";
+            ContextInfoBar.Message = Path.GetFileName(snap.ExternalConflictPath);
+            ContextInfoBar.IsOpen = true;
+        }
+        else if (snap.AiCleanupRunning)
+        {
+            ContextInfoBar.Severity = InfoBarSeverity.Informational;
+            ContextInfoBar.Title = "AI 线稿清理运行中";
+            ContextInfoBar.Message = snap.AiCleanupStatusText ?? "";
+            ContextInfoBar.IsOpen = true;
+        }
+        else if (snap.Update.ShowBanner && snap.Update.LatestVersion is not null)
+        {
+            ContextInfoBar.Severity = InfoBarSeverity.Informational;
+            ContextInfoBar.Title = $"发现新版本 v{snap.Update.LatestVersion}";
+            ContextInfoBar.Message = "可在「窗口 → 工作室设置 → 插件与更新」中下载安装。";
+            ContextInfoBar.IsOpen = true;
+        }
+        else if (!string.IsNullOrEmpty(snap.AiCleanupError))
+        {
+            ContextInfoBar.Severity = InfoBarSeverity.Error;
+            ContextInfoBar.Title = "AI 任务失败";
+            ContextInfoBar.Message = snap.AiCleanupError;
+            ContextInfoBar.IsOpen = true;
+        }
+        else
+        {
+            ContextInfoBar.IsOpen = false;
         }
     }
 
@@ -300,565 +1557,597 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void SelectBlendMode(string blendMode)
+    private static Color FloatRgbToColor(float r, float g, float b) => Color.FromArgb(
+        255,
+        (byte)Math.Clamp(Math.Round(r * 255f), 0, 255),
+        (byte)Math.Clamp(Math.Round(g * 255f), 0, 255),
+        (byte)Math.Clamp(Math.Round(b * 255f), 0, 255));
+
+    private static void SelectComboTag(ComboBox combo, string tag)
     {
-        for (int i = 0; i < LayerBlendCombo.Items.Count; i++)
+        for (int i = 0; i < combo.Items.Count; i++)
         {
-            if (LayerBlendCombo.Items[i] is ComboBoxItem item && item.Tag is string tag && tag == blendMode)
+            if (combo.Items[i] is ComboBoxItem item && item.Tag is string t && t == tag)
             {
-                LayerBlendCombo.SelectedIndex = i;
+                combo.SelectedIndex = i;
                 return;
             }
         }
-        LayerBlendCombo.SelectedIndex = 0;
     }
 
-    private void RefreshNavigatorBitmap()
+    // Drag-and-drop files onto canvas
+    private void OnCanvasDragOver(object sender, DragEventArgs e)
     {
-        var data = StudioFfi.CopyNavigatorBgra(_handle);
-        if (data is null)
+        if (e.DataView.Contains(StandardDataFormats.StorageItems))
         {
-            return;
+            e.AcceptedOperation = DataPackageOperation.Copy;
         }
-        var (bgra, w, h) = data.Value;
-        if (_navigatorBitmap is null || _navigatorBitmap.PixelWidth != w || _navigatorBitmap.PixelHeight != h)
-        {
-            _navigatorBitmap = new WriteableBitmap(w, h);
-            NavigatorImage.Source = _navigatorBitmap;
-        }
-        using var stream = _navigatorBitmap.PixelBuffer.AsStream();
-        stream.Position = 0;
-        stream.Write(bgra, 0, bgra.Length);
-        _navigatorBitmap.Invalidate();
     }
 
-    private void SelectToolToggle(string tool)
+    private async void OnCanvasDrop(object sender, DragEventArgs e)
     {
-        ToolPen.IsChecked = tool == "pen";
-        ToolPencil.IsChecked = tool == "pencil";
-        ToolWatercolor.IsChecked = tool == "watercolor";
-        ToolEraser.IsChecked = tool == "eraser";
-        ToolEyedropper.IsChecked = tool == "eyedropper";
-        ToolFill.IsChecked = tool == "flood_fill";
-        ToolSelect.IsChecked = tool == "select_rect";
-    }
-
-    private void SendCommand(object command)
-    {
-        if (_handle == 0)
+        if (!e.DataView.Contains(StandardDataFormats.StorageItems)) return;
+        var items = await e.DataView.GetStorageItemsAsync();
+        foreach (var item in items)
         {
-            return;
-        }
-
-        string json = JsonSerializer.Serialize(command);
-        StudioFfi.DispatchCommandJson(_handle, json);
-        SyncStateFromEngine(force: false);
-    }
-
-    private void UpdateModifiers(VirtualKeyModifiers mods)
-    {
-        if (_handle == 0)
-        {
-            return;
-        }
-
-        StudioFfi.saier_studio_set_modifiers(
-            _handle,
-            mods.HasFlag(VirtualKeyModifiers.Shift),
-            mods.HasFlag(VirtualKeyModifiers.Menu),
-            mods.HasFlag(VirtualKeyModifiers.Control),
-            false,
-            _spaceHeld);
-    }
-
-    private static float ExtractPressure(PointerPoint pt)
-    {
-        if (pt.PointerDeviceType == PointerDeviceType.Pen)
-        {
-            return Math.Clamp(pt.Properties.Pressure, 0f, 1f);
-        }
-        return 1.0f;
-    }
-
-    private void ApplyPenTilt(PointerPoint pt)
-    {
-        if (pt.PointerDeviceType == PointerDeviceType.Pen)
-        {
-            StudioFfi.saier_studio_set_pen_tilt(_handle, pt.Properties.XTilt, pt.Properties.YTilt);
+            if (!string.IsNullOrEmpty(item.Path)) _session.DropFile(item.Path);
         }
     }
 
-    private void OnCanvasPointerPressed(object sender, PointerRoutedEventArgs e)
-    {
-        if (_handle == 0)
-        {
-            return;
-        }
+    // Canvas pointer forwarding
+    private void OnCanvasPointerPressed(object sender, PointerRoutedEventArgs e) => _canvasInput.HandlePointerPressed(e);
+    private void OnCanvasPointerMoved(object sender, PointerRoutedEventArgs e) => _canvasInput.HandlePointerMoved(e);
+    private void OnCanvasPointerReleased(object sender, PointerRoutedEventArgs e) => _canvasInput.HandlePointerReleased(e);
+    private void OnCanvasPointerExited(object sender, PointerRoutedEventArgs e) => _canvasInput.HandlePointerExited();
+    private void OnCanvasPointerWheelChanged(object sender, PointerRoutedEventArgs e) => _canvasInput.HandlePointerWheelChanged(e);
 
-        CanvasPanel.CapturePointer(e.Pointer);
-        var pt = e.GetCurrentPoint(CanvasPanel);
-        UpdateModifiers(e.KeyModifiers);
-
-        if (_spaceHeld || pt.Properties.IsMiddleButtonPressed)
-        {
-            _isPanning = true;
-            _lastPanX = pt.Position.X;
-            _lastPanY = pt.Position.Y;
-            e.Handled = true;
-            return;
-        }
-
-        if (pt.Properties.IsLeftButtonPressed || pt.PointerDeviceType == PointerDeviceType.Pen)
-        {
-            _isDrawing = true;
-            ApplyPenTilt(pt);
-            float pressure = StudioFfi.saier_studio_map_pen_pressure(_handle, ExtractPressure(pt));
-            double tsMs = pt.Timestamp / 1000.0;
-            StudioFfi.saier_studio_pointer_begin(_handle, (float)pt.Position.X, (float)pt.Position.Y, pressure, tsMs);
-            e.Handled = true;
-        }
-    }
-
-    private void OnCanvasPointerMoved(object sender, PointerRoutedEventArgs e)
-    {
-        if (_handle == 0)
-        {
-            return;
-        }
-
-        UpdateModifiers(e.KeyModifiers);
-        var cur = e.GetCurrentPoint(CanvasPanel);
-
-        if (_isPanning)
-        {
-            float dx = (float)(cur.Position.X - _lastPanX);
-            float dy = (float)(cur.Position.Y - _lastPanY);
-            _lastPanX = cur.Position.X;
-            _lastPanY = cur.Position.Y;
-            StudioFfi.saier_studio_pan_by(_handle, dx, dy);
-            e.Handled = true;
-            return;
-        }
-
-        if (_isDrawing)
-        {
-            // GetIntermediatePoints returns points in reverse chronological order (newest first).
-            var pts = e.GetIntermediatePoints(CanvasPanel);
-            for (int i = pts.Count - 1; i >= 0; i--)
-            {
-                var pt = pts[i];
-                ApplyPenTilt(pt);
-                float pressure = StudioFfi.saier_studio_map_pen_pressure(_handle, ExtractPressure(pt));
-                double tsMs = pt.Timestamp / 1000.0;
-                StudioFfi.saier_studio_pointer_move(_handle, (float)pt.Position.X, (float)pt.Position.Y, pressure, tsMs);
-            }
-            e.Handled = true;
-        }
-        else
-        {
-            StudioFfi.saier_studio_pointer_hover(_handle, (float)cur.Position.X, (float)cur.Position.Y);
-        }
-    }
-
-    private void OnCanvasPointerReleased(object sender, PointerRoutedEventArgs e)
-    {
-        if (_handle == 0)
-        {
-            return;
-        }
-
-        if (_isPanning)
-        {
-            _isPanning = false;
-        }
-        if (_isDrawing)
-        {
-            _isDrawing = false;
-            StudioFfi.saier_studio_pointer_end(_handle);
-        }
-        CanvasPanel.ReleasePointerCapture(e.Pointer);
-        e.Handled = true;
-    }
-
-    private void OnCanvasPointerExited(object sender, PointerRoutedEventArgs e)
-    {
-        if (_handle != 0 && !_isDrawing)
-        {
-            StudioFfi.saier_studio_pointer_leave(_handle);
-        }
-    }
-
-    private void OnCanvasPointerWheelChanged(object sender, PointerRoutedEventArgs e)
-    {
-        if (_handle == 0)
-        {
-            return;
-        }
-
-        var pt = e.GetCurrentPoint(CanvasPanel);
-        int delta = pt.Properties.MouseWheelDelta;
-        if (delta == 0)
-        {
-            return;
-        }
-
-        float factor = delta > 0 ? 1.12f : 1f / 1.12f;
-        StudioFfi.saier_studio_zoom_at(_handle, (float)pt.Position.X, (float)pt.Position.Y, factor);
-        e.Handled = true;
-    }
-
+    // Keyboard shortcuts
     private void OnRootKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        var ctrl = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control)
-            .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
-        var shift = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift)
-            .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+        if (FocusManager.GetFocusedElement(RootGrid.XamlRoot) is TextBox) return;
+        bool ctrl = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+        bool shift = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+        if (e.Key == VirtualKey.Space) { _canvasInput.SpaceHeld = true; return; }
+        if (e.Key == VirtualKey.Tab) { ToggleFocusMode(); e.Handled = true; return; }
 
-        if (e.Key == VirtualKey.Space)
-        {
-            _spaceHeld = true;
-        }
-        else if (e.Key == VirtualKey.Tab)
-        {
-            ToggleFocusMode();
-            e.Handled = true;
-        }
-        else if (ctrl && e.Key == VirtualKey.Z)
-        {
-            SendCommand(shift ? new { type = "redo" } : new { type = "undo" });
-            e.Handled = true;
-        }
-        else if (ctrl && e.Key == VirtualKey.Y)
-        {
-            SendCommand(new { type = "redo" });
-            e.Handled = true;
-        }
-        else if (ctrl && e.Key == VirtualKey.S)
-        {
-            _ = SaveProjectAsync(forceSaveAs: shift);
-            e.Handled = true;
-        }
-        else if (ctrl && e.Key == VirtualKey.Number0)
-        {
-            StudioFfi.saier_studio_center_canvas(_handle);
-            e.Handled = true;
-        }
-        else if (ctrl && e.Key == VirtualKey.Number1)
-        {
-            SendCommand(new { type = "zoom_actual_pixels" });
-            e.Handled = true;
-        }
-        else if (!ctrl)
+        if (ctrl)
         {
             switch (e.Key)
             {
-                case VirtualKey.B:
-                    SendCommand(new { type = "select_tool", tool = "pen" });
-                    break;
-                case VirtualKey.P:
-                    SendCommand(new { type = "select_tool", tool = "pencil" });
-                    break;
-                case VirtualKey.E:
-                    SendCommand(new { type = "select_tool", tool = "eraser" });
-                    break;
-                case VirtualKey.I:
-                    SendCommand(new { type = "select_tool", tool = "eyedropper" });
-                    break;
-                case VirtualKey.G:
-                    SendCommand(new { type = "select_tool", tool = "flood_fill" });
-                    break;
-                case VirtualKey.M:
-                    SendCommand(new { type = "select_tool", tool = "select_rect" });
-                    break;
-                case VirtualKey.X:
-                    SendCommand(new { type = "swap_colors" });
-                    break;
-                case VirtualKey.H:
-                    SendCommand(new { type = "toggle_flip_horizontal" });
-                    break;
-                case (VirtualKey)219: // '['
-                    SendCommand(new { type = "set_brush_radius", value = Math.Max(1f, _currentBrushRadius - 2f) });
-                    break;
-                case (VirtualKey)221: // ']'
-                    SendCommand(new { type = "set_brush_radius", value = Math.Min(200f, _currentBrushRadius + 2f) });
-                    break;
+                case VirtualKey.Z: if (shift) _session.Redo(); else _session.Undo(); e.Handled = true; break;
+                case VirtualKey.Y: _session.Redo(); e.Handled = true; break;
+                case VirtualKey.S: _ = SaveProjectAsync(forceSaveAs: shift); e.Handled = true; break;
+                case VirtualKey.T: _session.BeginFreeTransform(); e.Handled = true; break;
+                case VirtualKey.A: _session.SelectAll(); e.Handled = true; break;
+                case VirtualKey.D: _session.Deselect(); e.Handled = true; break;
+                case VirtualKey.Number0: _session.CenterCanvas(); e.Handled = true; break;
+                case VirtualKey.Number1: _session.ZoomActualPixels(); e.Handled = true; break;
             }
+            return;
+        }
+
+        switch (e.Key)
+        {
+            case VirtualKey.B: _session.SelectTool("pen"); break;
+            case VirtualKey.P: _session.SelectTool("pencil"); break;
+            case VirtualKey.E: _session.SelectTool("eraser"); break;
+            case VirtualKey.I: _session.SelectTool("eyedropper"); break;
+            case VirtualKey.G: _session.SelectTool("flood_fill"); break;
+            case VirtualKey.T: _session.SelectTool("text"); break;
+            case VirtualKey.M: _session.SelectTool("select_rect"); break;
+            case VirtualKey.L: _session.SelectTool("select_lasso"); break;
+            case VirtualKey.W: _session.SelectTool("magic_wand"); break;
+            case VirtualKey.X: _session.SwapColors(); break;
+            case VirtualKey.C: _session.ToggleTransparentColor(); break;
+            case VirtualKey.H: _session.ToggleFlipHorizontal(); break;
+            case VirtualKey.R: _session.ResetRotation(); break;
+            case VirtualKey.Home: _session.CenterCanvas(); break;
+            case VirtualKey.Delete:
+            case VirtualKey.Back: _session.ClearActiveLayerOrSelection(); break;
+            case VirtualKey.F5: _session.ToggleLeftDock(); break;
+            case VirtualKey.F6: _session.ToggleRightDock(); break;
+            case (VirtualKey)219: _session.SetBrushRadius(Math.Max(0.5f, _currentBrushRadius - 1.5f)); break;
+            case (VirtualKey)221: _session.SetBrushRadius(Math.Min(256f, _currentBrushRadius + 1.5f)); break;
         }
     }
 
     private void OnRootKeyUp(object sender, KeyRoutedEventArgs e)
     {
-        if (e.Key == VirtualKey.Space)
-        {
-            _spaceHeld = false;
-        }
+        if (e.Key == VirtualKey.Space) _canvasInput.SpaceHeld = false;
     }
 
     private void ToggleFocusMode()
     {
         _focusMode = !_focusMode;
-        var vis = _focusMode ? Visibility.Collapsed : Visibility.Visible;
-        LeftDock.Visibility = vis;
-        RightDock.Visibility = vis;
+        if (_snapshot is not null)
+        {
+            _lastLayoutSignature = "";
+            SyncWorkspaceLayout(_snapshot.WorkspaceLayout);
+        }
     }
 
+    // Tool, color & brush handlers
     private void OnToolClick(object sender, RoutedEventArgs e)
     {
-        if (sender is ToggleButton btn && btn.Tag is string tool)
+        if (sender is ToggleButton btn && btn.Tag is string tool) _session.SelectTool(tool);
+    }
+
+    private void OnToolMenuClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement el && el.Tag is string tool) _session.SelectTool(tool);
+    }
+
+    private void OnBrushShelfTabClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not ToggleButton btn || btn.Tag is not string tab) return;
+        _activeBrushShelfTab = tab;
+        UpdateBrushShelfTabButtons();
+        if (_snapshot is not null)
         {
-            SendCommand(new { type = "select_tool", tool });
+            _lastBrushShelfSignature = "";
+            RebuildBrushShelf(_snapshot);
         }
     }
 
-    private void OnColorChanged(ColorPicker sender, ColorChangedEventArgs args)
+    private async void OnImportBrushFileClick(object sender, RoutedEventArgs e)
     {
-        if (_suppressUiEvents)
+        string? path = await FileDialogService.PickOpenFileAsync(this, ".saierbrush", ".saierbrushes", ".abr", ".ini", ".bmp", ".png");
+        if (path is not null)
+        {
+            _activeBrushShelfTab = BrushCatalog.CustomTabKey;
+            _session.ImportBrushPackageFromPath(path);
+        }
+    }
+
+    private async void OnImportSai2FolderClick(object sender, RoutedEventArgs e)
+    {
+        string? dir = await FileDialogService.PickFolderAsync(this);
+        if (dir is not null)
+        {
+            _activeBrushShelfTab = BrushCatalog.CustomTabKey;
+            _session.ImportBrushPackageFromPath(dir);
+        }
+    }
+
+    private async void OnExportBrushFileClick(object sender, RoutedEventArgs e)
+    {
+        string? path = await FileDialogService.PickSaveFileAsync(this, "brush", "Saier Brush Package", ".saierbrush");
+        if (path is not null) _session.ExportBrushPackageToPath(path);
+    }
+
+    private void OnToggleCompactBrushClick(object sender, RoutedEventArgs e)
+    {
+        if (_snapshot is not null) _session.SetSai2CompactBrushPanel(!_snapshot.Sai2CompactBrushPanel);
+    }
+
+    private void OnClearCustomTextureClick(object sender, RoutedEventArgs e) => _session.SelectCustomBrushTexture(null);
+
+    private void OnColorTabClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is not ToggleButton btn || btn.Tag is not string tab) return;
+        ColorTabWheel.IsChecked = tab == "wheel";
+        ColorTabSliders.IsChecked = tab == "sliders";
+        ColorTabSwatches.IsChecked = tab == "swatches";
+        ColorWheelTabView.Visibility = tab == "wheel" ? Visibility.Visible : Visibility.Collapsed;
+        ColorSlidersTabView.Visibility = tab == "sliders" ? Visibility.Visible : Visibility.Collapsed;
+        ColorSwatchesTabView.Visibility = tab == "swatches" ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void OnCycleColorWheelStyleClick(object sender, RoutedEventArgs e)
+    {
+        string next = Sai2ColorWheel.NextStyle(_snapshot?.ColorWheelStyle ?? ColorWheel.WheelStyle);
+        ColorWheel.WheelStyle = next;
+        _session.SetColorWheelStyle(next);
+    }
+
+    private void OnWheelColorPicked(float r, float g, float b)
+    {
+        if (!_initialized || _suppressUiEvents) return;
+        _session.SetColor(r, g, b);
+    }
+
+    private void OnWheelStyleRequested(string style) => _session.SetColorWheelStyle(style);
+
+    private void OnHsvSliderChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (!_initialized || _suppressUiEvents) return;
+        float h = (float)(SliderH.Value / 360.0);
+        float s = (float)(SliderS.Value / 100.0);
+        float v = (float)(SliderV.Value / 100.0);
+        SliderHText.Text = $"{Math.Round(SliderH.Value)}°";
+        SliderSText.Text = $"{Math.Round(SliderS.Value)}%";
+        SliderVText.Text = $"{Math.Round(SliderV.Value)}%";
+        var (r, g, b) = Sai2ColorWheel.HsvToRgb(h, s, v);
+        _session.SetColor(r, g, b);
+    }
+
+    private void OnRgbSliderChanged(object sender, RangeBaseValueChangedEventArgs e)
+    {
+        if (!_initialized || _suppressUiEvents) return;
+        SliderRText.Text = ((int)Math.Round(SliderR.Value)).ToString();
+        SliderGText.Text = ((int)Math.Round(SliderG.Value)).ToString();
+        SliderBText.Text = ((int)Math.Round(SliderB.Value)).ToString();
+        _session.SetColor((float)(SliderR.Value / 255.0), (float)(SliderG.Value / 255.0), (float)(SliderB.Value / 255.0));
+    }
+
+    private void OnApplyHexFlyoutClick(object sender, RoutedEventArgs e) => ApplyHexString(HexFlyoutBox.Text);
+    private void OnApplyHexTabClick(object sender, RoutedEventArgs e) => ApplyHexString(HexTabBox.Text);
+    private void OnHexBoxKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == VirtualKey.Enter && sender is TextBox tb)
+        {
+            ApplyHexString(tb.Text);
+            e.Handled = true;
+        }
+    }
+
+    private void ApplyHexString(string? raw)
+    {
+        string s = (raw ?? "").Trim().TrimStart('#');
+        if (s.Length == 3)
+        {
+            s = $"{s[0]}{s[0]}{s[1]}{s[1]}{s[2]}{s[2]}";
+        }
+        if (s.Length != 6 ||
+            !byte.TryParse(s[..2], System.Globalization.NumberStyles.HexNumber, null, out byte r) ||
+            !byte.TryParse(s[2..4], System.Globalization.NumberStyles.HexNumber, null, out byte g) ||
+            !byte.TryParse(s[4..6], System.Globalization.NumberStyles.HexNumber, null, out byte b))
         {
             return;
         }
-
-        var c = args.NewColor;
-        SendCommand(new
-        {
-            type = "set_color",
-            rgba = new[] { c.R / 255f, c.G / 255f, c.B / 255f, 1f },
-        });
+        _session.SetColor(r / 255f, g / 255f, b / 255f);
+        HexTriggerButton.Flyout?.Hide();
     }
 
-    private void OnQuickSwatchClick(object sender, RoutedEventArgs e)
+    private void OnSwapColorsClick(object sender, RoutedEventArgs e) => _session.SwapColors();
+    private void OnTransparentColorClick(object sender, RoutedEventArgs e) => _session.ToggleTransparentColor();
+    private void OnSaveSwatchClick(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button btn || btn.Tag is not string hex || hex.Length != 7)
-        {
-            return;
-        }
-
-        byte r = Convert.ToByte(hex[1..3], 16);
-        byte g = Convert.ToByte(hex[3..5], 16);
-        byte b = Convert.ToByte(hex[5..7], 16);
-        StudioColorPicker.Color = Color.FromArgb(255, r, g, b);
+        if (_snapshot is not null) _session.AddUserSwatch(_snapshot.Color);
     }
 
-    private void OnBrushSizeChanged(object sender, RangeBaseValueChangedEventArgs e)
+    private void OnSaveBrushPresetClick(object sender, RoutedEventArgs e)
     {
-        if (_suppressUiEvents)
-        {
-            return;
-        }
-        float v = (float)e.NewValue;
-        BrushSizeValueText.Text = $"{v:0.#} px";
-        SendCommand(new { type = "set_brush_radius", value = v });
+        _activeBrushShelfTab = BrushCatalog.CustomTabKey;
+        _session.SaveCustomBrushPreset();
     }
-
-    private void OnBrushOpacityChanged(object sender, RangeBaseValueChangedEventArgs e)
+    private void OnResetBrushClick(object sender, RoutedEventArgs e) => _session.ResetActiveBrushToDefault();
+    private void OnBrushSizeChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; BrushSizeValueText.Text = $"{Math.Round(e.NewValue)} px"; _session.SetBrushRadius((float)(e.NewValue * 0.5)); }
+    private void OnLassoFillFeatherChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; LassoFillFeatherText.Text = $"{Math.Round(e.NewValue)} px"; _session.SetLassoFillFeather((float)e.NewValue); }
+    private void OnBrushMinSizeChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushMinSize((float)(e.NewValue / 100.0)); }
+    private void OnBrushOpacityChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; BrushOpacityValueText.Text = $"{Math.Round(e.NewValue)}%"; _session.SetBrushOpacity((float)(e.NewValue / 100.0)); }
+    private void OnBrushHardnessChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; BrushHardnessValueText.Text = $"{Math.Round(e.NewValue)}%"; _session.SetBrushHardness((float)(e.NewValue / 100.0)); }
+    private void OnStabilizerChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetStabilizerLevel((byte)Math.Round(e.NewValue)); }
+    private void OnPressureSizeClick(object sender, RoutedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetPressureAffectsSize(PressureSizeToggle.IsChecked == true); }
+    private void OnPressureOpacityClick(object sender, RoutedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetPressureAffectsOpacity(PressureOpacityToggle.IsChecked == true); }
+    private void OnBrushBlendingChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushBlending((float)(e.NewValue / 100.0)); }
+    private void OnBrushPigmentChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushPigmentMix((float)(e.NewValue / 100.0)); }
+    private void OnBrushWaterChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushWaterAmount((float)(e.NewValue / 100.0)); }
+    private void OnBrushWetEdgeChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetWatercolorWetEdge((float)(e.NewValue / 100.0)); }
+    private void OnBrushImpastoChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushImpastoDepth((float)(e.NewValue / 100.0)); }
+    private void OnKeepOpacityClick(object sender, RoutedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushKeepOpacity(KeepOpacityToggle.IsChecked == true); }
+    private void OnBrushRoundnessChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushRoundness((float)(e.NewValue / 100.0)); }
+    private void OnBrushScatterChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushScatter((float)(e.NewValue / 100.0)); }
+    private void OnBrushSizeJitterChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushSizeJitter((float)(e.NewValue / 100.0)); }
+    private void OnBrushTextureStrengthChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushTextureStrength((float)(e.NewValue / 100.0)); }
+    private void OnBrushTextureChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_suppressUiEvents)
-        {
-            return;
-        }
-        float pct = (float)e.NewValue;
-        BrushOpacityValueText.Text = $"{Math.Round(pct)}%";
-        SendCommand(new { type = "set_brush_opacity", value = pct / 100f });
+        if (!_initialized || _suppressUiEvents) return;
+        if (BrushTextureCombo.SelectedItem is ComboBoxItem item && item.Tag is string tex) _session.SetBrushTexture(tex);
     }
 
-    private void OnBrushHardnessChanged(object sender, RangeBaseValueChangedEventArgs e)
+    // Workspace layout menu handlers
+    private void OnTogglePanelHiddenClick(object sender, RoutedEventArgs e)
     {
-        if (_suppressUiEvents)
+        if (sender is ToggleMenuFlyoutItem item && item.Tag is string panelId)
         {
-            return;
+            _session.SetPanelHidden(panelId, !item.IsChecked);
         }
-        float pct = (float)e.NewValue;
-        BrushHardnessValueText.Text = $"{Math.Round(pct)}%";
-        SendCommand(new { type = "set_brush_hardness", value = pct / 100f });
     }
-
-    private void OnAddLayerClick(object sender, RoutedEventArgs e) => SendCommand(new { type = "add_raster_layer" });
-
-    private void OnDeleteLayerClick(object sender, RoutedEventArgs e)
+    private void OnToggleLeftDockClick(object sender, RoutedEventArgs e) => _session.ToggleLeftDock();
+    private void OnToggleRightDockClick(object sender, RoutedEventArgs e) => _session.ToggleRightDock();
+    private void OnWorkspacePresetClick(object sender, RoutedEventArgs e)
     {
-        if (_activeLayerId is ulong id)
+        if (sender is FrameworkElement el && el.Tag is string preset)
         {
-            SendCommand(new { type = "delete_layer", id });
+            _lastLayoutSignature = "";
+            _session.SetWorkspacePreset(preset);
         }
     }
-
-    private void OnLayerSelectionChanged(object sender, SelectionChangedEventArgs e)
+    private async void OnSaveCustomWorkspaceClick(object sender, RoutedEventArgs e)
     {
-        if (_suppressUiEvents || LayerListView.SelectedItem is not LayerRowViewModel row)
+        string? name = await TextInputDialog.ShowTextAsync(RootGrid.XamlRoot, "保存自定义布局", "输入布局名称…", "我的绘画布局", "保存");
+        if (!string.IsNullOrWhiteSpace(name))
         {
-            return;
+            _session.SaveCustomWorkspace(name.Trim());
         }
-        SendCommand(new { type = "select_layer", id = row.Id });
     }
-
-    private void OnLayerVisibleToggle(object sender, RoutedEventArgs e)
+    private void OnDeleteCustomWorkspaceClick(object sender, RoutedEventArgs e)
     {
-        if (_suppressUiEvents || sender is not CheckBox cb || cb.Tag is not ulong id)
+        if (_snapshot?.WorkspaceLayout.ActiveCustomWorkspace is { Length: > 0 } name)
         {
-            return;
+            _session.DeleteCustomWorkspace(name);
         }
-        SendCommand(new { type = "set_layer_visible", id, visible = cb.IsChecked == true });
     }
-
-    private void OnLayerOpacityChanged(object sender, RangeBaseValueChangedEventArgs e)
+    private void OnResetWorkspaceLayoutClick(object sender, RoutedEventArgs e)
     {
-        if (_suppressUiEvents || _activeLayerId is not ulong id)
-        {
-            return;
-        }
-        float pct = (float)e.NewValue;
-        LayerOpacityValueText.Text = $"{Math.Round(pct)}%";
-        SendCommand(new { type = "set_layer_opacity", id, opacity = pct / 100f });
+        _lastLayoutSignature = "";
+        _session.ResetWorkspaceLayout();
     }
 
-    private void OnLayerBlendChanged(object sender, SelectionChangedEventArgs e)
+    // Layers
+    private void OnAddLayerClick(object sender, RoutedEventArgs e) => _session.AddRasterLayer();
+    private void OnAddVectorLayerClick(object sender, RoutedEventArgs e) => _session.AddVectorLayer();
+    private void OnAddGroupLayerClick(object sender, RoutedEventArgs e) => _session.AddGroupLayer();
+    private void OnAddAdjustmentLayerClick(object sender, RoutedEventArgs e) { if (sender is FrameworkElement el && el.Tag is string k) _session.AddAdjustmentLayer(k); }
+    private async void OnAddTextLayerClick(object sender, RoutedEventArgs e)
     {
-        if (_suppressUiEvents || _activeLayerId is not ulong id)
-        {
-            return;
-        }
-        if (LayerBlendCombo.SelectedItem is ComboBoxItem item && item.Tag is string mode)
-        {
-            SendCommand(new { type = "set_layer_blend_mode", id, blend_mode = mode });
-        }
+        string? text = await TextInputDialog.ShowTextAsync(RootGrid.XamlRoot, "新建文字图层", "输入文字内容…", "文字");
+        if (text is not null) _session.AddTextLayer(text);
     }
-
-    private void OnToggleLockAlphaClick(object sender, RoutedEventArgs e)
+    private void OnDeleteLayerClick(object sender, RoutedEventArgs e) { if (_snapshot?.ActiveLayerId is ulong id) _session.DeleteLayer(id); }
+    private void OnDuplicateLayerClick(object sender, RoutedEventArgs e) { if (_snapshot?.ActiveLayerId is ulong id) _session.DuplicateLayer(id); }
+    private void OnMoveLayerUpClick(object sender, RoutedEventArgs e) { if (_snapshot?.ActiveLayerId is ulong id) _session.MoveLayerUp(id); }
+    private void OnMoveLayerDownClick(object sender, RoutedEventArgs e) { if (_snapshot?.ActiveLayerId is ulong id) _session.MoveLayerDown(id); }
+    private void OnMergeDownClick(object sender, RoutedEventArgs e) { if (_snapshot?.ActiveLayerId is ulong id) _session.MergeLayerDown(id); }
+    private async void OnRenameLayerClick(object sender, RoutedEventArgs e)
     {
-        if (_suppressUiEvents || _activeLayerId is not ulong id)
-        {
-            return;
-        }
-        SendCommand(new { type = "set_layer_lock_alpha", id, locked = LockAlphaButton.IsChecked == true });
+        if (_snapshot?.ActiveLayerId is not ulong id) return;
+        string? cur = _snapshot.Layers.FirstOrDefault(l => l.Id == id)?.Name ?? "";
+        string? next = await TextInputDialog.ShowTextAsync(RootGrid.XamlRoot, "重命名图层", "图层名称", cur);
+        if (next is not null) _session.RenameLayer(id, next);
     }
-
-    private void OnToggleClippingClick(object sender, RoutedEventArgs e)
+    private void OnToggleMaskPresenceClick(object sender, RoutedEventArgs e)
     {
-        if (_suppressUiEvents || _activeLayerId is not ulong id)
-        {
-            return;
-        }
-        SendCommand(new { type = "set_layer_clipping", id, clipping = ClippingButton.IsChecked == true });
+        if (_snapshot?.ActiveLayerId is not ulong id) return;
+        var active = _snapshot.Layers.FirstOrDefault(l => l.Id == id);
+        if (active?.HasMask == true) _session.DeleteLayerMask(id); else _session.AddLayerMask(id);
     }
+    private void OnLayerSelectionChanged(object sender, SelectionChangedEventArgs e) { if (!_initialized || _suppressUiEvents || LayerListView.SelectedItem is not LayerRowViewModel row) return; _session.SelectLayer(row.Id); }
+    private void OnLayerVisibleToggle(object sender, RoutedEventArgs e) { if (!_initialized || _suppressUiEvents || sender is not CheckBox cb || cb.Tag is not ulong id) return; _session.SetLayerVisible(id, cb.IsChecked == true); }
+    private void OnLayerOpacityChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents || _snapshot?.ActiveLayerId is not ulong id) return; LayerOpacityValueText.Text = $"{Math.Round(e.NewValue)}%"; _session.SetLayerOpacity(id, (float)(e.NewValue / 100.0)); }
+    private void OnLayerBlendChanged(object sender, SelectionChangedEventArgs e) { if (!_initialized || _suppressUiEvents || _snapshot?.ActiveLayerId is not ulong id) return; if (LayerBlendCombo.SelectedItem is ComboBoxItem item && item.Tag is string m) _session.SetLayerBlendMode(id, m); }
+    private void OnToggleLockAlphaClick(object sender, RoutedEventArgs e) { if (!_initialized || _suppressUiEvents || _snapshot?.ActiveLayerId is not ulong id) return; _session.SetLayerLockAlpha(id, LockAlphaButton.IsChecked == true); }
+    private void OnToggleClippingClick(object sender, RoutedEventArgs e) { if (!_initialized || _suppressUiEvents || _snapshot?.ActiveLayerId is not ulong id) return; _session.SetLayerClipping(id, ClippingButton.IsChecked == true); }
+    private void OnToggleLayerLockedClick(object sender, RoutedEventArgs e) { if (!_initialized || _suppressUiEvents || _snapshot?.ActiveLayerId is not ulong id) return; _session.SetLayerLocked(id, LayerLockedButton.IsChecked == true); }
 
-    private async void OnExportPngClick(object sender, RoutedEventArgs e)
+    private void OnLayerListRightTapped(object sender, RightTappedRoutedEventArgs e)
     {
-        var picker = new FileSavePicker { SuggestedFileName = "artwork" };
-        InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
-        picker.FileTypeChoices.Add("PNG Image", [".png"]);
-        var file = await picker.PickSaveFileAsync();
-        if (file is not null)
+        if (e.OriginalSource is not FrameworkElement src || src.DataContext is not LayerRowViewModel row) return;
+        _session.SelectLayer(row.Id);
+        var menu = new MenuFlyout();
+
+        var rename = new MenuFlyoutItem { Text = "重命名图层…" };
+        rename.Click += async (_, _) =>
         {
-            SendCommand(new { type = "export_png_to", path = file.Path });
+            string? next = await TextInputDialog.ShowTextAsync(RootGrid.XamlRoot, "重命名图层", "图层名称", row.Name);
+            if (!string.IsNullOrWhiteSpace(next)) _session.RenameLayer(row.Id, next.Trim());
+        };
+        var dup = new MenuFlyoutItem { Text = "复制图层" };
+        dup.Click += (_, _) => _session.DuplicateLayer(row.Id);
+        var mergeDown = new MenuFlyoutItem { Text = "向下合并" };
+        mergeDown.Click += (_, _) => _session.MergeLayerDown(row.Id);
+        var clear = new MenuFlyoutItem { Text = "清空图层" };
+        clear.Click += (_, _) => _session.ClearLayer(row.Id);
+        var selAlpha = new MenuFlyoutItem { Text = "按不透明度创建选区" };
+        selAlpha.Click += (_, _) => _session.SelectLayerOpacity(row.Id);
+        var toggleMask = new MenuFlyoutItem { Text = row.HasMask ? "移除蒙版" : "添加蒙版" };
+        toggleMask.Click += (_, _) => { if (row.HasMask) _session.DeleteLayerMask(row.Id); else _session.AddLayerMask(row.Id); };
+        var editMask = new MenuFlyoutItem { Text = "切换蒙版编辑", IsEnabled = row.HasMask };
+        editMask.Click += (_, _) => _session.ToggleEditLayerMask(row.Id);
+        var del = new MenuFlyoutItem { Text = "删除图层" };
+        del.Click += (_, _) => _session.DeleteLayer(row.Id);
+
+        menu.Items.Add(rename);
+        menu.Items.Add(dup);
+        menu.Items.Add(mergeDown);
+        menu.Items.Add(clear);
+        menu.Items.Add(new MenuFlyoutSeparator());
+        menu.Items.Add(selAlpha);
+        menu.Items.Add(toggleMask);
+        menu.Items.Add(editMask);
+        if (row.KindId == "vector")
+        {
+            var rast = new MenuFlyoutItem { Text = "栅格化矢量图层" };
+            rast.Click += (_, _) => _session.RasterizeVectorLayer(row.Id);
+            menu.Items.Add(rast);
         }
+        else if (row.KindId == "text")
+        {
+            var rast = new MenuFlyoutItem { Text = "栅格化文字图层" };
+            rast.Click += (_, _) => _session.RasterizeTextLayer(row.Id);
+            menu.Items.Add(rast);
+        }
+        menu.Items.Add(new MenuFlyoutSeparator());
+        menu.Items.Add(del);
+        menu.ShowAt(LayerListView, e.GetPosition(LayerListView));
+        e.Handled = true;
     }
 
-    private async void OnExportPsdClick(object sender, RoutedEventArgs e)
+    // Menu actions: Edit, Image, Selection, Filters, View, Window
+    private void OnUndoClick(object sender, RoutedEventArgs e) => _session.Undo();
+    private void OnRedoClick(object sender, RoutedEventArgs e) => _session.Redo();
+    private void OnCutClick(object sender, RoutedEventArgs e) => _session.CutSelection();
+    private void OnCopyClick(object sender, RoutedEventArgs e) => _session.CopySelection();
+    private void OnPasteClick(object sender, RoutedEventArgs e) => _session.PasteClipboard();
+    private void OnClearActiveClick(object sender, RoutedEventArgs e) => _session.ClearActiveLayerOrSelection();
+    private void OnBeginTransformClick(object sender, RoutedEventArgs e) => _session.BeginFreeTransform();
+    private void OnTransformFlipHClick(object sender, RoutedEventArgs e) => _session.FlipTransformHorizontal();
+    private void OnTransformFlipVClick(object sender, RoutedEventArgs e) => _session.FlipTransformVertical();
+    private void OnTransformRotate90Click(object sender, RoutedEventArgs e) => _session.TransformRotateByDeg(90f);
+    private void OnTransformCommitClick(object sender, RoutedEventArgs e) => _session.CommitFreeTransform();
+    private void OnTransformCancelClick(object sender, RoutedEventArgs e) => _session.CancelFreeTransform();
+    private async void OnAiCleanupPromptClick(object sender, RoutedEventArgs e)
     {
-        var picker = new FileSavePicker { SuggestedFileName = "artwork" };
-        InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
-        picker.FileTypeChoices.Add("Adobe Photoshop PSD", [".psd"]);
-        var file = await picker.PickSaveFileAsync();
-        if (file is not null)
-        {
-            SendCommand(new { type = "export_psd_to", path = file.Path });
-        }
+        string? prompt = await TextInputDialog.ShowTextAsync(RootGrid.XamlRoot, "AI 线稿清理", "输入清理指令…", "清理并统一干净线稿", "开始");
+        if (prompt is not null) _session.StartAiLineartCleanup(prompt);
     }
+    private void OnVectorizeLayerClick(object sender, RoutedEventArgs e) => _session.VectorizeActiveLayer();
+    private void OnProposalAcceptClick(object sender, RoutedEventArgs e) => _session.ProposalAccept();
+    private void OnProposalForkClick(object sender, RoutedEventArgs e) => _session.ProposalFork();
+    private void OnProposalRejectClick(object sender, RoutedEventArgs e) => _session.ProposalReject();
+    private void OnFlipDocHClick(object sender, RoutedEventArgs e) => _session.FlipCanvasDocumentHorizontal();
+    private void OnFlipDocVClick(object sender, RoutedEventArgs e) => _session.FlipCanvasDocumentVertical();
+    private void OnRotateDoc90Click(object sender, RoutedEventArgs e) => _session.RotateCanvasDocument90Cw();
+    private void OnCropToSelectionClick(object sender, RoutedEventArgs e) => _session.CropToSelection();
+    private void OnDryActiveLayerClick(object sender, RoutedEventArgs e) => _session.DryActiveLayer();
+    private void OnDryAllLayersClick(object sender, RoutedEventArgs e) => _session.DryAllLayers();
+    private void OnSelectAllClick(object sender, RoutedEventArgs e) => _session.SelectAll();
+    private void OnDeselectClick(object sender, RoutedEventArgs e) => _session.Deselect();
+    private void OnInvertSelectionClick(object sender, RoutedEventArgs e) => _session.InvertSelection();
+    private void OnSelectLayerOpacityClick(object sender, RoutedEventArgs e) { if (_snapshot?.ActiveLayerId is ulong id) _session.SelectLayerOpacity(id); }
+    private void OnExpandSelectionClick(object sender, RoutedEventArgs e) => _session.ExpandSelection(2);
+    private void OnContractSelectionClick(object sender, RoutedEventArgs e) => _session.ContractSelection(2);
+    private void OnFeatherSelectionClick(object sender, RoutedEventArgs e) => _session.FeatherSelection(4);
+    private void OnFillSelectionClick(object sender, RoutedEventArgs e) => _session.FillSelection();
+    private void OnStrokeSelectionClick(object sender, RoutedEventArgs e) => _session.StrokeSelection(2f);
+    private void OnFilterInvertClick(object sender, RoutedEventArgs e) => _session.ApplyInvertColors();
+    private void OnGradientPresetClick(object sender, RoutedEventArgs e) { if (sender is FrameworkElement el && el.Tag is string p) _session.ApplyPosterGradientMapPreset(p); }
+    private async void OnFilterHslClick(object sender, RoutedEventArgs e) => await FilterDialogs.ShowHueSaturationAsync(RootGrid.XamlRoot, _session);
+    private async void OnFilterBcClick(object sender, RoutedEventArgs e) => await FilterDialogs.ShowBrightnessContrastAsync(RootGrid.XamlRoot, _session);
+    private async void OnFilterLevelsClick(object sender, RoutedEventArgs e) => await FilterDialogs.ShowLevelsAsync(RootGrid.XamlRoot, _session);
+    private async void OnFilterBlurClick(object sender, RoutedEventArgs e) => await FilterDialogs.ShowGaussianBlurAsync(RootGrid.XamlRoot, _session);
+    private async void OnFilterOutlineClick(object sender, RoutedEventArgs e) => await FilterDialogs.ShowOutlineStrokeAsync(RootGrid.XamlRoot, _session, _snapshot?.Color ?? [0f, 0f, 0f, 1f]);
+    private async void OnFilterDropShadowClick(object sender, RoutedEventArgs e) => await FilterDialogs.ShowDropShadowAsync(RootGrid.XamlRoot, _session);
+    private async void OnFilterGrainClick(object sender, RoutedEventArgs e) => await FilterDialogs.ShowFilmGrainAsync(RootGrid.XamlRoot, _session);
+    private async void OnFilterChromaticClick(object sender, RoutedEventArgs e) => await FilterDialogs.ShowChromaticAberrationAsync(RootGrid.XamlRoot, _session);
+    private async void OnFilterHalftoneClick(object sender, RoutedEventArgs e) => await FilterDialogs.ShowHalftoneDotsAsync(RootGrid.XamlRoot, _session);
 
-    private void OnUndoClick(object sender, RoutedEventArgs e) => SendCommand(new { type = "undo" });
-    private void OnRedoClick(object sender, RoutedEventArgs e) => SendCommand(new { type = "redo" });
-    private void OnFitCanvasClick(object sender, RoutedEventArgs e) => StudioFfi.saier_studio_center_canvas(_handle);
-    private void OnActualPixelsClick(object sender, RoutedEventArgs e) => SendCommand(new { type = "zoom_actual_pixels" });
-    private void OnFlipHClick(object sender, RoutedEventArgs e) => SendCommand(new { type = "toggle_flip_horizontal" });
+    private void OnFitCanvasClick(object sender, RoutedEventArgs e) => _session.CenterCanvas();
+    private void OnActualPixelsClick(object sender, RoutedEventArgs e) => _session.ZoomActualPixels();
+    private void OnFlipHClick(object sender, RoutedEventArgs e) => _session.ToggleFlipHorizontal();
+    private void OnResetRotationClick(object sender, RoutedEventArgs e) => _session.ResetRotation();
+    private void OnToggleGridClick(object sender, RoutedEventArgs e) => _session.ToggleGrid();
     private void OnToggleFocusClick(object sender, RoutedEventArgs e) => ToggleFocusMode();
-    private void OnToggleThemeClick(object sender, RoutedEventArgs e) => SendCommand(new { type = "toggle_theme" });
-    private void OnNewCanvasClick(object sender, RoutedEventArgs e) => SendCommand(new { type = "new_canvas", width = 1024u, height = 1024u });
+    private void OnToggleThemeClick(object sender, RoutedEventArgs e) => _session.ToggleTheme();
+    private void OnSymmetryModeClick(object sender, RoutedEventArgs e) { if (sender is FrameworkElement el && el.Tag is string m) _session.SetSymmetryMode(m); }
+    private void OnSplitViewModeClick(object sender, RoutedEventArgs e) { if (sender is FrameworkElement el && el.Tag is string m) _session.SetSplitViewMode(m); }
+    private void OnToggleSplitGrayscaleClick(object sender, RoutedEventArgs e) => _session.ToggleSplitGrayscale();
+    private void OnToggleReferenceClick(object sender, RoutedEventArgs e) => _session.ToggleReferenceWindow();
+    private async void OnLoadReferenceClick(object sender, RoutedEventArgs e)
+    {
+        string? path = await FileDialogService.PickOpenFileAsync(this, ".png", ".jpg", ".jpeg", ".webp", ".bmp");
+        if (path is not null) _session.LoadReferenceImage(path);
+    }
+    private void OnRefFlipClick(object sender, RoutedEventArgs e) => _session.ToggleReferenceFlipH();
+    private void OnRefGrayClick(object sender, RoutedEventArgs e) => _session.ToggleReferenceGrayscale();
+    private void OnToggleAnimationClick(object sender, RoutedEventArgs e) => _session.ToggleAnimationTimeline();
+    private void OnToggleReplayClick(object sender, RoutedEventArgs e) => _session.ToggleReplayMode();
+    private void OnToggleTimelapseClick(object sender, RoutedEventArgs e) => _session.ToggleTimelapseRecording();
+    private void OnTimelinePlayClick(object sender, RoutedEventArgs e)
+    {
+        if (_snapshot?.ReplayMode == true) _session.ToggleReplayPlaying();
+        else _session.ToggleAnimationPlayback();
+    }
+    private void OnAnimAddFrameClick(object sender, RoutedEventArgs e) => _session.AddAnimationFrame();
+    private void OnAnimOnionClick(object sender, RoutedEventArgs e) => _session.ToggleOnionSkin();
+    private void OnReplayProgressChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetReplayProgress((float)e.NewValue); }
+    private void OnTimelineCloseClick(object sender, RoutedEventArgs e)
+    {
+        if (_snapshot?.ReplayMode == true) _session.ToggleReplayMode();
+        else _session.ToggleAnimationTimeline();
+    }
+    private void OnCheckUpdatesClick(object sender, RoutedEventArgs e) => _session.CheckForUpdates();
+    private void OnContextInfoBarClosed(InfoBar sender, InfoBarClosedEventArgs args)
+    {
+        if (_snapshot?.Update.ShowBanner == true) _session.DismissUpdateBanner();
+        else if (!string.IsNullOrEmpty(_snapshot?.ExternalConflictPath)) _session.DismissExternalConflict();
+    }
 
+    // Dialog hubs
+    private async void OnWelcomeHubClick(object sender, RoutedEventArgs e)
+    {
+        if (_snapshot is not null) await WelcomeHubDialog.ShowAsync(this, RootGrid.XamlRoot, _snapshot, _session);
+    }
+    private async void OnSettingsHubClick(object sender, RoutedEventArgs e)
+    {
+        if (_snapshot is not null) await StudioSettingsDialog.ShowAsync(this, RootGrid.XamlRoot, _snapshot, _session);
+    }
+    private async void OnShortcutsClick(object sender, RoutedEventArgs e) => await ShortcutsDialog.ShowAsync(RootGrid.XamlRoot);
+    private async void OnNewCustomCanvasClick(object sender, RoutedEventArgs e)
+    {
+        var size = await TextInputDialog.ShowCanvasSizeAsync(RootGrid.XamlRoot, "新建画布", 2048, 2048, showAnchor: false);
+        if (size is { } s) _session.NewDocumentTab(s.Width, s.Height);
+    }
+    private async void OnResizeCanvasClick(object sender, RoutedEventArgs e)
+    {
+        var size = await TextInputDialog.ShowCanvasSizeAsync(RootGrid.XamlRoot, "调整画布尺寸", _snapshot?.CanvasWidth ?? 1024, _snapshot?.CanvasHeight ?? 1024);
+        if (size is { } s) _session.ResizeCanvas(s.Width, s.Height, s.AnchorCenter);
+    }
+
+    // File dialogs & tabs
+    private void OnNewTabClick(object sender, RoutedEventArgs e) => _session.NewDocumentTab(1024, 1024);
+    private async Task CloseTabWithPromptAsync(DocumentTabDto tab)
+    {
+        if (tab.Dirty)
+        {
+            var choice = await UnsavedChangesDialog.ShowAsync(RootGrid.XamlRoot, $"关闭前是否保存「{tab.Title}」？", "如果不保存，此标签页的更改将会丢失。");
+            if (choice == UnsavedChangesChoice.Cancel) return;
+            if (choice == UnsavedChangesChoice.Save && !await SaveProjectAsync(forceSaveAs: false)) return;
+        }
+        _session.CloseDocumentTab(tab.Index);
+    }
     private async void OnOpenProjectClick(object sender, RoutedEventArgs e)
     {
-        var picker = new FileOpenPicker();
-        InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
-        picker.FileTypeFilter.Add(".saier");
-        picker.FileTypeFilter.Add(".psd");
-        picker.FileTypeFilter.Add(".png");
-        var file = await picker.PickSingleFileAsync();
-        if (file is not null)
-        {
-            SendCommand(new { type = "load_project_from", path = file.Path });
-        }
+        string? path = await FileDialogService.PickOpenFileAsync(this, ".saier", ".psd", ".sai2", ".png", ".jpg", ".webp");
+        if (path is not null) _session.OpenProject(path);
     }
-
+    private async void OnImportImageLayerClick(object sender, RoutedEventArgs e)
+    {
+        string? path = await FileDialogService.PickOpenFileAsync(this, ".png", ".jpg", ".jpeg", ".webp", ".bmp");
+        if (path is not null) _session.ImportImageAsLayer(path);
+    }
     private async void OnSaveProjectClick(object sender, RoutedEventArgs e) => await SaveProjectAsync(forceSaveAs: false);
     private async void OnSaveProjectAsClick(object sender, RoutedEventArgs e) => await SaveProjectAsync(forceSaveAs: true);
-
     private async Task<bool> SaveProjectAsync(bool forceSaveAs)
     {
-        if (!forceSaveAs && !string.IsNullOrWhiteSpace(_currentProjectPath))
+        if (!forceSaveAs && !string.IsNullOrWhiteSpace(_snapshot?.CurrentProjectPath))
         {
-            SendCommand(new { type = "save_project" });
-            return !_hasUnsavedChanges;
+            _session.SaveProject();
+            return _snapshot?.HasUnsavedChanges != true;
         }
-
-        var picker = new FileSavePicker
-        {
-            SuggestedFileName = "untitled",
-        };
-        InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
-        picker.FileTypeChoices.Add("Saier Project", [".saier"]);
-        var file = await picker.PickSaveFileAsync();
-        if (file is null)
-        {
-            return false;
-        }
-        SendCommand(new { type = "save_project_as", path = file.Path });
+        string? path = await FileDialogService.PickSaveFileAsync(this, "untitled", "Saier Project", ".saier");
+        if (path is null) return false;
+        _session.SaveProjectAs(path);
         return true;
     }
+    private async void OnExportPngClick(object sender, RoutedEventArgs e)
+    {
+        string? path = await FileDialogService.PickSaveFileAsync(this, "artwork", "PNG Image", ".png");
+        if (path is not null) _session.ExportPng(path);
+    }
+    private async void OnExportPsdClick(object sender, RoutedEventArgs e)
+    {
+        string? path = await FileDialogService.PickSaveFileAsync(this, "artwork", "Adobe Photoshop PSD", ".psd");
+        if (path is not null) _session.ExportPsd(path);
+    }
+    private async void OnExportTimelapseClick(object sender, RoutedEventArgs e)
+    {
+        string? path = await FileDialogService.PickSaveFileAsync(this, "timelapse", "MP4 Video", ".mp4");
+        if (path is not null) _session.ExportTimelapseMp4(path);
+    }
 
+    // Window lifecycle
     private async void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
-        if (_allowClose || !_hasUnsavedChanges)
-        {
-            return;
-        }
-
+        if (_allowClose || _snapshot?.HasUnsavedChanges != true) return;
         args.Cancel = true;
-        if (_closingPromptOpen)
-        {
-            return;
-        }
-
+        if (_closingPromptOpen) return;
         _closingPromptOpen = true;
         try
         {
-            var dialog = new ContentDialog
+            var choice = await UnsavedChangesDialog.ShowAsync(RootGrid.XamlRoot);
+            if (choice == UnsavedChangesChoice.Save)
             {
-                XamlRoot = RootGrid.XamlRoot,
-                Title = "退出前是否保存更改？",
-                Content = "当前画布有尚未保存的编辑内容。如果不保存，更改将会丢失。",
-                PrimaryButtonText = "保存并退出",
-                SecondaryButtonText = "不保存",
-                CloseButtonText = "取消",
-                DefaultButton = ContentDialogButton.Primary,
-            };
-
-            var result = await dialog.ShowAsync();
-            if (result == ContentDialogResult.Primary)
-            {
-                if (await SaveProjectAsync(forceSaveAs: false))
-                {
-                    _allowClose = true;
-                    Close();
-                }
+                if (await SaveProjectAsync(forceSaveAs: false)) { _allowClose = true; Close(); }
             }
-            else if (result == ContentDialogResult.Secondary)
+            else if (choice == UnsavedChangesChoice.DontSave)
             {
                 _allowClose = true;
                 Close();
             }
         }
-        finally
-        {
-            _closingPromptOpen = false;
-        }
+        finally { _closingPromptOpen = false; }
     }
 
     private void OnWindowClosed(object sender, WindowEventArgs args)
@@ -868,16 +2157,6 @@ public sealed partial class MainWindow : Window
             CompositionTarget.Rendering -= OnCompositionRendering;
             _renderingHooked = false;
         }
-
-        if (_handle != 0)
-        {
-            if (_surfaceAttached)
-            {
-                StudioFfi.saier_studio_detach_surface(_handle);
-                _surfaceAttached = false;
-            }
-            StudioFfi.saier_studio_destroy(_handle);
-            _handle = 0;
-        }
+        _session.Dispose();
     }
 }

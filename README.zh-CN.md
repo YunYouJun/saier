@@ -59,7 +59,7 @@
 
 | 平台 / 组件                       | 产物格式                                                                     | 参考体积           | 说明                                                                                                                                                  |
 | --------------------------------- | ---------------------------------------------------------------------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **macOS (Apple Silicon `arm64`)** | `Saier-Studio-macos-arm64.dmg` / `.zip`                                      | 约 9.6 MB / 9.4 MB | 预构建自包含 `Saier.app`（Rust + `wgpu` Metal + 内置 `SDL3` + `egui`）；原生 SwiftUI 壳（`apps/macos`）支持通过 `pnpm studio:macos:native` 从源码构建 |
+| **macOS (Apple Silicon `arm64`)** | `Saier-Native-macos-arm64.dmg` / `.zip`                                      | 约 9.6 MB / 9.4 MB | 原生 SwiftUI + AppKit + Metal `Saier.app`（需 macOS 15+，静态链接 `saier-studio-ffi`）                                                                |
 | **Windows (`x86_64`)**            | `Saier-Studio-windows-x86_64-setup.exe`<br>`Saier-Studio-windows-x86_64.zip` | 约 4.5 MB / 8.7 MB | NSIS `setup.exe` 自动注册 `.saier` / `.saierbrush` / `.psd` 关联并支持单实例多标签；`.zip` 为便携版（需保持 `saier-studio.exe` 与 `SDL3.dll` 同目录） |
 | **Headless CLI / MCP Server**     | `saier-studio-cli-linux-x86_64.tar.gz` / `windows-x86_64.zip`                | 约 4.1 MB / 4.0 MB | 无头 MCP stdio 服务（`saier-studio mcp-stdio`，21 个原生工具）                                                                                        |
 | **Blender 5.2 LTS Bridge**        | `saier-studio-blender-bridge.zip`                                            | 约 10 KB           | 纯 Python 标准库扩展插件，配合桌面端实时同步白模相机与深度/遮罩通道                                                                                   |
@@ -138,9 +138,9 @@ pnpm dev:vue                    # lightweight Vue example sandbox
 pnpm docs:dev                   # VitePress docs site
 pnpm rust:check                 # cargo fmt + clippy + test --workspace
 pnpm studio:desktop             # run native SDL3 + wgpu + egui desktop studio
-pnpm studio:macos:bundle        # bundle localized macOS Saier.app (SDL3 + egui)
+pnpm studio:macos:bundle        # bundle native SwiftUI + Metal macOS SaierNative.app
 pnpm studio:macos:native        # build FFI & run native macOS SwiftUI app
-pnpm studio:macos:native:bundle # bundle native SwiftUI SaierNative.app
+pnpm studio:macos:native:bundle # alias of studio:macos:bundle
 pnpm studio:mcp                 # run headless native MCP stdio server
 ```
 

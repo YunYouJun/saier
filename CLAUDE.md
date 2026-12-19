@@ -51,11 +51,11 @@ pnpm docs:build     # build docs
 pnpm rust:check         # cargo fmt + clippy + test --workspace
 pnpm studio:mcp                # run headless native MCP stdio server
 pnpm studio:desktop            # run native SDL3 + wgpu + egui desktop studio
-pnpm studio:macos:bundle       # build localized macOS .app bundle (云绘 / Saier)
-pnpm studio:macos:app          # bundle and launch localized macOS .app
+pnpm studio:macos:bundle       # build native SwiftUI + Metal macOS .app bundle (云绘 / Saier)
+pnpm studio:macos:app          # bundle and launch native SwiftUI + Metal macOS .app
 pnpm studio:macos:native       # build FFI & run native macOS SwiftUI app
-pnpm studio:macos:native:bundle # build native SwiftUI SaierNative.app bundle
-pnpm studio:macos:native:app   # bundle and launch native SwiftUI SaierNative.app
+pnpm studio:macos:native:bundle # alias of studio:macos:bundle
+pnpm studio:macos:native:app   # alias of studio:macos:app
 pnpm studio:win:test            # run Windows clippy + native desktop/MediaFoundation/COM tests
 pnpm studio:win:desktop         # build and launch Windows SDL3 + wgpu + egui desktop studio
 pnpm studio:win:bundle          # package Windows portable .zip and NSIS setup.exe

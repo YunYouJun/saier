@@ -21,16 +21,15 @@ This repository publishes both npm packages (`v*` tags) and native desktop relea
 
 ## Artifacts & Companion Packages
 
-Choose the file for your system from the assets for the intended `studio-v*` release. On Apple Silicon, choose the flagship native edition. Both macOS packages display the app as Saier. Use the download filename to tell the packages apart. If you install both, give one app a distinct filename.
+Choose the file for your system from the assets for the intended `studio-v*` release. macOS ships exclusively the flagship native `Saier.app` edition (Apple Silicon, macOS 15 or later).
 
-| Platform / component                      | Artifact                                                                    | Notes                                                                                                                                                                                            |
-| ----------------------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **macOS flagship native (Apple Silicon)** | `Saier-Native-macos-arm64.dmg` / `.zip`                                     | macOS 15 or later. SwiftUI, AppKit, and Metal. Local source builds are named `SaierNative.app`.                                                                                                  |
-| **macOS SDL3 edition (Apple Silicon)**    | `Saier-Studio-macos-arm64.dmg` / `.zip`                                     | Shares the egui interface with the Windows edition. Bundles `libSDL3.0.dylib` and runs without Homebrew.                                                                                         |
-| **Windows (`x86_64`)**                    | `Saier-Studio-windows-x86_64-setup.exe` / `Saier-Studio-windows-x86_64.zip` | The NSIS installer registers `.saier`, `.saierbrush`, `.psd`, and `.sai2` file associations. Keep `saier-studio.exe` and `SDL3.dll` in the same directory after extracting the portable archive. |
-| **Linux headless CLI / MCP**              | `saier-studio-cli-linux-x86_64.tar.gz`                                      | Command-line engine with 22 native MCP tools available through `saier-studio mcp-stdio`.                                                                                                         |
-| **Windows headless CLI / MCP**            | `saier-studio-cli-windows-x86_64.zip`                                       | Windows command-line engine and headless MCP server.                                                                                                                                             |
-| **Blender Bridge**                        | `saier-studio-blender-bridge.zip`                                           | Blender 5.2 LTS extension for live camera perspective, depth passes, and masks.                                                                                                                  |
+| Platform / component             | Artifact                                                                    | Notes                                                                                                                                                                                            |
+| -------------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **macOS native (Apple Silicon)** | `Saier-Native-macos-arm64.dmg` / `.zip`                                     | macOS 15 or later. SwiftUI, AppKit, and Metal. Local source builds are named `SaierNative.app`.                                                                                                  |
+| **Windows (`x86_64`)**           | `Saier-Studio-windows-x86_64-setup.exe` / `Saier-Studio-windows-x86_64.zip` | The NSIS installer registers `.saier`, `.saierbrush`, `.psd`, and `.sai2` file associations. Keep `saier-studio.exe` and `SDL3.dll` in the same directory after extracting the portable archive. |
+| **Linux headless CLI / MCP**     | `saier-studio-cli-linux-x86_64.tar.gz`                                      | Command-line engine with 22 native MCP tools available through `saier-studio mcp-stdio`.                                                                                                         |
+| **Windows headless CLI / MCP**   | `saier-studio-cli-windows-x86_64.zip`                                       | Windows command-line engine and headless MCP server.                                                                                                                                             |
+| **Blender Bridge**               | `saier-studio-blender-bridge.zip`                                           | Blender 5.2 LTS extension for live camera perspective, depth passes, and masks.                                                                                                                  |
 
 The desktop builds use the Rust painting engine and ship without Electron or a bundled static FFmpeg binary. See the download portal and release manifest for exact sizes and checksums.
 
@@ -65,9 +64,8 @@ pnpm studio:win:bundle
 # 2. Run native macOS SwiftUI + Metal shell (apps/macos + saier-studio-ffi)
 pnpm studio:macos:native
 
-# 3. Bundle macOS .app / .dmg locally
-pnpm studio:macos:bundle        # SDL3 + egui Saier.app
-pnpm studio:macos:native:bundle # SwiftUI + Metal SaierNative.app
+# 3. Bundle native macOS SwiftUI + Metal app (SaierNative.app) locally
+pnpm studio:macos:bundle        # alias: pnpm studio:macos:native:bundle
 
 # 4. Run headless MCP stdio server
 pnpm studio:mcp

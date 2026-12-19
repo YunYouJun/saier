@@ -21,16 +21,15 @@ title: 客户端下载 (Saier Studio)
 
 ## 安装包与配套组件说明
 
-在目标 `studio-v*` 版本的资产列表中，按系统选择下列安装包。macOS 推荐选旗舰原生版。两个 macOS 包内的 App 都显示为「云绘 / Saier」，请通过下载文件名区分，在同一台 Mac 上保留两版时也可为其中一个 App 改名。
+在目标 `studio-v*` 版本的资产列表中，按系统选择下列安装包。macOS 仅发布旗舰原生版 `Saier.app`（Apple Silicon · macOS 15+）。
 
-| 平台 / 组件                           | 产物文件名                                                                  | 说明                                                                                                                                   |
-| ------------------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| **macOS 旗舰原生版（Apple Silicon）** | `Saier-Native-macos-arm64.dmg` / `.zip`                                     | macOS 15 或更新版本，SwiftUI + AppKit + Metal。源码构建的 App 名为 `SaierNative.app`。                                                 |
-| **macOS SDL3 版（Apple Silicon）**    | `Saier-Studio-macos-arm64.dmg` / `.zip`                                     | 与 Windows 版共用 egui 界面。包内已附带 `libSDL3.0.dylib`，无需安装 Homebrew。                                                         |
-| **Windows (`x86_64`)**                | `Saier-Studio-windows-x86_64-setup.exe` / `Saier-Studio-windows-x86_64.zip` | NSIS 安装包注册 `.saier` / `.saierbrush` / `.psd` / `.sai2` 文件关联。便携版解压后将 `saier-studio.exe` 与 `SDL3.dll` 保留在同一目录。 |
-| **Linux 无头 CLI / MCP**              | `saier-studio-cli-linux-x86_64.tar.gz`                                      | 命令行引擎，运行 `saier-studio mcp-stdio` 可使用 22 个原生 MCP 工具。                                                                  |
-| **Windows 无头 CLI / MCP**            | `saier-studio-cli-windows-x86_64.zip`                                       | Windows 命令行引擎与无头 MCP 服务。                                                                                                    |
-| **Blender Bridge**                    | `saier-studio-blender-bridge.zip`                                           | Blender 5.2 LTS 桥接扩展，可实时同步相机透视与深度、遮罩通道。                                                                         |
+| 平台 / 组件                       | 产物文件名                                                                  | 说明                                                                                                                                   |
+| --------------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| **macOS 原生版（Apple Silicon）** | `Saier-Native-macos-arm64.dmg` / `.zip`                                     | macOS 15 或更新版本，SwiftUI + AppKit + Metal。源码构建的 App 名为 `SaierNative.app`。                                                 |
+| **Windows (`x86_64`)**            | `Saier-Studio-windows-x86_64-setup.exe` / `Saier-Studio-windows-x86_64.zip` | NSIS 安装包注册 `.saier` / `.saierbrush` / `.psd` / `.sai2` 文件关联。便携版解压后将 `saier-studio.exe` 与 `SDL3.dll` 保留在同一目录。 |
+| **Linux 无头 CLI / MCP**          | `saier-studio-cli-linux-x86_64.tar.gz`                                      | 命令行引擎，运行 `saier-studio mcp-stdio` 可使用 22 个原生 MCP 工具。                                                                  |
+| **Windows 无头 CLI / MCP**        | `saier-studio-cli-windows-x86_64.zip`                                       | Windows 命令行引擎与无头 MCP 服务。                                                                                                    |
+| **Blender Bridge**                | `saier-studio-blender-bridge.zip`                                           | Blender 5.2 LTS 桥接扩展，可实时同步相机透视与深度、遮罩通道。                                                                         |
 
 桌面安装包均使用 Rust 绘画引擎，不打包 Electron 或静态 FFmpeg。各版本的大小和校验值以下载页与发行清单为准。
 
@@ -65,9 +64,8 @@ pnpm studio:win:bundle
 # 2. 在 macOS 上运行原生 SwiftUI + Metal 壳（apps/macos + saier-studio-ffi）
 pnpm studio:macos:native
 
-# 3. 打包本地 macOS .app / .dmg
-pnpm studio:macos:bundle        # SDL3 + egui 版 Saier.app
-pnpm studio:macos:native:bundle # SwiftUI + Metal 版 SaierNative.app
+# 3. 打包本地原生 macOS SwiftUI + Metal App（SaierNative.app）
+pnpm studio:macos:bundle        # 或使用别名 pnpm studio:macos:native:bundle
 
 # 4. 启动无头 MCP Server
 pnpm studio:mcp

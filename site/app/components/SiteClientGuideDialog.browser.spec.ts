@@ -17,15 +17,15 @@ const MOCK_MANIFEST = {
   releaseUrl: 'https://github.com/YunYouJun/saier/releases/tag/studio-v0.1.0',
   checksumsUrl: 'https://github.com/YunYouJun/saier/releases/download/studio-v0.1.0/SHA256SUMS.txt',
   assets: {
-    macosArm64Dmg: {
-      name: 'Saier-Studio-macos-arm64.dmg',
-      url: 'https://github.com/YunYouJun/saier/releases/download/studio-v0.1.0/Saier-Studio-macos-arm64.dmg',
+    macosNativeArm64Dmg: {
+      name: 'Saier-Native-macos-arm64.dmg',
+      url: 'https://github.com/YunYouJun/saier/releases/download/studio-v0.1.0/Saier-Native-macos-arm64.dmg',
       size: 10085907,
       sha256: '88660d24cf7c9ef9b271f0175991bb1a931a0b472d858f9ed879e23dbdfa05f2',
     },
-    macosArm64Zip: {
-      name: 'Saier-Studio-macos-arm64.zip',
-      url: 'https://github.com/YunYouJun/saier/releases/download/studio-v0.1.0/Saier-Studio-macos-arm64.zip',
+    macosNativeArm64Zip: {
+      name: 'Saier-Native-macos-arm64.zip',
+      url: 'https://github.com/YunYouJun/saier/releases/download/studio-v0.1.0/Saier-Native-macos-arm64.zip',
       size: 9887631,
       sha256: '312e8811ac8f3462d1f3ebf92ce459eeeed946d7d542e79cca86459c689dcd87',
     },
@@ -111,7 +111,7 @@ describe('site client guide dialog', () => {
 
     expect(fetchMock).toHaveBeenCalled()
 
-    const macDmg = el.querySelector<HTMLAnchorElement>(`a[href="${MOCK_MANIFEST.assets.macosArm64Dmg.url}"]`)
+    const macDmg = el.querySelector<HTMLAnchorElement>(`a[href="${MOCK_MANIFEST.assets.macosNativeArm64Dmg.url}"]`)
     const winZip = el.querySelector<HTMLAnchorElement>(`a[href="${MOCK_MANIFEST.assets.windowsX64Zip.url}"]`)
     const blender = el.querySelector<HTMLAnchorElement>(`a[href="${MOCK_MANIFEST.assets.blenderExtension.url}"]`)
     const downloadPage = el.querySelector<HTMLAnchorElement>('a[href="/download"]')

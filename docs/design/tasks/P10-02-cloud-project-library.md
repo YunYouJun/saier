@@ -28,6 +28,6 @@ P10-01 打通了共享云空间和笔刷库同步。项目库还需要补齐 bet
 
 ### 统一存储 API
 
-画板项目、笔刷库和私有水印素材共用独立的存储 OAuth 客户端。构建设置 `NUXT_PUBLIC_SAIER_STORAGE_API` 为存储服务的完整 `/v1/storage` 地址（默认 `https://storage.yunle.fun/v1/storage`），`NUXT_PUBLIC_SAIER_STORAGE_ISSUER` 为签发器的 `/api/auth` 地址（默认 `https://auth.yunle.fun/api/auth`）。在签发器登记 `saier-storage-web`、资源 `https://storage.yunle.fun`、准确的站点 Origin 和该 Origin 下的 `/auth/storage/callback`，申请的 scope 为 `openid offline_access storage:read storage:write`。正式站回调为 `https://saier.yunle.fun/auth/storage/callback`。
+画板项目、笔刷库和私有水印素材统一复用 `saier-web` 的存储资源授权（原独立 `saier-storage-web` 已退役）。构建设置 `NUXT_PUBLIC_SAIER_STORAGE_API` 为存储服务的完整 `/v1/storage` 地址（默认 `https://api.yunle.fun/v1/storage`），`NUXT_PUBLIC_SAIER_STORAGE_ISSUER` 为签发器的 `/api/auth` 地址（默认 `https://auth.yunle.fun/api/auth`）。在签发器内置 `saier-web`、资源 `https://storage.yunle.fun`、准确的站点 Origin 和该 Origin 下的 `/auth/storage/callback`，申请的 scope 为 `openid offline_access storage:read storage:write`。正式站回调为 `https://saier.yunle.fun/auth/storage/callback`。
 
 云同步面板使用 S256 PKCE 登录，离开画板前沿用本地草稿保存。浏览器携带服务端签发的预签名上传 URL 直接 PUT 上传，再以原 `reservationId` 确认。上传确认应答丢失时，对象由存储服务的预留和回收流程管理。

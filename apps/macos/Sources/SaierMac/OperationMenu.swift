@@ -6,6 +6,18 @@ struct OperationMenu: Equatable, Sendable {
     let shortcut: String
     let enabled: Bool
 
+    var id: String { "menu." + path.joined(separator: "\u{1f}") }
+
+    var requiresConfirmation: Bool {
+        guard let title = path.last else { return true }
+        let destructive = [
+            "删除", "清空", "清除", "合并", "剪切", "裁剪", "栅格化", "吹干", "重置工作区",
+            "Delete", "Clear", "Merge", "Cut", "Crop", "Rasterize", "Dry Layer", "Dry All", "Reset Workspace",
+        ]
+        let replacing = ["在当前窗口新建画布", "New Canvas in Window", "转换工作色域...", "Convert Working Profile"]
+        return destructive.contains(where: title.contains) || path.contains(where: replacing.contains)
+    }
+
     @MainActor
     static func read(_ main: NSMenu) -> [Self] {
         var commands: [Self] = []
@@ -107,6 +119,7 @@ extension StudioModel {
                 NSSound.beep()
                 return
             }
+            RecentOperations.record(command.id)
         }
     }
 }

@@ -29,6 +29,10 @@ struct OperationHelpTopic: Identifiable, Sendable {
     var execute: (@MainActor @Sendable (StudioModel) -> Bool)? = nil
     var actionLabel: (@MainActor @Sendable (StudioModel) -> String)? = nil
 
+    var canRun: Bool {
+        command?.enabled ?? (execute != nil)
+    }
+
     func copy(isZh: Bool) -> Copy { isZh ? zh : en }
     func menuPath(isZh: Bool) -> String {
         if let command { return command.path.joined(separator: " → ") }
@@ -160,7 +164,7 @@ struct OperationIndex: Sendable {
                 continue
             }
             let copy = Topic.Copy(title: title, details: "", aliases: Self.menuAliases[title] ?? [])
-            topics.append(Topic(id: "menu." + command.path.joined(separator: "\u{1f}"),
+            topics.append(Topic(id: command.id,
                                 menu: .native, zh: copy, en: copy, command: command, shortcut: command.shortcut))
         }
         entries = topics.map(IndexEntry.init)
@@ -196,6 +200,13 @@ struct OperationIndex: Sendable {
         let text = question.lowercased()
         return (text.contains("网格") || text.contains("grid"))
             && ["画进", "画到", "写入", "绘制", "图层", "layer", "bake", "draw grid"].contains(where: text.contains)
+    }
+
+    func recent(_ ids: [String]) -> [Topic] {
+        let available = ids.compactMap { id in
+            entries.first { ($0.topic.execute == nil ? $0.topic.command?.id : $0.topic.id) == id && $0.topic.canRun }?.topic
+        }
+        return Array(available.prefix(4))
     }
 
     func search(_ question: String, suggestions: [Topic] = []) -> [Topic] {
@@ -266,5 +277,27 @@ struct OperationIndex: Sendable {
             "画布", "视图", "重置", "显示", "隐藏", "怎么", "如何", "图层", "保存", "导出", "导入", "图片",
             "the", "how", "can", "please", "canvas", "view", "reset", "show", "hide", "layer", "layers", "export", "save", "image", "picture",
         ])
+    }
+}
+
+enum RecentOperations {
+    private static let key = "saier.operationAssistant.recent.v1"
+
+    static func read(from defaults: UserDefaults = .standard) -> [String] {
+        defaults.stringArray(forKey: key) ?? []
+    }
+
+    static func record(_ id: String, in defaults: UserDefaults = .standard) {
+        let previous = read(from: defaults).filter { $0 != id }
+        defaults.set([id] + previous.prefix(9), forKey: key)
+    }
+}
+
+extension Array where Element == OperationHelpTopic {
+    func selection(from id: String?, moving offset: Int = 0) -> Element? {
+        let available = filter(\.canRun)
+        guard !available.isEmpty else { return nil }
+        let current = available.firstIndex { $0.id == id } ?? 0
+        return available[(current + offset + available.count) % available.count]
     }
 }

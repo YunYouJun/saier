@@ -40,9 +40,10 @@ import {
 const GENERATE_SCRIPT_PATH = resolve(import.meta.dirname, '../scripts/generate-release-manifest.ts')
 const PUBLISH_GITHUB_SCRIPT_PATH = resolve(import.meta.dirname, '../scripts/publish-release-github.ts')
 
-const ALL_SIX_ASSET_FILES: ReadonlyArray<readonly [string, string]> = [
-  ['Saier-Studio-macos-arm64.dmg', 'dmg-payload'],
-  ['Saier-Studio-macos-arm64.zip', 'mac-zip-payload'],
+const ALL_SEVEN_ASSET_FILES: ReadonlyArray<readonly [string, string]> = [
+  ['Saier-Native-macos-arm64.dmg', 'dmg-payload'],
+  ['Saier-Native-macos-arm64.zip', 'mac-zip-payload'],
+  ['Saier-Studio-windows-x86_64-setup.exe', 'win-setup-payload'],
   ['Saier-Studio-windows-x86_64.zip', 'win-zip-payload'],
   ['saier-studio-cli-linux-x86_64.tar.gz', 'linux-cli-payload'],
   ['saier-studio-cli-windows-x86_64.zip', 'win-cli-payload'],
@@ -156,7 +157,7 @@ async function createLocalReleaseDir(options: {
   const dir = mkdtempSync(join(tmpdir(), 'saier-release-local-'))
   tempDirs.push(dir)
 
-  const files = options.files ?? ALL_SIX_ASSET_FILES
+  const files = options.files ?? ALL_SEVEN_ASSET_FILES
   for (const [name, content] of files)
     writeFileSync(join(dir, name), content)
 
@@ -167,7 +168,7 @@ async function createLocalReleaseDir(options: {
     repo: SAIER_RELEASE_REPO,
     baseUrl,
     publishedAt: options.publishedAt ?? '2026-12-08T10:00:00Z',
-    requireAllRules: files.length === ALL_SIX_ASSET_FILES.length,
+    requireAllRules: files.length === ALL_SEVEN_ASSET_FILES.length,
   })
 
   const manifestPath = join(dir, 'studio-latest.json')
@@ -269,7 +270,7 @@ describe('app release manifest standard v1', () => {
     const dir = mkdtempSync(join(tmpdir(), 'saier-release-manifest-'))
     tempDirs.push(dir)
 
-    writeFileSync(join(dir, 'Saier-Studio-macos-arm64.dmg'), 'dmg-payload')
+    writeFileSync(join(dir, 'Saier-Native-macos-arm64.dmg'), 'dmg-payload')
     writeFileSync(join(dir, 'Saier-Studio-windows-x86_64.zip'), 'win-payload')
     writeFileSync(join(dir, 'saier-studio-blender-bridge.zip'), 'blender-payload')
 
@@ -284,7 +285,7 @@ describe('app release manifest standard v1', () => {
     ])
 
     const sums = readFileSync(join(dir, 'SHA256SUMS.txt'), 'utf8')
-    expect(sums).toContain('Saier-Studio-macos-arm64.dmg')
+    expect(sums).toContain('Saier-Native-macos-arm64.dmg')
     expect(sums).toContain('Saier-Studio-windows-x86_64.zip')
     expect(sums).toContain('saier-studio-blender-bridge.zip')
     expect(sums).not.toContain('studio-latest.json')
@@ -297,7 +298,7 @@ describe('app release manifest standard v1', () => {
     expect(stable!.prerelease).toBe(false)
     expect(stable!.releaseUrl).toBe('https://github.com/YunYouJun/saier/releases/tag/studio-v0.1.0')
     expect(stable!.checksumsUrl).toBe('https://github.com/YunYouJun/saier/releases/download/studio-v0.1.0/SHA256SUMS.txt')
-    expect(stable!.assets.macosArm64Dmg?.url).toBe('https://github.com/YunYouJun/saier/releases/download/studio-v0.1.0/Saier-Studio-macos-arm64.dmg')
+    expect(stable!.assets.macosNativeArm64Dmg?.url).toBe('https://github.com/YunYouJun/saier/releases/download/studio-v0.1.0/Saier-Native-macos-arm64.dmg')
     expect(stable!.assets.windowsX64Zip?.url).toBe('https://github.com/YunYouJun/saier/releases/download/studio-v0.1.0/Saier-Studio-windows-x86_64.zip')
     expect(stable!.assets.blenderExtension?.url).toBe('https://github.com/YunYouJun/saier/releases/download/studio-v0.1.0/saier-studio-blender-bridge.zip')
   })
@@ -306,7 +307,7 @@ describe('app release manifest standard v1', () => {
     const dir = mkdtempSync(join(tmpdir(), 'saier-release-baseurl-'))
     tempDirs.push(dir)
 
-    writeFileSync(join(dir, 'Saier-Studio-macos-arm64.dmg'), 'dmg-payload')
+    writeFileSync(join(dir, 'Saier-Native-macos-arm64.dmg'), 'dmg-payload')
     writeFileSync(join(dir, 'saier-studio-blender-bridge.zip'), 'blender-payload')
 
     execFileSync(process.execPath, [
@@ -326,7 +327,7 @@ describe('app release manifest standard v1', () => {
     )
     expect(manifest).not.toBeNull()
     expect(manifest!.checksumsUrl).toBe('https://dl.yunle.fun/saier/studio-v0.1.0/SHA256SUMS.txt')
-    expect(manifest!.assets.macosArm64Dmg?.url).toBe('https://dl.yunle.fun/saier/studio-v0.1.0/Saier-Studio-macos-arm64.dmg')
+    expect(manifest!.assets.macosNativeArm64Dmg?.url).toBe('https://dl.yunle.fun/saier/studio-v0.1.0/Saier-Native-macos-arm64.dmg')
     expect(manifest!.assets.blenderExtension?.url).toBe('https://dl.yunle.fun/saier/studio-v0.1.0/saier-studio-blender-bridge.zip')
     expect(manifest!.releaseUrl).toBe('https://github.com/YunYouJun/saier/releases/tag/studio-v0.1.0')
   })
@@ -334,7 +335,7 @@ describe('app release manifest standard v1', () => {
   it('classifies SemVer 2.0.0 build metadata vs prereleases and orders versions correctly', () => {
     const dir = mkdtempSync(join(tmpdir(), 'saier-release-semver-'))
     tempDirs.push(dir)
-    writeFileSync(join(dir, 'Saier-Studio-macos-arm64.dmg'), 'dmg-payload')
+    writeFileSync(join(dir, 'Saier-Native-macos-arm64.dmg'), 'dmg-payload')
 
     execFileSync(process.execPath, [
       GENERATE_SCRIPT_PATH,
@@ -403,11 +404,11 @@ describe('app release manifest standard v1', () => {
     expect(compareSemVer('1.0.0-rc.9007199254740993', '1.0.0-rc.9007199254740993')).toBe(0)
   })
 
-  it('enforces --require-all-rules when any artifact is missing and passes with all 6', () => {
+  it('enforces --require-all-rules when any artifact is missing and passes with all 7', () => {
     const dir = mkdtempSync(join(tmpdir(), 'saier-release-rules-'))
     tempDirs.push(dir)
 
-    for (const [name, content] of ALL_SIX_ASSET_FILES.slice(0, 5))
+    for (const [name, content] of ALL_SEVEN_ASSET_FILES.slice(0, 6))
       writeFileSync(join(dir, name), content)
 
     expect(() => {
@@ -423,8 +424,8 @@ describe('app release manifest standard v1', () => {
       ], { stdio: 'pipe' })
     }).toThrow(/Missing required release assets|blenderExtension/)
 
-    const [sixthName, sixthContent] = ALL_SIX_ASSET_FILES[5]!
-    writeFileSync(join(dir, sixthName), sixthContent)
+    const [seventhName, seventhContent] = ALL_SEVEN_ASSET_FILES[6]!
+    writeFileSync(join(dir, seventhName), seventhContent)
 
     execFileSync(process.execPath, [
       GENERATE_SCRIPT_PATH,
@@ -444,9 +445,10 @@ describe('app release manifest standard v1', () => {
     expect(Object.keys(manifest!.assets).sort()).toEqual([
       'blenderExtension',
       'linuxX64Cli',
-      'macosArm64Dmg',
-      'macosArm64Zip',
+      'macosNativeArm64Dmg',
+      'macosNativeArm64Zip',
       'windowsX64Cli',
+      'windowsX64Installer',
       'windowsX64Zip',
     ])
   })
@@ -659,7 +661,7 @@ describe('app release manifest standard v1', () => {
     expect(listed.extras.map(entry => entry.key)).toEqual(['linuxX64Cli', 'blenderExtension'])
   })
 
-  it('prefers macosNativeArm64Dmg over SDL3 macosArm64Dmg and keeps SDL3 bundle in extras', () => {
+  it('prefers macosNativeArm64Dmg over legacy macosArm64Dmg and emits a single macOS entry', () => {
     const manifest = parseAppReleaseManifest({
       schemaVersion: 1,
       product: 'Saier Studio',
@@ -707,16 +709,13 @@ describe('app release manifest standard v1', () => {
     expect(manifest).not.toBeNull()
     expect(pickRecommendedAsset(manifest!, 'macos')?.name).toBe('Saier-Native-macos-arm64.dmg')
     const listed = listReleaseDownloads(manifest!)
-    expect(listed.desktop.map(entry => entry.key)).toEqual(['macosArm64', 'macosSdlArm64', 'windowsX64'])
-    expect(listed.desktop[0]?.shell).toBe('native')
+    expect(listed.desktop.map(entry => entry.key)).toEqual(['macosArm64', 'windowsX64'])
     expect(listed.desktop[0]?.asset.name).toBe('Saier-Native-macos-arm64.dmg')
     expect(listed.desktop[0]?.secondaryAsset?.name).toBe('Saier-Native-macos-arm64.zip')
-    expect(listed.desktop[1]?.shell).toBe('sdl3')
-    expect(listed.desktop[1]?.asset.name).toBe('Saier-Studio-macos-arm64.dmg')
-    expect(listed.desktop[1]?.secondaryAsset?.name).toBe('Saier-Studio-macos-arm64.zip')
+    expect(listed.desktop[1]?.asset.name).toBe('Saier-Studio-windows-x86_64-setup.exe')
     expect(listed.extras).toEqual([])
 
-    // Native ZIP-only manifest still surfaces as native macOS primary and keeps SDL3 ZIP in desktop list
+    // Native ZIP-only manifest still surfaces as the sole macOS entry without SDL3 duplicate
     const zipOnlyManifest = parseAppReleaseManifest({
       schemaVersion: 1,
       product: 'Saier Studio',
@@ -745,13 +744,9 @@ describe('app release manifest standard v1', () => {
     expect(zipOnlyManifest).not.toBeNull()
     expect(pickRecommendedAsset(zipOnlyManifest!, 'macos')?.name).toBe('Saier-Native-macos-arm64.zip')
     const zipListed = listReleaseDownloads(zipOnlyManifest!)
-    expect(zipListed.desktop.map(entry => entry.key)).toEqual(['macosArm64', 'macosSdlArm64'])
-    expect(zipListed.desktop[0]?.shell).toBe('native')
+    expect(zipListed.desktop.map(entry => entry.key)).toEqual(['macosArm64'])
     expect(zipListed.desktop[0]?.format).toBe('ZIP')
     expect(zipListed.desktop[0]?.secondaryAsset).toBeUndefined()
-    expect(zipListed.desktop[1]?.shell).toBe('sdl3')
-    expect(zipListed.desktop[1]?.format).toBe('ZIP')
-    expect(zipListed.desktop[1]?.secondaryAsset).toBeUndefined()
     expect(zipListed.extras).toEqual([])
   })
 
@@ -827,7 +822,7 @@ describe('publishReleaseToS3', () => {
       version: '0.1.0',
     })
     expect(result.skippedKeys).toEqual([])
-    expect(result.uploadedKeys).toHaveLength(8) // 6 artifacts + SHA256SUMS.txt + versioned studio-latest.json
+    expect(result.uploadedKeys).toHaveLength(9) // 7 artifacts + SHA256SUMS.txt + versioned studio-latest.json
 
     // Must never write floating saier/SHA256SUMS.txt
     expect(objects.has('saier/SHA256SUMS.txt')).toBe(false)
@@ -845,7 +840,7 @@ describe('publishReleaseToS3', () => {
     })
 
     const immutablePuts = putOps.filter(op => op.key !== 'saier/studio-latest.json')
-    expect(immutablePuts).toHaveLength(8)
+    expect(immutablePuts).toHaveLength(9)
     expect(IMMUTABLE_CACHE_CONTROL).toContain('no-transform')
     for (const op of immutablePuts) {
       expect(op.ifNoneMatch).toBe('*')
@@ -909,7 +904,7 @@ describe('publishReleaseToS3', () => {
       version: '0.1.0',
       uploadedKeys: [],
     })
-    expect(retryResult.skippedKeys).toHaveLength(8)
+    expect(retryResult.skippedKeys).toHaveLength(9)
 
     const remoteVersionManifest = JSON.parse(
       new TextDecoder().decode(objects.get('saier/studio-v0.1.0/studio-latest.json')!.body),
@@ -937,8 +932,8 @@ describe('publishReleaseToS3', () => {
     })
 
     const pointerBefore = objects.get('saier/studio-latest.json')!
-    const mutatedFiles = ALL_SIX_ASSET_FILES.map(([name, content]) =>
-      name === 'Saier-Studio-macos-arm64.dmg' ? [name, 'dmg-tamperd'] as const : [name, content] as const,
+    const mutatedFiles = ALL_SEVEN_ASSET_FILES.map(([name, content]) =>
+      name === 'Saier-Native-macos-arm64.dmg' ? [name, 'dmg-tamperd'] as const : [name, content] as const,
     )
     const tampered = await createLocalReleaseDir({
       tag: 'studio-v0.1.0',
@@ -1160,7 +1155,7 @@ describe('publishReleaseToS3', () => {
     const wrongDigest = await createLocalReleaseDir({ tag: 'studio-v0.2.0' })
     const originalSums = readFileSync(wrongDigest.checksumsPath, 'utf8')
     const tamperedSums = originalSums.replace(
-      /^([0-9a-f]{64}) {2}(Saier-Studio-macos-arm64\.dmg)$/m,
+      /^([0-9a-f]{64}) {2}(Saier-Native-macos-arm64\.dmg)$/m,
       `${'0'.repeat(64)}  $2`,
     )
     writeFileSync(wrongDigest.checksumsPath, tamperedSums, 'utf8')
@@ -1192,7 +1187,7 @@ describe('publishReleaseToS3', () => {
     const missingEntry = await createLocalReleaseDir({ tag: 'studio-v0.2.2' })
     const missingSums = readFileSync(missingEntry.checksumsPath, 'utf8')
       .split('\n')
-      .filter(line => !line.includes('Saier-Studio-macos-arm64.dmg'))
+      .filter(line => !line.includes('Saier-Native-macos-arm64.dmg'))
       .join('\n')
     writeFileSync(missingEntry.checksumsPath, missingSums, 'utf8')
     await expect(publishReleaseToS3({
@@ -1203,7 +1198,7 @@ describe('publishReleaseToS3', () => {
       s3,
       fetchImpl: fetchMock,
       verifyDelayMs: 0,
-    })).rejects.toThrow(/missing entry for manifest asset 'Saier-Studio-macos-arm64\.dmg'/)
+    })).rejects.toThrow(/missing entry for manifest asset 'Saier-Native-macos-arm64\.dmg'/)
 
     expect(ops).toEqual([])
     expect(objects.size).toBe(0)

@@ -89,8 +89,9 @@ interface CliOptions {
  * Default asset matching rules mapping manifest asset keys to filename globs.
  */
 export const DEFAULT_ASSET_RULES: readonly ReleaseAssetRule[] = [
-  ['macosArm64Dmg', 'Saier-Studio-macos-*.dmg'],
-  ['macosArm64Zip', 'Saier-Studio-macos-*.zip'],
+  ['macosNativeArm64Dmg', 'Saier-Native-macos-*.dmg'],
+  ['macosNativeArm64Zip', 'Saier-Native-macos-*.zip'],
+  ['windowsX64Installer', 'Saier-Studio-windows-x86_64-setup.exe'],
   ['windowsX64Zip', 'Saier-Studio-windows-x86_64.zip'],
   ['linuxX64Cli', 'saier-studio-cli-linux-x86_64.tar.gz'],
   ['windowsX64Cli', 'saier-studio-cli-windows-x86_64.zip'],

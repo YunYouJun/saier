@@ -114,21 +114,12 @@ const desktopCards = computed(() => {
 
   return downloads.value.desktop.map((entry) => {
     const isMac = entry.platform === 'macos'
-    const isMacSdlAlt = entry.key === 'macosSdlArm64'
-    const macTitle = isMacSdlAlt
-      ? (isZh.value ? 'macOS 跨平台壳 (SDL3 / egui)' : 'macOS Cross-Platform Shell (SDL3 / egui)')
-      : entry.shell === 'native'
-        ? (isZh.value ? 'macOS 原生旗舰版 (Apple Silicon · macOS 15+)' : 'macOS Native Flagship (Apple Silicon · macOS 15+)')
-        : text.value.clientGuide.macosLabel
-    const macSubtitle = entry.shell === 'native'
-      ? (isZh.value ? '旗舰原生 Saier.app（SwiftUI + Metal · 需 macOS 15+）' : 'Flagship native Saier.app (SwiftUI + Metal · macOS 15+)')
-      : text.value.clientGuide.macosSubtitle
     return {
       ...entry,
-      title: isMac ? macTitle : text.value.clientGuide.windowsLabel,
-      subtitle: isMac ? macSubtitle : text.value.clientGuide.windowsSubtitle,
+      title: isMac ? text.value.clientGuide.macosLabel : text.value.clientGuide.windowsLabel,
+      subtitle: isMac ? text.value.clientGuide.macosSubtitle : text.value.clientGuide.windowsSubtitle,
       icon: isMac ? 'i-ph-apple-logo' : 'i-ph-windows-logo',
-      recommended: entry.platform === platform && !isMacSdlAlt,
+      recommended: entry.platform === platform,
     }
   })
 })
@@ -140,15 +131,7 @@ const extraCards = computed(() => {
   return downloads.value.extras.map((entry) => {
     let title = entry.asset.name
     let icon = 'i-ph-terminal-window'
-    if (entry.key === 'macosSdlArm64') {
-      title = isZh.value ? `macOS 跨平台壳 (SDL3 / egui · ${entry.format})` : `macOS Cross-Platform Shell (SDL3 / egui · ${entry.format})`
-      icon = 'i-ph-apple-logo'
-    }
-    else if (entry.key === 'macosSdlArm64Zip') {
-      title = isZh.value ? 'macOS 跨平台壳 (SDL3 / egui · ZIP)' : 'macOS Cross-Platform Shell (SDL3 / egui · ZIP)'
-      icon = 'i-ph-apple-logo'
-    }
-    else if (entry.key === 'linuxX64Cli') {
+    if (entry.key === 'linuxX64Cli') {
       title = text.value.clientGuide.linuxCliLabel
     }
     else if (entry.key === 'windowsX64Cli') {

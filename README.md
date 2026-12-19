@@ -57,12 +57,12 @@ Built with Rust + `wgpu` (Metal / Vulkan / DX12) for low-latency pen sessions, l
 - **All Releases & Assets**: <https://github.com/YunYouJun/saier/releases>
 - **Release Manifest (`app-release-manifest.v1`)**: <https://dl.yunle.fun/saier/studio-latest.json>
 
-| Platform / Component              | Artifact                                                                     | Approx. Size      | Notes                                                                                                                                                                            |
-| --------------------------------- | ---------------------------------------------------------------------------- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **macOS (Apple Silicon `arm64`)** | `Saier-Studio-macos-arm64.dmg` / `.zip`                                      | ~9.6 MB / ~9.4 MB | Prebuilt self-contained `Saier.app` (Rust + `wgpu` Metal + bundled `SDL3` + `egui`); native SwiftUI shell (`apps/macos`) can be built from source via `pnpm studio:macos:native` |
-| **Windows (`x86_64`)**            | `Saier-Studio-windows-x86_64-setup.exe`<br>`Saier-Studio-windows-x86_64.zip` | ~4.5 MB / ~8.7 MB | NSIS `setup.exe` registers `.saier` / `.saierbrush` / `.psd` associations with single-instance opening; `.zip` is portable (keep `saier-studio.exe` and `SDL3.dll` together)     |
-| **Headless CLI / MCP Server**     | `saier-studio-cli-linux-x86_64.tar.gz` / `windows-x86_64.zip`                | ~4.1 MB / ~4.0 MB | Headless MCP stdio server (`saier-studio mcp-stdio`, 22 native tools)                                                                                                            |
-| **Blender 5.2 LTS Bridge**        | `saier-studio-blender-bridge.zip`                                            | ~10 KB            | Pure Python stdlib extension for live camera perspective, viewport/render passes & bidirectional pull                                                                            |
+| Platform / Component              | Artifact                                                                     | Approx. Size      | Notes                                                                                                                                                                        |
+| --------------------------------- | ---------------------------------------------------------------------------- | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **macOS (Apple Silicon `arm64`)** | `Saier-Native-macos-arm64.dmg` / `.zip`                                      | ~9.6 MB / ~9.4 MB | Native SwiftUI + AppKit + Metal `Saier.app` (macOS 15+, statically linked `saier-studio-ffi`)                                                                                |
+| **Windows (`x86_64`)**            | `Saier-Studio-windows-x86_64-setup.exe`<br>`Saier-Studio-windows-x86_64.zip` | ~4.5 MB / ~8.7 MB | NSIS `setup.exe` registers `.saier` / `.saierbrush` / `.psd` associations with single-instance opening; `.zip` is portable (keep `saier-studio.exe` and `SDL3.dll` together) |
+| **Headless CLI / MCP Server**     | `saier-studio-cli-linux-x86_64.tar.gz` / `windows-x86_64.zip`                | ~4.1 MB / ~4.0 MB | Headless MCP stdio server (`saier-studio mcp-stdio`, 22 native tools)                                                                                                        |
+| **Blender 5.2 LTS Bridge**        | `saier-studio-blender-bridge.zip`                                            | ~10 KB            | Pure Python stdlib extension for live camera perspective, viewport/render passes & bidirectional pull                                                                        |
 
 [Code signing policy](./CODE_SIGNING.md) · [Windows 0.4.0 verification record](https://github.com/YunYouJun/saier/attestations/80811321)
 
@@ -138,9 +138,9 @@ pnpm dev:vue                    # lightweight Vue example sandbox
 pnpm docs:dev                   # VitePress docs site
 pnpm rust:check                 # cargo fmt + clippy + test --workspace
 pnpm studio:desktop             # run native SDL3 + wgpu + egui desktop studio
-pnpm studio:macos:bundle        # bundle localized macOS Saier.app (SDL3 + egui)
+pnpm studio:macos:bundle        # bundle native SwiftUI + Metal macOS SaierNative.app
 pnpm studio:macos:native        # build FFI & run native macOS SwiftUI app
-pnpm studio:macos:native:bundle # bundle native SwiftUI SaierNative.app
+pnpm studio:macos:native:bundle # alias of studio:macos:bundle
 pnpm studio:mcp                 # run headless native MCP stdio server
 ```
 

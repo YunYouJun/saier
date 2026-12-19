@@ -16,7 +16,6 @@ export interface AppReleaseAsset {
 export interface ReleaseDownloadEntry {
   key: string
   platform: DesktopPlatform | 'addon'
-  shell?: 'native' | 'sdl3'
   format: string
   asset: AppReleaseAsset
   secondaryAsset?: AppReleaseAsset
@@ -208,28 +207,10 @@ export function listReleaseDownloads(manifest: AppReleaseManifestV1): ReleaseDow
     desktop.push({
       key: 'macosArm64',
       platform: 'macos',
-      shell: hasNativeMac ? 'native' : 'sdl3',
       format: macPrimary.name.endsWith('.dmg') ? 'DMG' : 'ZIP',
       asset: macPrimary,
       ...(macSecondary ? { secondaryAsset: macSecondary } : {}),
     })
-  }
-
-  if (hasNativeMac) {
-    const macSdlPrimary = assets.macosArm64Dmg ?? assets.macosArm64Zip
-    if (macSdlPrimary) {
-      const macSdlSecondary = assets.macosArm64Dmg && assets.macosArm64Zip
-        ? assets.macosArm64Zip
-        : undefined
-      desktop.push({
-        key: 'macosSdlArm64',
-        platform: 'macos',
-        shell: 'sdl3',
-        format: macSdlPrimary.name.endsWith('.dmg') ? 'DMG' : 'ZIP',
-        asset: macSdlPrimary,
-        ...(macSdlSecondary ? { secondaryAsset: macSdlSecondary } : {}),
-      })
-    }
   }
 
   const winPrimary = assets.windowsX64Installer ?? assets.windowsX64Exe ?? assets.windowsX64Zip ?? assets.windowsArm64Zip

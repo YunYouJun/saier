@@ -64,8 +64,8 @@ title: 云乐坊统一账号与客户端登录
 
 ### 各端如何接收回调
 
-- **macOS 原生版**用 `ASWebAuthenticationSession` 的 [HTTPS 回调](https://developer.apple.com/documentation/authenticationservices/aswebauthenticationsession/callback/https%28host%3Apath%3A%29)。为主包 `fun.yunle.saier` 单独配置 [Associated Domains](https://developer.apple.com/documentation/xcode/supporting-associated-domains) 的 `webcredentials:saier.yunle.fun`、匹配的签名描述文件和站点 `/.well-known/apple-app-site-association`。用实际签名的应用标识核对 AASA，避免给 `fun.yunle.saier.sdl`（SDL3 兼容壳）附加同一权限。回调页不加载统计或第三方资源，禁缓存、禁外发 Referer，边缘日志移除查询串。
-- **Windows、Linux 及兼容壳**按平台分配 ID。能验证应用归属时优先使用受系统保护的 HTTPS 回调。其他桌面环境建议系统浏览器加临时回环端口。当前签发器精确匹配完整回调，尚不能直接使用动态端口。先在授权与换票两端落实 [RFC 8252 §7.3](https://www.rfc-editor.org/rfc/rfc8252.html#section-7.3)，仅对登记的回环 IP 允许端口变化，换票时精确匹配本次 URI。只监听回环地址，完成、取消或超时即关闭。
+- **macOS 原生版**用 `ASWebAuthenticationSession` 的 [HTTPS 回调](https://developer.apple.com/documentation/authenticationservices/aswebauthenticationsession/callback/https%28host%3Apath%3A%29)。为主包 `fun.yunle.saier` 单独配置 [Associated Domains](https://developer.apple.com/documentation/xcode/supporting-associated-domains) 的 `webcredentials:saier.yunle.fun`、匹配的签名描述文件和站点 `/.well-known/apple-app-site-association`。用实际签名的应用标识核对 AASA。回调页不加载统计或第三方资源，禁缓存、禁外发 Referer，边缘日志移除查询串。
+- **Windows 与 Linux 桌面端**按平台分配 ID。能验证应用归属时优先使用受系统保护的 HTTPS 回调。其他桌面环境建议系统浏览器加临时回环端口。当前签发器精确匹配完整回调，尚不能直接使用动态端口。先在授权与换票两端落实 [RFC 8252 §7.3](https://www.rfc-editor.org/rfc/rfc8252.html#section-7.3)，仅对登记的回环 IP 允许端口变化，换票时精确匹配本次 URI。只监听回环地址，完成、取消或超时即关闭。
 - **兼容方案**可为无法关联域名的平台另行登记反向域名私有 scheme，要求明确同意和 PKCE。任何回调失败都不自动换协议。现有 `/desktop-auth` 是独立设备授权和 DPoP 通道，不能互换令牌。仅在无合适浏览器或输入受限时另评估[设备授权](https://www.rfc-editor.org/rfc/rfc8628.html)和 [DPoP](https://www.rfc-editor.org/rfc/rfc9449.html)。
 
 ## 登录与会话生命周期 {#session}

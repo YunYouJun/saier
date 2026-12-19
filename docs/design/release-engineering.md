@@ -113,7 +113,7 @@ Consume `https://dl.yunle.fun/saier/studio-latest.json` first, with transitional
 
 Saier Studio desktop builds consume `studio-latest.json` natively on startup using zero extra Cargo dependencies:
 
-- **Version propagation**: `scripts/bundle-windows-studio.ps1`, `scripts/bundle-macos-studio.sh`, and `.github/workflows/studio-release.yml` pass `SAIER_STUDIO_VERSION` at compile time (`saier_studio::app_version()`), while `build.rs` embeds it into Windows `VERSIONINFO`.
+- **Version propagation**: `scripts/bundle-windows-studio.ps1`, `scripts/bundle-macos-native.sh`, and `.github/workflows/studio-release.yml` pass `SAIER_STUDIO_VERSION` at compile time (`saier_studio::app_version()`), while `build.rs` embeds it into Windows `VERSIONINFO`.
 - **Silent fetch & SHA-256 verification**: Manifest lookup tries `https://dl.yunle.fun/saier/studio-latest.json` first (with transitional `release-meta` mirror fallback); downloads stream to `<app_data_dir>/updates/<version>/<asset>.part`, verify the manifest's 64-char SHA-256 hex digest with pure-Rust FIPS 180-4 hashing before renaming, and launch the verified `.exe` installer / `.dmg` image on user action.
 - **Manual off switch**: Users can disable automatic startup update checks in **Settings -> Software Updates** (`auto_check_updates: false` persisted in `<app_data_dir>/preferences.json`) or directly from the update banner (**Disable Auto-Check**), or override via `SAIER_DISABLE_AUTO_UPDATE=1`. Manual **Check for Updates** always remains available on demand.
 
@@ -128,12 +128,11 @@ Desktop runtime latency and numerical correctness take priority over shaving the
    - Use `lto = "fat"` and `codegen-units = 1` for cross-crate inlining and smaller dead-stripped binaries.
    - Use `strip = "symbols"` to trim symbol tables cleanly.
    - Keep default unwinding (`panic = "unwind"`, do **not** use `panic = "abort"`) so future parser/plugin recovery boundaries remain possible.
-2. **macOS Bundling (`scripts/bundle-macos-native.sh` & `scripts/bundle-macos-studio.sh`)**:
+2. **macOS Bundling (`scripts/bundle-macos-native.sh`)**:
    - **Flagship SwiftUI + Metal (`SaierNative.app`)**: Built via `scripts/bundle-macos-native.sh --release --zip --dmg --canonical-name` (`macos-native` CI job), linking `saier-studio-ffi` statically into `SaierMac` with zero Homebrew/local dylib dependencies (`otool -L` gated in CI) and packaged into `Saier-Native-macos-arm64.dmg` / `.zip` (`macosNativeArm64Dmg` / `macosNativeArm64Zip` in `studio-latest.json`). Native SwiftUI auto-updater prefers `macosNativeArm64*` assets.
-   - **Cross-Platform SDL3 + egui (`Saier.app`)**: Bundle `SDL3` inside `Contents/Frameworks/` via `@executable_path/../Frameworks/libSDL3.0.dylib` and verify `otool -L` reports zero `/opt/homebrew/` or `/usr/local/` references.
    - Package DMG with `-format ULFO` (LZFSE, supported macOS 10.11+) for faster mount decompression and smaller `.dmg` size without touching app bits.
    - Wrap `xcrun actool` `.icon` compilation with a clean fallback to `AppIcon.icns` so older Xcode runners do not abort.
-   - CI records exact executable and final package sizes separately for `macos-native` (SwiftUI), `macos-studio` (SDL3), and `windows-studio` in `$GITHUB_STEP_SUMMARY`.
+   - CI records exact executable and final package sizes separately for `macos-native` (SwiftUI) and `windows-studio` in `$GITHUB_STEP_SUMMARY`.
 3. **Windows Bundling**:
    - Link official MSVC `SDL3-devel-*-VC.zip` (`lib\x64\SDL3.lib`) and ship `saier-studio.exe` + `SDL3.dll` via `scripts/bundle-windows-studio.ps1`, emitting both a portable `.zip` and a per-user NSIS installer (`Saier-Studio-windows-x86_64-setup.exe` with `.saier`, `.saierbrush`, and `.psd` associations).
 
@@ -152,7 +151,7 @@ Never bundle static `ffmpeg` (`libx264` GPL, 30–80 MB per OS) inside default i
 
 ## 5. Apple Developer ID Signing & Notarization
 
-Both `scripts/bundle-macos-native.sh` (`SaierNative.app`) and `scripts/bundle-macos-studio.sh` (`Saier.app`) share `scripts/lib-macos-codesign.sh` and `scripts/macos-entitlements.plist` (minimal Hardened Runtime with Library Validation enabled; no JIT or unsigned dylib loading).
+`scripts/bundle-macos-native.sh` (`SaierNative.app`) uses `scripts/lib-macos-codesign.sh` and `scripts/macos-entitlements.plist` (minimal Hardened Runtime with Library Validation enabled; no JIT or unsigned dylib loading).
 
 ### Signing & Notarization Pipeline Order
 
@@ -164,7 +163,7 @@ Both `scripts/bundle-macos-native.sh` (`SaierNative.app`) and `scripts/bundle-ma
 
 ### GitHub Actions Secrets & Variables (`studio-release.yml`)
 
-`macos-native` and `macos-studio` jobs invoke `scripts/ci-macos-keychain.sh setup` (creating an ephemeral keychain in `$RUNNER_TEMP` and deleting it unconditionally in an `if: always()` cleanup step).
+The `macos-native` job invokes `scripts/ci-macos-keychain.sh setup` (creating an ephemeral keychain in `$RUNNER_TEMP` and deleting it unconditionally in an `if: always()` cleanup step).
 
 | Kind     | Name                                                         | Required for Signing | Description                                                                                                              |
 | :------- | :----------------------------------------------------------- | :------------------- | :----------------------------------------------------------------------------------------------------------------------- |
@@ -182,7 +181,7 @@ Both `scripts/bundle-macos-native.sh` (`SaierNative.app`) and `scripts/bundle-ma
 
 ### Native YunLeFun sign-in {#native-login}
 
-macOS releases ship exclusively the flagship SwiftUI app (`fun.yunle.saier`) with optional [account integration](./yunlefun-account#rollout). Enable Associated Domains for the explicit App ID `fun.yunle.saier` and create a [Developer ID distribution profile](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles) for the signing certificate. Check that the signed application identifier matches the `webcredentials.apps` entry in `site/public/.well-known/apple-app-site-association`. The configured team is `QT792GAY4C`. The local SDL3 development script (`scripts/bundle-macos-studio.sh`) uses `fun.yunle.saier.sdl` and is no longer published or granted Associated Domains. Verify the [domain association](https://developer.apple.com/documentation/xcode/supporting-associated-domains) before enabling sign-in.
+macOS releases ship exclusively the flagship SwiftUI app (`fun.yunle.saier`) with optional [account integration](./yunlefun-account#rollout). Enable Associated Domains for the explicit App ID `fun.yunle.saier` and create a [Developer ID distribution profile](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles) for the signing certificate. Check that the signed application identifier matches the `webcredentials.apps` entry in `site/public/.well-known/apple-app-site-association`. The configured team is `QT792GAY4C`. Verify the [domain association](https://developer.apple.com/documentation/xcode/supporting-associated-domains) before enabling sign-in.
 
 For a local Developer ID build, set `SAIER_MACOS_PROFILE` to the absolute path of the `.provisionprofile` outside the checkout. CI passes `SAIER_MACOS_PROFILE_BASE64` only to the native packaging step. The script checks the profile, adds `webcredentials:saier.yunle.fun` and the app and team identifiers to a temporary copy of the base entitlements, embeds the profile, then verifies the signing team. Invalid profiles fail packaging. Omitting the profile keeps the standard guest build.
 
@@ -251,5 +250,5 @@ While original GitHub Actions artifacts remain available, maintainers can run `s
 **Before pushing an `<app>-vX.Y.Z` tag**:
 
 1. Verify `CI` and `Rust` workflows pass green on `main`.
-2. Run a `workflow_dispatch` dry-run on `main` to confirm cross-OS builds (`macos-native`, `macos-studio`, `windows-studio`, `headless-cli`) and verify Developer ID signing + notarization status in the job summary.
+2. Run a `workflow_dispatch` dry-run on `main` to confirm cross-OS builds (`macos-native`, `windows-studio`, `headless-cli`) and verify Developer ID signing + notarization status in the job summary.
 3. Push the annotated `<app>-vX.Y.Z` tag and confirm R2 (`https://dl.yunle.fun/saier/<tag>/*` + `studio-latest.json`) and GitHub Release assets updated cleanly.

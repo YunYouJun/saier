@@ -9,7 +9,6 @@ on:
       - 'apps/macos/**'
       - 'schemas/**'
       - scripts/bundle-macos-native.sh
-      - scripts/bundle-macos-studio.sh
       - scripts/macos-document-types.plist
       - scripts/bundle-windows-studio.ps1
       - scripts/test-windows-studio.ps1
@@ -27,7 +26,6 @@ on:
       - 'apps/macos/**'
       - 'schemas/**'
       - scripts/bundle-macos-native.sh
-      - scripts/bundle-macos-studio.sh
       - scripts/macos-document-types.plist
       - scripts/bundle-windows-studio.ps1
       - scripts/test-windows-studio.ps1

@@ -1602,14 +1602,24 @@ private struct ColorInspectorView: View {
     private func syncHSBFromModel() {
         let c = model.snapshot.color
         guard c.count >= 3 else { return }
+        let curNS = NSColor(hue: CGFloat(hue), saturation: CGFloat(sat), brightness: CGFloat(bri), alpha: 1.0)
+        if let curSRGB = curNS.usingColorSpace(.sRGB) {
+            let eps = 1.5 / 255.0
+            if abs(Double(curSRGB.redComponent) - Double(c[0])) <= eps
+                && abs(Double(curSRGB.greenComponent) - Double(c[1])) <= eps
+                && abs(Double(curSRGB.blueComponent) - Double(c[2])) <= eps
+            {
+                return
+            }
+        }
         let ns = NSColor(srgbRed: CGFloat(c[0]), green: CGFloat(c[1]), blue: CGFloat(c[2]), alpha: 1.0)
         var h: CGFloat = 0
         var s: CGFloat = 0
         var b: CGFloat = 0
         var a: CGFloat = 0
         ns.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
-        if s > 0.001 { hue = Double(h) }
-        sat = Double(s)
+        if s > 0.001 && b > 0.001 { hue = Double(h) }
+        if b > 0.001 { sat = Double(s) }
         bri = Double(b)
     }
 
@@ -1669,10 +1679,32 @@ private struct ColorInspectorView: View {
                 .accessibilityLabel(L10n.pick(isZh, "复制色值 \(currentHex)", "Copy color \(currentHex)"))
             }
 
-            HSBColorWheel(hue: hue, saturation: sat, brightness: bri, isZh: isZh, hex: currentHex) { nh, ns, nb in
+            Picker(
+                L10n.pick(isZh, "色轮样式", "Wheel Style"),
+                selection: Binding(
+                    get: { snap.resolvedColorWheelStyle },
+                    set: { model.setColorWheelStyle($0) }
+                )
+            ) {
+                Text(L10n.pick(isZh, "方块", "Square")).tag("sai2_square")
+                Text(L10n.pick(isZh, "圆盘", "Disc")).tag("procreate_disc")
+                Text(L10n.pick(isZh, "三角", "Triangle")).tag("triangle")
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+
+            HSBColorWheel(
+                style: snap.resolvedColorWheelStyle,
+                hue: hue,
+                saturation: sat,
+                brightness: bri,
+                isZh: isZh,
+                hex: currentHex
+            ) { nh, ns, nb in
                 pushHSB(h: nh, s: ns, b: nb)
             }
-            .frame(width: 210, height: 210)
+            .frame(width: 212, height: 212)
             .frame(maxWidth: .infinity)
 
             HStack(spacing: 10) {
@@ -1861,6 +1893,7 @@ private struct ColorScratchpadSection: View {
 }
 
 private struct HSBColorWheel: View {
+    let style: String
     let hue: Double
     let saturation: Double
     let brightness: Double
@@ -1869,77 +1902,312 @@ private struct HSBColorWheel: View {
     let onChange: (Double, Double, Double) -> Void
 
     @State private var draggingRing = false
-    @State private var draggingSquare = false
+    @State private var draggingSV = false
+    @State private var dragIgnored = false
+    @State private var lastDragPoint: CGPoint? = nil
+
+    private static let hueOffsetRad: Double = -5.0 * .pi / 6.0
+    private static let outerRatio: CGFloat = 0.485
+    private static let innerRatio: CGFloat = 0.382
+    private static let squareHalfRatio: CGFloat = 0.256
+    private static let discRadiusRatio: CGFloat = 0.340
+    private static let triRadiusRatio: CGFloat = 0.352
+
+    private func hueToAngle(_ h: Double) -> Double {
+        h * 2.0 * .pi + Self.hueOffsetRad
+    }
+
+    private func angleToHue(_ angle: Double) -> Double {
+        var norm = (angle - Self.hueOffsetRad) / (2.0 * .pi)
+        norm = norm.truncatingRemainder(dividingBy: 1.0)
+        if norm < 0 { norm += 1.0 }
+        return norm
+    }
+
+    private func wrapPi(_ a: Double) -> Double {
+        var v = (a + .pi).truncatingRemainder(dividingBy: 2.0 * .pi)
+        if v < 0 { v += 2.0 * .pi }
+        return v - .pi
+    }
+
+    private func hsvToRGB(h: Double, s: Double, v: Double) -> (Double, Double, Double) {
+        let hh = ((h.truncatingRemainder(dividingBy: 1.0)) + 1.0).truncatingRemainder(dividingBy: 1.0) * 6.0
+        let i = Int(floor(hh))
+        let f = hh - Double(i)
+        let p = v * (1.0 - s)
+        let q = v * (1.0 - f * s)
+        let t = v * (1.0 - (1.0 - f) * s)
+        switch i % 6 {
+        case 0: return (v, t, p)
+        case 1: return (q, v, p)
+        case 2: return (p, v, t)
+        case 3: return (p, q, v)
+        case 4: return (t, p, v)
+        default: return (v, p, q)
+        }
+    }
+
+    private func triangleVertices(h: Double, radius: CGFloat, center: CGPoint) -> (CGPoint, CGPoint, CGPoint) {
+        let a0 = hueToAngle(h)
+        let a1 = a0 + 2.0 * .pi / 3.0
+        let a2 = a0 + 4.0 * .pi / 3.0
+        let ph = CGPoint(x: center.x + CGFloat(cos(a0)) * radius, y: center.y + CGFloat(sin(a0)) * radius)
+        let pw = CGPoint(x: center.x + CGFloat(cos(a1)) * radius, y: center.y + CGFloat(sin(a1)) * radius)
+        let pk = CGPoint(x: center.x + CGFloat(cos(a2)) * radius, y: center.y + CGFloat(sin(a2)) * radius)
+        return (ph, pw, pk)
+    }
+
+    private func barycentric(_ p: CGPoint, _ a: CGPoint, _ b: CGPoint, _ c: CGPoint) -> (Double, Double, Double) {
+        let v0x = Double(b.x - a.x), v0y = Double(b.y - a.y)
+        let v1x = Double(c.x - a.x), v1y = Double(c.y - a.y)
+        let denom = v0x * v1y - v1x * v0y
+        if abs(denom) < 1e-8 { return (1, 0, 0) }
+        let v2x = Double(p.x - a.x), v2y = Double(p.y - a.y)
+        let wb = (v2x * v1y - v1x * v2y) / denom
+        let wc = (v0x * v2y - v2x * v0y) / denom
+        return (1.0 - wb - wc, wb, wc)
+    }
+
+    private func closestPointOnSegment(_ p: CGPoint, _ a: CGPoint, _ b: CGPoint) -> CGPoint {
+        let abx = b.x - a.x, aby = b.y - a.y
+        let lenSq = abx * abx + aby * aby
+        if lenSq < 1e-6 { return a }
+        let t = min(1.0, max(0.0, ((p.x - a.x) * abx + (p.y - a.y) * aby) / lenSq))
+        return CGPoint(x: a.x + abx * t, y: a.y + aby * t)
+    }
+
+    private func svPoint(side: CGFloat, center: CGPoint) -> CGPoint {
+        if style == "procreate_disc" {
+            let discR = side * Self.discRadiusRatio
+            let ny = 1.0 - 2.0 * brightness
+            let chord = sqrt(max(0.0, 1.0 - ny * ny))
+            let nx = (2.0 * saturation - 1.0) * chord
+            return CGPoint(x: center.x + CGFloat(nx) * discR, y: center.y + CGFloat(ny) * discR)
+        } else if style == "triangle" {
+            let triR = side * Self.triRadiusRatio
+            let (ph, pw, pk) = triangleVertices(h: hue, radius: triR, center: center)
+            let wh = CGFloat(saturation * brightness)
+            let ww = CGFloat((1.0 - saturation) * brightness)
+            let wk = CGFloat(1.0 - brightness)
+            return CGPoint(
+                x: wh * ph.x + ww * pw.x + wk * pk.x,
+                y: wh * ph.y + ww * pw.y + wk * pk.y
+            )
+        } else {
+            let sqHalf = side * Self.squareHalfRatio
+            let sqSize = sqHalf * 2.0
+            return CGPoint(
+                x: (center.x - sqHalf) + CGFloat(saturation) * sqSize,
+                y: (center.y - sqHalf) + CGFloat(1.0 - brightness) * sqSize
+            )
+        }
+    }
+
+    private func pointToSV(_ pt: CGPoint, side: CGFloat, center: CGPoint) -> (Double, Double) {
+        if style == "procreate_disc" {
+            let discR = side * Self.discRadiusRatio
+            let dx = pt.x - center.x
+            let dy = pt.y - center.y
+            let r = hypot(dx, dy)
+            let scale = r > discR && r > 1e-4 ? discR / r : 1.0
+            let nx = min(1.0, max(-1.0, Double((dx * scale) / discR)))
+            let ny = min(1.0, max(-1.0, Double((dy * scale) / discR)))
+            let v = min(1.0, max(0.0, (1.0 - ny) * 0.5))
+            let chord = sqrt(max(1e-4, 1.0 - ny * ny))
+            let s = min(1.0, max(0.0, (nx / chord) * 0.5 + 0.5))
+            return (s, v)
+        } else if style == "triangle" {
+            let triR = side * Self.triRadiusRatio
+            let (ph, pw, pk) = triangleVertices(h: hue, radius: triR, center: center)
+            let (wa, wb, wc) = barycentric(pt, ph, pw, pk)
+            let q: CGPoint
+            if wa >= 0 && wb >= 0 && wc >= 0 {
+                q = pt
+            } else {
+                let c0 = closestPointOnSegment(pt, ph, pw)
+                let c1 = closestPointOnSegment(pt, pw, pk)
+                let c2 = closestPointOnSegment(pt, pk, ph)
+                let d0 = hypot(pt.x - c0.x, pt.y - c0.y)
+                let d1 = hypot(pt.x - c1.x, pt.y - c1.y)
+                let d2 = hypot(pt.x - c2.x, pt.y - c2.y)
+                q = (d0 <= d1 && d0 <= d2) ? c0 : (d1 <= d2 ? c1 : c2)
+            }
+            let (wh0, ww0, wk0) = barycentric(q, ph, pw, pk)
+            let wh = max(0.0, wh0), ww = max(0.0, ww0), wk = max(0.0, wk0)
+            let sum = max(1e-6, wh + ww + wk)
+            let nh = wh / sum, nw = ww / sum
+            let v = min(1.0, max(0.0, nh + nw))
+            let s = v > 1e-4 ? min(1.0, max(0.0, nh / v)) : saturation
+            return (s, v)
+        } else {
+            let sqHalf = side * Self.squareHalfRatio
+            let sqSize = max(1.0, sqHalf * 2.0)
+            let ns = min(1.0, max(0.0, Double((pt.x - (center.x - sqHalf)) / sqSize)))
+            let nb = min(1.0, max(0.0, 1.0 - Double((pt.y - (center.y - sqHalf)) / sqSize)))
+            return (ns, nb)
+        }
+    }
+
+    @ViewBuilder
+    private func hollowReticle(rgb: (Double, Double, Double), baseSize: CGFloat, active: Bool) -> some View {
+        let luma = 0.299 * rgb.0 + 0.587 * rgb.1 + 0.114 * rgb.2
+        let isLight = luma >= 0.54
+        let size = baseSize + (active ? 2.5 : 0.0)
+        ZStack {
+            Circle()
+                .strokeBorder(isLight ? Color.white.opacity(0.78) : Color.black.opacity(0.68), lineWidth: 1.1)
+                .frame(width: size + 2.2, height: size + 2.2)
+            Circle()
+                .strokeBorder(isLight ? Color(red: 0.09, green: 0.10, blue: 0.12) : .white, lineWidth: 1.8)
+                .frame(width: size, height: size)
+        }
+    }
 
     var body: some View {
         GeometryReader { geo in
             let side = min(geo.size.width, geo.size.height)
             let center = CGPoint(x: side * 0.5, y: side * 0.5)
-            let outerR = side * 0.48
-            let innerR = side * 0.35
+            let outerR = side * Self.outerRatio
+            let innerR = side * Self.innerRatio
             let ringMidR = (outerR + innerR) * 0.5
             let ringThickness = outerR - innerR
-            let squareSide = floor(innerR * sqrt(2.0) * 0.86)
-            let squareRect = CGRect(
-                x: center.x - squareSide * 0.5,
-                y: center.y - squareSide * 0.5,
-                width: squareSide,
-                height: squareSide
-            )
+            let sqSide = side * Self.squareHalfRatio * 2.0
+            let discR = side * Self.discRadiusRatio
+            let triR = side * Self.triRadiusRatio
 
             ZStack {
+                // SAI2-aligned hue ring (Red at 10 o'clock, Yellow at 12 o'clock)
                 Circle()
                     .strokeBorder(
                         AngularGradient(
-                            gradient: Gradient(colors: stride(from: 0.0, through: 1.0, by: 0.1).map {
+                            gradient: Gradient(colors: stride(from: 0.0, through: 1.0, by: 1.0 / 12.0).map {
                                 Color(hue: $0, saturation: 1, brightness: 1)
                             }),
-                            center: .center
+                            center: .center,
+                            startAngle: .degrees(-150),
+                            endAngle: .degrees(210)
                         ),
                         lineWidth: ringThickness
                     )
                     .frame(width: outerR * 2.0, height: outerR * 2.0)
-
-                ZStack {
-                    Color(hue: hue, saturation: 1, brightness: 1)
-                    LinearGradient(
-                        colors: [.white, .clear],
-                        startPoint: .leading,
-                        endPoint: .trailing
+                    .overlay(
+                        Circle()
+                            .strokeBorder(.primary.opacity(0.22), lineWidth: 0.75)
+                            .frame(width: outerR * 2.0, height: outerR * 2.0)
                     )
-                    LinearGradient(
-                        colors: [.clear, .black],
-                        startPoint: .top,
-                        endPoint: .bottom
+                    .overlay(
+                        Circle()
+                            .strokeBorder(.primary.opacity(0.18), lineWidth: 0.75)
+                            .frame(width: innerR * 2.0, height: innerR * 2.0)
+                    )
+
+                if style == "procreate_disc" {
+                    Canvas { ctx, _ in
+                        let step: CGFloat = 2.0
+                        let yMin = center.y - discR
+                        let yMax = center.y + discR
+                        let xMin = center.x - discR
+                        let xMax = center.x + discR
+                        var py = yMin
+                        while py < yMax {
+                            let ny = min(1.0, max(-1.0, Double((py + step * 0.5 - center.y) / discR)))
+                            let v = min(1.0, max(0.0, (1.0 - ny) * 0.5))
+                            let chord = sqrt(max(1e-4, 1.0 - ny * ny))
+                            var px = xMin
+                            while px < xMax {
+                                let cx = px + step * 0.5
+                                let cy = py + step * 0.5
+                                if hypot(cx - center.x, cy - center.y) <= discR {
+                                    let nx = min(1.0, max(-1.0, Double((cx - center.x) / discR)))
+                                    let s = min(1.0, max(0.0, (nx / chord) * 0.5 + 0.5))
+                                    let rgb = hsvToRGB(h: hue, s: s, v: v)
+                                    ctx.fill(
+                                        Path(CGRect(x: px, y: py, width: step + 0.5, height: step + 0.5)),
+                                        with: .color(Color(.sRGB, red: rgb.0, green: rgb.1, blue: rgb.2, opacity: 1.0))
+                                    )
+                                }
+                                px += step
+                            }
+                            py += step
+                        }
+                    }
+                    .clipShape(Circle().inset(by: (side * 0.5) - discR))
+                    .overlay(
+                        Circle()
+                            .strokeBorder(.primary.opacity(0.18), lineWidth: 0.75)
+                            .frame(width: discR * 2.0, height: discR * 2.0)
+                    )
+                } else if style == "triangle" {
+                    let (ph, pw, pk) = triangleVertices(h: hue, radius: triR, center: center)
+                    Canvas { ctx, _ in
+                        var triPath = Path()
+                        triPath.move(to: ph)
+                        triPath.addLine(to: pw)
+                        triPath.addLine(to: pk)
+                        triPath.closeSubpath()
+                        ctx.clip(to: triPath)
+                        let pure = hsvToRGB(h: hue, s: 1.0, v: 1.0)
+                        ctx.fill(triPath, with: .color(.black))
+                        ctx.fill(
+                            triPath,
+                            with: .linearGradient(
+                                Gradient(colors: [Color(.sRGB, red: pure.0, green: pure.1, blue: pure.2, opacity: 1.0), .clear]),
+                                startPoint: ph,
+                                endPoint: CGPoint(x: (pw.x + pk.x) * 0.5, y: (pw.y + pk.y) * 0.5)
+                            )
+                        )
+                        ctx.blendMode = .plusLighter
+                        ctx.fill(
+                            triPath,
+                            with: .linearGradient(
+                                Gradient(colors: [.white, .clear]),
+                                startPoint: pw,
+                                endPoint: CGPoint(x: (ph.x + pk.x) * 0.5, y: (ph.y + pk.y) * 0.5)
+                            )
+                        )
+                    }
+                    .overlay(
+                        Path { p in
+                            p.move(to: ph)
+                            p.addLine(to: pw)
+                            p.addLine(to: pk)
+                            p.closeSubpath()
+                        }
+                        .stroke(.primary.opacity(0.22), lineWidth: 0.75)
+                    )
+                } else {
+                    ZStack {
+                        Color(hue: hue, saturation: 1, brightness: 1)
+                        LinearGradient(
+                            colors: [.white, .clear],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        LinearGradient(
+                            colors: [.clear, .black],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    }
+                    .frame(width: sqSide, height: sqSide)
+                    .overlay(
+                        Rectangle()
+                            .strokeBorder(.primary.opacity(0.22), lineWidth: 0.75)
                     )
                 }
-                .frame(width: squareSide, height: squareSide)
-                .clipShape(RoundedRectangle(cornerRadius: MacRadius.xs, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: MacRadius.xs, style: .continuous)
-                        .strokeBorder(.primary.opacity(0.14), lineWidth: 0.5)
-                )
 
-                let angle = hue * 2.0 * .pi - (.pi * 0.5)
-                Circle()
-                    .strokeBorder(.white, lineWidth: 2)
-                    .background(Circle().fill(Color(hue: hue, saturation: 1, brightness: 1)))
-                    .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
-                    .frame(width: 12, height: 12)
+                let ringAngle = hueToAngle(hue)
+                let pureRGB = hsvToRGB(h: hue, s: 1.0, v: 1.0)
+                hollowReticle(rgb: pureRGB, baseSize: 11, active: draggingRing)
                     .position(
-                        x: center.x + cos(angle) * ringMidR,
-                        y: center.y + sin(angle) * ringMidR
+                        x: center.x + CGFloat(cos(ringAngle)) * ringMidR,
+                        y: center.y + CGFloat(sin(ringAngle)) * ringMidR
                     )
 
-                Circle()
-                    .strokeBorder(.white, lineWidth: 2)
-                    .background(Circle().fill(Color(hue: hue, saturation: saturation, brightness: brightness)))
-                    .shadow(color: .black.opacity(0.4), radius: 2, y: 1)
-                    .frame(width: 12, height: 12)
-                    .position(
-                        x: squareRect.minX + saturation * squareRect.width,
-                        y: squareRect.minY + (1.0 - brightness) * squareRect.height
-                    )
+                let curPt = svPoint(side: side, center: center)
+                let curRGB = hsvToRGB(h: hue, s: saturation, v: brightness)
+                hollowReticle(rgb: curRGB, baseSize: 11, active: draggingSV)
+                    .position(curPt)
             }
             .contentShape(Rectangle())
             .gesture(
@@ -1949,29 +2217,75 @@ private struct HSBColorWheel: View {
                         let dx = pt.x - center.x
                         let dy = pt.y - center.y
                         let dist = hypot(dx, dy)
+                        let shiftHeld = NSEvent.modifierFlags.contains(.shift)
 
-                        if !draggingRing && !draggingSquare {
-                            if dist >= innerR * 0.92 {
-                                draggingRing = true
-                            } else {
-                                draggingSquare = true
+                        if !draggingRing && !draggingSV && !dragIgnored {
+                            if dist > outerR + side * 0.035 {
+                                dragIgnored = true
+                                return
                             }
+                            if style == "procreate_disc" {
+                                if dist <= discR + side * 0.015 {
+                                    draggingSV = true
+                                } else if dist >= innerR - side * 0.02 || dist >= (innerR + discR) * 0.5 {
+                                    draggingRing = true
+                                } else {
+                                    draggingSV = true
+                                }
+                            } else if style == "triangle" {
+                                if dist < innerR - side * 0.015 {
+                                    draggingSV = true
+                                } else {
+                                    draggingRing = true
+                                }
+                            } else {
+                                let sqHalf = side * Self.squareHalfRatio
+                                if abs(dx) <= sqHalf && abs(dy) <= sqHalf {
+                                    draggingSV = true
+                                } else if dist >= innerR - side * 0.025 {
+                                    draggingRing = true
+                                } else {
+                                    draggingSV = true
+                                }
+                            }
+                            lastDragPoint = pt
                         }
+
+                        if dragIgnored { return }
 
                         if draggingRing {
-                            var a = atan2(dy, dx) + (.pi * 0.5)
-                            if a < 0 { a += 2.0 * .pi }
-                            let nextH = (a / (2.0 * .pi)).truncatingRemainder(dividingBy: 1.0)
-                            onChange(nextH, saturation, brightness)
-                        } else if draggingSquare {
-                            let ns = min(1.0, max(0.0, (pt.x - squareRect.minX) / max(1.0, squareRect.width)))
-                            let nb = min(1.0, max(0.0, 1.0 - (pt.y - squareRect.minY) / max(1.0, squareRect.height)))
-                            onChange(hue, ns, nb)
+                            if shiftHeld, let prev = lastDragPoint {
+                                let curA = atan2(Double(dy), Double(dx))
+                                let prevA = atan2(Double(prev.y - center.y), Double(prev.x - center.x))
+                                var nextH = (hue + (wrapPi(curA - prevA) * 0.25) / (2.0 * .pi))
+                                    .truncatingRemainder(dividingBy: 1.0)
+                                if nextH < 0 { nextH += 1.0 }
+                                onChange(nextH, saturation, brightness)
+                            } else {
+                                let nextH = angleToHue(atan2(Double(dy), Double(dx)))
+                                onChange(nextH, saturation, brightness)
+                            }
+                        } else if draggingSV {
+                            if shiftHeld, let prev = lastDragPoint {
+                                let curPt = svPoint(side: side, center: center)
+                                let nextPt = CGPoint(
+                                    x: curPt.x + (pt.x - prev.x) * 0.25,
+                                    y: curPt.y + (pt.y - prev.y) * 0.25
+                                )
+                                let (ns, nb) = pointToSV(nextPt, side: side, center: center)
+                                onChange(hue, ns, nb)
+                            } else {
+                                let (ns, nb) = pointToSV(pt, side: side, center: center)
+                                onChange(hue, ns, nb)
+                            }
                         }
+                        lastDragPoint = pt
                     }
                     .onEnded { _ in
                         draggingRing = false
-                        draggingSquare = false
+                        draggingSV = false
+                        dragIgnored = false
+                        lastDragPoint = nil
                     }
             )
             .accessibilityElement()

@@ -21,13 +21,50 @@ use saier_studio::prefs::{SplitViewMode, StudioPanelId, WorkspacePreset};
 #[cfg(not(target_os = "macos"))]
 use saier_studio::rulers::{RulerMode, SymmetryMode};
 
-use crate::ui_egui::{floating_pill_frame, ThemePalette, UiRuntimeState};
+use crate::ui_egui::{ThemePalette, UiRuntimeState};
+use crate::ui_icons::IconKind;
+use crate::ui_kit::{
+    ghost_icon_button, modal_card_frame_padded, studio_icon_button, studio_search_field,
+    title_text, ButtonSize, ButtonVariant, GlyphKind, StudioUiExt,
+};
+
+/// Ctx temp-data key carrying the theme's opaque `text_muted` for menu shortcut text.
+#[cfg(not(target_os = "macos"))]
+const MENU_MUTED_COLOR_KEY: &str = "saier_menu_text_muted";
 
 #[cfg(not(target_os = "macos"))]
 fn menu_cmd_button(ui: &mut Ui, label: &str, shortcut: &str, enabled: bool) -> bool {
-    let mut btn = egui::Button::new(RichText::new(label).size(12.0));
+    // Every row reserves the 16px leading check column so labels align (Win11 menu rhythm).
+    menu_item(ui, false, label, shortcut, enabled)
+}
+
+/// Submenu label with the same blank 16px leading column as [`menu_item`] rows.
+#[cfg(not(target_os = "macos"))]
+fn menu_lead(label: RichText) -> (egui::Atom<'static>, RichText) {
+    (egui::Atom::paint(Vec2::splat(16.0), |_, _| {}), label)
+}
+
+/// Shared menu row: fixed 16px leading check column, 12px label, and a right-aligned
+/// 11.5px proportional muted shortcut.
+#[cfg(not(target_os = "macos"))]
+fn menu_item(ui: &mut Ui, checked: bool, label: &str, shortcut: &str, enabled: bool) -> bool {
+    let muted = ui
+        .ctx()
+        .data(|d| d.get_temp::<egui::Color32>(Id::unique(MENU_MUTED_COLOR_KEY)))
+        .unwrap_or_else(|| ui.visuals().weak_text_color());
+    let check_column = egui::Atom::paint(Vec2::splat(16.0), move |ui, args| {
+        if checked {
+            crate::ui_kit::paint_glyph(
+                ui.painter(),
+                args.rect,
+                crate::ui_kit::GlyphKind::Check,
+                args.fallback_text_color,
+            );
+        }
+    });
+    let mut btn = egui::Button::new((check_column, RichText::new(label).size(12.0)));
     if !shortcut.is_empty() {
-        btn = btn.shortcut_text(RichText::new(shortcut).monospace().size(11.0));
+        btn = btn.shortcut_text(RichText::new(shortcut).size(11.5).color(muted));
     }
     let resp = ui.add_enabled(enabled, btn);
     if resp.clicked() {
@@ -40,8 +77,25 @@ fn menu_cmd_button(ui: &mut Ui, label: &str, shortcut: &str, enabled: bool) -> b
 
 #[cfg(not(target_os = "macos"))]
 fn menu_check_button(ui: &mut Ui, label: &str, checked: bool, shortcut: &str) -> bool {
-    let prefix = if checked { "✓  " } else { "     " };
-    menu_cmd_button(ui, &format!("{prefix}{label}"), shortcut, true)
+    menu_item(ui, checked, label, shortcut, true)
+}
+
+/// Studio menu style: egui's [`egui::containers::menu::menu_style`] (borderless items) with
+/// roomier 26px rows, ghost hover fill, and 5px item radius.
+#[cfg(not(target_os = "macos"))]
+fn studio_menu_style(ghost_hover: egui::Color32) -> impl Fn(&mut egui::Style) + Send + Sync {
+    move |style: &mut egui::Style| {
+        egui::containers::menu::menu_style(style);
+        style.spacing.button_padding = Vec2::new(10.0, 4.0);
+        style.spacing.interact_size.y = 26.0;
+        let w = &mut style.visuals.widgets;
+        w.hovered.weak_bg_fill = ghost_hover;
+        w.active.weak_bg_fill = ghost_hover;
+        w.open.weak_bg_fill = ghost_hover;
+        for state in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+            state.corner_radius = CornerRadius::same(5);
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -83,9 +137,13 @@ pub(crate) fn render_menu_bar(
     let sc = |cmd: KeyCommand| vm.shortcut_for(cmd);
     let show_mnemonics = state.show_menu_mnemonics;
     let mut open_mnemonic = state.open_menu_mnemonic;
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(Id::unique(MENU_MUTED_COLOR_KEY), p.text_muted));
 
-    egui::MenuBar::new().ui(ui, |ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+    let menu_config =
+        egui::containers::menu::MenuConfig::new().style(studio_menu_style(p.ghost_hover));
+    egui::MenuBar::new().config(menu_config).ui(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
 
         // 1. File / 文件
         top_menu_button(
@@ -128,7 +186,7 @@ pub(crate) fn render_menu_bar(
                     }
                 }
                 ui.menu_button(
-                    RichText::new(loc.pick("最近打开", "Open Recent")).size(12.0),
+                    menu_lead(RichText::new(loc.pick("最近打开", "Open Recent")).size(12.0)),
                     |ui| {
                         ui.set_min_width(230.0);
                         if vm.recent_artworks.is_empty() {
@@ -262,7 +320,7 @@ pub(crate) fn render_menu_bar(
                     }
                 }
                 ui.menu_button(
-                    RichText::new(loc.pick("导出", "Export")).size(12.0),
+                    menu_lead(RichText::new(loc.pick("导出", "Export")).size(12.0)),
                     |ui| {
                         ui.set_min_width(220.0);
                         if menu_cmd_button(ui, loc.pick("导出 PNG...", "Export PNG..."), "", true)
@@ -517,7 +575,9 @@ pub(crate) fn render_menu_bar(
                     actions.push(StudioAction::AddGroupLayer);
                 }
                 ui.menu_button(
-                    RichText::new(loc.pick("新建调整图层", "New Adjustment Layer")).size(12.0),
+                    menu_lead(
+                        RichText::new(loc.pick("新建调整图层", "New Adjustment Layer")).size(12.0),
+                    ),
                     |ui| {
                         ui.set_min_width(180.0);
                         if menu_cmd_button(
@@ -662,7 +722,7 @@ pub(crate) fn render_menu_bar(
 
                 if let Some(l) = active {
                     ui.menu_button(
-                        RichText::new(loc.pick("图层蒙版", "Layer Mask")).size(12.0),
+                        menu_lead(RichText::new(loc.pick("图层蒙版", "Layer Mask")).size(12.0)),
                         |ui| {
                             ui.set_min_width(180.0);
                             if !l.has_mask {
@@ -893,7 +953,9 @@ pub(crate) fn render_menu_bar(
                 if !vm.plugins.is_empty() {
                     ui.separator();
                     ui.menu_button(
-                        RichText::new(loc.pick("扩展插件滤镜", "Plugin Actions")).size(12.0),
+                        menu_lead(
+                            RichText::new(loc.pick("扩展插件滤镜", "Plugin Actions")).size(12.0),
+                        ),
                         |ui| {
                             ui.set_min_width(200.0);
                             for (manifest, enabled) in &vm.plugins {
@@ -988,7 +1050,7 @@ pub(crate) fn render_menu_bar(
                     actions.push(StudioAction::TogglePerspectiveGuide);
                 }
                 ui.menu_button(
-                    RichText::new(loc.pick("辅助尺规", "Ruler Guide")).size(12.0),
+                    menu_lead(RichText::new(loc.pick("辅助尺规", "Ruler Guide")).size(12.0)),
                     |ui| {
                         ui.set_min_width(160.0);
                         for (mode, label) in [
@@ -1007,12 +1069,18 @@ pub(crate) fn render_menu_bar(
                     },
                 );
                 ui.menu_button(
-                    RichText::new(loc.pick("色彩管理与校样", "Color Management")).size(12.0),
+                    menu_lead(
+                        RichText::new(loc.pick("色彩管理与校样", "Color Management")).size(12.0),
+                    ),
                     |ui| {
                         ui.set_min_width(210.0);
                         ui.menu_button(
-                            RichText::new(loc.pick("转换工作色域...", "Convert Working Profile"))
+                            menu_lead(
+                                RichText::new(
+                                    loc.pick("转换工作色域...", "Convert Working Profile"),
+                                )
                                 .size(12.0),
+                            ),
                             |ui| {
                                 for (g, lbl) in [
                                     (ColorGamut::Srgb, "sRGB IEC61966-2.1"),
@@ -1030,10 +1098,13 @@ pub(crate) fn render_menu_bar(
                             },
                         );
                         ui.menu_button(
-                            RichText::new(
-                                loc.pick("指定配置文件 (不改像素)", "Assign Profile (No Convert)"),
-                            )
-                            .size(12.0),
+                            menu_lead(
+                                RichText::new(loc.pick(
+                                    "指定配置文件 (不改像素)",
+                                    "Assign Profile (No Convert)",
+                                ))
+                                .size(12.0),
+                            ),
                             |ui| {
                                 for (g, lbl) in [
                                     (ColorGamut::Srgb, "sRGB IEC61966-2.1"),
@@ -1052,8 +1123,10 @@ pub(crate) fn render_menu_bar(
                         );
                         ui.separator();
                         ui.menu_button(
-                            RichText::new(loc.pick("CMYK 软打样配置", "CMYK Soft Proofing"))
-                                .size(12.0),
+                            menu_lead(
+                                RichText::new(loc.pick("CMYK 软打样配置", "CMYK Soft Proofing"))
+                                    .size(12.0),
+                            ),
                             |ui| {
                                 for (prof, lbl) in [
                                     (SoftProofProfile::Off, loc.pick("关闭", "Off")),
@@ -1092,7 +1165,9 @@ pub(crate) fn render_menu_bar(
                             actions.push(StudioAction::ToggleSimulatePaperWhite);
                         }
                         ui.menu_button(
-                            RichText::new(loc.pick("渲染意图", "Rendering Intent")).size(12.0),
+                            menu_lead(
+                                RichText::new(loc.pick("渲染意图", "Rendering Intent")).size(12.0),
+                            ),
                             |ui| {
                                 if menu_check_button(
                                     ui,
@@ -1120,7 +1195,7 @@ pub(crate) fn render_menu_bar(
                     },
                 );
                 ui.menu_button(
-                    RichText::new(loc.pick("对称绘画", "Symmetry Guide")).size(12.0),
+                    menu_lead(RichText::new(loc.pick("对称绘画", "Symmetry Guide")).size(12.0)),
                     |ui| {
                         ui.set_min_width(160.0);
                         for (mode, label) in [
@@ -1184,7 +1259,7 @@ pub(crate) fn render_menu_bar(
                     actions.push(StudioAction::ToggleRightDock);
                 }
                 ui.menu_button(
-                    RichText::new(loc.pick("面板显示与浮动", "Panels")).size(12.0),
+                    menu_lead(RichText::new(loc.pick("面板显示与浮动", "Panels")).size(12.0)),
                     |ui| {
                         ui.set_min_width(210.0);
                         for panel in StudioPanelId::ALL {
@@ -1196,7 +1271,7 @@ pub(crate) fn render_menu_bar(
                             };
                             let visible = !vm.workspace_layout.is_hidden(panel);
                             let floating = vm.workspace_layout.is_floating(panel);
-                            ui.menu_button(RichText::new(label).size(12.0), |ui| {
+                            ui.menu_button(menu_lead(RichText::new(label).size(12.0)), |ui| {
                                 ui.set_min_width(170.0);
                                 if menu_check_button(
                                     ui,
@@ -1222,7 +1297,9 @@ pub(crate) fn render_menu_bar(
                     },
                 );
                 ui.menu_button(
-                    RichText::new(loc.pick("工作区布局预设", "Workspace Layout")).size(12.0),
+                    menu_lead(
+                        RichText::new(loc.pick("工作区布局预设", "Workspace Layout")).size(12.0),
+                    ),
                     |ui| {
                         ui.set_min_width(195.0);
                         for (preset, label) in [
@@ -1268,12 +1345,15 @@ pub(crate) fn render_menu_bar(
                                         actions
                                             .push(StudioAction::ApplyCustomWorkspace(name.clone()));
                                     }
-                                    if ui
-                                        .small_button(RichText::new("×").size(10.5))
-                                        .on_hover_text(
-                                            loc.pick("删除自定义工作区", "Delete Workspace"),
-                                        )
-                                        .clicked()
+                                    if studio_icon_button(
+                                        ui,
+                                        p,
+                                        ButtonVariant::Ghost,
+                                        ButtonSize::Compact,
+                                        GlyphKind::Close,
+                                        loc.pick("删除自定义工作区", "Delete Workspace"),
+                                    )
+                                    .clicked()
                                     {
                                         actions.push(StudioAction::DeleteCustomWorkspace(
                                             name.clone(),
@@ -1328,7 +1408,9 @@ pub(crate) fn render_menu_bar(
                     },
                 );
                 ui.menu_button(
-                    RichText::new(loc.pick("分屏预览与参考", "Split Preview / Ref")).size(12.0),
+                    menu_lead(
+                        RichText::new(loc.pick("分屏预览与参考", "Split Preview / Ref")).size(12.0),
+                    ),
                     |ui| {
                         ui.set_min_width(185.0);
                         for (mode, label) in [
@@ -1416,7 +1498,7 @@ pub(crate) fn render_menu_bar(
                 }
                 ui.separator();
                 ui.menu_button(
-                    RichText::new(loc.pick("界面皮肤", "Theme / Skin")).size(12.0),
+                    menu_lead(RichText::new(loc.pick("界面皮肤", "Theme / Skin")).size(12.0)),
                     |ui| {
                         ui.set_min_width(180.0);
                         for (id, name, _dark) in &vm.available_themes {
@@ -1436,7 +1518,9 @@ pub(crate) fn render_menu_bar(
                     },
                 );
                 ui.menu_button(
-                    RichText::new(loc.pick("语言 / Language", "Language / 语言")).size(12.0),
+                    menu_lead(
+                        RichText::new(loc.pick("语言 / Language", "Language / 语言")).size(12.0),
+                    ),
                     |ui| {
                         ui.set_min_width(150.0);
                         for candidate in [Locale::ZhCn, Locale::En] {
@@ -1572,21 +1656,29 @@ pub(crate) fn render_shortcuts_modal(
         .constrain_to(screen)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
-            floating_pill_frame(p, (16, 14), 12).show(ui, |ui| {
+            modal_card_frame_padded(p, (16, 14)).show(ui, |ui| {
                 ui.set_width(modal_w);
 
                 // Header
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(loc.pick(
+                    ui.label(title_text(
+                        ui.ctx(),
+                        loc.pick(
                             "键盘快捷键与画布手势",
                             "Keyboard Shortcuts & Canvas Gestures",
-                        ))
-                        .strong()
-                        .size(14.0),
-                    );
+                        ),
+                        14.0,
+                    ));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("✕").clicked() {
+                        if ghost_icon_button(
+                            ui,
+                            p,
+                            GlyphKind::Close,
+                            22.0,
+                            loc.pick("关闭", "Close"),
+                        )
+                        .clicked()
+                        {
                             state.capturing_shortcut = None;
                             actions.push(StudioAction::ClosePopovers);
                         }
@@ -1616,7 +1708,7 @@ pub(crate) fn render_shortcuts_modal(
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .small_button(loc.pick("恢复默认", "Reset All"))
+                            .compact_button(p, loc.pick("恢复默认", "Reset All"))
                             .on_hover_text(loc.pick(
                                 "将当前方案恢复为默认快捷键",
                                 "Restore all default bindings for this preset",
@@ -1632,22 +1724,17 @@ pub(crate) fn render_shortcuts_modal(
                 ui.add_space(4.0);
 
                 // Search filter
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(loc.pick("搜索:", "Search:")).size(11.5));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.shortcut_search)
-                            .desired_width((modal_w - 130.0).max(120.0))
-                            .hint_text(loc.pick(
-                                "输入命令名称或按键（如 合并 / Ctrl+Z）",
-                                "Filter by command or key (e.g. Merge / Ctrl+Z)",
-                            )),
-                    );
-                    if !state.shortcut_search.is_empty()
-                        && ui.small_button(loc.pick("清空", "Clear")).clicked()
-                    {
-                        state.shortcut_search.clear();
-                    }
-                });
+                studio_search_field(
+                    ui,
+                    p,
+                    &mut state.shortcut_search,
+                    loc.pick(
+                        "搜索命令名称或按键（如 合并 / Ctrl+Z）",
+                        "Filter by command or key (e.g. Merge / Ctrl+Z)",
+                    ),
+                    ui.available_width(),
+                    "shortcut_search",
+                );
 
                 ui.add_space(4.0);
 
@@ -1772,13 +1859,18 @@ pub(crate) fn render_shortcuts_modal(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             if is_custom
-                                                && ui
-                                                    .small_button("↺")
-                                                    .on_hover_text(loc.pick(
+                                                && studio_icon_button(
+                                                    ui,
+                                                    p,
+                                                    ButtonVariant::Ghost,
+                                                    ButtonSize::Compact,
+                                                    GlyphKind::Icon(IconKind::RotateReset),
+                                                    loc.pick(
                                                         "恢复此命令默认快捷键",
                                                         "Reset this shortcut to default",
-                                                    ))
-                                                    .clicked()
+                                                    ),
+                                                )
+                                                .clicked()
                                             {
                                                 if is_capturing {
                                                     state.capturing_shortcut = None;
@@ -1890,18 +1982,18 @@ pub(crate) fn render_about_modal(
         .constrain_to(screen)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
-            floating_pill_frame(p, (20, 16), 12).show(ui, |ui| {
+            modal_card_frame_padded(p, (20, 16)).show(ui, |ui| {
                 ui.set_width(360.0);
                 ui.horizontal(|ui| {
                     if let Some(logo) = &state.brand_logo {
                         ui.add(egui::Image::new(logo).fit_to_exact_size(Vec2::splat(36.0)));
                     }
                     ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(format!("{} (Saier Studio)", loc.app_name()))
-                                .strong()
-                                .size(14.5),
-                        );
+                        ui.label(title_text(
+                            ui.ctx(),
+                            format!("{} (Saier Studio)", loc.app_name()),
+                            14.5,
+                        ));
                         ui.label(
                             RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
                                 .monospace()
@@ -1910,7 +2002,15 @@ pub(crate) fn render_about_modal(
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("✕").clicked() {
+                        if ghost_icon_button(
+                            ui,
+                            p,
+                            GlyphKind::Close,
+                            22.0,
+                            loc.pick("关闭", "Close"),
+                        )
+                        .clicked()
+                        {
                             actions.push(StudioAction::ClosePopovers);
                         }
                     });

@@ -19,7 +19,11 @@ interface PainterControlsLabels {
   red: string
   selection: string
   saturation: string
+  styleClassic: string
+  styleDisc: string
+  styleSquare: string
   value: string
+  wheelStyle: string
   clear: string
   zoomIn: string
   zoomOut: string
@@ -68,7 +72,11 @@ const DEFAULT_LABELS: PainterControlsLabels = {
   red: 'Red',
   selection: 'Selection',
   saturation: 'Saturation',
+  styleClassic: 'Classic',
+  styleDisc: 'Disc',
+  styleSquare: 'Square',
   value: 'Value',
+  wheelStyle: 'Color wheel style',
   clear: 'Clear',
   zoomIn: 'Zoom in',
   zoomOut: 'Zoom out',
@@ -92,7 +100,11 @@ const colorPickerLabels = computed(() => ({
   palette: text.value.palette,
   red: text.value.red,
   saturation: text.value.saturation,
+  styleClassic: text.value.styleClassic,
+  styleDisc: text.value.styleDisc,
+  styleSquare: text.value.styleSquare,
   value: text.value.value,
+  wheelStyle: text.value.wheelStyle,
 }))
 
 const activeColor = computed({
@@ -280,8 +292,9 @@ function toHexByte(value: number): string {
       <ColorWheelPicker
         v-model="activeColor"
         density="compact"
+        :classic-size="84"
         :labels="colorPickerLabels"
-        :size="84"
+        :size="184"
         :visible-sections="colorSections"
       />
     </section>

@@ -25,6 +25,7 @@ The architecture rewrite is planned in **`docs/design/`** (a VitePress section).
 - `docs/design/testing.md` — testing & determinism strategy
 - `docs/design/ui-guidelines.md` — shared UI / interaction rules; read before changing DOM interfaces, including scroll edge fades
 - `docs/design/native-engine.md` — Rust + wgpu + MCP native engine architecture & M1–M4 roadmap (ADR D17)
+- `docs/design/windows-native.md` — Native Windows WinUI 3 + DX12 SwapChainPanel studio architecture
 - `docs/design/release-engineering.md` — cross-platform release tags, `studio-latest.json` manifest & auto-updater
 
 **How to execute**:
@@ -58,6 +59,7 @@ pnpm studio:macos:native:bundle # alias of studio:macos:bundle
 pnpm studio:macos:native:app   # alias of studio:macos:app
 pnpm studio:win:test            # run Windows clippy + native desktop/MediaFoundation/COM tests
 pnpm studio:win:desktop         # build and launch Windows SDL3 + wgpu + egui desktop studio
+pnpm studio:win:native          # build FFI & launch native Windows WinUI 3 + DX12 studio
 pnpm studio:win:bundle          # package Windows portable .zip and NSIS setup.exe
 pnpm studio:win:release         # build release Windows portable .zip and NSIS setup.exe
 ```
@@ -73,6 +75,7 @@ packages/
   shodo/          # @saier/shodo — experimental calligraphy stroke engine (algorithms to harvest)
 crates/           # Rust native engine workspace (saier-{scene,brush,command,gpu,mcp,storage,timelapse,studio,studio-ffi})
 apps/macos/       # Native macOS SwiftUI + AppKit + Metal desktop shell (links saier-studio-ffi)
+apps/windows/     # Native Windows WinUI 3 + Fluent 2 + DX12 SwapChainPanel shell (links saier-studio-ffi)
 addons/           # Blender 5.2 LTS live bridge extension (addons/blender-saier-bridge)
 schemas/          # Shared TS <-> Rust JSON schemas (MCP tools, presets, project, release manifest)
 examples/         # vue / react integrations

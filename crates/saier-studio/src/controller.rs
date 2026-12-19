@@ -108,9 +108,10 @@ use crate::perspective::{
 use crate::plugin::{register_builtin_plugins, PluginHost, PluginManifest, PluginRegistry};
 use crate::prefs::{
     autosave_dir, autosave_project_path, default_local_library_dir, recent_paths_equal,
-    recent_thumbnail_key, recent_thumbnails_dir, updates_cache_dir, CustomWorkspacePreset,
-    DockSide, FloatingPanelRect, PenButtonAction, RecentArtworkEntry, SplitViewMode, StudioPanelId,
-    StudioPreferences, StylusBackendPref, WindowGeometryPrefs, WorkspaceLayout, WorkspacePreset,
+    recent_thumbnail_key, recent_thumbnails_dir, updates_cache_dir, ColorWheelStyle,
+    CustomWorkspacePreset, DockSide, FloatingPanelRect, PenButtonAction, RecentArtworkEntry,
+    SplitViewMode, StudioPanelId, StudioPreferences, StylusBackendPref, WindowGeometryPrefs,
+    WorkspaceLayout, WorkspacePreset,
 };
 use crate::rulers::{
     apply_ruler_handle_drag, build_ruler_guide_rays_doc, compute_ruler_handles_doc,
@@ -392,6 +393,8 @@ pub struct RecentArtworkView {
     pub path: String,
     pub title: String,
     pub parent_dir: String,
+    /// Whether `parent_dir` still exists (computed in `view_model`, so the UI never touches the FS).
+    pub parent_exists: bool,
     pub format_badge: String,
     pub width: u32,
     pub height: u32,
@@ -673,6 +676,7 @@ pub struct StudioViewModel {
     pub active_custom_preset_id: Option<String>,
     pub active_builtin_preset_id: Option<String>,
     pub sai2_compact_brush_panel: bool,
+    pub color_wheel_style: ColorWheelStyle,
     pub tool_icons: Vec<(ActiveTool, String)>,
     pub active_brush_icon: String,
     pub custom_icon_ids: Vec<String>,
@@ -1041,6 +1045,7 @@ pub enum StudioAction {
     ResetActiveBrushToDefault,
     SelectCustomBrushTexture(Option<String>),
     SetSai2CompactBrushPanel(bool),
+    SetColorWheelStyle(ColorWheelStyle),
     SetActiveBrushIcon(String),
     ResetActiveBrushIcon,
     LoadCustomBrushIconFromPath(String),
@@ -1624,6 +1629,12 @@ pub enum StudioAction {
     TogglePinRecentArtwork(String),
     RemoveRecentArtwork(String),
     RevealRecentArtwork(PathBuf),
+    /// Re-points a missing recent artwork entry (`old_path`) at a file the user picked
+    /// (`new_path`), merging any duplicate entry and keeping its pinned state.
+    RelocateRecentArtwork {
+        old_path: String,
+        new_path: PathBuf,
+    },
     PruneMissingRecentArtworks,
     ClearRecentArtworks,
 }
@@ -1796,8 +1807,8 @@ impl DocumentTabSnapshot {
 /// Active canvas playback source in replay preview mode.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum ReplaySource {
-    #[default]
     TimelapseFrames,
+    #[default]
     StrokeTrajectory,
 }
 
@@ -4020,6 +4031,7 @@ pub struct StudioController {
     active_custom_preset_id: Option<String>,
     active_builtin_preset_id: Option<String>,
     sai2_compact_brush_panel: bool,
+    color_wheel_style: ColorWheelStyle,
     tool_profiles: HashMap<ActiveTool, ToolBrushProfile>,
     tool_icons: HashMap<ActiveTool, String>,
     custom_brush_icons: HashMap<String, CustomBrushIconAsset>,
@@ -4475,7 +4487,7 @@ impl StudioController {
             replay_mode: false,
             replay_progress: 1.0,
             replay_playing: false,
-            replay_source: ReplaySource::TimelapseFrames,
+            replay_source: ReplaySource::StrokeTrajectory,
             replay_show_cursor: true,
             trajectory_player: None,
             video_backend: detect_video_backend().0,
@@ -4558,6 +4570,7 @@ impl StudioController {
             active_custom_preset_id: None,
             active_builtin_preset_id: None,
             sai2_compact_brush_panel: false,
+            color_wheel_style: ColorWheelStyle::default(),
             tool_profiles: ActiveTool::ALL
                 .iter()
                 .map(|&t| (t, ToolBrushProfile::default_for(t)))
@@ -8972,6 +8985,7 @@ impl StudioController {
             active_custom_preset_id: self.active_custom_preset_id.clone(),
             active_builtin_preset_id: self.active_builtin_preset_id.clone(),
             sai2_compact_brush_panel: self.sai2_compact_brush_panel,
+            color_wheel_style: self.color_wheel_style,
             tool_icons,
             active_brush_icon,
             custom_icon_ids,
@@ -9202,6 +9216,7 @@ impl StudioController {
                         .parent()
                         .map(|d| d.display().to_string())
                         .unwrap_or_default();
+                    let parent_exists = !parent_dir.is_empty() && Path::new(&parent_dir).is_dir();
                     let format_badge = p
                         .extension()
                         .and_then(|s| s.to_str())
@@ -9222,6 +9237,7 @@ impl StudioController {
                         path: entry.path.clone(),
                         title,
                         parent_dir,
+                        parent_exists,
                         format_badge,
                         width: entry.width,
                         height: entry.height,
@@ -9933,6 +9949,23 @@ impl StudioController {
                     )
                 } else {
                     loc.pick("已切换为完整笔刷面板", "Switched to full brush panel")
+                }
+                .to_owned();
+            }
+            StudioAction::SetColorWheelStyle(style) => {
+                self.color_wheel_style = style;
+                self.save_user_preferences_if_loaded();
+                self.status_message = match style {
+                    ColorWheelStyle::Sai2Square => loc.pick(
+                        "已切换为 SAI2 方块色轮",
+                        "Switched to SAI2 square color wheel",
+                    ),
+                    ColorWheelStyle::ProcreateDisc => {
+                        loc.pick("已切换为圆盘色轮", "Switched to disc color wheel")
+                    }
+                    ColorWheelStyle::Triangle => {
+                        loc.pick("已切换为三角色轮", "Switched to triangle color wheel")
+                    }
                 }
                 .to_owned();
             }
@@ -11604,24 +11637,26 @@ impl StudioController {
                     self.replay_progress = 0.0;
                     let has_tl = self.timelapse.frame_count() >= 2;
                     let has_traj = self.trajectory.stats().stroke_count > 0;
-                    self.replay_source = if has_tl {
+                    self.replay_source = if has_traj {
+                        ReplaySource::StrokeTrajectory
+                    } else if has_tl {
                         ReplaySource::TimelapseFrames
                     } else {
                         ReplaySource::StrokeTrajectory
                     };
                     self.replay_playing = has_tl || has_traj;
                     self.active_popover = ActivePopover::None;
-                    self.status_message = match (has_tl, has_traj) {
+                    self.status_message = match (has_traj, has_tl) {
                         (true, _) => loc
                             .pick(
-                                "已进入完整画布延时回放预览",
-                                "Full-canvas timelapse replay preview active",
+                                "已进入逐笔轨迹回放预览",
+                                "Stroke trajectory replay preview active",
                             )
                             .to_owned(),
                         (false, true) => loc
                             .pick(
-                                "已进入逐笔轨迹回放预览",
-                                "Stroke trajectory replay preview active",
+                                "已进入完整画布延时回放预览",
+                                "Full-canvas timelapse replay preview active",
                             )
                             .to_owned(),
                         (false, false) => loc
@@ -13388,6 +13423,9 @@ impl StudioController {
                         .pick("文件与所在目录均不存在", "File and folder no longer exist")
                         .to_owned();
                 }
+            }
+            StudioAction::RelocateRecentArtwork { old_path, new_path } => {
+                self.relocate_recent_artwork(&old_path, &new_path);
             }
             StudioAction::PruneMissingRecentArtworks => {
                 let mut removed = 0usize;
@@ -30396,6 +30434,7 @@ impl StudioController {
         self.stylus_runtime_info = StylusRuntimeInfo::for_current_platform(self.stylus_backend);
         crate::stylus_backend::apply_sdl_stylus_hints(self.stylus_backend);
         self.sai2_compact_brush_panel = prefs.sai2_compact_brush_panel;
+        self.color_wheel_style = prefs.color_wheel_style;
         self.workspace_layout = prefs.workspace_layout.sanitized();
         self.custom_workspaces = prefs
             .custom_workspaces
@@ -30465,6 +30504,7 @@ impl StudioController {
             pen_button_2: self.pen_button_2,
             stylus_backend: self.stylus_backend,
             sai2_compact_brush_panel: self.sai2_compact_brush_panel,
+            color_wheel_style: self.color_wheel_style,
             workspace_layout: self.workspace_layout.clone(),
             custom_workspaces: self.custom_workspaces.clone(),
             active_custom_workspace: self.active_custom_workspace.clone(),
@@ -31899,6 +31939,112 @@ impl StudioController {
         }
 
         self.save_user_preferences_if_loaded();
+    }
+
+    /// Re-points the recent artwork entry `old_path` at `new_path` (see
+    /// [`StudioAction::RelocateRecentArtwork`]).
+    fn relocate_recent_artwork(&mut self, old_path: &str, new_path: &Path) {
+        let loc = self.locale;
+        let is_autosave = new_path == autosave_project_path()
+            || new_path == self.autosave_session_path
+            || new_path.starts_with(self.effective_autosave_dir().as_path());
+        if is_autosave || !path_or_icloud_stub_exists(new_path) {
+            self.status_message = loc
+                .pick(
+                    "无法重新定位：所选文件不存在或为自动保存文件",
+                    "Cannot relocate: the picked file is missing or an autosave file",
+                )
+                .to_owned();
+            return;
+        }
+        let Some(idx) = self
+            .recent_artworks
+            .iter()
+            .position(|e| recent_paths_equal(&e.path, old_path))
+        else {
+            self.status_message = loc
+                .pick(
+                    "该最近画稿记录已不存在",
+                    "That recent artwork entry no longer exists",
+                )
+                .to_owned();
+            return;
+        };
+        let new_str = new_path.display().to_string();
+        if recent_paths_equal(old_path, &new_str) {
+            self.hydrate_recent_thumbnails();
+            return;
+        }
+
+        let key_of = |e: &RecentArtworkEntry| {
+            e.thumbnail_key
+                .clone()
+                .filter(|k| !k.trim().is_empty())
+                .unwrap_or_else(|| recent_thumbnail_key(&e.path))
+        };
+        let mut entry = self.recent_artworks.remove(idx);
+        let old_key = key_of(&entry);
+        let mut pinned = entry.pinned;
+        let mut stale_keys = Vec::new();
+        self.recent_artworks.retain(|dup| {
+            if recent_paths_equal(&dup.path, &new_str) {
+                pinned |= dup.pinned;
+                stale_keys.push(key_of(dup));
+                false
+            } else {
+                true
+            }
+        });
+
+        let new_key = recent_thumbnail_key(&new_str);
+        entry.title = crate::prefs::fallback_title_from_path(&new_str);
+        entry.path = new_str;
+        entry.last_opened_unix_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        entry.pinned = pinned;
+        entry.thumbnail_key = Some(new_key.clone());
+        self.recent_artworks.insert(0, entry);
+
+        let is_saier = new_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("saier"));
+        if old_key != new_key {
+            if is_saier {
+                // Regenerated from the embedded project preview by `hydrate_recent_thumbnails`.
+                stale_keys.push(old_key);
+            } else {
+                if let Some(thumb) = self.recent_thumbnails.remove(&old_key) {
+                    self.recent_thumbnails.insert(new_key.clone(), thumb);
+                }
+                if self.prefs_loaded && std::env::var_os("SAIER_DISABLE_PREFS").is_none() {
+                    let dir = recent_thumbnails_dir();
+                    let _ = std::fs::rename(
+                        dir.join(format!("{old_key}.png")),
+                        dir.join(format!("{new_key}.png")),
+                    );
+                }
+            }
+        }
+        for key in stale_keys {
+            if key != new_key {
+                self.delete_cached_thumbnail(&key);
+            }
+        }
+
+        self.sort_and_trim_recent_artworks();
+        self.sync_recent_files_from_artworks();
+        self.hydrate_recent_thumbnails();
+        self.recent_thumbs_revision = self.recent_thumbs_revision.wrapping_add(1);
+        self.save_user_preferences_if_loaded();
+        let title = self
+            .recent_artworks
+            .iter()
+            .find(|e| recent_paths_equal(&e.path, &new_path.display().to_string()))
+            .map(|e| e.title.clone())
+            .unwrap_or_default();
+        self.status_message = format!("{}{title}", loc.pick("已重新定位：", "Relocated: "));
     }
 
     fn sort_and_trim_recent_artworks(&mut self) {

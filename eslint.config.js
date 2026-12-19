@@ -6,6 +6,7 @@ export default antfu(
     formatters: true,
     ignores: [
       'apps/macos/**',
+      'apps/windows/**',
       'apps/mobile/www/**',
       'addons/**',
       'crates/**',

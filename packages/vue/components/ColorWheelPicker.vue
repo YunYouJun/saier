@@ -1,5 +1,9 @@
+<script lang="ts">
+export type ColorWheelStyle = 'sai2' | 'disc' | 'classic'
+</script>
+
 <script setup lang="ts">
-import { computed, onBeforeUnmount, shallowRef, useId, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, shallowRef, useId, useTemplateRef, watch } from 'vue'
 import PainterSlider from './PainterSlider.vue'
 
 interface HsvColor {
@@ -14,6 +18,11 @@ interface RgbColor {
   b: number
 }
 
+interface Point2D {
+  x: number
+  y: number
+}
+
 interface ColorWheelPickerLabels {
   blue: string
   current: string
@@ -23,7 +32,11 @@ interface ColorWheelPickerLabels {
   palette: string
   red: string
   saturation: string
+  styleClassic: string
+  styleDisc: string
+  styleSquare: string
   value: string
+  wheelStyle: string
 }
 
 type ColorPickerSectionId = 'palette' | 'rgbSliders' | 'wheel'
@@ -32,15 +45,24 @@ type ColorPickerVisibleSections = Partial<Record<ColorPickerSectionId, boolean>>
 
 type ColorWheelPickerDensity = 'comfortable' | 'compact'
 
+const STORAGE_KEY = 'saier:color-wheel-style'
+const HUE_ANGLE_OFFSET_DEG = -150
+const HUE_ANGLE_OFFSET_RAD = HUE_ANGLE_OFFSET_DEG * Math.PI / 180
+const RING_OUTER_RATIO = 0.485
+const RING_INNER_RATIO = 0.382
+const DISC_RADIUS_RATIO = 0.340
+
 const props = withDefaults(defineProps<{
+  classicSize?: number
   density?: ColorWheelPickerDensity
   labels?: Partial<ColorWheelPickerLabels>
   size?: number
   swatches?: string[]
   visibleSections?: ColorPickerVisibleSections
+  wheelStyle?: ColorWheelStyle
 }>(), {
   density: 'comfortable',
-  size: 148,
+  size: 184,
   swatches: () => [
     '#000000',
     '#ffffff',
@@ -57,9 +79,14 @@ const props = withDefaults(defineProps<{
   ],
 })
 
+const emit = defineEmits<{
+  'update:wheelStyle': [style: ColorWheelStyle]
+}>()
+
 const model = defineModel<string | number>({ required: true })
 const hueId = useId()
 const svId = useId()
+const discCanvasRef = useTemplateRef<HTMLCanvasElement>('discCanvas')
 
 const DEFAULT_LABELS: ColorWheelPickerLabels = {
   blue: 'Blue',
@@ -70,7 +97,11 @@ const DEFAULT_LABELS: ColorWheelPickerLabels = {
   palette: 'Palette',
   red: 'Red',
   saturation: 'Saturation',
+  styleClassic: 'Classic',
+  styleDisc: 'Disc',
+  styleSquare: 'Square',
   value: 'Value',
+  wheelStyle: 'Color wheel style',
 }
 
 const text = computed(() => ({
@@ -78,38 +109,102 @@ const text = computed(() => ({
   ...props.labels,
 }))
 
+const internalWheelStyle = shallowRef<ColorWheelStyle>(loadSavedWheelStyle())
+const activeWheelStyle = computed<ColorWheelStyle>(() => props.wheelStyle ?? internalWheelStyle.value)
+
 const hsv = shallowRef<HsvColor>(hexToHsv(toHex(model.value)))
 const hexValue = shallowRef(toHex(model.value))
-let activeDrag: 'hue' | 'sv' | null = null
+const activeDrag = shallowRef<'hue' | 'sv' | null>(null)
 let activeDragTarget: HTMLElement | null = null
+let activePointerId: number | null = null
+let lastPointerPos: Point2D | null = null
+
+const isUnifiedWheel = computed(() => activeWheelStyle.value !== 'classic')
+const classicWheelSize = computed(() => props.classicSize ?? (props.density === 'compact' ? 84 : Math.min(props.size, 148)))
+const effectiveWheelSize = computed(() => isUnifiedWheel.value ? props.size : classicWheelSize.value)
+const ringThickness = computed(() => {
+  if (isUnifiedWheel.value)
+    return Math.round(effectiveWheelSize.value * (RING_OUTER_RATIO - RING_INNER_RATIO))
+  return props.density === 'compact' ? 12 : 18
+})
+const innerDiameter = computed(() => Math.max(24, effectiveWheelSize.value - ringThickness.value * 2))
+const squareSize = computed(() => Math.max(24, Math.floor(innerDiameter.value / Math.SQRT2) - 4))
+const discDiameter = computed(() => Math.max(24, Math.round(effectiveWheelSize.value * DISC_RADIUS_RATIO * 2)))
 
 const pickerClass = computed(() => ({
   'color-wheel-picker--compact': props.density === 'compact',
+  'color-wheel-picker--unified': isUnifiedWheel.value,
 }))
 
-const wheelStyle = computed(() => ({
-  width: `${props.size}px`,
-  height: `${props.size}px`,
+const unifiedWheelStyle = computed(() => ({
+  width: `${effectiveWheelSize.value}px`,
+  height: `${effectiveWheelSize.value}px`,
 }))
 
-const hueThumbStyle = computed(() => {
-  const radius = props.size / 2 - 9
-  const angle = (hsv.value.h - 90) * Math.PI / 180
+const ringOuterStyle = computed(() => {
+  const outerPx = Math.round(effectiveWheelSize.value * RING_OUTER_RATIO * 2)
+  const insetPx = Math.round(effectiveWheelSize.value * (RING_OUTER_RATIO - RING_INNER_RATIO))
   return {
-    left: `${props.size / 2 + Math.cos(angle) * radius}px`,
-    top: `${props.size / 2 + Math.sin(angle) * radius}px`,
+    'width': `${outerPx}px`,
+    'height': `${outerPx}px`,
+    '--wheel-ring-inset': `${insetPx}px`,
   }
 })
 
-const svStyle = computed(() => ({
-  backgroundColor: `hsl(${hsv.value.h} 100% 50%)`,
-  height: `${props.size}px`,
+const classicRingStyle = computed(() => ({
+  'width': `${classicWheelSize.value}px`,
+  'height': `${classicWheelSize.value}px`,
+  '--wheel-ring-inset': `${ringThickness.value}px`,
 }))
 
-const svThumbStyle = computed(() => ({
-  left: `${hsv.value.s * 100}%`,
-  top: `${(1 - hsv.value.v) * 100}%`,
+const hueThumbStyle = computed(() => {
+  const containerSize = isUnifiedWheel.value
+    ? Math.round(effectiveWheelSize.value * RING_OUTER_RATIO * 2)
+    : classicWheelSize.value
+  const radius = isUnifiedWheel.value
+    ? effectiveWheelSize.value * (RING_OUTER_RATIO + RING_INNER_RATIO) * 0.5
+    : containerSize / 2 - ringThickness.value / 2
+  const angle = hueToAngleRad(hsv.value.h)
+  return {
+    left: `${containerSize / 2 + Math.cos(angle) * radius}px`,
+    top: `${containerSize / 2 + Math.sin(angle) * radius}px`,
+  }
+})
+
+const hueThumbIsLight = computed(() => isLightRgb(hsvToRgb(hsv.value.h, 1, 1)))
+const currentThumbIsLight = computed(() => isLightRgb(hsvToRgb(hsv.value.h, hsv.value.s, hsv.value.v)))
+
+const unifiedSquareStyle = computed(() => ({
+  width: `${squareSize.value}px`,
+  height: `${squareSize.value}px`,
+  backgroundColor: `hsl(${hsv.value.h} 100% 50%)`,
 }))
+
+const classicSvStyle = computed(() => ({
+  backgroundColor: `hsl(${hsv.value.h} 100% 50%)`,
+  height: `${classicWheelSize.value}px`,
+}))
+
+const discCanvasStyle = computed(() => ({
+  width: `${discDiameter.value}px`,
+  height: `${discDiameter.value}px`,
+}))
+
+const svThumbStyle = computed(() => {
+  if (activeWheelStyle.value === 'disc') {
+    const ny = 1 - 2 * hsv.value.v
+    const chord = Math.sqrt(Math.max(0, 1 - ny * ny))
+    const nx = (2 * hsv.value.s - 1) * chord
+    return {
+      left: `${50 + nx * 50}%`,
+      top: `${50 + ny * 50}%`,
+    }
+  }
+  return {
+    left: `${hsv.value.s * 100}%`,
+    top: `${(1 - hsv.value.v) * 100}%`,
+  }
+})
 
 const normalizedSwatches = computed(() => props.swatches.map(toHex))
 const visible = computed<Required<Record<ColorPickerSectionId, boolean>>>(() => ({
@@ -135,26 +230,166 @@ const blue = computed({
   set: value => setRgbChannel('b', value),
 })
 
+const styleOptions = computed<Array<{ id: ColorWheelStyle, label: string }>>(() => [
+  { id: 'sai2', label: text.value.styleSquare },
+  { id: 'disc', label: text.value.styleDisc },
+  { id: 'classic', label: text.value.styleClassic },
+])
+
 watch(() => model.value, (value) => {
   const next = toHex(value)
-  if (next === hexValue.value)
+  if (next === hexValue.value || next === hsvToHex(hsv.value))
     return
 
   hexValue.value = next
-  hsv.value = hexToHsv(next)
+  const nextHsv = hexToHsv(next)
+  const preservedH = nextHsv.s < 1e-4 || nextHsv.v < 1e-4 ? hsv.value.h : nextHsv.h
+  const preservedS = nextHsv.v < 1e-4 ? hsv.value.s : nextHsv.s
+  hsv.value = { h: preservedH, s: preservedS, v: nextHsv.v }
+})
+
+watch([activeWheelStyle, () => hsv.value.h, discDiameter], () => {
+  if (activeWheelStyle.value === 'disc')
+    drawSvDisc()
+})
+
+onMounted(() => {
+  if (activeWheelStyle.value === 'disc')
+    drawSvDisc()
 })
 
 onBeforeUnmount(() => {
-  removeDragListeners()
+  endDrag()
 })
+
+function loadSavedWheelStyle(): ColorWheelStyle {
+  if (typeof window === 'undefined')
+    return 'sai2'
+  try {
+    const saved = window.localStorage.getItem(STORAGE_KEY)
+    if (saved === 'sai2' || saved === 'disc' || saved === 'classic')
+      return saved
+  }
+  catch {
+    // Ignore storage access errors in restricted sandboxes.
+  }
+  return 'sai2'
+}
+
+function selectWheelStyle(style: ColorWheelStyle): void {
+  internalWheelStyle.value = style
+  emit('update:wheelStyle', style)
+  if (typeof window !== 'undefined') {
+    try {
+      window.localStorage.setItem(STORAGE_KEY, style)
+    }
+    catch {
+      // Ignore storage access errors.
+    }
+  }
+}
+
+function drawSvDisc(): void {
+  const canvas = discCanvasRef.value
+  if (!canvas)
+    return
+  const cssSize = discDiameter.value
+  const dpr = typeof window !== 'undefined' ? Math.min(2, window.devicePixelRatio || 1) : 1
+  const pxSize = Math.max(2, Math.round(cssSize * dpr))
+  if (canvas.width !== pxSize || canvas.height !== pxSize) {
+    canvas.width = pxSize
+    canvas.height = pxSize
+  }
+  const ctx = canvas.getContext('2d')
+  if (!ctx)
+    return
+
+  const img = ctx.createImageData(pxSize, pxSize)
+  const data = img.data
+  const pure = hsvToRgb(hsv.value.h, 1, 1)
+  const radius = pxSize / 2
+  const aa = 1.1
+
+  for (let py = 0; py < pxSize; py++) {
+    const dy = (py + 0.5) - radius
+    const ny = Math.max(-1, Math.min(1, dy / radius))
+    const v = clamp01((1 - ny) * 0.5)
+    const chord = Math.sqrt(Math.max(1e-4, 1 - ny * ny))
+    for (let px = 0; px < pxSize; px++) {
+      const dx = (px + 0.5) - radius
+      const dist = Math.hypot(dx, dy)
+      if (dist > radius + aa)
+        continue
+      const alpha = clamp01((radius + aa - dist) / (2 * aa))
+      const nx = Math.max(-1, Math.min(1, dx / radius))
+      const s = clamp01((nx / chord) * 0.5 + 0.5)
+      const base = 1 - s
+      const idx = (py * pxSize + px) * 4
+      data[idx] = Math.round(v * (base + s * pure.r) * 255)
+      data[idx + 1] = Math.round(v * (base + s * pure.g) * 255)
+      data[idx + 2] = Math.round(v * (base + s * pure.b) * 255)
+      data[idx + 3] = Math.round(alpha * 255)
+    }
+  }
+  ctx.putImageData(img, 0, 0)
+}
+
+function capturePointer(target: HTMLElement, pointerId: number): void {
+  activePointerId = pointerId
+  try {
+    target.setPointerCapture(pointerId)
+  }
+  catch {
+    // Synthetic pointer events in unit/browser tests may not have an active pointer id.
+  }
+}
+
+function releasePointer(target: HTMLElement | null, pointerId: number | null): void {
+  if (!target || pointerId === null)
+    return
+  try {
+    if (target.hasPointerCapture(pointerId))
+      target.releasePointerCapture(pointerId)
+  }
+  catch {
+    // Ignore release failures for synthetic pointers.
+  }
+}
+
+function beginUnifiedDrag(event: PointerEvent): void {
+  if (!(event.currentTarget instanceof HTMLElement))
+    return
+  const target = event.currentTarget
+  const rect = target.getBoundingClientRect()
+  const size = Math.max(1, Math.min(rect.width, rect.height))
+  const dx = (event.clientX - rect.left - rect.width / 2) / size
+  const dy = (event.clientY - rect.top - rect.height / 2) / size
+  const r = Math.hypot(dx, dy)
+
+  if (r > RING_OUTER_RATIO + 0.035)
+    return
+
+  const hit: 'hue' | 'sv' = activeWheelStyle.value === 'disc'
+    ? (r <= DISC_RADIUS_RATIO + 0.015 || r < (RING_INNER_RATIO + DISC_RADIUS_RATIO) * 0.5 ? 'sv' : 'hue')
+    : ((Math.abs(dx) <= (squareSize.value / size) * 0.5 && Math.abs(dy) <= (squareSize.value / size) * 0.5) || r < RING_INNER_RATIO - 0.025 ? 'sv' : 'hue')
+
+  activeDrag.value = hit
+  activeDragTarget = target
+  lastPointerPos = { x: event.clientX, y: event.clientY }
+  capturePointer(target, event.pointerId)
+  updateUnifiedFromEvent(event, target, false)
+  addDragListeners()
+}
 
 function beginHueDrag(event: PointerEvent): void {
   if (!(event.currentTarget instanceof HTMLElement))
     return
 
-  activeDrag = 'hue'
+  activeDrag.value = 'hue'
   activeDragTarget = event.currentTarget
-  updateHueFromEvent(event, activeDragTarget)
+  lastPointerPos = { x: event.clientX, y: event.clientY }
+  capturePointer(activeDragTarget, event.pointerId)
+  updateHueFromEvent(event, activeDragTarget, false)
   addDragListeners()
 }
 
@@ -162,9 +397,11 @@ function beginSvDrag(event: PointerEvent): void {
   if (!(event.currentTarget instanceof HTMLElement))
     return
 
-  activeDrag = 'sv'
+  activeDrag.value = 'sv'
   activeDragTarget = event.currentTarget
-  updateSvFromEvent(event, activeDragTarget)
+  lastPointerPos = { x: event.clientX, y: event.clientY }
+  capturePointer(activeDragTarget, event.pointerId)
+  updateSvFromEvent(event, activeDragTarget, false)
   addDragListeners()
 }
 
@@ -181,34 +418,112 @@ function removeDragListeners(): void {
 }
 
 function handlePointerMove(event: PointerEvent): void {
-  if (!activeDragTarget)
+  if (!activeDragTarget || !activeDrag.value)
     return
 
-  if (activeDrag === 'hue')
-    updateHueFromEvent(event, activeDragTarget)
-  else if (activeDrag === 'sv')
-    updateSvFromEvent(event, activeDragTarget)
+  const fine = event.shiftKey
+  if (isUnifiedWheel.value)
+    updateUnifiedFromEvent(event, activeDragTarget, fine)
+  else if (activeDrag.value === 'hue')
+    updateHueFromEvent(event, activeDragTarget, fine)
+  else if (activeDrag.value === 'sv')
+    updateSvFromEvent(event, activeDragTarget, fine)
+
+  lastPointerPos = { x: event.clientX, y: event.clientY }
 }
 
 function endDrag(): void {
-  activeDrag = null
+  releasePointer(activeDragTarget, activePointerId)
+  activeDrag.value = null
   activeDragTarget = null
+  activePointerId = null
+  lastPointerPos = null
   removeDragListeners()
 }
 
-function updateHueFromEvent(event: PointerEvent, target: HTMLElement): void {
+function updateUnifiedFromEvent(event: PointerEvent, target: HTMLElement, fine: boolean): void {
   const rect = target.getBoundingClientRect()
-  const x = event.clientX - rect.left - rect.width / 2
-  const y = event.clientY - rect.top - rect.height / 2
-  const angle = Math.atan2(y, x) * 180 / Math.PI + 90
-  setHsv({ ...hsv.value, h: normalizeHue(angle) })
+  const cx = rect.left + rect.width / 2
+  const cy = rect.top + rect.height / 2
+  if (activeDrag.value === 'hue') {
+    updateHueFromPoint(event.clientX - cx, event.clientY - cy, fine && lastPointerPos
+      ? { x: lastPointerPos.x - cx, y: lastPointerPos.y - cy }
+      : null)
+    return
+  }
+
+  const size = Math.max(1, Math.min(rect.width, rect.height))
+  if (activeWheelStyle.value === 'disc') {
+    const discR = Math.max(1, (discDiameter.value / effectiveWheelSize.value) * size * 0.5)
+    if (fine && lastPointerPos) {
+      const ny0 = 1 - 2 * hsv.value.v
+      const chord0 = Math.sqrt(Math.max(0, 1 - ny0 * ny0))
+      const nx0 = (2 * hsv.value.s - 1) * chord0
+      const curX = nx0 * discR + (event.clientX - lastPointerPos.x) * 0.25
+      const curY = ny0 * discR + (event.clientY - lastPointerPos.y) * 0.25
+      updateDiscSvFromLocal(curX, curY, discR)
+    }
+    else {
+      updateDiscSvFromLocal(event.clientX - cx, event.clientY - cy, discR)
+    }
+  }
+  else {
+    const sqPx = Math.max(1, (squareSize.value / effectiveWheelSize.value) * size)
+    if (fine && lastPointerPos) {
+      const s = clamp01(hsv.value.s + ((event.clientX - lastPointerPos.x) * 0.25) / sqPx)
+      const v = clamp01(hsv.value.v - ((event.clientY - lastPointerPos.y) * 0.25) / sqPx)
+      setHsv({ ...hsv.value, s, v })
+    }
+    else {
+      const s = clamp01((event.clientX - (cx - sqPx / 2)) / sqPx)
+      const v = clamp01(1 - (event.clientY - (cy - sqPx / 2)) / sqPx)
+      setHsv({ ...hsv.value, s, v })
+    }
+  }
 }
 
-function updateSvFromEvent(event: PointerEvent, target: HTMLElement): void {
-  const rect = target.getBoundingClientRect()
-  const s = clamp01((event.clientX - rect.left) / rect.width)
-  const v = clamp01(1 - (event.clientY - rect.top) / rect.height)
+function updateDiscSvFromLocal(dx: number, dy: number, radius: number): void {
+  const dist = Math.hypot(dx, dy)
+  const scale = dist > radius && dist > 1e-6 ? radius / dist : 1
+  const nx = Math.max(-1, Math.min(1, (dx * scale) / radius))
+  const ny = Math.max(-1, Math.min(1, (dy * scale) / radius))
+  const v = clamp01((1 - ny) * 0.5)
+  const chord = Math.sqrt(Math.max(1e-4, 1 - ny * ny))
+  const s = clamp01((nx / chord) * 0.5 + 0.5)
   setHsv({ ...hsv.value, s, v })
+}
+
+function updateHueFromEvent(event: PointerEvent, target: HTMLElement, fine: boolean): void {
+  const rect = target.getBoundingClientRect()
+  const cx = rect.left + rect.width / 2
+  const cy = rect.top + rect.height / 2
+  updateHueFromPoint(event.clientX - cx, event.clientY - cy, fine && lastPointerPos
+    ? { x: lastPointerPos.x - cx, y: lastPointerPos.y - cy }
+    : null)
+}
+
+function updateHueFromPoint(dx: number, dy: number, prev: Point2D | null): void {
+  if (prev) {
+    const delta = wrapRad(Math.atan2(dy, dx) - Math.atan2(prev.y, prev.x))
+    setHsv({ ...hsv.value, h: normalizeHue(hsv.value.h + (delta * 0.25) * 180 / Math.PI) })
+  }
+  else {
+    setHsv({ ...hsv.value, h: angleRadToHue(Math.atan2(dy, dx)) })
+  }
+}
+
+function updateSvFromEvent(event: PointerEvent, target: HTMLElement, fine: boolean): void {
+  const rect = target.getBoundingClientRect()
+  if (fine && lastPointerPos) {
+    const s = clamp01(hsv.value.s + ((event.clientX - lastPointerPos.x) * 0.25) / Math.max(1, rect.width))
+    const v = clamp01(hsv.value.v - ((event.clientY - lastPointerPos.y) * 0.25) / Math.max(1, rect.height))
+    setHsv({ ...hsv.value, s, v })
+  }
+  else {
+    const s = clamp01((event.clientX - rect.left) / Math.max(1, rect.width))
+    const v = clamp01(1 - (event.clientY - rect.top) / Math.max(1, rect.height))
+    setHsv({ ...hsv.value, s, v })
+  }
 }
 
 function onHueKeydown(event: KeyboardEvent): void {
@@ -258,19 +573,28 @@ function onHexInput(event: Event): void {
     return
 
   const next = toHex(input.value)
-  hsv.value = hexToHsv(next)
+  const nextHsv = hexToHsv(next)
+  const preservedH = nextHsv.s < 1e-4 || nextHsv.v < 1e-4 ? hsv.value.h : nextHsv.h
+  const preservedS = nextHsv.v < 1e-4 ? hsv.value.s : nextHsv.s
+  hsv.value = { h: preservedH, s: preservedS, v: nextHsv.v }
   model.value = next
 }
 
 function selectSwatch(color: string): void {
-  setHsv(hexToHsv(color))
+  const nextHsv = hexToHsv(color)
+  const preservedH = nextHsv.s < 1e-4 || nextHsv.v < 1e-4 ? hsv.value.h : nextHsv.h
+  const preservedS = nextHsv.v < 1e-4 ? hsv.value.s : nextHsv.s
+  setHsv({ h: preservedH, s: preservedS, v: nextHsv.v })
 }
 
 function setRgbChannel(channel: keyof RgbColor, value: number): void {
   const nextRgb = { ...hexToRgb(hexValue.value), [channel]: clampByte(value) }
   const next = rgbToHex(nextRgb)
   hexValue.value = next
-  hsv.value = hexToHsv(next)
+  const nextHsv = hexToHsv(next)
+  const preservedH = nextHsv.s < 1e-4 || nextHsv.v < 1e-4 ? hsv.value.h : nextHsv.h
+  const preservedS = nextHsv.v < 1e-4 ? hsv.value.s : nextHsv.s
+  hsv.value = { h: preservedH, s: preservedS, v: nextHsv.v }
   model.value = next
 }
 
@@ -283,6 +607,26 @@ function setHsv(next: HsvColor): void {
   const nextHex = hsvToHex(hsv.value)
   hexValue.value = nextHex
   model.value = nextHex
+}
+
+function hueToAngleRad(hueDeg: number): number {
+  return (normalizeHue(hueDeg) + HUE_ANGLE_OFFSET_DEG) * Math.PI / 180
+}
+
+function angleRadToHue(rad: number): number {
+  return normalizeHue(rad * 180 / Math.PI - HUE_ANGLE_OFFSET_DEG)
+}
+
+function wrapRad(angle: number): number {
+  let a = (angle + Math.PI) % (Math.PI * 2)
+  if (a < 0)
+    a += Math.PI * 2
+  return a - Math.PI
+}
+
+function isLightRgb(color: RgbColor): boolean {
+  const luma = (0.299 * color.r + 0.587 * color.g + 0.114 * color.b) / 255
+  return luma >= 0.54
 }
 
 function toHex(value: string | number): string {
@@ -339,10 +683,10 @@ function hexToRgb(hex: string): RgbColor {
   }
 }
 
-function hsvToHex(color: HsvColor): string {
-  const h = normalizeHue(color.h)
-  const s = clamp01(color.s)
-  const v = clamp01(color.v)
+function hsvToRgb(hDeg: number, sRaw: number, vRaw: number): RgbColor {
+  const h = normalizeHue(hDeg)
+  const s = clamp01(sRaw)
+  const v = clamp01(vRaw)
   const c = v * s
   const x = c * (1 - Math.abs((h / 60) % 2 - 1))
   const m = v - c
@@ -363,7 +707,15 @@ function hsvToHex(color: HsvColor): string {
   else
     [r, g, b] = [c, 0, x]
 
-  return `#${toHexByte(r + m)}${toHexByte(g + m)}${toHexByte(b + m)}`
+  return {
+    r: Math.round(clamp01(r + m) * 255),
+    g: Math.round(clamp01(g + m) * 255),
+    b: Math.round(clamp01(b + m) * 255),
+  }
+}
+
+function hsvToHex(color: HsvColor): string {
+  return rgbToHex(hsvToRgb(color.h, color.s, color.v))
 }
 
 function rgbToHex(color: RgbColor): string {
@@ -394,23 +746,115 @@ function normalizeHue(value: number): number {
 </script>
 
 <template>
-  <div class="color-wheel-picker" :class="pickerClass">
-    <div v-if="visible.wheel" class="color-wheel-picker__pickers">
+  <div class="color-wheel-picker" :class="pickerClass" :data-wheel-style="activeWheelStyle">
+    <div v-if="visible.wheel" class="color-wheel-picker__modes" role="tablist" :aria-label="text.wheelStyle">
+      <button
+        v-for="option in styleOptions"
+        :key="option.id"
+        class="color-wheel-picker__mode"
+        :class="{ 'is-active': activeWheelStyle === option.id }"
+        type="button"
+        role="tab"
+        :aria-selected="activeWheelStyle === option.id"
+        :data-style="option.id"
+        @click="selectWheelStyle(option.id)"
+      >
+        <svg class="color-wheel-picker__mode-icon" viewBox="0 0 12 12" aria-hidden="true">
+          <circle cx="6" cy="6" r="4.8" fill="none" stroke="currentColor" stroke-width="1.2" />
+          <rect v-if="option.id === 'sai2'" x="3.5" y="3.5" width="5" height="5" fill="none" stroke="currentColor" stroke-width="1" />
+          <circle v-else-if="option.id === 'disc'" cx="6" cy="6" r="2.2" fill="currentColor" />
+          <rect v-else x="6.5" y="3.8" width="3" height="4.4" rx="0.5" fill="currentColor" />
+        </svg>
+        <span>{{ option.label }}</span>
+      </button>
+    </div>
+
+    <div v-if="visible.wheel && isUnifiedWheel" class="color-wheel-picker__unified-wrap">
+      <div
+        class="color-wheel-picker__unified"
+        :class="{ 'is-dragging-hue': activeDrag === 'hue', 'is-dragging-sv': activeDrag === 'sv' }"
+        :style="unifiedWheelStyle"
+        @pointerdown.prevent="beginUnifiedDrag"
+      >
+        <div
+          :id="hueId"
+          class="color-wheel-picker__wheel color-wheel-picker__wheel--ring"
+          role="slider"
+          tabindex="0"
+          :aria-label="text.hue"
+          :aria-valuemin="0"
+          :aria-valuemax="359"
+          :aria-valuenow="Math.round(hsv.h)"
+          :style="ringOuterStyle"
+          @keydown="onHueKeydown"
+        >
+          <span
+            class="color-wheel-picker__wheel-thumb"
+            :class="{ 'is-light': hueThumbIsLight, 'is-active': activeDrag === 'hue' }"
+            :style="hueThumbStyle"
+          />
+        </div>
+
+        <div
+          v-if="activeWheelStyle === 'sai2'"
+          :id="svId"
+          class="color-wheel-picker__sv color-wheel-picker__sv--inscribed"
+          role="group"
+          tabindex="0"
+          :aria-label="`${text.saturation} / ${text.value}`"
+          :style="unifiedSquareStyle"
+          @keydown="onSvKeydown"
+        >
+          <span class="color-wheel-picker__sv-saturation" />
+          <span class="color-wheel-picker__sv-value" />
+          <span
+            class="color-wheel-picker__sv-thumb"
+            :class="{ 'is-light': currentThumbIsLight, 'is-active': activeDrag === 'sv' }"
+            :style="svThumbStyle"
+          />
+        </div>
+
+        <div
+          v-else
+          :id="svId"
+          class="color-wheel-picker__sv color-wheel-picker__sv--disc"
+          role="group"
+          tabindex="0"
+          :aria-label="`${text.saturation} / ${text.value}`"
+          :style="discCanvasStyle"
+          @keydown="onSvKeydown"
+        >
+          <canvas ref="discCanvas" class="color-wheel-picker__disc-canvas" />
+          <span
+            class="color-wheel-picker__sv-thumb"
+            :class="{ 'is-light': currentThumbIsLight, 'is-active': activeDrag === 'sv' }"
+            :style="svThumbStyle"
+          />
+        </div>
+      </div>
+    </div>
+
+    <div v-else-if="visible.wheel" class="color-wheel-picker__pickers">
       <div
         :id="hueId"
         class="color-wheel-picker__wheel"
+        :class="{ 'is-dragging': activeDrag === 'hue' }"
         role="slider"
         tabindex="0"
         :aria-label="text.hue"
         :aria-valuemin="0"
         :aria-valuemax="359"
         :aria-valuenow="Math.round(hsv.h)"
-        :style="wheelStyle"
+        :style="classicRingStyle"
         @keydown="onHueKeydown"
         @pointerdown.prevent="beginHueDrag"
       >
         <span class="color-wheel-picker__wheel-hole" />
-        <span class="color-wheel-picker__wheel-thumb" :style="hueThumbStyle" />
+        <span
+          class="color-wheel-picker__wheel-thumb"
+          :class="{ 'is-light': hueThumbIsLight, 'is-active': activeDrag === 'hue' }"
+          :style="hueThumbStyle"
+        />
       </div>
 
       <div
@@ -419,13 +863,17 @@ function normalizeHue(value: number): number {
         role="group"
         tabindex="0"
         :aria-label="`${text.saturation} / ${text.value}`"
-        :style="svStyle"
+        :style="classicSvStyle"
         @keydown="onSvKeydown"
         @pointerdown.prevent="beginSvDrag"
       >
         <span class="color-wheel-picker__sv-saturation" />
         <span class="color-wheel-picker__sv-value" />
-        <span class="color-wheel-picker__sv-thumb" :style="svThumbStyle" />
+        <span
+          class="color-wheel-picker__sv-thumb"
+          :class="{ 'is-light': currentThumbIsLight, 'is-active': activeDrag === 'sv' }"
+          :style="svThumbStyle"
+        />
       </div>
     </div>
 
@@ -493,6 +941,70 @@ function normalizeHue(value: number): number {
   user-select: none;
 }
 
+.color-wheel-picker__modes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 3px;
+  padding: 2px;
+  margin-bottom: 8px;
+  border: 1px solid var(--saier-color-border, rgb(255 255 255 / 12%));
+  border-radius: 6px;
+  background: var(--saier-color-control-track, rgb(0 0 0 / 24%));
+}
+
+.color-wheel-picker__mode {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 22px;
+  padding-inline: 4px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--saier-color-text-muted, rgb(255 255 255 / 72%));
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.color-wheel-picker__mode:hover {
+  color: var(--saier-color-text, white);
+}
+
+.color-wheel-picker__mode.is-active {
+  border-color: var(--saier-color-border-strong, rgb(255 255 255 / 22%));
+  background: var(--saier-color-panel-raised, rgb(255 255 255 / 12%));
+  color: var(--saier-color-text, white);
+}
+
+.color-wheel-picker__mode-icon {
+  width: 11px;
+  height: 11px;
+  flex: none;
+}
+
+.color-wheel-picker__unified-wrap {
+  display: flex;
+  justify-content: center;
+}
+
+.color-wheel-picker__unified {
+  position: relative;
+  display: grid;
+  place-items: center;
+  touch-action: none;
+  cursor: grab;
+}
+
+.color-wheel-picker__unified.is-dragging-hue {
+  cursor: grabbing;
+}
+
+.color-wheel-picker__unified.is-dragging-sv {
+  cursor: crosshair;
+}
+
 .color-wheel-picker__pickers {
   display: grid;
   grid-template-columns: auto minmax(92px, 1fr);
@@ -503,31 +1015,74 @@ function normalizeHue(value: number): number {
 .color-wheel-picker__wheel {
   position: relative;
   border-radius: 50%;
-  background: conic-gradient(from 0deg, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00);
+  background: conic-gradient(from 300deg, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00);
+  box-shadow: inset 0 0 0 1px var(--saier-color-border-strong, rgb(255 255 255 / 20%));
   touch-action: none;
+  cursor: grab;
+}
+
+.color-wheel-picker__wheel.is-dragging {
+  cursor: grabbing;
+}
+
+.color-wheel-picker__wheel--ring {
+  position: absolute;
+  inset: 50% auto auto 50%;
+  transform: translate(-50%, -50%);
+}
+
+.color-wheel-picker__wheel--ring::after {
+  content: '';
+  position: absolute;
+  inset: var(--wheel-ring-inset, 18px);
+  border-radius: 50%;
+  background: var(--saier-color-panel-raised, rgb(30 30 32));
+  box-shadow: inset 0 0 0 1px var(--saier-color-border, rgb(255 255 255 / 14%));
+  pointer-events: none;
 }
 
 .color-wheel-picker__wheel-hole {
   position: absolute;
-  inset: 18px;
+  inset: var(--wheel-ring-inset, 18px);
   border-radius: 50%;
   background: var(--saier-color-panel-raised, rgb(30 30 32));
-  box-shadow: inset 0 0 0 1px var(--saier-color-border, rgb(255 255 255 / 10%));
+  box-shadow: inset 0 0 0 1px var(--saier-color-border, rgb(255 255 255 / 14%));
+  pointer-events: none;
 }
 
 .color-wheel-picker__wheel-thumb,
 .color-wheel-picker__sv-thumb {
   position: absolute;
-  width: 14px;
-  height: 14px;
-  border: 2px solid white;
+  z-index: 3;
+  width: 11px;
+  height: 11px;
+  border: 1.8px solid #fff;
   border-radius: 999px;
-  box-shadow: var(--saier-shadow-control, 0 1px 6px rgb(0 0 0 / 62%));
+  background: transparent;
+  box-shadow:
+    0 0 0 1px rgb(0 0 0 / 58%),
+    inset 0 0 0 1px rgb(0 0 0 / 28%);
   transform: translate(-50%, -50%);
+  pointer-events: none;
+  transition: transform 80ms ease;
+}
+
+.color-wheel-picker__wheel-thumb.is-light,
+.color-wheel-picker__sv-thumb.is-light {
+  border-color: rgb(24 26 30);
+  box-shadow:
+    0 0 0 1px rgb(255 255 255 / 72%),
+    inset 0 0 0 1px rgb(255 255 255 / 45%);
+}
+
+.color-wheel-picker__wheel-thumb.is-active,
+.color-wheel-picker__sv-thumb.is-active {
+  transform: translate(-50%, -50%) scale(1.18);
 }
 
 .color-wheel-picker__wheel:focus-visible,
 .color-wheel-picker__sv:focus-visible,
+.color-wheel-picker__mode:focus-visible,
 .color-wheel-picker__hex input:focus-visible,
 .color-wheel-picker__swatch:focus-visible {
   outline: 2px solid var(--saier-color-focus, rgb(96 165 250 / 78%));
@@ -538,15 +1093,42 @@ function normalizeHue(value: number): number {
   position: relative;
   min-width: 0;
   overflow: hidden;
-  border: 1px solid var(--saier-color-border, rgb(255 255 255 / 12%));
-  border-radius: 8px;
+  border: 1px solid var(--saier-color-border-strong, rgb(255 255 255 / 22%));
+  border-radius: 6px;
   touch-action: none;
+  cursor: crosshair;
+}
+
+.color-wheel-picker__sv--inscribed {
+  position: relative;
+  z-index: 2;
+  overflow: visible;
+  border-radius: 1px;
+}
+
+.color-wheel-picker__sv--disc {
+  position: relative;
+  z-index: 2;
+  overflow: visible;
+  border: none;
+  border-radius: 50%;
+}
+
+.color-wheel-picker__disc-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px var(--saier-color-border, rgb(255 255 255 / 16%));
+  pointer-events: none;
 }
 
 .color-wheel-picker__sv-saturation,
 .color-wheel-picker__sv-value {
   position: absolute;
   inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
 }
 
 .color-wheel-picker__sv-saturation {
@@ -626,19 +1208,17 @@ function normalizeHue(value: number): number {
     0 0 0 2px var(--saier-color-focus, rgb(96 165 250 / 70%));
 }
 
+.color-wheel-picker--compact .color-wheel-picker__modes {
+  margin-bottom: 6px;
+}
+
+.color-wheel-picker--compact .color-wheel-picker__mode {
+  height: 20px;
+}
+
 .color-wheel-picker--compact .color-wheel-picker__pickers {
   grid-template-columns: auto minmax(82px, 1fr);
   gap: 6px;
-}
-
-.color-wheel-picker--compact .color-wheel-picker__wheel-hole {
-  inset: 12px;
-}
-
-.color-wheel-picker--compact .color-wheel-picker__wheel-thumb,
-.color-wheel-picker--compact .color-wheel-picker__sv-thumb {
-  width: 12px;
-  height: 12px;
 }
 
 .color-wheel-picker--compact .color-wheel-picker__fields {

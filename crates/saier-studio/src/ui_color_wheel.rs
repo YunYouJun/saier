@@ -1,17 +1,28 @@
 use egui::{
-    Color32, ColorImage, CornerRadius, Pos2, Rect, RichText, Stroke, TextureOptions, Ui, Vec2,
+    Color32, ColorImage, CornerRadius, CursorIcon, Pos2, Rect, RichText, Shape, Stroke,
+    TextureOptions, Ui, Vec2,
 };
 
 use saier_studio::controller::{StudioAction, StudioViewModel};
+use saier_studio::prefs::ColorWheelStyle;
 use saier_studio::scratchpad::ScratchpadState;
 
 use crate::ui_icons::{paint_checker_circle, IconKind};
-use crate::ui_kit::{card_frame, pill_button, stroke_subtle, ThemePalette};
+use crate::ui_kit::{
+    card_frame, chevron_collapsing_icon, pill_button, stroke_subtle, studio_button,
+    studio_icon_button, ButtonSize, ButtonVariant, GlyphKind, ThemePalette,
+};
 
-const WHEEL_PX: usize = 384;
-const RING_OUTER: f32 = 0.48;
-const RING_INNER: f32 = 0.365;
-const DISC_RADIUS: f32 = 0.32;
+const WHEEL_PX: usize = 448;
+const RING_OUTER: f32 = 0.485;
+const RING_INNER: f32 = 0.382;
+const SQUARE_HALF: f32 = 0.256;
+const DISC_RADIUS: f32 = 0.340;
+const TRI_RADIUS: f32 = 0.352;
+
+/// -150° so Red (H=0) sits at 10 o'clock, Yellow (60°) at 12 o'clock, Green (120°) at 2 o'clock,
+/// Cyan (180°) at 4 o'clock, Blue (240°) at 6 o'clock, Magenta (300°) at 8 o'clock — matching SAI2.
+const HUE_ANGLE_OFFSET: f32 = -5.0 * std::f32::consts::FRAC_PI_6;
 
 const ILLUSTRATION_SWATCHES: [[f32; 4]; 12] = [
     [0.09, 0.10, 0.14, 1.0],
@@ -37,17 +48,50 @@ pub enum ColorPanelTab {
     Scratchpad,
 }
 
-/// Cached Procreate Classic HSV ring + inner SV disc texture & drag state + Scratchpad.
-#[derive(Default)]
+/// Which region of the color wheel owns the active pointer drag.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ActiveWheelDrag {
+    #[default]
+    None,
+    Ring,
+    Sv,
+}
+
+/// Cached multi-style HSV color wheel texture, drag state, persistent HSV, and Scratchpad.
 pub struct ColorWheelCache {
     pub active_tab: ColorPanelTab,
+    ring_base_pixels: Vec<u8>,
+    working_pixels: Vec<u8>,
     texture: Option<egui::TextureHandle>,
     last_hue_q: i32,
-    dragging_ring: bool,
-    dragging_disc: bool,
+    last_style: Option<ColorWheelStyle>,
+    cached_hsv: [f32; 3],
+    last_synced_rgb: Option<[f32; 3]>,
+    active_drag: ActiveWheelDrag,
+    last_drag_pos: Option<Pos2>,
     scratchpad: ScratchpadState,
     scratchpad_tex: Option<egui::TextureHandle>,
     scratchpad_rev: u64,
+}
+
+impl Default for ColorWheelCache {
+    fn default() -> Self {
+        Self {
+            active_tab: ColorPanelTab::default(),
+            ring_base_pixels: Vec::new(),
+            working_pixels: Vec::new(),
+            texture: None,
+            last_hue_q: -1,
+            last_style: None,
+            cached_hsv: [0.0, 0.85, 0.9],
+            last_synced_rgb: None,
+            active_drag: ActiveWheelDrag::None,
+            last_drag_pos: None,
+            scratchpad: ScratchpadState::default(),
+            scratchpad_tex: None,
+            scratchpad_rev: 0,
+        }
+    }
 }
 
 #[must_use]
@@ -84,61 +128,322 @@ pub fn rgb_to_hsv(r: f32, g: f32, b: f32) -> [f32; 3] {
     } else {
         ((r - g) / d + 4.0) / 6.0
     };
-    [h.clamp(0.0, 1.0), s.clamp(0.0, 1.0), v.clamp(0.0, 1.0)]
+    [h.rem_euclid(1.0), s.clamp(0.0, 1.0), v.clamp(0.0, 1.0)]
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn hue_to_angle(hue: f32) -> f32 {
+    hue.rem_euclid(1.0) * std::f32::consts::TAU + HUE_ANGLE_OFFSET
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn angle_to_hue(angle_rad: f32) -> f32 {
+    ((angle_rad - HUE_ANGLE_OFFSET) / std::f32::consts::TAU).rem_euclid(1.0)
+}
+
+#[inline]
+fn wrap_pi(angle: f32) -> f32 {
+    let tau = std::f32::consts::TAU;
+    let mut a = (angle + std::f32::consts::PI).rem_euclid(tau) - std::f32::consts::PI;
+    if a <= -std::f32::consts::PI {
+        a += tau;
+    }
+    a
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn square_pos_to_sv(dx: f32, dy: f32) -> (f32, f32) {
+    let s = ((dx + SQUARE_HALF) / (2.0 * SQUARE_HALF)).clamp(0.0, 1.0);
+    let v = (1.0 - (dy + SQUARE_HALF) / (2.0 * SQUARE_HALF)).clamp(0.0, 1.0);
+    (s, v)
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn sv_to_square_pos(s: f32, v: f32) -> (f32, f32) {
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let dx = (s * 2.0 - 1.0) * SQUARE_HALF;
+    let dy = (1.0 - v * 2.0) * SQUARE_HALF;
+    (dx, dy)
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn disc_pos_to_sv(dx: f32, dy: f32) -> (f32, f32) {
+    let r = dx.hypot(dy);
+    let scale = if r > DISC_RADIUS {
+        DISC_RADIUS / r
+    } else {
+        1.0
+    };
+    let nx = (dx * scale / DISC_RADIUS).clamp(-1.0, 1.0);
+    let ny = (dy * scale / DISC_RADIUS).clamp(-1.0, 1.0);
+    let v = ((1.0 - ny) * 0.5).clamp(0.0, 1.0);
+    let chord = (1.0 - ny * ny).max(1e-4).sqrt();
+    let s = ((nx / chord) * 0.5 + 0.5).clamp(0.0, 1.0);
+    (s, v)
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn sv_to_disc_pos(s: f32, v: f32) -> (f32, f32) {
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let ny = 1.0 - 2.0 * v;
+    let chord = (1.0 - ny * ny).max(0.0).sqrt();
+    let nx = (2.0 * s - 1.0) * chord;
+    (nx * DISC_RADIUS, ny * DISC_RADIUS)
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn triangle_vertices(hue: f32) -> ([f32; 2], [f32; 2], [f32; 2]) {
+    let a0 = hue_to_angle(hue);
+    let a1 = a0 + std::f32::consts::TAU / 3.0;
+    let a2 = a0 + 2.0 * std::f32::consts::TAU / 3.0;
+    let p_h = [a0.cos() * TRI_RADIUS, a0.sin() * TRI_RADIUS];
+    let p_w = [a1.cos() * TRI_RADIUS, a1.sin() * TRI_RADIUS];
+    let p_k = [a2.cos() * TRI_RADIUS, a2.sin() * TRI_RADIUS];
+    (p_h, p_w, p_k)
+}
+
+#[inline]
+fn barycentric(px: f32, py: f32, a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> (f32, f32, f32) {
+    let v0x = b[0] - a[0];
+    let v0y = b[1] - a[1];
+    let v1x = c[0] - a[0];
+    let v1y = c[1] - a[1];
+    let denom = v0x * v1y - v1x * v0y;
+    if denom.abs() < 1e-8 {
+        return (1.0, 0.0, 0.0);
+    }
+    let inv = 1.0 / denom;
+    let v2x = px - a[0];
+    let v2y = py - a[1];
+    let wb = (v2x * v1y - v1x * v2y) * inv;
+    let wc = (v0x * v2y - v2x * v0y) * inv;
+    let wa = 1.0 - wb - wc;
+    (wa, wb, wc)
+}
+
+#[inline]
+fn closest_point_on_segment(px: f32, py: f32, a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let len_sq = abx * abx + aby * aby;
+    if len_sq < 1e-10 {
+        return a;
+    }
+    let t = (((px - a[0]) * abx + (py - a[1]) * aby) / len_sq).clamp(0.0, 1.0);
+    [a[0] + abx * t, a[1] + aby * t]
+}
+
+#[inline]
+fn clamp_point_to_triangle(px: f32, py: f32, a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> [f32; 2] {
+    let (wa, wb, wc) = barycentric(px, py, a, b, c);
+    if wa >= 0.0 && wb >= 0.0 && wc >= 0.0 {
+        return [px, py];
+    }
+    let c0 = closest_point_on_segment(px, py, a, b);
+    let c1 = closest_point_on_segment(px, py, b, c);
+    let c2 = closest_point_on_segment(px, py, c, a);
+    let d0 = (px - c0[0]).powi(2) + (py - c0[1]).powi(2);
+    let d1 = (px - c1[0]).powi(2) + (py - c1[1]).powi(2);
+    let d2 = (px - c2[0]).powi(2) + (py - c2[1]).powi(2);
+    if d0 <= d1 && d0 <= d2 {
+        c0
+    } else if d1 <= d2 {
+        c1
+    } else {
+        c2
+    }
+}
+
+#[must_use]
+pub(crate) fn triangle_pos_to_sv(dx: f32, dy: f32, hue: f32, fallback_s: f32) -> (f32, f32) {
+    let (p_h, p_w, p_k) = triangle_vertices(hue);
+    let q = clamp_point_to_triangle(dx, dy, p_h, p_w, p_k);
+    let (mut w_h, mut w_w, mut w_k) = barycentric(q[0], q[1], p_h, p_w, p_k);
+    w_h = w_h.max(0.0);
+    w_w = w_w.max(0.0);
+    w_k = w_k.max(0.0);
+    let sum = (w_h + w_w + w_k).max(1e-6);
+    w_h /= sum;
+    w_w /= sum;
+    let v = (w_h + w_w).clamp(0.0, 1.0);
+    let s = if v > 1e-4 {
+        (w_h / v).clamp(0.0, 1.0)
+    } else {
+        fallback_s.clamp(0.0, 1.0)
+    };
+    (s, v)
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn sv_to_triangle_pos(s: f32, v: f32, hue: f32) -> (f32, f32) {
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let (p_h, p_w, p_k) = triangle_vertices(hue);
+    let w_h = s * v;
+    let w_w = (1.0 - s) * v;
+    let w_k = 1.0 - v;
+    (
+        w_h * p_h[0] + w_w * p_w[0] + w_k * p_k[0],
+        w_h * p_h[1] + w_w * p_w[1] + w_k * p_k[1],
+    )
+}
+
+fn sv_to_norm_pos(style: ColorWheelStyle, h: f32, s: f32, v: f32) -> (f32, f32) {
+    match style {
+        ColorWheelStyle::Sai2Square => sv_to_square_pos(s, v),
+        ColorWheelStyle::ProcreateDisc => sv_to_disc_pos(s, v),
+        ColorWheelStyle::Triangle => sv_to_triangle_pos(s, v, h),
+    }
+}
+
+fn norm_pos_to_sv(style: ColorWheelStyle, dx: f32, dy: f32, h: f32, fallback_s: f32) -> (f32, f32) {
+    match style {
+        ColorWheelStyle::Sai2Square => square_pos_to_sv(dx, dy),
+        ColorWheelStyle::ProcreateDisc => disc_pos_to_sv(dx, dy),
+        ColorWheelStyle::Triangle => triangle_pos_to_sv(dx, dy, h, fallback_s),
+    }
+}
+
+#[must_use]
+pub(crate) fn classify_wheel_hit(dx: f32, dy: f32, style: ColorWheelStyle) -> ActiveWheelDrag {
+    let r = dx.hypot(dy);
+    if r > RING_OUTER + 0.035 {
+        return ActiveWheelDrag::None;
+    }
+    match style {
+        ColorWheelStyle::Sai2Square => {
+            if dx.abs() <= SQUARE_HALF && dy.abs() <= SQUARE_HALF {
+                ActiveWheelDrag::Sv
+            } else if r >= RING_INNER - 0.025 {
+                ActiveWheelDrag::Ring
+            } else {
+                ActiveWheelDrag::Sv
+            }
+        }
+        ColorWheelStyle::ProcreateDisc => {
+            if r <= DISC_RADIUS + 0.015 {
+                ActiveWheelDrag::Sv
+            } else if r >= (RING_INNER + DISC_RADIUS) * 0.5 {
+                ActiveWheelDrag::Ring
+            } else {
+                ActiveWheelDrag::Sv
+            }
+        }
+        ColorWheelStyle::Triangle => {
+            if r < RING_INNER - 0.015 {
+                ActiveWheelDrag::Sv
+            } else {
+                ActiveWheelDrag::Ring
+            }
+        }
+    }
 }
 
 impl ColorWheelCache {
-    fn ensure_texture(&mut self, ctx: &egui::Context, hue: f32) -> &egui::TextureHandle {
-        let hue_q = (hue * 720.0).round() as i32;
-        if self.texture.is_none() || self.last_hue_q != hue_q {
-            let img = render_wheel_image(hue);
+    /// Synchronizes cached HSV from external model RGB while preserving hue on achromatic colors
+    /// and avoiding floating-point drift on echoes of values emitted by this widget.
+    pub(crate) fn sync_hsv_from_rgb(&mut self, rgb: [f32; 3]) -> [f32; 3] {
+        let eps = 1.5 / 255.0;
+        if let Some(prev) = self.last_synced_rgb {
+            if (prev[0] - rgb[0]).abs() <= eps
+                && (prev[1] - rgb[1]).abs() <= eps
+                && (prev[2] - rgb[2]).abs() <= eps
+            {
+                return self.cached_hsv;
+            }
+        }
+        let [nh, ns, nv] = rgb_to_hsv(rgb[0], rgb[1], rgb[2]);
+        let h = if ns < 1e-4 || nv < 1e-4 {
+            self.cached_hsv[0]
+        } else {
+            nh
+        };
+        let s = if nv < 1e-4 { self.cached_hsv[1] } else { ns };
+        self.cached_hsv = [h, s, nv];
+        self.last_synced_rgb = Some(rgb);
+        self.cached_hsv
+    }
+
+    fn set_hsv_internal(&mut self, hsv: [f32; 3]) -> [f32; 3] {
+        let h = hsv[0].rem_euclid(1.0);
+        let s = hsv[1].clamp(0.0, 1.0);
+        let v = hsv[2].clamp(0.0, 1.0);
+        let rgb = hsv_to_rgb(h, s, v);
+        self.cached_hsv = [h, s, v];
+        self.last_synced_rgb = Some(rgb);
+        rgb
+    }
+
+    fn ensure_ring_base(&mut self) {
+        let expected_len = WHEEL_PX * WHEEL_PX * 4;
+        if self.ring_base_pixels.len() == expected_len {
+            return;
+        }
+        self.ring_base_pixels = build_ring_base_pixels();
+        self.working_pixels = self.ring_base_pixels.clone();
+    }
+
+    fn ensure_texture(
+        &mut self,
+        ctx: &egui::Context,
+        style: ColorWheelStyle,
+        hue: f32,
+    ) -> &egui::TextureHandle {
+        self.ensure_ring_base();
+        let hue_q = (hue.rem_euclid(1.0) * 1440.0).round() as i32;
+        if self.texture.is_none() || self.last_hue_q != hue_q || self.last_style != Some(style) {
+            self.working_pixels.copy_from_slice(&self.ring_base_pixels);
+            match style {
+                ColorWheelStyle::Sai2Square => rasterize_sv_square(&mut self.working_pixels, hue),
+                ColorWheelStyle::ProcreateDisc => rasterize_sv_disc(&mut self.working_pixels, hue),
+                ColorWheelStyle::Triangle => rasterize_sv_triangle(&mut self.working_pixels, hue),
+            }
+            let img =
+                ColorImage::from_rgba_unmultiplied([WHEEL_PX, WHEEL_PX], &self.working_pixels);
             match &mut self.texture {
                 Some(tex) => tex.set(img, TextureOptions::LINEAR),
                 None => {
                     self.texture = Some(ctx.load_texture(
-                        "saier_procreate_color_wheel",
+                        "saier_multi_style_color_wheel",
                         img,
                         TextureOptions::LINEAR,
                     ));
                 }
             }
             self.last_hue_q = hue_q;
+            self.last_style = Some(style);
         }
         self.texture.as_ref().expect("wheel texture initialized")
     }
 }
 
-fn render_wheel_image(hue: f32) -> ColorImage {
+fn build_ring_base_pixels() -> Vec<u8> {
     let mut pixels = vec![0u8; WHEEL_PX * WHEEL_PX * 4];
     let size_f = WHEEL_PX as f32;
-    let aa = 1.35 / size_f;
+    let aa = 1.25 / size_f;
 
     for py in 0..WHEEL_PX {
         let vy = ((py as f32 + 0.5) / size_f) - 0.5;
         for px in 0..WHEEL_PX {
             let ux = ((px as f32 + 0.5) / size_f) - 0.5;
             let r = ux.hypot(vy);
-            let idx = (py * WHEEL_PX + px) * 4;
-
             if r >= RING_INNER - aa && r <= RING_OUTER + aa {
                 let outer_a = ((RING_OUTER + aa - r) / (2.0 * aa)).clamp(0.0, 1.0);
                 let inner_a = ((r - (RING_INNER - aa)) / (2.0 * aa)).clamp(0.0, 1.0);
                 let alpha = outer_a.min(inner_a);
-                let angle = vy.atan2(ux);
-                let ring_h = (angle / std::f32::consts::TAU).rem_euclid(1.0);
+                let ring_h = angle_to_hue(vy.atan2(ux));
                 let rgb = hsv_to_rgb(ring_h, 1.0, 1.0);
-                pixels[idx] = (rgb[0] * 255.0).round() as u8;
-                pixels[idx + 1] = (rgb[1] * 255.0).round() as u8;
-                pixels[idx + 2] = (rgb[2] * 255.0).round() as u8;
-                pixels[idx + 3] = (alpha * 255.0).round() as u8;
-            } else if r <= DISC_RADIUS + aa {
-                let alpha = ((DISC_RADIUS + aa - r) / (2.0 * aa)).clamp(0.0, 1.0);
-                let nx = (ux / DISC_RADIUS).clamp(-1.0, 1.0);
-                let ny = (vy / DISC_RADIUS).clamp(-1.0, 1.0);
-                let v = ((1.0 - ny) * 0.5).clamp(0.0, 1.0);
-                let chord = (1.0 - ny * ny).max(1e-4).sqrt();
-                let s = ((nx / chord) * 0.5 + 0.5).clamp(0.0, 1.0);
-                let rgb = hsv_to_rgb(hue, s, v);
+                let idx = (py * WHEEL_PX + px) * 4;
                 pixels[idx] = (rgb[0] * 255.0).round() as u8;
                 pixels[idx + 1] = (rgb[1] * 255.0).round() as u8;
                 pixels[idx + 2] = (rgb[2] * 255.0).round() as u8;
@@ -146,8 +451,250 @@ fn render_wheel_image(hue: f32) -> ColorImage {
             }
         }
     }
+    pixels
+}
 
-    ColorImage::from_rgba_unmultiplied([WHEEL_PX, WHEEL_PX], &pixels)
+fn rasterize_sv_square(pixels: &mut [u8], hue: f32) {
+    let size_f = WHEEL_PX as f32;
+    let aa = 1.0 / size_f;
+    let pure = hsv_to_rgb(hue, 1.0, 1.0);
+    let min_px = (((0.5 - SQUARE_HALF - aa) * size_f).floor() as isize).max(0) as usize;
+    let max_px =
+        (((0.5 + SQUARE_HALF + aa) * size_f).ceil() as isize).min(WHEEL_PX as isize - 1) as usize;
+
+    for py in min_px..=max_px {
+        let vy = ((py as f32 + 0.5) / size_f) - 0.5;
+        let dy_edge = SQUARE_HALF - vy.abs();
+        let ay = ((dy_edge + aa) / (2.0 * aa)).clamp(0.0, 1.0);
+        if ay <= 0.0 {
+            continue;
+        }
+        let v = (1.0 - (vy + SQUARE_HALF) / (2.0 * SQUARE_HALF)).clamp(0.0, 1.0);
+        for px in min_px..=max_px {
+            let ux = ((px as f32 + 0.5) / size_f) - 0.5;
+            let dx_edge = SQUARE_HALF - ux.abs();
+            let ax = ((dx_edge + aa) / (2.0 * aa)).clamp(0.0, 1.0);
+            let alpha = ax.min(ay);
+            if alpha <= 0.0 {
+                continue;
+            }
+            let s = ((ux + SQUARE_HALF) / (2.0 * SQUARE_HALF)).clamp(0.0, 1.0);
+            let base = 1.0 - s;
+            let r = v * (base + s * pure[0]);
+            let g = v * (base + s * pure[1]);
+            let b = v * (base + s * pure[2]);
+            let idx = (py * WHEEL_PX + px) * 4;
+            pixels[idx] = (r * 255.0).round() as u8;
+            pixels[idx + 1] = (g * 255.0).round() as u8;
+            pixels[idx + 2] = (b * 255.0).round() as u8;
+            pixels[idx + 3] = (alpha * 255.0).round() as u8;
+        }
+    }
+}
+
+fn rasterize_sv_disc(pixels: &mut [u8], hue: f32) {
+    let size_f = WHEEL_PX as f32;
+    let aa = 1.25 / size_f;
+    let pure = hsv_to_rgb(hue, 1.0, 1.0);
+    let min_px = (((0.5 - DISC_RADIUS - aa) * size_f).floor() as isize).max(0) as usize;
+    let max_px =
+        (((0.5 + DISC_RADIUS + aa) * size_f).ceil() as isize).min(WHEEL_PX as isize - 1) as usize;
+
+    for py in min_px..=max_px {
+        let vy = ((py as f32 + 0.5) / size_f) - 0.5;
+        let ny = (vy / DISC_RADIUS).clamp(-1.0, 1.0);
+        let v = ((1.0 - ny) * 0.5).clamp(0.0, 1.0);
+        let chord = (1.0 - ny * ny).max(1e-4).sqrt();
+        for px in min_px..=max_px {
+            let ux = ((px as f32 + 0.5) / size_f) - 0.5;
+            let r = ux.hypot(vy);
+            if r > DISC_RADIUS + aa {
+                continue;
+            }
+            let alpha = ((DISC_RADIUS + aa - r) / (2.0 * aa)).clamp(0.0, 1.0);
+            let nx = (ux / DISC_RADIUS).clamp(-1.0, 1.0);
+            let s = ((nx / chord) * 0.5 + 0.5).clamp(0.0, 1.0);
+            let base = 1.0 - s;
+            let idx = (py * WHEEL_PX + px) * 4;
+            pixels[idx] = (v * (base + s * pure[0]) * 255.0).round() as u8;
+            pixels[idx + 1] = (v * (base + s * pure[1]) * 255.0).round() as u8;
+            pixels[idx + 2] = (v * (base + s * pure[2]) * 255.0).round() as u8;
+            pixels[idx + 3] = (alpha * 255.0).round() as u8;
+        }
+    }
+}
+
+fn rasterize_sv_triangle(pixels: &mut [u8], hue: f32) {
+    let size_f = WHEEL_PX as f32;
+    let aa = 1.25 / size_f;
+    let pure = hsv_to_rgb(hue, 1.0, 1.0);
+    let (p_h, p_w, p_k) = triangle_vertices(hue);
+
+    let min_x = p_h[0].min(p_w[0]).min(p_k[0]) - aa;
+    let max_x = p_h[0].max(p_w[0]).max(p_k[0]) + aa;
+    let min_y = p_h[1].min(p_w[1]).min(p_k[1]) - aa;
+    let max_y = p_h[1].max(p_w[1]).max(p_k[1]) + aa;
+
+    let x0 = (((min_x + 0.5) * size_f).floor() as isize).max(0) as usize;
+    let x1 = (((max_x + 0.5) * size_f).ceil() as isize).min(WHEEL_PX as isize - 1) as usize;
+    let y0 = (((min_y + 0.5) * size_f).floor() as isize).max(0) as usize;
+    let y1 = (((max_y + 0.5) * size_f).ceil() as isize).min(WHEEL_PX as isize - 1) as usize;
+
+    let edge_len = (p_w[0] - p_h[0]).hypot(p_w[1] - p_h[1]).max(1e-6);
+    let inv_edge = 1.0 / edge_len;
+    let e0 = [p_w[0] - p_h[0], p_w[1] - p_h[1]];
+    let e1 = [p_k[0] - p_w[0], p_k[1] - p_w[1]];
+    let e2 = [p_h[0] - p_k[0], p_h[1] - p_k[1]];
+
+    for py in y0..=y1 {
+        let vy = ((py as f32 + 0.5) / size_f) - 0.5;
+        for px in x0..=x1 {
+            let ux = ((px as f32 + 0.5) / size_f) - 0.5;
+            let d0 = (e0[0] * (vy - p_h[1]) - e0[1] * (ux - p_h[0])) * inv_edge;
+            let d1 = (e1[0] * (vy - p_w[1]) - e1[1] * (ux - p_w[0])) * inv_edge;
+            let d2 = (e2[0] * (vy - p_k[1]) - e2[1] * (ux - p_k[0])) * inv_edge;
+            let min_d = d0.min(d1).min(d2);
+            if min_d < -aa {
+                continue;
+            }
+            let alpha = ((min_d + aa) / (2.0 * aa)).clamp(0.0, 1.0);
+            let (mut w_h, mut w_w, mut w_k) = barycentric(ux, vy, p_h, p_w, p_k);
+            w_h = w_h.max(0.0);
+            w_w = w_w.max(0.0);
+            w_k = w_k.max(0.0);
+            let sum = (w_h + w_w + w_k).max(1e-6);
+            w_h /= sum;
+            w_w /= sum;
+            let r = (w_h * pure[0] + w_w).clamp(0.0, 1.0);
+            let g = (w_h * pure[1] + w_w).clamp(0.0, 1.0);
+            let b = (w_h * pure[2] + w_w).clamp(0.0, 1.0);
+            let idx = (py * WHEEL_PX + px) * 4;
+            pixels[idx] = (r * 255.0).round() as u8;
+            pixels[idx + 1] = (g * 255.0).round() as u8;
+            pixels[idx + 2] = (b * 255.0).round() as u8;
+            pixels[idx + 3] = (alpha * 255.0).round() as u8;
+        }
+    }
+}
+
+/// Luminance-adaptive hollow double-ring reticle so the exact picked color remains visible inside.
+fn paint_hollow_reticle(
+    painter: &egui::Painter,
+    center: Pos2,
+    base_radius: f32,
+    underlying_rgb: [f32; 3],
+    is_active: bool,
+) {
+    let luma = 0.299 * underlying_rgb[0] + 0.587 * underlying_rgb[1] + 0.114 * underlying_rgb[2];
+    let radius = base_radius + if is_active { 1.4 } else { 0.0 };
+    let (inner_color, outer_color) = if luma >= 0.54 {
+        (
+            Color32::from_rgb(24, 26, 30),
+            Color32::from_white_alpha(200),
+        )
+    } else {
+        (Color32::WHITE, Color32::from_black_alpha(175))
+    };
+    painter.circle_stroke(center, radius + 1.15, Stroke::new(1.1, outer_color));
+    painter.circle_stroke(center, radius, Stroke::new(1.8, inner_color));
+}
+
+fn paint_wheel_style_icon(
+    painter: &egui::Painter,
+    center: Pos2,
+    style: ColorWheelStyle,
+    color: Color32,
+) {
+    let r = 4.6;
+    let stroke = Stroke::new(1.15, color);
+    painter.circle_stroke(center, r, stroke);
+    match style {
+        ColorWheelStyle::Sai2Square => {
+            let s = 2.6;
+            painter.rect_stroke(
+                Rect::from_center_size(center, Vec2::splat(s * 2.0)),
+                CornerRadius::ZERO,
+                Stroke::new(1.0, color),
+                egui::StrokeKind::Middle,
+            );
+        }
+        ColorWheelStyle::ProcreateDisc => {
+            painter.circle_filled(center, 2.3, color.linear_multiply(0.85));
+        }
+        ColorWheelStyle::Triangle => {
+            let pts = [
+                Pos2::new(center.x, center.y - 3.1),
+                Pos2::new(center.x + 2.8, center.y + 2.1),
+                Pos2::new(center.x - 2.8, center.y + 2.1),
+            ];
+            painter.add(Shape::closed_line(pts.to_vec(), Stroke::new(1.0, color)));
+        }
+    }
+}
+
+fn render_style_switcher(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    actions: &mut Vec<StudioAction>,
+) {
+    let loc = vm.locale;
+    let current = vm.color_wheel_style;
+    let avail_w = ui.available_width();
+    let btn_w = ((avail_w - 8.0) / 3.0).floor().max(48.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (style, label) in [
+            (ColorWheelStyle::Sai2Square, loc.pick("方块", "Square")),
+            (ColorWheelStyle::ProcreateDisc, loc.pick("圆盘", "Disc")),
+            (ColorWheelStyle::Triangle, loc.pick("三角", "Triangle")),
+        ] {
+            let active = current == style;
+            let fg = if active { p.accent } else { p.text_muted };
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(btn_w, 20.0), egui::Sense::click());
+            let fill = if active {
+                p.accent_fill
+            } else if resp.hovered() {
+                p.ghost_hover
+            } else {
+                p.well_bg
+            };
+            let border = if active {
+                p.accent
+            } else if resp.hovered() {
+                p.border_control_hover
+            } else {
+                p.border_subtle
+            };
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(p.control_radius), fill);
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(p.control_radius),
+                Stroke::new(1.0, border),
+                egui::StrokeKind::Inside,
+            );
+            let icon_center = Pos2::new(rect.min.x + 13.0, rect.center().y);
+            paint_wheel_style_icon(ui.painter(), icon_center, style, fg);
+            ui.painter().text(
+                Pos2::new(icon_center.x + 9.0, rect.center().y),
+                egui::Align2::LEFT_CENTER,
+                label,
+                egui::FontId::proportional(10.0),
+                if active { p.accent } else { p.text_primary },
+            );
+            let tip = match style {
+                ColorWheelStyle::Sai2Square => {
+                    loc.pick("SAI2 内接方块色轮", "SAI2 Inscribed Square Wheel")
+                }
+                ColorWheelStyle::ProcreateDisc => loc.pick("圆盘色轮", "Circular SV Disc Wheel"),
+                ColorWheelStyle::Triangle => loc.pick("三角色轮", "Triangular SV Wheel"),
+            };
+            if resp.on_hover_text(tip).clicked() && current != style {
+                actions.push(StudioAction::SetColorWheelStyle(style));
+            }
+        }
+    });
 }
 
 fn render_fg_bg_strip(
@@ -253,7 +800,8 @@ pub(crate) fn render_color_popover(
     let text_muted = p.text_muted;
     let border = p.border_subtle;
     let accent = p.accent;
-    let [mut h, mut s, mut v] = rgb_to_hsv(vm.color[0], vm.color[1], vm.color[2]);
+    let style = vm.color_wheel_style;
+    let [mut h, mut s, mut v] = cache.sync_hsv_from_rgb([vm.color[0], vm.color[1], vm.color[2]]);
 
     let loc = vm.locale;
     let avail_w = ui.available_width();
@@ -285,10 +833,12 @@ pub(crate) fn render_color_popover(
 
     match cache.active_tab {
         ColorPanelTab::Wheel => {
-            // Classic Hue Ring + Inner SV Disc centered in the docked slot
+            render_style_switcher(ui, p, vm, actions);
+            ui.add_space(4.0);
+
             let wheel_size = wheel_size
-                .min((avail_w - 8.0).max(116.0))
-                .clamp(116.0, 188.0);
+                .min((avail_w - 8.0).max(120.0))
+                .clamp(120.0, 212.0);
             let mut wheel_rect = Rect::NOTHING;
             let mut resp_opt = None;
             ui.vertical_centered(|ui| {
@@ -298,7 +848,120 @@ pub(crate) fn render_color_popover(
                 resp_opt = Some(resp);
             });
             let resp = resp_opt.expect("wheel response");
-            let tex_id = cache.ensure_texture(ui.ctx(), h).id();
+            let center = wheel_rect.center();
+
+            let (primary_down, primary_pressed, shift_held, pointer_pos) = ui.input(|i| {
+                (
+                    i.pointer.primary_down(),
+                    i.pointer.primary_pressed(),
+                    i.modifiers.shift,
+                    i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
+                )
+            });
+
+            // Zero-latency pointer-down capture & strict zone locking
+            if cache.active_drag == ActiveWheelDrag::None
+                && (primary_pressed
+                    && (resp.is_pointer_button_down_on()
+                        || resp.clicked_by(egui::PointerButton::Primary))
+                    || resp.drag_started_by(egui::PointerButton::Primary))
+            {
+                if let Some(pos) = resp.interact_pointer_pos().or(pointer_pos) {
+                    let dx = (pos.x - center.x) / wheel_size;
+                    let dy = (pos.y - center.y) / wheel_size;
+                    let hit = classify_wheel_hit(dx, dy, style);
+                    if hit != ActiveWheelDrag::None {
+                        cache.active_drag = hit;
+                        cache.last_drag_pos = Some(pos);
+                        if hit == ActiveWheelDrag::Ring {
+                            h = angle_to_hue(dy.atan2(dx));
+                        } else {
+                            let (ns, nv) = norm_pos_to_sv(style, dx, dy, h, s);
+                            s = ns;
+                            v = nv;
+                        }
+                        let rgb = cache.set_hsv_internal([h, s, v]);
+                        actions.push(StudioAction::SetColor([rgb[0], rgb[1], rgb[2], 1.0]));
+                    }
+                }
+            } else if cache.active_drag != ActiveWheelDrag::None && primary_down {
+                if let Some(pos) = pointer_pos {
+                    let dx = (pos.x - center.x) / wheel_size;
+                    let dy = (pos.y - center.y) / wheel_size;
+                    if shift_held {
+                        if let Some(prev) = cache.last_drag_pos {
+                            match cache.active_drag {
+                                ActiveWheelDrag::Ring => {
+                                    let pdx = (prev.x - center.x) / wheel_size;
+                                    let pdy = (prev.y - center.y) / wheel_size;
+                                    let delta_a = wrap_pi(dy.atan2(dx) - pdy.atan2(pdx));
+                                    h = (h + (delta_a * 0.25) / std::f32::consts::TAU)
+                                        .rem_euclid(1.0);
+                                }
+                                ActiveWheelDrag::Sv => {
+                                    let (cur_nx, cur_ny) = sv_to_norm_pos(style, h, s, v);
+                                    let step_x = ((pos.x - prev.x) / wheel_size) * 0.25;
+                                    let step_y = ((pos.y - prev.y) / wheel_size) * 0.25;
+                                    let (ns, nv) = norm_pos_to_sv(
+                                        style,
+                                        cur_nx + step_x,
+                                        cur_ny + step_y,
+                                        h,
+                                        s,
+                                    );
+                                    s = ns;
+                                    v = nv;
+                                }
+                                ActiveWheelDrag::None => {}
+                            }
+                        }
+                    } else {
+                        match cache.active_drag {
+                            ActiveWheelDrag::Ring => {
+                                h = angle_to_hue(dy.atan2(dx));
+                            }
+                            ActiveWheelDrag::Sv => {
+                                let (ns, nv) = norm_pos_to_sv(style, dx, dy, h, s);
+                                s = ns;
+                                v = nv;
+                            }
+                            ActiveWheelDrag::None => {}
+                        }
+                    }
+                    let rgb = cache.set_hsv_internal([h, s, v]);
+                    actions.push(StudioAction::SetColor([rgb[0], rgb[1], rgb[2], 1.0]));
+                    cache.last_drag_pos = Some(pos);
+                }
+            }
+
+            if !primary_down || resp.drag_stopped() {
+                cache.active_drag = ActiveWheelDrag::None;
+                cache.last_drag_pos = None;
+            }
+
+            // Contextual cursor feedback
+            match cache.active_drag {
+                ActiveWheelDrag::Ring => ui.ctx().set_cursor_icon(CursorIcon::Grabbing),
+                ActiveWheelDrag::Sv => ui.ctx().set_cursor_icon(CursorIcon::Crosshair),
+                ActiveWheelDrag::None => {
+                    if resp.hovered() {
+                        if let Some(pos) = resp.hover_pos() {
+                            let dx = (pos.x - center.x) / wheel_size;
+                            let dy = (pos.y - center.y) / wheel_size;
+                            match classify_wheel_hit(dx, dy, style) {
+                                ActiveWheelDrag::Ring => ui.ctx().set_cursor_icon(CursorIcon::Grab),
+                                ActiveWheelDrag::Sv => {
+                                    ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+                                }
+                                ActiveWheelDrag::None => {}
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Draw cached wheel texture
+            let tex_id = cache.ensure_texture(ui.ctx(), style, h).id();
             ui.painter().image(
                 tex_id,
                 wheel_rect,
@@ -306,85 +969,98 @@ pub(crate) fn render_color_popover(
                 Color32::WHITE,
             );
 
-            if resp.drag_started() || resp.clicked() {
-                if let Some(pos) = resp.interact_pointer_pos() {
-                    let dx = (pos.x - wheel_rect.center().x) / wheel_size;
-                    let dy = (pos.y - wheel_rect.center().y) / wheel_size;
-                    let r = dx.hypot(dy);
-                    if r >= (RING_INNER + DISC_RADIUS) * 0.5 {
-                        cache.dragging_ring = true;
-                        cache.dragging_disc = false;
-                    } else {
-                        cache.dragging_disc = true;
-                        cache.dragging_ring = false;
-                    }
+            // Crisp semantic hairlines matching ThemePalette (zero hardcoded RGB)
+            let hairline_outer = Stroke::new(1.0, p.border_control);
+            let hairline_inner = Stroke::new(1.0, p.border_subtle);
+            ui.painter()
+                .circle_stroke(center, RING_OUTER * wheel_size, hairline_outer);
+            ui.painter()
+                .circle_stroke(center, RING_INNER * wheel_size, hairline_inner);
+            match style {
+                ColorWheelStyle::Sai2Square => {
+                    let sq_rect =
+                        Rect::from_center_size(center, Vec2::splat(SQUARE_HALF * 2.0 * wheel_size));
+                    ui.painter().rect_stroke(
+                        sq_rect,
+                        CornerRadius::ZERO,
+                        hairline_outer,
+                        egui::StrokeKind::Outside,
+                    );
+                }
+                ColorWheelStyle::ProcreateDisc => {
+                    ui.painter()
+                        .circle_stroke(center, DISC_RADIUS * wheel_size, hairline_inner);
+                }
+                ColorWheelStyle::Triangle => {
+                    let (p_h, p_w, p_k) = triangle_vertices(h);
+                    let pts = vec![
+                        Pos2::new(
+                            center.x + p_h[0] * wheel_size,
+                            center.y + p_h[1] * wheel_size,
+                        ),
+                        Pos2::new(
+                            center.x + p_w[0] * wheel_size,
+                            center.y + p_w[1] * wheel_size,
+                        ),
+                        Pos2::new(
+                            center.x + p_k[0] * wheel_size,
+                            center.y + p_k[1] * wheel_size,
+                        ),
+                    ];
+                    ui.painter().add(Shape::closed_line(pts, hairline_outer));
                 }
             }
-            if resp.drag_stopped() {
-                cache.dragging_ring = false;
-                cache.dragging_disc = false;
-            }
 
-            if (resp.dragged() || resp.clicked()) && (cache.dragging_ring || cache.dragging_disc) {
-                if let Some(pos) = resp.interact_pointer_pos() {
-                    let dx = (pos.x - wheel_rect.center().x) / wheel_size;
-                    let dy = (pos.y - wheel_rect.center().y) / wheel_size;
-                    if cache.dragging_ring {
-                        h = (dy.atan2(dx) / std::f32::consts::TAU).rem_euclid(1.0);
-                    } else {
-                        let r = dx.hypot(dy);
-                        let scale = if r > DISC_RADIUS {
-                            DISC_RADIUS / r
-                        } else {
-                            1.0
-                        };
-                        let nx = (dx * scale / DISC_RADIUS).clamp(-1.0, 1.0);
-                        let ny = (dy * scale / DISC_RADIUS).clamp(-1.0, 1.0);
-                        v = ((1.0 - ny) * 0.5).clamp(0.0, 1.0);
-                        let chord = (1.0 - ny * ny).max(1e-4).sqrt();
-                        s = ((nx / chord) * 0.5 + 0.5).clamp(0.0, 1.0);
-                    }
-                    let rgb = hsv_to_rgb(h, s, v);
-                    actions.push(StudioAction::SetColor([rgb[0], rgb[1], rgb[2], 1.0]));
-                }
-            }
-
-            // Ring selector dot
+            // Ring luminance-adaptive hollow reticle
             let ring_mid = (RING_INNER + RING_OUTER) * 0.5 * wheel_size;
-            let angle = h * std::f32::consts::TAU;
+            let ring_angle = hue_to_angle(h);
             let ring_dot = Pos2::new(
-                wheel_rect.center().x + angle.cos() * ring_mid,
-                wheel_rect.center().y + angle.sin() * ring_mid,
+                center.x + ring_angle.cos() * ring_mid,
+                center.y + ring_angle.sin() * ring_mid,
             );
-            ui.painter()
-                .circle_stroke(ring_dot, 6.0, Stroke::new(2.0, Color32::WHITE));
-            ui.painter().circle_stroke(
+            let pure_rgb = hsv_to_rgb(h, 1.0, 1.0);
+            paint_hollow_reticle(
+                ui.painter(),
                 ring_dot,
-                7.2,
-                Stroke::new(1.0, Color32::from_black_alpha(150)),
+                5.4,
+                pure_rgb,
+                cache.active_drag == ActiveWheelDrag::Ring,
             );
 
-            // Disc selector dot
-            let ny = 1.0 - 2.0 * v;
-            let chord = (1.0 - ny * ny).max(0.0).sqrt();
-            let nx = (2.0 * s - 1.0) * chord;
-            let disc_dot = Pos2::new(
-                wheel_rect.center().x + nx * DISC_RADIUS * wheel_size,
-                wheel_rect.center().y + ny * DISC_RADIUS * wheel_size,
+            // SV luminance-adaptive hollow reticle
+            let (sv_nx, sv_ny) = sv_to_norm_pos(style, h, s, v);
+            let sv_dot = Pos2::new(center.x + sv_nx * wheel_size, center.y + sv_ny * wheel_size);
+            let current_rgb = hsv_to_rgb(h, s, v);
+            paint_hollow_reticle(
+                ui.painter(),
+                sv_dot,
+                5.2,
+                current_rgb,
+                cache.active_drag == ActiveWheelDrag::Sv,
             );
-            let dot_fill = Color32::from_rgb(
-                (vm.color[0] * 255.0).round() as u8,
-                (vm.color[1] * 255.0).round() as u8,
-                (vm.color[2] * 255.0).round() as u8,
-            );
-            ui.painter().circle_filled(disc_dot, 6.0, dot_fill);
-            ui.painter()
-                .circle_stroke(disc_dot, 6.5, Stroke::new(2.0, Color32::WHITE));
-            ui.painter().circle_stroke(
-                disc_dot,
-                7.6,
-                Stroke::new(1.0, Color32::from_black_alpha(150)),
-            );
+
+            // Right-click context menu for quick wheel style switching
+            resp.context_menu(|ui| {
+                for (opt, label) in [
+                    (
+                        ColorWheelStyle::Sai2Square,
+                        loc.pick("SAI2 方块色轮", "SAI2 Square Wheel"),
+                    ),
+                    (
+                        ColorWheelStyle::ProcreateDisc,
+                        loc.pick("圆盘色轮", "Disc Wheel"),
+                    ),
+                    (
+                        ColorWheelStyle::Triangle,
+                        loc.pick("三角色轮", "Triangle Wheel"),
+                    ),
+                ] {
+                    if ui.selectable_label(style == opt, label).clicked() {
+                        actions.push(StudioAction::SetColorWheelStyle(opt));
+                        ui.close();
+                    }
+                }
+            });
 
             ui.add_space(4.0);
             render_fg_bg_strip(ui, p, vm, h, s, v, actions);
@@ -396,6 +1072,7 @@ pub(crate) fn render_color_popover(
                     .color(text_muted),
             )
             .id_salt("color_numeric_sliders")
+            .icon(chevron_collapsing_icon)
             .default_open(false)
             .show(ui, |ui| {
                 let mut h_deg = h * 360.0;
@@ -430,11 +1107,11 @@ pub(crate) fn render_color_popover(
                         .changed();
                 });
                 if hsv_changed {
-                    let rgb = hsv_to_rgb(
+                    let rgb = cache.set_hsv_internal([
                         (h_deg / 360.0).rem_euclid(1.0),
                         (s_pct / 100.0).clamp(0.0, 1.0),
                         (v_pct / 100.0).clamp(0.0, 1.0),
-                    );
+                    ]);
                     actions.push(StudioAction::SetColor([rgb[0], rgb[1], rgb[2], 1.0]));
                 }
                 let mut r_u8 = (vm.color[0] * 255.0).round() as u8;
@@ -453,13 +1130,28 @@ pub(crate) fn render_color_popover(
                         .changed();
                 });
                 if rgb_changed {
-                    actions.push(StudioAction::SetColor([
+                    let next_rgb = [
                         f32::from(r_u8) / 255.0,
                         f32::from(g_u8) / 255.0,
                         f32::from(b_u8) / 255.0,
+                    ];
+                    cache.sync_hsv_from_rgb(next_rgb);
+                    actions.push(StudioAction::SetColor([
+                        next_rgb[0],
+                        next_rgb[1],
+                        next_rgb[2],
                         1.0,
                     ]));
                 }
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(loc.pick(
+                        "按住 Shift 拖动微调 (0.25×)",
+                        "Hold Shift for fine drag (0.25×)",
+                    ))
+                    .size(9.5)
+                    .color(text_muted),
+                );
             });
         }
         ColorPanelTab::Swatches => {
@@ -548,10 +1240,15 @@ pub(crate) fn render_color_popover(
                         .color(text_muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button("+")
-                        .on_hover_text(loc.pick("保存当前前景色", "Save Foreground Color"))
-                        .clicked()
+                    if studio_icon_button(
+                        ui,
+                        p,
+                        ButtonVariant::Ghost,
+                        ButtonSize::Compact,
+                        GlyphKind::Icon(IconKind::Plus),
+                        loc.pick("保存当前前景色", "Save Foreground Color"),
+                    )
+                    .clicked()
                     {
                         actions.push(StudioAction::AddUserSwatch(vm.color));
                     }
@@ -589,7 +1286,15 @@ pub(crate) fn render_color_popover(
                         .color(text_muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button(loc.pick("清空", "Clear")).clicked() {
+                    if studio_button(
+                        ui,
+                        p,
+                        ButtonVariant::Ghost,
+                        ButtonSize::Compact,
+                        loc.pick("清空", "Clear"),
+                    )
+                    .clicked()
+                    {
                         cache.scratchpad.clear();
                     }
                 });
@@ -664,5 +1369,128 @@ pub(crate) fn render_color_popover(
             ui.add_space(4.0);
             render_fg_bg_strip(ui, p, vm, h, s, v, actions);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sai2_hue_orientation_matches_clock_positions() {
+        // Red (H=0) -> 10 o'clock (-150°), Yellow (1/6) -> 12 o'clock (-90°),
+        // Green (2/6) -> 2 o'clock (-30°), Blue (4/6) -> 6 o'clock (+90°).
+        let red_deg = hue_to_angle(0.0).to_degrees();
+        assert!((red_deg - (-150.0)).abs() < 1e-3, "red_deg={red_deg}");
+        let yellow_deg = hue_to_angle(1.0 / 6.0).to_degrees();
+        assert!(
+            (yellow_deg - (-90.0)).abs() < 1e-3,
+            "yellow_deg={yellow_deg}"
+        );
+        let blue_deg = hue_to_angle(4.0 / 6.0).to_degrees();
+        assert!((blue_deg - 90.0).abs() < 1e-3, "blue_deg={blue_deg}");
+
+        for step in 0..36 {
+            let h = step as f32 / 36.0;
+            let back = angle_to_hue(hue_to_angle(h));
+            let diff = ((back - h + 0.5).rem_euclid(1.0) - 0.5).abs();
+            assert!(diff < 1e-5, "hue round-trip failed for {h} -> {back}");
+        }
+    }
+
+    #[test]
+    fn sv_square_disc_triangle_round_trips_and_clamping() {
+        for &(s, v) in &[(0.0, 0.0), (0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.37, 0.68)] {
+            let (dx, dy) = sv_to_square_pos(s, v);
+            let (rs, rv) = square_pos_to_sv(dx, dy);
+            assert!((rs - s).abs() < 1e-4 && (rv - v).abs() < 1e-4);
+
+            let (ddx, ddy) = sv_to_disc_pos(s, v);
+            let (drs, drv) = disc_pos_to_sv(ddx, ddy);
+            if v > 0.01 && v < 0.99 {
+                assert!((drs - s).abs() < 1e-3 && (drv - v).abs() < 1e-3);
+            } else {
+                assert!((drv - v).abs() < 1e-3);
+            }
+
+            let (tdx, tdy) = sv_to_triangle_pos(s, v, 0.35);
+            let (trs, trv) = triangle_pos_to_sv(tdx, tdy, 0.35, 0.5);
+            assert!((trv - v).abs() < 1e-3);
+            if v > 0.01 {
+                assert!((trs - s).abs() < 1e-3);
+            }
+        }
+
+        // Far outside square corners must clamp cleanly to exact corners.
+        assert_eq!(square_pos_to_sv(-1.0, -1.0), (0.0, 1.0));
+        assert_eq!(square_pos_to_sv(1.0, -1.0), (1.0, 1.0));
+        assert_eq!(square_pos_to_sv(-1.0, 1.0), (0.0, 0.0));
+        assert_eq!(square_pos_to_sv(1.0, 1.0), (1.0, 0.0));
+
+        // Far outside triangle vertices must clamp cleanly to hue / white / black.
+        let hue = 0.25;
+        let (p_h, p_w, p_k) = triangle_vertices(hue);
+        let (sh, vh) = triangle_pos_to_sv(p_h[0] * 3.0, p_h[1] * 3.0, hue, 0.5);
+        assert!((sh - 1.0).abs() < 1e-4 && (vh - 1.0).abs() < 1e-4);
+        let (sw, vw) = triangle_pos_to_sv(p_w[0] * 3.0, p_w[1] * 3.0, hue, 0.5);
+        assert!(sw.abs() < 1e-4 && (vw - 1.0).abs() < 1e-4);
+        let (_, vk) = triangle_pos_to_sv(p_k[0] * 3.0, p_k[1] * 3.0, hue, 0.5);
+        assert!(vk.abs() < 1e-4);
+    }
+
+    #[test]
+    fn hit_test_classifies_ring_sv_gap_and_outside_for_all_styles() {
+        let ring_r = (RING_INNER + RING_OUTER) * 0.5;
+        for style in ColorWheelStyle::ALL {
+            assert_eq!(classify_wheel_hit(0.0, 0.0, style), ActiveWheelDrag::Sv);
+            assert_eq!(
+                classify_wheel_hit(ring_r, 0.0, style),
+                ActiveWheelDrag::Ring
+            );
+            assert_eq!(classify_wheel_hit(0.6, 0.0, style), ActiveWheelDrag::None);
+            assert_eq!(classify_wheel_hit(0.45, 0.45, style), ActiveWheelDrag::None);
+        }
+        // Inside the inner ring gap near the corner of the inscribed square still routes safely.
+        assert_eq!(
+            classify_wheel_hit(
+                SQUARE_HALF * 0.9,
+                SQUARE_HALF * 0.9,
+                ColorWheelStyle::Sai2Square
+            ),
+            ActiveWheelDrag::Sv
+        );
+        assert_eq!(
+            classify_wheel_hit(DISC_RADIUS * 0.8, 0.0, ColorWheelStyle::ProcreateDisc),
+            ActiveWheelDrag::Sv
+        );
+        assert_eq!(
+            classify_wheel_hit(0.30, 0.0, ColorWheelStyle::Triangle),
+            ActiveWheelDrag::Sv
+        );
+    }
+
+    #[test]
+    fn sync_hsv_preserves_hue_on_achromatic_colors() {
+        let mut cache = ColorWheelCache::default();
+        // Start with pure blue (H = 2/3)
+        let hsv = cache.sync_hsv_from_rgb([0.0, 0.0, 1.0]);
+        assert!((hsv[0] - (2.0 / 3.0)).abs() < 1e-4);
+
+        // Pure white must keep blue hue
+        let white = cache.sync_hsv_from_rgb([1.0, 1.0, 1.0]);
+        assert!((white[0] - (2.0 / 3.0)).abs() < 1e-4);
+        assert!(white[1].abs() < 1e-4);
+        assert!((white[2] - 1.0).abs() < 1e-4);
+
+        // Pure black must keep blue hue and previous saturation
+        let black = cache.sync_hsv_from_rgb([0.0, 0.0, 0.0]);
+        assert!((black[0] - (2.0 / 3.0)).abs() < 1e-4);
+        assert!(black[2].abs() < 1e-4);
+
+        // Neutral gray must keep blue hue
+        let gray = cache.sync_hsv_from_rgb([0.5, 0.5, 0.5]);
+        assert!((gray[0] - (2.0 / 3.0)).abs() < 1e-4);
+        assert!(gray[1].abs() < 1e-4);
+        assert!((gray[2] - 0.5).abs() < 1e-4);
     }
 }

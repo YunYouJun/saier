@@ -41,11 +41,15 @@ use crate::ui_icons::{
     decode_yunhui_icon_rgba, icon_pill_button, paint_brush_icon, paint_icon, IconKind,
     BRUSH_ICON_PRESETS,
 };
-pub use crate::ui_kit::{apply_theme, theme_accent_color};
 use crate::ui_kit::{
-    bar_frame, card_frame, dock_frame, pill_button, stroke_control, stroke_subtle, tab_frame,
-    well_frame,
+    apply_ghost_style, bar_frame, card_frame, chevron_collapsing_icon, confirm_modal, dock_frame,
+    elevated_scope, floating_card_frame, ghost_icon_button, ghost_scope, modal_card_frame_padded,
+    paint_glyph, pill_button, stroke_control, stroke_subtle, studio_button, studio_checkbox,
+    studio_combo, studio_icon_button, tab_frame, title_text, toggle_switch, well_frame, ButtonSize,
+    ButtonVariant, ConfirmModal, DialogButtonKind, GlyphKind, ModalChoice, ModalIcon, StudioButton,
+    StudioSlider, StudioUiExt,
 };
+pub use crate::ui_kit::{apply_theme, theme_accent_color};
 pub(crate) use crate::ui_kit::{floating_pill_frame, ThemePalette};
 
 pub(crate) const BRAND_SIX_COLORS: [Color32; 6] = [
@@ -140,6 +144,17 @@ fn active_document_generation(vm: &StudioViewModel) -> u64 {
         .map_or(0, |tab| tab.document_generation)
 }
 
+/// Active tab inside the compact Brush & Tool preset shelf.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BrushShelfTab {
+    Classic,
+    Sketch,
+    Watercolor,
+    Impasto,
+    Effects,
+    Custom,
+}
+
 /// Persistent desktop UI state across frames (cached textures & brand icon).
 pub struct UiRuntimeState {
     pub color_wheel: ColorWheelCache,
@@ -151,6 +166,9 @@ pub struct UiRuntimeState {
     pub custom_brush_icon_textures: HashMap<String, TextureHandle>,
     pub brush_icons_rev: u64,
     pub brush_icon_picker_open: bool,
+    pub brush_shelf_tab: BrushShelfTab,
+    pub last_synced_builtin_preset: Option<String>,
+    pub last_synced_custom_preset: Option<String>,
     pub wet_mix_pro: bool,
     pub last_optical_pigment_mix: f32,
     pub custom_icon_glyph_input: String,
@@ -230,6 +248,9 @@ impl Default for UiRuntimeState {
             custom_brush_icon_textures: HashMap::new(),
             brush_icons_rev: 0,
             brush_icon_picker_open: false,
+            brush_shelf_tab: BrushShelfTab::Classic,
+            last_synced_builtin_preset: None,
+            last_synced_custom_preset: None,
             wet_mix_pro: false,
             last_optical_pigment_mix: 1.0,
             custom_icon_glyph_input: String::new(),
@@ -599,7 +620,53 @@ pub fn install_system_fonts(ctx: &egui::Context) {
         }
     }
 
+    install_semibold_family(&mut fonts);
     ctx.set_fonts(fonts);
+}
+
+/// Registers `FontFamily::Name("semibold")`: a semibold Latin face, a bold CJK face, then the
+/// full proportional chain as glyph fallback. The family is always bound (even when no semibold
+/// file is found) so [`crate::ui_kit::title_text`] never references an unbound family.
+fn install_semibold_family(fonts: &mut FontDefinitions) {
+    let latin_candidates: &[&str] = &[
+        #[cfg(target_os = "windows")]
+        r"C:\Windows\Fonts\seguisb.ttf",
+        #[cfg(target_os = "windows")]
+        r"C:\Windows\Fonts\segoeuib.ttf",
+        #[cfg(target_os = "macos")]
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        #[cfg(all(unix, not(target_os = "macos")))]
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        #[cfg(all(unix, not(target_os = "macos")))]
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    ];
+    let cjk_candidates: &[&str] = &[
+        #[cfg(target_os = "windows")]
+        r"C:\Windows\Fonts\msyhbd.ttc",
+        #[cfg(all(unix, not(target_os = "macos")))]
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        #[cfg(all(unix, not(target_os = "macos")))]
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+    ];
+    let mut chain = Vec::new();
+    for (key, candidates) in [
+        ("system_sans_semibold", latin_candidates),
+        ("system_cjk_bold", cjk_candidates),
+    ] {
+        if let Some(bytes) = candidates.iter().find_map(|path| std::fs::read(path).ok()) {
+            fonts
+                .font_data
+                .insert(key.to_owned(), Arc::new(FontData::from_owned(bytes)));
+            chain.push(key.to_owned());
+        }
+    }
+    if let Some(proportional) = fonts.families.get(&FontFamily::Proportional) {
+        chain.extend(proportional.iter().cloned());
+    }
+    fonts.families.insert(
+        FontFamily::Name(crate::ui_kit::SEMIBOLD_FAMILY.into()),
+        chain,
+    );
 }
 
 fn chevron_toggle_button(
@@ -832,12 +899,6 @@ pub fn render_ui(
         if vm.psd_export_warnings.is_empty() {
             state.pending_psd_export_confirm = false;
         }
-        if vm.quit_confirm_open
-            || vm.pending_close_tab_title.is_some()
-            || state.pending_psd_export_confirm
-        {
-            render_modal_backdrop(&ctx, p.canvas_backdrop);
-        }
         if vm.quit_confirm_open {
             render_quit_confirm_modal(&ctx, &p, vm, &mut actions);
         }
@@ -855,7 +916,7 @@ pub fn render_ui(
     // 0. Top Application Menu Bar (in-window on Windows/Linux; macOS uses native NSApp.mainMenu)
     #[cfg(not(target_os = "macos"))]
     egui::Panel::top("saier_menu_bar")
-        .exact_size(26.0)
+        .exact_size(28.0)
         .frame(bar_frame(&p, false, ppp))
         .show(ui, |ui| {
             crate::ui_menu::render_menu_bar(ui, &p, vm, state, &mut actions);
@@ -1117,12 +1178,6 @@ pub fn render_ui(
     if vm.psd_export_warnings.is_empty() {
         state.pending_psd_export_confirm = false;
     }
-    if vm.quit_confirm_open
-        || vm.pending_close_tab_title.is_some()
-        || state.pending_psd_export_confirm
-    {
-        render_modal_backdrop(&ctx, p.canvas_backdrop);
-    }
     if vm.quit_confirm_open {
         render_quit_confirm_modal(&ctx, &p, vm, &mut actions);
     }
@@ -1146,7 +1201,7 @@ fn render_top_toolbar(
     let loc = vm.locale;
     let total_w = ui.available_width();
     let show_fps = total_w >= 620.0;
-    let right_reserved = if show_fps { 256.0 } else { 206.0 };
+    let right_reserved = if show_fps { 276.0 } else { 226.0 };
     let left_w = (total_w - right_reserved - 8.0).max(80.0);
 
     ui.horizontal(|ui| {
@@ -1163,6 +1218,8 @@ fn render_top_toolbar(
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.0;
+                            // Borderless ghost text buttons / toggles; icon pills are custom-painted.
+                            apply_ghost_style(ui.style_mut(), p);
 
                             // Official YunHui Liquid Glass Brand Mark
                             if let Some(logo) = &state.brand_logo {
@@ -1175,14 +1232,15 @@ fn render_top_toolbar(
                                 } else {
                                     loc.app_name().to_owned()
                                 };
-                                let label_resp =
-                                    ui.label(RichText::new(title).strong().size(13.0).color(
+                                let label_resp = ui.label(
+                                    title_text(ui.ctx(), title, 13.0).color(
                                         if vm.has_unsaved_changes {
                                             p.accent
                                         } else {
                                             p.text_primary
                                         },
-                                    ));
+                                    ),
+                                );
                                 let stripe_w = label_resp.rect.width().max(26.0);
                                 let (rect, _) = ui.allocate_exact_size(
                                     Vec2::new(stripe_w, 2.0),
@@ -1202,7 +1260,7 @@ fn render_top_toolbar(
 
                             if icon_pill_button(
                                 ui,
-                                Vec2::splat(25.0),
+                                Vec2::splat(28.0),
                                 IconKind::Save,
                                 false,
                                 p.text_primary,
@@ -1241,9 +1299,11 @@ fn render_top_toolbar(
                             if vm.tool == ActiveTool::LassoFill {
                                 let mut feather = vm.lasso_fill_feather_px;
                                 ui.label(loc.pick("羽化", "Feather"));
-                                if ui
-                                    .add(egui::DragValue::new(&mut feather).range(0.0..=32.0).fixed_decimals(0).suffix(" px"))
-                                    .changed()
+                                if elevated_scope(ui, |ui| {
+                                    ui.add(egui::DragValue::new(&mut feather).range(0.0..=32.0).fixed_decimals(0).suffix(" px"))
+                                })
+                                .inner
+                                .changed()
                                 {
                                     actions.push(StudioAction::SetLassoFillFeather(feather.round()));
                                 }
@@ -1251,7 +1311,7 @@ fn render_top_toolbar(
 
                             if icon_pill_button(
                                 ui,
-                                Vec2::splat(25.0),
+                                Vec2::splat(28.0),
                                 IconKind::Transform,
                                 vm.free_transform_active,
                                 p.text_primary,
@@ -1326,7 +1386,7 @@ fn render_top_toolbar(
 
                             if icon_pill_button(
                                 ui,
-                                Vec2::splat(25.0),
+                                Vec2::splat(28.0),
                                 IconKind::Undo,
                                 false,
                                 p.text_primary,
@@ -1344,7 +1404,7 @@ fn render_top_toolbar(
                             }
                             if icon_pill_button(
                                 ui,
-                                Vec2::splat(25.0),
+                                Vec2::splat(28.0),
                                 IconKind::Redo,
                                 false,
                                 p.text_primary,
@@ -1369,36 +1429,34 @@ fn render_top_toolbar(
                                     .size(11.0)
                                     .color(p.text_muted),
                             );
-                            egui::ComboBox::from_id_salt("top_stab_combo")
+                            let stab_combo = egui::ComboBox::from_id_salt("top_stab_combo")
                                 .width(64.0)
                                 .selected_text(
                                     RichText::new(&vm.stabilizer_label)
-                                        .monospace()
-                                        .strong()
-                                        .size(11.0)
-                                        .color(p.accent),
-                                )
-                                .show_ui(ui, |ui| {
-                                    for val in QUICK_STABILIZER_LEVELS {
-                                        let lbl = saier_brush::Stabilizer::sai2_label(val);
-                                        let mode_hint = if val == 0 {
-                                            loc.pick("关闭", "Off")
-                                        } else if val <= 15 {
-                                            loc.pick("平滑", "Smooth")
-                                        } else {
-                                            loc.pick("牵引绳", "Pull-String")
-                                        };
-                                        if ui
-                                            .selectable_label(
-                                                vm.stabilizer_level == val,
-                                                format!("{lbl} · {mode_hint}"),
-                                            )
-                                            .clicked()
-                                        {
-                                            actions.push(StudioAction::SetStabilizerLevel(val));
-                                        }
+                                        .size(11.5)
+                                        .color(p.text_primary),
+                                );
+                            studio_combo(ui, p, stab_combo, |ui| {
+                                for val in QUICK_STABILIZER_LEVELS {
+                                    let lbl = saier_brush::Stabilizer::sai2_label(val);
+                                    let mode_hint = if val == 0 {
+                                        loc.pick("关闭", "Off")
+                                    } else if val <= 15 {
+                                        loc.pick("平滑", "Smooth")
+                                    } else {
+                                        loc.pick("牵引绳", "Pull-String")
+                                    };
+                                    if ui
+                                        .selectable_label(
+                                            vm.stabilizer_level == val,
+                                            format!("{lbl} · {mode_hint}"),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(StudioAction::SetStabilizerLevel(val));
                                     }
-                                });
+                                }
+                            });
 
                             ui.separator();
 
@@ -1425,7 +1483,7 @@ fn render_top_toolbar(
                             }
                             if icon_pill_button(
                                 ui,
-                                Vec2::splat(25.0),
+                                Vec2::splat(28.0),
                                 IconKind::FlipH,
                                 vm.flip_h,
                                 p.text_primary,
@@ -1460,7 +1518,7 @@ fn render_top_toolbar(
                             }
                             if icon_pill_button(
                                 ui,
-                                Vec2::splat(25.0),
+                                Vec2::splat(28.0),
                                 IconKind::Grid,
                                 vm.show_grid,
                                 p.text_primary,
@@ -1489,7 +1547,7 @@ fn render_top_toolbar(
                             };
                             if icon_pill_button(
                                 ui,
-                                Vec2::splat(25.0),
+                                Vec2::splat(28.0),
                                 IconKind::Perspective,
                                 vm.perspective_overlay.enabled && vm.perspective_overlay.available,
                                 p.text_primary,
@@ -1504,7 +1562,7 @@ fn render_top_toolbar(
                             }
                             if icon_pill_button(
                                 ui,
-                                Vec2::splat(25.0),
+                                Vec2::splat(28.0),
                                 IconKind::Cube3D,
                                 vm.active_popover == ActivePopover::BlenderBridge,
                                 if vm.blender_bridge.running {
@@ -1528,7 +1586,7 @@ fn render_top_toolbar(
                             if vm.ai_assist.enabled
                                 && icon_pill_button(
                                     ui,
-                                    Vec2::splat(25.0),
+                                    Vec2::splat(28.0),
                                     IconKind::Sparkles,
                                     vm.active_popover == ActivePopover::AiCleanup,
                                     if vm.ai_cleanup_running {
@@ -1614,6 +1672,7 @@ fn render_top_toolbar(
         // Right-aligned Workspace, Locale, Theme & Settings cluster
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
+            apply_ghost_style(ui.style_mut(), p);
             if show_fps {
                 ui.label(
                     RichText::new(format!("{:.0} FPS", vm.fps))
@@ -1630,7 +1689,7 @@ fn render_top_toolbar(
 
             if icon_pill_button(
                 ui,
-                Vec2::splat(25.0),
+                Vec2::splat(28.0),
                 IconKind::Immersive,
                 false,
                 p.text_primary,
@@ -1646,7 +1705,7 @@ fn render_top_toolbar(
 
             if icon_pill_button(
                 ui,
-                Vec2::splat(25.0),
+                Vec2::splat(28.0),
                 if vm.dark_theme {
                     IconKind::Sun
                 } else {
@@ -1682,7 +1741,7 @@ fn render_top_toolbar(
 
             if icon_pill_button(
                 ui,
-                Vec2::splat(25.0),
+                Vec2::splat(28.0),
                 IconKind::Plugins,
                 vm.active_popover == ActivePopover::PluginsAndKeys,
                 p.text_primary,
@@ -1702,7 +1761,7 @@ fn render_top_toolbar(
             if vm.active_proposal_id.is_none()
                 && icon_pill_button(
                     ui,
-                    Vec2::splat(25.0),
+                    Vec2::splat(28.0),
                     IconKind::Sparkles,
                     false,
                     p.accent,
@@ -1718,7 +1777,7 @@ fn render_top_toolbar(
 
             if icon_pill_button(
                 ui,
-                Vec2::splat(25.0),
+                Vec2::splat(28.0),
                 IconKind::PanelRight,
                 vm.show_right_dock,
                 p.text_primary,
@@ -1737,7 +1796,7 @@ fn render_top_toolbar(
 
             if icon_pill_button(
                 ui,
-                Vec2::splat(25.0),
+                Vec2::splat(28.0),
                 IconKind::PanelLeft,
                 vm.show_left_dock,
                 p.text_primary,
@@ -1794,6 +1853,7 @@ fn render_bottom_status_bar(
                 .on_hover_text(&vm.status_message);
 
                 if !vm.last_sai2_import_diagnostics.is_empty() {
+                    apply_ghost_style(ui.style_mut(), p);
                     let diag_btn_label = format!(
                         "{} ({})",
                         loc.pick("⚠ 兼容报告", "⚠ Report"),
@@ -1848,6 +1908,7 @@ fn render_bottom_status_bar(
         );
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            apply_ghost_style(ui.style_mut(), p);
             if show_hints {
                 ui.label(
                     RichText::new(loc.pick(
@@ -1886,11 +1947,17 @@ fn render_bottom_status_bar(
                     p.text_muted
                 };
                 if ui
-                    .small_button(
-                        RichText::new(proof_txt)
-                            .monospace()
-                            .size(10.5)
-                            .color(proof_col),
+                    .add(
+                        StudioButton::new(
+                            p,
+                            ButtonVariant::Ghost,
+                            ButtonSize::Compact,
+                            RichText::new(proof_txt)
+                                .monospace()
+                                .size(10.5)
+                                .color(proof_col),
+                        )
+                        .selected(vm.soft_proof.profile != SoftProofProfile::Off),
                     )
                     .on_hover_text(loc.pick(
                         "点击开关 CMYK 软打样（完整配置请见 视图 → 色彩管理与校样）",
@@ -1967,15 +2034,9 @@ fn render_left_tool_strip(
                     if active {
                         ui.painter()
                             .rect_filled(rect, CornerRadius::same(7), p.accent_fill);
-                        ui.painter().rect_stroke(
-                            rect,
-                            CornerRadius::same(7),
-                            Stroke::new(1.0, p.accent),
-                            egui::StrokeKind::Inside,
-                        );
                         let indicator = Rect::from_min_size(
-                            Pos2::new(rect.min.x + 1.0, rect.min.y + 5.0),
-                            Vec2::new(2.5, rect.height() - 10.0),
+                            Pos2::new(rect.min.x + 1.0, rect.center().y - 8.0),
+                            Vec2::new(3.0, 16.0),
                         );
                         ui.painter()
                             .rect_filled(indicator, CornerRadius::same(2), p.accent);
@@ -2214,14 +2275,16 @@ fn render_custom_brushes_section(
     actions: &mut Vec<StudioAction>,
     inner_w: f32,
 ) {
-    ui.add_space(5.0);
-    ui.label(
-        RichText::new(loc.pick("自定义笔刷预设", "Custom Brushes"))
-            .size(10.5)
-            .color(p.text_muted),
-    );
-    render_brush_package_actions(ui, loc, actions);
     if vm.custom_presets.is_empty() {
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(loc.pick(
+                "暂无自定义预设。点击上方 + 保存当前笔刷，或用 ⋯ 导入 .saierbrush / .abr / SAI2 目录。",
+                "No custom presets yet. Click + to save current brush, or ⋯ to import .saierbrush / .abr / SAI2.",
+            ))
+            .size(10.0)
+            .color(p.text_muted),
+        );
         return;
     }
 
@@ -2449,6 +2512,14 @@ fn render_custom_brushes_section(
     }
 }
 
+fn paint_brush_more_dots(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = rect.center();
+    let dx = 4.0;
+    for off in [-dx, 0.0, dx] {
+        painter.circle_filled(Pos2::new(c.x + off, c.y), 1.35, color);
+    }
+}
+
 fn render_brush_properties_section(
     ui: &mut Ui,
     p: &ThemePalette,
@@ -2458,8 +2529,12 @@ fn render_brush_properties_section(
 ) {
     let loc = vm.locale;
     let inner_w = ui.available_width();
+    let ppp = ui.ctx().pixels_per_point();
+    sync_brush_shelf_tab(vm, state);
 
+    // Zone A: Compact active brush header (icon + active preset/tool title + quick actions + overflow menu)
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
         let (icon_rect, icon_resp) =
             ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
         ui.painter().rect_filled(
@@ -2474,12 +2549,7 @@ fn render_brush_properties_section(
         ui.painter().rect_stroke(
             icon_rect,
             CornerRadius::same(6),
-            stroke_control(
-                p,
-                state.brush_icon_picker_open,
-                icon_resp.hovered(),
-                ui.ctx().pixels_per_point(),
-            ),
+            stroke_control(p, state.brush_icon_picker_open, icon_resp.hovered(), ppp),
             egui::StrokeKind::Inside,
         );
         paint_brush_icon(
@@ -2501,25 +2571,206 @@ fn render_brush_properties_section(
             state.brush_icon_picker_open = !state.brush_icon_picker_open;
         }
 
-        ui.label(
-            RichText::new(i18n::tool_label(loc, vm.tool))
-                .strong()
-                .size(11.5),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let shortcut = vm.tool_shortcut(vm.tool);
-            if !shortcut.is_empty() {
-                ui.label(RichText::new(shortcut).size(10.5).color(p.accent));
+        let tool_name = i18n::tool_label(loc, vm.tool);
+        let (active_title, active_tooltip) = if let Some(cid) = vm.active_custom_preset_id.as_deref()
+        {
+            if let Some(custom) = vm.custom_presets.iter().find(|item| item.id == cid) {
+                (
+                    custom.name.clone(),
+                    format!("{tool_name} · {}", custom.name),
+                )
+            } else {
+                (tool_name.to_owned(), tool_name.to_owned())
             }
-            if ui
-                .button(RichText::new("↺").size(10.5))
-                .on_hover_text(loc.pick("重置笔刷默认参数", "Reset brush to defaults"))
-                .clicked()
+        } else if let Some(entry) = vm
+            .active_builtin_preset_id
+            .as_deref()
+            .and_then(find_builtin_brush_entry)
+        {
+            let name = loc.pick(entry.zh, entry.en);
+            (
+                name.to_owned(),
+                format!("{tool_name} · {name} · {}", loc.pick(entry.trait_zh, entry.trait_en)),
+            )
+        } else {
+            (tool_name.to_owned(), tool_name.to_owned())
+        };
+
+        let shortcut = vm.tool_shortcut(vm.tool);
+        let reserved_right = if shortcut.is_empty() { 118.0 } else { 134.0 };
+        let title_max_w = (inner_w - 28.0 - reserved_right).max(40.0);
+        let mut title_job = egui::text::LayoutJob::simple_singleline(
+            active_title,
+            egui::FontId::proportional(11.5),
+            p.text_primary,
+        );
+        title_job.wrap = egui::text::TextWrapping::truncate_at_width(title_max_w);
+        let title_galley = ui.painter().layout_job(title_job);
+        let (title_rect, title_resp) =
+            ui.allocate_exact_size(Vec2::new(title_galley.size().x, 22.0), egui::Sense::hover());
+        ui.painter().galley(
+            Pos2::new(
+                title_rect.min.x,
+                title_rect.center().y - title_galley.size().y * 0.5,
+            ),
+            title_galley,
+            p.text_primary,
+        );
+        title_resp.on_hover_text(active_tooltip);
+
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(3.0, 2.0);
+            if !shortcut.is_empty() {
+                ui.label(RichText::new(shortcut).size(10.0).color(p.accent));
+            }
+
+            let more_popup_id = ui.scope_id().with("brush_panel_more_menu");
+            let more_open = egui::Popup::is_id_open(ui.ctx(), more_popup_id);
+            let (more_rect, more_resp) =
+                ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::click());
+            ui.painter().rect_filled(
+                more_rect,
+                CornerRadius::same(5),
+                if more_open {
+                    p.accent_fill
+                } else if more_resp.hovered() {
+                    p.control_hover
+                } else {
+                    p.control_bg
+                },
+            );
+            ui.painter().rect_stroke(
+                more_rect,
+                CornerRadius::same(5),
+                stroke_control(p, more_open, more_resp.hovered(), ppp),
+                egui::StrokeKind::Inside,
+            );
+            paint_brush_more_dots(
+                ui.painter(),
+                more_rect,
+                if more_open { p.accent } else { p.text_primary },
+            );
+            let more_resp = more_resp.on_hover_text(loc.pick(
+                "预设导入 / 导出与更多操作",
+                "Import / Export presets & more actions",
+            ));
+            egui::Popup::menu(&more_resp)
+                .id(more_popup_id)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    ui.set_min_width(156.0);
+                    if ui
+                        .button(RichText::new(loc.pick("存为自定义预设", "Save as Preset")).size(11.0))
+                        .clicked()
+                    {
+                        actions.push(StudioAction::SaveCustomBrushPreset);
+                        state.brush_shelf_tab = BrushShelfTab::Custom;
+                        ui.close();
+                    }
+                    if ui
+                        .button(RichText::new(loc.pick("导入笔刷…", "Import Brush…")).size(11.0))
+                        .on_hover_text(loc.pick(
+                            "支持 .saierbrush / .saierbrushes / Photoshop .abr / SAI2 .ini / 位图笔尖",
+                            "Supports .saierbrush / .saierbrushes / Photoshop .abr / SAI2 .ini / bitmap tips",
+                        ))
+                        .clicked()
+                    {
+                        if let Some(path) = pick_open_file(
+                            loc.pick(
+                                "导入笔刷 (.saierbrush / .saierbrushes / .abr / .ini)",
+                                "Import Brush (.saierbrush / .saierbrushes / .abr / .ini)",
+                            ),
+                            &["saierbrush", "saierbrushes", "abr", "ini", "bmp", "png"],
+                        ) {
+                            actions.push(StudioAction::ImportBrushPackageFromPath(
+                                path.to_string_lossy().into_owned(),
+                            ));
+                            state.brush_shelf_tab = BrushShelfTab::Custom;
+                        }
+                        ui.close();
+                    }
+                    if ui
+                        .button(RichText::new(loc.pick("导入 SAI2 目录…", "Import SAI2 Folder…")).size(11.0))
+                        .on_hover_text(loc.pick(
+                            "导入 SAI2 blotmap / elemap / papertex / brushf 资源文件夹",
+                            "Import SAI2 blotmap / elemap / papertex / brushf folder",
+                        ))
+                        .clicked()
+                    {
+                        if let Some(dir) = pick_folder(loc.pick(
+                            "选择 SAI2 或笔刷资产目录",
+                            "Select SAI2 or Brush Asset Folder",
+                        )) {
+                            actions.push(StudioAction::ImportBrushPackageFromPath(
+                                dir.to_string_lossy().into_owned(),
+                            ));
+                            state.brush_shelf_tab = BrushShelfTab::Custom;
+                        }
+                        ui.close();
+                    }
+                    if ui
+                        .button(RichText::new(loc.pick("导出笔刷包…", "Export Brush…")).size(11.0))
+                        .clicked()
+                    {
+                        if let Some(path) = pick_save_file(
+                            loc.pick("导出笔刷包", "Export Brush Package"),
+                            "brush.saierbrush",
+                            &["saierbrush"],
+                        ) {
+                            actions.push(StudioAction::ExportBrushPackageToPath(
+                                path.to_string_lossy().into_owned(),
+                            ));
+                        }
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui
+                        .button(
+                            RichText::new(loc.pick("重置笔刷默认参数", "Reset Brush Defaults"))
+                                .size(11.0),
+                        )
+                        .clicked()
+                    {
+                        actions.push(StudioAction::ResetActiveBrushToDefault);
+                        ui.close();
+                    }
+                });
+
+            if icon_pill_button(
+                ui,
+                Vec2::splat(22.0),
+                IconKind::Plus,
+                false,
+                p.text_primary,
+                p.control_hover,
+                p.accent_fill,
+                p.accent,
+                loc.pick("存为自定义预设", "Save as custom preset"),
+            )
+            .clicked()
+            {
+                actions.push(StudioAction::SaveCustomBrushPreset);
+                state.brush_shelf_tab = BrushShelfTab::Custom;
+            }
+
+            if icon_pill_button(
+                ui,
+                Vec2::splat(22.0),
+                IconKind::RotateReset,
+                false,
+                p.text_primary,
+                p.control_hover,
+                p.accent_fill,
+                p.accent,
+                loc.pick("重置笔刷默认参数", "Reset brush to defaults"),
+            )
+            .clicked()
             {
                 actions.push(StudioAction::ResetActiveBrushToDefault);
             }
+
             let compact_label = if vm.sai2_compact_brush_panel {
-                loc.pick("SAI2 精简", "SAI2 Compact")
+                loc.pick("精简", "Compact")
             } else {
                 loc.pick("完整", "Full")
             };
@@ -2703,115 +2954,72 @@ fn render_brush_properties_section(
         );
     }
 
-    let preset_btn_w = ((inner_w - 10.0) / 3.0).floor().max(54.0);
-    egui::Grid::new("sai2_brush_presets")
-        .num_columns(3)
-        .spacing([5.0, 5.0])
-        .show(ui, |ui| {
-            for (i, tool) in [
-                ActiveTool::Pen,
-                ActiveTool::Pencil,
-                ActiveTool::Marker,
-                ActiveTool::Watercolor,
-                ActiveTool::Airbrush,
-                ActiveTool::Smudge,
-                ActiveTool::Blur,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let active = vm.tool == tool && vm.active_custom_preset_id.is_none();
-                let (rect, resp) =
-                    ui.allocate_exact_size(Vec2::new(preset_btn_w, 26.0), egui::Sense::click());
-                ui.painter().rect_filled(
-                    rect,
-                    CornerRadius::same(6),
-                    if active {
-                        p.accent_fill
-                    } else if resp.hovered() {
-                        p.control_hover
-                    } else {
-                        p.control_bg
-                    },
-                );
-                ui.painter().rect_stroke(
-                    rect,
-                    CornerRadius::same(6),
-                    stroke_control(p, active, resp.hovered(), ui.ctx().pixels_per_point()),
-                    egui::StrokeKind::Inside,
-                );
-                let icon_rect = Rect::from_min_size(
-                    Pos2::new(rect.min.x + 4.0, rect.min.y + 4.0),
-                    Vec2::splat(18.0),
-                );
-                let fg = if active { p.accent } else { p.text_primary };
-                paint_brush_icon(
-                    ui.painter(),
-                    icon_rect,
-                    vm.tool_icon_id(tool),
-                    &state.custom_brush_icon_textures,
-                    fg,
-                    1.3,
-                );
-                ui.painter().text(
-                    Pos2::new(icon_rect.max.x + 3.0, rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    i18n::tool_label(loc, tool),
-                    egui::FontId::proportional(10.5),
-                    fg,
-                );
-                if resp.clicked() {
-                    actions.push(StudioAction::SelectTool(tool));
-                }
-                if i % 3 == 2 {
-                    ui.end_row();
-                }
-            }
-        });
+    // Zone B1: Single-row 8-icon core engine quick strip (zero orphan cells, no text duplication)
+    render_core_engine_icon_strip(ui, p, loc, vm, state, actions, inner_w);
 
-    render_builtin_brush_groups(ui, p, vm, actions);
+    ui.add_space(4.0);
 
-    render_custom_brushes_section(ui, p, loc, vm, state, actions, inner_w);
+    // Zone B2: Tabbed brush shelf (Classic / Sketch / Water / Paint / FX / Custom)
+    render_brush_shelf(ui, p, loc, vm, state, actions, inner_w);
 
     ui.add_space(6.0);
 
-    // SAI2 Quick Brush Size Dot Matrix (3 / 6 / 10 / 16 / 24 / 40 / 64 / 100 / 160 px)
-    ui.label(
-        RichText::new(loc.pick("笔刷尺寸预设", "Quick Brush Sizes"))
-            .size(10.5)
-            .color(p.text_muted),
-    );
-    let dot_size = ((inner_w - 28.0) / 9.0).floor().clamp(18.0, 26.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::splat(3.0);
-        for (px_diam, dot_r) in [
-            (1.0_f32, 1.0_f32),
-            (2.0, 1.4),
-            (3.0, 1.8),
-            (6.0, 2.5),
-            (10.0, 3.2),
-            (16.0, 4.0),
-            (24.0, 5.0),
-            (40.0, 6.0),
-            (64.0, 7.2),
-            (120.0, 8.8),
-        ] {
-            let active = (vm.brush_radius * 2.0 - px_diam).abs() < 0.75;
-            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(dot_size), egui::Sense::click());
+    // Zone C: Refined single-row 8-preset progressive brush size strip
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(loc.pick("笔刷尺寸预设", "Quick Sizes"))
+                .size(10.5)
+                .color(p.text_muted),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!("{:.0} px", vm.brush_radius * 2.0))
+                    .monospace()
+                    .size(10.0)
+                    .color(p.text_muted),
+            );
+        });
+    });
+    const QUICK_BRUSH_SIZES: &[(f32, f32)] = &[
+        (2.0, 1.6),
+        (4.0, 2.3),
+        (8.0, 3.1),
+        (14.0, 4.0),
+        (24.0, 5.0),
+        (40.0, 6.2),
+        (72.0, 7.5),
+        (128.0, 8.8),
+    ];
+    let size_gap = 3.0;
+    let cell_w = ((inner_w - size_gap * 7.0) / 8.0).floor().clamp(20.0, 34.0);
+    let cell_h = 24.0;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(size_gap);
+        for &(px_diam, dot_r) in QUICK_BRUSH_SIZES {
+            let tol = (px_diam * 0.12).max(0.75);
+            let active = (vm.brush_radius * 2.0 - px_diam).abs() <= tol;
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::new(cell_w, cell_h), egui::Sense::click());
             ui.painter().rect_filled(
                 rect,
                 CornerRadius::same(5),
-                if active { p.accent_fill } else { p.control_bg },
+                if active {
+                    p.accent_fill
+                } else if resp.hovered() {
+                    p.control_hover
+                } else {
+                    p.control_bg
+                },
             );
             ui.painter().rect_stroke(
                 rect,
                 CornerRadius::same(5),
-                stroke_control(p, active, resp.hovered(), ui.ctx().pixels_per_point()),
+                stroke_control(p, active, resp.hovered(), ppp),
                 egui::StrokeKind::Inside,
             );
             ui.painter().circle_filled(
                 rect.center(),
-                dot_r.min(dot_size * 0.38),
+                dot_r.min(cell_h * 0.38),
                 if active { p.accent } else { p.text_primary },
             );
             if resp.on_hover_text(format!("{px_diam:.0} px")).clicked() {
@@ -2911,6 +3119,7 @@ fn render_brush_properties_section(
                 .size(10.5)
                 .color(p.text_muted),
         )
+        .icon(chevron_collapsing_icon)
         .id_salt("brush_compact_tip_section")
         .default_open(false)
         .show(ui, |ui| {
@@ -2938,6 +3147,7 @@ fn render_brush_properties_section(
                 .size(11.0)
                 .color(p.text_muted),
         )
+        .icon(chevron_collapsing_icon)
         .id_salt("brush_pressure_tip_section")
         .default_open(false)
         .show(ui, |ui| {
@@ -3154,13 +3364,13 @@ fn render_brush_properties_section(
 
         if vm.sai2_compact_brush_panel {
             let mut keep_op = vm.brush_keep_opacity;
-            if ui
-                .checkbox(
-                    &mut keep_op,
-                    RichText::new(loc.pick("保持不透明度 (Keep Opacity)", "Keep Opacity"))
-                        .size(10.5),
-                )
-                .changed()
+            if toggle_switch(
+                ui,
+                p,
+                &mut keep_op,
+                RichText::new(loc.pick("保持不透明度 (Keep Opacity)", "Keep Opacity")).size(10.5),
+            )
+            .changed()
             {
                 actions.push(StudioAction::SetBrushKeepOpacity(keep_op));
             }
@@ -3221,24 +3431,25 @@ fn render_brush_properties_section(
             }
             if state.wet_mix_pro {
                 let mut keep_op = vm.brush_keep_opacity;
-                if ui
-                    .checkbox(
-                        &mut keep_op,
-                        RichText::new(loc.pick("保持不透明度 (Keep Opacity)", "Keep Opacity"))
-                            .size(10.5),
-                    )
-                    .changed()
+                if toggle_switch(
+                    ui,
+                    p,
+                    &mut keep_op,
+                    RichText::new(loc.pick("保持不透明度 (Keep Opacity)", "Keep Opacity"))
+                        .size(10.5),
+                )
+                .changed()
                 {
                     actions.push(StudioAction::SetBrushKeepOpacity(keep_op));
                 }
                 let mut sample_all = vm.smudge_sample_all_layers;
-                if ui
-                    .checkbox(
-                        &mut sample_all,
-                        RichText::new(loc.pick("混合下层颜色", "Sample All Visible Layers"))
-                            .size(10.5),
-                    )
-                    .changed()
+                if toggle_switch(
+                    ui,
+                    p,
+                    &mut sample_all,
+                    RichText::new(loc.pick("混合下层颜色", "Sample All Visible Layers")).size(10.5),
+                )
+                .changed()
                 {
                     actions.push(StudioAction::SetSmudgeSampleAllLayers(sample_all));
                 }
@@ -3271,6 +3482,7 @@ fn render_brush_properties_section(
                         .size(10.5)
                         .color(p.accent),
                 )
+                .icon(chevron_collapsing_icon)
                 .default_open(
                     vm.tool == ActiveTool::Watercolor
                         || vm.brush_water_amount > 1e-4
@@ -3327,6 +3539,7 @@ fn render_brush_properties_section(
                     .size(10.5)
                     .color(p.accent),
             )
+            .icon(chevron_collapsing_icon)
             .default_open(vm.brush_impasto_depth > 1e-4 || vm.brush_impasto_gloss > 1e-4)
             .show(ui, |ui| {
                 let mut depth = vm.brush_impasto_depth;
@@ -3362,6 +3575,7 @@ fn render_brush_properties_section(
                     .size(10.5)
                     .color(p.accent),
             )
+            .icon(chevron_collapsing_icon)
             .default_open(color_dyn_open)
             .show(ui, |ui| {
                 let mut hue_jitter = vm.brush_hue_jitter;
@@ -3433,6 +3647,7 @@ fn render_brush_properties_section(
                     .size(10.5)
                     .color(p.accent),
             )
+            .icon(chevron_collapsing_icon)
             .default_open(dual_brush_open)
             .show(ui, |ui| {
                 ui.label(
@@ -3462,10 +3677,13 @@ fn render_brush_properties_section(
                         }
                     }
                 };
-                egui::ComboBox::from_id_salt("dual_brush_tip_combo")
-                    .width((ui.available_width() - 4.0).max(110.0))
-                    .selected_text(RichText::new(selected_dual_label).size(10.0))
-                    .show_ui(ui, |ui| {
+                studio_combo(
+                    ui,
+                    p,
+                    egui::ComboBox::from_id_salt("dual_brush_tip_combo")
+                        .width((ui.available_width() - 4.0).max(110.0))
+                        .selected_text(RichText::new(selected_dual_label).size(10.0)),
+                    |ui| {
                         for (id_opt, zh, en) in builtin_dual_tips {
                             let active = vm.brush_dual_tip_id.as_deref() == id_opt;
                             if ui
@@ -3505,7 +3723,8 @@ fn render_brush_properties_section(
                                     ui.selectable_label(true, RichText::new(active_id).size(10.0));
                             }
                         }
-                    });
+                    },
+                );
                 ui.label(
                     RichText::new(loc.pick("混合模式", "Blend Mode"))
                         .size(10.0)
@@ -3579,6 +3798,7 @@ fn render_brush_properties_section(
                 .size(10.5)
                 .color(p.text_muted),
             )
+            .icon(chevron_collapsing_icon)
             .id_salt("brush_compact_advanced_physics")
             .default_open(false)
             .show(ui, render_advanced_media);
@@ -3671,12 +3891,13 @@ fn render_brush_properties_section(
             |v| actions.push(StudioAction::SetWandCloseGap(v.round() as u32)),
         );
         let mut contiguous = vm.wand_contiguous;
-        if ui
-            .checkbox(
-                &mut contiguous,
-                RichText::new(loc.pick("仅连续区域", "Contiguous")).size(10.5),
-            )
-            .changed()
+        if studio_checkbox(
+            ui,
+            p,
+            &mut contiguous,
+            RichText::new(loc.pick("仅连续区域", "Contiguous")).size(10.5),
+        )
+        .changed()
         {
             actions.push(StudioAction::SetWandContiguous(contiguous));
         }
@@ -3706,22 +3927,24 @@ fn render_brush_properties_section(
                 .color(p.accent),
         );
         let mut radial = vm.gradient_radial;
-        if ui
-            .checkbox(
-                &mut radial,
-                RichText::new(loc.pick("径向渐变", "Radial")).size(10.5),
-            )
-            .changed()
+        if studio_checkbox(
+            ui,
+            p,
+            &mut radial,
+            RichText::new(loc.pick("径向渐变", "Radial")).size(10.5),
+        )
+        .changed()
         {
             actions.push(StudioAction::SetGradientRadial(radial));
         }
         let mut to_trans = vm.gradient_to_transparent;
-        if ui
-            .checkbox(
-                &mut to_trans,
-                RichText::new(loc.pick("前景到透明", "FG to Transparent")).size(10.5),
-            )
-            .changed()
+        if studio_checkbox(
+            ui,
+            p,
+            &mut to_trans,
+            RichText::new(loc.pick("前景到透明", "FG to Transparent")).size(10.5),
+        )
+        .changed()
         {
             actions.push(StudioAction::SetGradientToTransparent(to_trans));
         }
@@ -3806,6 +4029,7 @@ fn render_brush_properties_section(
     };
     if !vm.sai2_compact_brush_panel {
         egui::CollapsingHeader::new(RichText::new(tex_header).size(11.0).color(p.text_muted))
+            .icon(chevron_collapsing_icon)
             .id_salt("brush_paper_texture_section")
             .default_open(false)
             .show(ui, |ui| {
@@ -3822,6 +4046,7 @@ fn render_brush_properties_section(
             .size(11.0)
             .color(p.text_muted),
     )
+    .icon(chevron_collapsing_icon)
     .default_open(false)
     .show(ui, |ui| {
         let mut roundness = vm.brush_roundness;
@@ -3847,12 +4072,13 @@ fn render_brush_properties_section(
         );
 
         let mut follow = vm.brush_angle_follow;
-        if ui
-            .checkbox(
-                &mut follow,
-                RichText::new(loc.pick("跟随行笔方向旋转", "Follow Stroke Angle")).size(10.5),
-            )
-            .changed()
+        if toggle_switch(
+            ui,
+            p,
+            &mut follow,
+            RichText::new(loc.pick("跟随行笔方向旋转", "Follow Stroke Angle")).size(10.5),
+        )
+        .changed()
         {
             actions.push(StudioAction::SetBrushAngleFollow(follow));
         }
@@ -3957,22 +4183,24 @@ fn render_brush_properties_section(
         );
         ui.horizontal(|ui| {
             let mut ps = vm.pressure_affects_size;
-            if ui
-                .checkbox(
-                    &mut ps,
-                    RichText::new(loc.pick("压感笔径", "P->Size")).size(10.0),
-                )
-                .changed()
+            if studio_checkbox(
+                ui,
+                p,
+                &mut ps,
+                RichText::new(loc.pick("压感笔径", "P->Size")).size(10.0),
+            )
+            .changed()
             {
                 actions.push(StudioAction::SetPressureAffectsSize(ps));
             }
             let mut po = vm.pressure_affects_opacity;
-            if ui
-                .checkbox(
-                    &mut po,
-                    RichText::new(loc.pick("压感浓度", "P->Alpha")).size(10.0),
-                )
-                .changed()
+            if studio_checkbox(
+                ui,
+                p,
+                &mut po,
+                RichText::new(loc.pick("压感浓度", "P->Alpha")).size(10.0),
+            )
+            .changed()
             {
                 actions.push(StudioAction::SetPressureAffectsOpacity(po));
             }
@@ -4034,24 +4262,27 @@ fn render_brush_properties_section(
         });
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-            if ui.small_button(loc.pick("扩边 2px", "+2px")).clicked() {
+            if ui.compact_button(p, loc.pick("扩边 2px", "+2px")).clicked() {
                 actions.push(StudioAction::ExpandSelection(2));
             }
-            if ui.small_button(loc.pick("收缩 2px", "-2px")).clicked() {
+            if ui.compact_button(p, loc.pick("收缩 2px", "-2px")).clicked() {
                 actions.push(StudioAction::ContractSelection(2));
             }
-            if ui.small_button(loc.pick("羽化 3px", "Feather")).clicked() {
+            if ui
+                .compact_button(p, loc.pick("羽化 3px", "Feather"))
+                .clicked()
+            {
                 actions.push(StudioAction::FeatherSelection(3));
             }
-            if ui.small_button(loc.pick("填充", "Fill")).clicked() {
+            if ui.compact_button(p, loc.pick("填充", "Fill")).clicked() {
                 actions.push(StudioAction::FillSelection);
             }
-            if ui.small_button(loc.pick("描边", "Stroke")).clicked() {
+            if ui.compact_button(p, loc.pick("描边", "Stroke")).clicked() {
                 actions.push(StudioAction::StrokeSelection { width_px: 2.0 });
             }
             if let Some(active) = &vm.active_layer {
                 if ui
-                    .small_button(loc.pick("提取图层选区", "From Layer α"))
+                    .compact_button(p, loc.pick("提取图层选区", "From Layer α"))
                     .clicked()
                 {
                     actions.push(StudioAction::SelectLayerOpacity(active.id));
@@ -4061,101 +4292,580 @@ fn render_brush_properties_section(
     }
 }
 
-fn render_builtin_brush_groups(
-    ui: &mut Ui,
-    p: &ThemePalette,
-    vm: &StudioViewModel,
-    actions: &mut Vec<StudioAction>,
-) {
-    type BrushEntry = (&'static str, &'static str, &'static str);
-    let groups: &[(&str, &str, &[BrushEntry])] = &[
-        (
-            "SAI2 经典 8 笔",
-            "SAI2 Classic Pack",
-            &[
-                ("sai_gpen", "赛璐璐 G 笔", "Cel G-Pen"),
-                ("sai2_pencil", "SAI2 铅笔", "SAI2 Pencil"),
-                ("sai2_watercolor", "压感水彩", "Pressure Watercolor"),
-                (
-                    "sai_watercolor_blend",
-                    "柔边水彩混色笔",
-                    "Soft Blend Watercolor",
-                ),
-                ("sai2_marker", "SAI2 马克笔", "SAI2 Marker"),
-                ("sai2_airbrush", "SAI2 喷枪", "SAI2 Airbrush"),
-                ("sai2_blur", "SAI2 模糊笔", "SAI2 Blur"),
-                ("binary_pen", "二值笔", "Binary Pen"),
-            ],
-        ),
-        (
-            "起稿与线稿",
-            "Sketch & Line Art",
-            &[
-                ("sketch_pencil", "软铅起稿笔", "Soft Sketch Pencil"),
-                ("sai_gpen", "赛璐璐 G 笔", "Cel G-Pen"),
-                ("charcoal", "炭笔", "Charcoal"),
-                ("crayon", "蜡笔", "Crayon"),
-            ],
-        ),
-        (
-            "平涂与水彩",
-            "Flat Color & Watercolor",
-            &[
-                ("sai2_watercolor", "压感水彩", "Pressure Watercolor"),
-                (
-                    "sai_watercolor_blend",
-                    "柔边水彩混色笔",
-                    "Soft Blend Watercolor",
-                ),
-                ("watercolor", "纸纹水彩", "Cold Press Watercolor"),
-                ("pigment_watercolor", "光学水彩", "Pigment Watercolor"),
-                ("wet_watercolor", "湿水彩晕染", "Wet Watercolor"),
-            ],
-        ),
-        (
-            "不透明厚涂",
-            "Opaque & Impasto",
-            &[
-                ("square_gouache", "方头水粉", "Square Gouache"),
-                ("pigment_oil", "光学油画", "Pigment Oil"),
-                ("impasto_oil", "厚涂油画", "Impasto Oil"),
-                ("palette_knife", "油画刮刀", "Palette Knife"),
-                ("bristle", "鬃毛刷", "Bristle"),
-                ("flat_bristle", "扁头鬃毛刷", "Flat Bristle"),
-            ],
-        ),
-        (
-            "双笔刷与特效",
-            "Dual Brushes & Effects",
-            &[
-                ("dry_ink_brush", "枯笔飞白", "Dry Ink Brush"),
-                ("dual_chalk", "双笔刷粉笔", "Dual Chalk"),
-                ("foliage_dynamics", "彩叶动力学", "Foliage"),
-            ],
-        ),
-    ];
-    for &(zh, en, presets) in groups {
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(vm.locale.pick(zh, en))
-                .size(10.5)
-                .color(p.text_muted),
-        );
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
-            for &(id, zh, en) in presets {
-                let active = vm.active_builtin_preset_id.as_deref() == Some(id);
-                let button = egui::Button::selectable(
-                    active,
-                    RichText::new(vm.locale.pick(zh, en)).size(10.0),
-                )
-                .small();
-                if ui.add(button).clicked() {
-                    actions.push(StudioAction::SelectBuiltinBrushPreset(id.to_owned()));
+struct BuiltinBrushEntry {
+    id: &'static str,
+    zh: &'static str,
+    en: &'static str,
+    icon_id: &'static str,
+    trait_zh: &'static str,
+    trait_en: &'static str,
+}
+
+struct BuiltinBrushGroup {
+    tab: BrushShelfTab,
+    short_zh: &'static str,
+    short_en: &'static str,
+    full_zh: &'static str,
+    full_en: &'static str,
+    presets: &'static [BuiltinBrushEntry],
+}
+
+const BUILTIN_BRUSH_GROUPS: &[BuiltinBrushGroup] = &[
+    BuiltinBrushGroup {
+        tab: BrushShelfTab::Classic,
+        short_zh: "经典",
+        short_en: "Classic",
+        full_zh: "SAI2 经典 8 笔",
+        full_en: "SAI2 Classic Pack",
+        presets: &[
+            BuiltinBrushEntry {
+                id: "sai_gpen",
+                zh: "赛璐璐 G 笔",
+                en: "Cel G-Pen",
+                icon_id: "pen",
+                trait_zh: "锐利线稿",
+                trait_en: "Crisp line art",
+            },
+            BuiltinBrushEntry {
+                id: "sai2_pencil",
+                zh: "SAI2 铅笔",
+                en: "SAI2 Pencil",
+                icon_id: "pencil",
+                trait_zh: "颗粒素描",
+                trait_en: "Textured graphite",
+            },
+            BuiltinBrushEntry {
+                id: "sai2_watercolor",
+                zh: "压感水彩",
+                en: "Pressure Watercolor",
+                icon_id: "watercolor",
+                trait_zh: "湿混过渡",
+                trait_en: "Wet blend",
+            },
+            BuiltinBrushEntry {
+                id: "sai_watercolor_blend",
+                zh: "柔边水彩混色",
+                en: "Soft Blend",
+                icon_id: "smudge",
+                trait_zh: "柔边混色",
+                trait_en: "Soft blending",
+            },
+            BuiltinBrushEntry {
+                id: "sai2_marker",
+                zh: "SAI2 马克笔",
+                en: "SAI2 Marker",
+                icon_id: "marker",
+                trait_zh: "平滑叠色",
+                trait_en: "Smooth marker",
+            },
+            BuiltinBrushEntry {
+                id: "sai2_airbrush",
+                zh: "SAI2 喷枪",
+                en: "SAI2 Airbrush",
+                icon_id: "airbrush",
+                trait_zh: "柔雾渐变",
+                trait_en: "Soft spray",
+            },
+            BuiltinBrushEntry {
+                id: "sai2_blur",
+                zh: "SAI2 模糊笔",
+                en: "SAI2 Blur",
+                icon_id: "blur",
+                trait_zh: "边缘柔化",
+                trait_en: "Edge soften",
+            },
+            BuiltinBrushEntry {
+                id: "binary_pen",
+                zh: "二值笔",
+                en: "Binary Pen",
+                icon_id: "binary-pen",
+                trait_zh: "无抗锯齿像素",
+                trait_en: "Aliased 1px",
+            },
+        ],
+    },
+    BuiltinBrushGroup {
+        tab: BrushShelfTab::Sketch,
+        short_zh: "线稿",
+        short_en: "Sketch",
+        full_zh: "起稿与线稿",
+        full_en: "Sketch & Line Art",
+        presets: &[
+            BuiltinBrushEntry {
+                id: "sketch_pencil",
+                zh: "软铅起稿笔",
+                en: "Soft Sketch Pencil",
+                icon_id: "pencil",
+                trait_zh: "轻盈起稿",
+                trait_en: "Soft sketch",
+            },
+            BuiltinBrushEntry {
+                id: "sai_gpen",
+                zh: "赛璐璐 G 笔",
+                en: "Cel G-Pen",
+                icon_id: "pen",
+                trait_zh: "锐利线稿",
+                trait_en: "Crisp line art",
+            },
+            BuiltinBrushEntry {
+                id: "charcoal",
+                zh: "炭笔",
+                en: "Charcoal",
+                icon_id: "charcoal",
+                trait_zh: "粗颗粒炭条",
+                trait_en: "Coarse grain",
+            },
+            BuiltinBrushEntry {
+                id: "crayon",
+                zh: "蜡笔",
+                en: "Crayon",
+                icon_id: "crayon",
+                trait_zh: "蜡质干擦",
+                trait_en: "Dry wax grain",
+            },
+        ],
+    },
+    BuiltinBrushGroup {
+        tab: BrushShelfTab::Watercolor,
+        short_zh: "水彩",
+        short_en: "Water",
+        full_zh: "平涂与水彩",
+        full_en: "Flat Color & Watercolor",
+        presets: &[
+            BuiltinBrushEntry {
+                id: "sai2_watercolor",
+                zh: "压感水彩",
+                en: "Pressure Watercolor",
+                icon_id: "watercolor",
+                trait_zh: "压感混色",
+                trait_en: "Pressure wet",
+            },
+            BuiltinBrushEntry {
+                id: "sai_watercolor_blend",
+                zh: "柔边水彩混色",
+                en: "Soft Blend",
+                icon_id: "smudge",
+                trait_zh: "柔边混色",
+                trait_en: "Soft blending",
+            },
+            BuiltinBrushEntry {
+                id: "watercolor",
+                zh: "纸纹水彩",
+                en: "Cold Press",
+                icon_id: "watercolor",
+                trait_zh: "冷压纸纹",
+                trait_en: "Cold press paper",
+            },
+            BuiltinBrushEntry {
+                id: "pigment_watercolor",
+                zh: "光学水彩",
+                en: "Pigment Water",
+                icon_id: "watercolor",
+                trait_zh: "颜料光学混色",
+                trait_en: "Optical pigment",
+            },
+            BuiltinBrushEntry {
+                id: "wet_watercolor",
+                zh: "湿水彩晕染",
+                en: "Wet Wash",
+                icon_id: "watercolor",
+                trait_zh: "水痕晕染",
+                trait_en: "Wet fringe wash",
+            },
+        ],
+    },
+    BuiltinBrushGroup {
+        tab: BrushShelfTab::Impasto,
+        short_zh: "厚涂",
+        short_en: "Paint",
+        full_zh: "不透明厚涂",
+        full_en: "Opaque & Impasto",
+        presets: &[
+            BuiltinBrushEntry {
+                id: "square_gouache",
+                zh: "方头水粉",
+                en: "Square Gouache",
+                icon_id: "flat-brush",
+                trait_zh: "方头遮盖",
+                trait_en: "Opaque chisel",
+            },
+            BuiltinBrushEntry {
+                id: "pigment_oil",
+                zh: "光学油画",
+                en: "Pigment Oil",
+                icon_id: "round-brush",
+                trait_zh: "颜料油画",
+                trait_en: "Optical oil",
+            },
+            BuiltinBrushEntry {
+                id: "impasto_oil",
+                zh: "厚涂油画",
+                en: "Impasto Oil",
+                icon_id: "flat-brush",
+                trait_zh: "堆叠肌理",
+                trait_en: "Impasto relief",
+            },
+            BuiltinBrushEntry {
+                id: "palette_knife",
+                zh: "油画刮刀",
+                en: "Palette Knife",
+                icon_id: "palette-knife",
+                trait_zh: "刀锋刮涂",
+                trait_en: "Knife smear",
+            },
+            BuiltinBrushEntry {
+                id: "bristle",
+                zh: "鬃毛刷",
+                en: "Bristle",
+                icon_id: "round-brush",
+                trait_zh: "多毛束刷痕",
+                trait_en: "Bristle texture",
+            },
+            BuiltinBrushEntry {
+                id: "flat_bristle",
+                zh: "扁头鬃毛刷",
+                en: "Flat Bristle",
+                icon_id: "flat-brush",
+                trait_zh: "宽扁排刷",
+                trait_en: "Wide flat brush",
+            },
+        ],
+    },
+    BuiltinBrushGroup {
+        tab: BrushShelfTab::Effects,
+        short_zh: "特效",
+        short_en: "FX",
+        full_zh: "双笔刷与特效",
+        full_en: "Dual Brushes & Effects",
+        presets: &[
+            BuiltinBrushEntry {
+                id: "dry_ink_brush",
+                zh: "枯笔飞白",
+                en: "Dry Ink Brush",
+                icon_id: "calligraphy",
+                trait_zh: "飞白枯锋",
+                trait_en: "Dry sumi bristle",
+            },
+            BuiltinBrushEntry {
+                id: "dual_chalk",
+                zh: "双笔刷粉笔",
+                en: "Dual Chalk",
+                icon_id: "charcoal",
+                trait_zh: "双笔尖粉笔",
+                trait_en: "Dual tip chalk",
+            },
+            BuiltinBrushEntry {
+                id: "foliage_dynamics",
+                zh: "彩叶动力学",
+                en: "Foliage",
+                icon_id: "leaf",
+                trait_zh: "散射叶脉",
+                trait_en: "Scatter foliage",
+            },
+        ],
+    },
+];
+
+fn find_builtin_brush_entry(id: &str) -> Option<&'static BuiltinBrushEntry> {
+    BUILTIN_BRUSH_GROUPS
+        .iter()
+        .flat_map(|g| g.presets.iter())
+        .find(|entry| entry.id == id)
+}
+
+fn sync_brush_shelf_tab(vm: &StudioViewModel, state: &mut UiRuntimeState) {
+    if vm.active_custom_preset_id != state.last_synced_custom_preset {
+        state.last_synced_custom_preset = vm.active_custom_preset_id.clone();
+        if vm.active_custom_preset_id.is_some() {
+            state.brush_shelf_tab = BrushShelfTab::Custom;
+        }
+    }
+    if vm.active_builtin_preset_id != state.last_synced_builtin_preset {
+        state.last_synced_builtin_preset = vm.active_builtin_preset_id.clone();
+        if let Some(ref id) = vm.active_builtin_preset_id {
+            let cur_contains = BUILTIN_BRUSH_GROUPS
+                .iter()
+                .find(|g| g.tab == state.brush_shelf_tab)
+                .is_some_and(|g| g.presets.iter().any(|entry| entry.id == id.as_str()));
+            if !cur_contains {
+                if let Some(group) = BUILTIN_BRUSH_GROUPS
+                    .iter()
+                    .find(|g| g.presets.iter().any(|entry| entry.id == id.as_str()))
+                {
+                    state.brush_shelf_tab = group.tab;
                 }
             }
-        });
+        }
     }
+}
+
+fn render_core_engine_icon_strip(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    loc: Locale,
+    vm: &StudioViewModel,
+    state: &UiRuntimeState,
+    actions: &mut Vec<StudioAction>,
+    inner_w: f32,
+) {
+    const CORE_TOOLS: &[ActiveTool] = &[
+        ActiveTool::Pen,
+        ActiveTool::Pencil,
+        ActiveTool::Marker,
+        ActiveTool::Watercolor,
+        ActiveTool::Airbrush,
+        ActiveTool::Smudge,
+        ActiveTool::Blur,
+        ActiveTool::BinaryPen,
+    ];
+    let ppp = ui.ctx().pixels_per_point();
+    let gap = 3.0;
+    let btn_w = ((inner_w - gap * 7.0) / 8.0).floor().max(22.0);
+    let btn_h = 24.0;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::splat(gap);
+        for &tool in CORE_TOOLS {
+            let active = vm.tool == tool && vm.active_custom_preset_id.is_none();
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::new(btn_w, btn_h), egui::Sense::click());
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(5),
+                if active {
+                    p.accent_fill
+                } else if resp.hovered() {
+                    p.control_hover
+                } else {
+                    p.control_bg
+                },
+            );
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(5),
+                stroke_control(p, active, resp.hovered(), ppp),
+                egui::StrokeKind::Inside,
+            );
+            let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(16.0));
+            let fg = if active { p.accent } else { p.text_primary };
+            paint_brush_icon(
+                ui.painter(),
+                icon_rect,
+                vm.tool_icon_id(tool),
+                &state.custom_brush_icon_textures,
+                fg,
+                1.35,
+            );
+            let label = i18n::tool_label(loc, tool);
+            let shortcut = vm.tool_shortcut(tool);
+            let tip = if shortcut.is_empty() {
+                label.to_owned()
+            } else {
+                format!("{label} ({shortcut})")
+            };
+            if resp.on_hover_text(tip).clicked() {
+                actions.push(StudioAction::SelectTool(tool));
+            }
+        }
+    });
+}
+
+fn render_brush_shelf(
+    ui: &mut Ui,
+    p: &ThemePalette,
+    loc: Locale,
+    vm: &StudioViewModel,
+    state: &mut UiRuntimeState,
+    actions: &mut Vec<StudioAction>,
+    inner_w: f32,
+) {
+    let ppp = ui.ctx().pixels_per_point();
+
+    // Compact tab bar (5 built-in groups + Custom tab with count badge)
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
+        for group in BUILTIN_BRUSH_GROUPS {
+            let active = state.brush_shelf_tab == group.tab;
+            let label = loc.pick(group.short_zh, group.short_en);
+            let full_tip = loc.pick(group.full_zh, group.full_en);
+            let fg = if active { p.accent } else { p.text_muted };
+            let job = egui::text::LayoutJob::simple_singleline(
+                label.to_owned(),
+                egui::FontId::proportional(10.0),
+                fg,
+            );
+            let galley = ui.painter().layout_job(job);
+            let pill_w = (galley.size().x + 12.0).max(32.0);
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::new(pill_w, 21.0), egui::Sense::click());
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(5),
+                if active {
+                    p.accent_fill
+                } else if resp.hovered() {
+                    p.control_hover
+                } else {
+                    p.control_bg
+                },
+            );
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(5),
+                stroke_control(p, active, resp.hovered(), ppp),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().galley(
+                Pos2::new(
+                    rect.center().x - galley.size().x * 0.5,
+                    rect.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                fg,
+            );
+            if resp.on_hover_text(full_tip).clicked() {
+                state.brush_shelf_tab = group.tab;
+            }
+        }
+
+        let custom_active = state.brush_shelf_tab == BrushShelfTab::Custom;
+        let custom_label = if vm.custom_presets.is_empty() {
+            loc.pick("自定义", "Custom").to_owned()
+        } else {
+            format!(
+                "{}({})",
+                loc.pick("自定义", "Custom"),
+                vm.custom_presets.len()
+            )
+        };
+        let fg = if custom_active {
+            p.accent
+        } else {
+            p.text_muted
+        };
+        let job = egui::text::LayoutJob::simple_singleline(
+            custom_label,
+            egui::FontId::proportional(10.0),
+            fg,
+        );
+        let galley = ui.painter().layout_job(job);
+        let pill_w = (galley.size().x + 12.0).max(36.0);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(pill_w, 21.0), egui::Sense::click());
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(5),
+            if custom_active {
+                p.accent_fill
+            } else if resp.hovered() {
+                p.control_hover
+            } else {
+                p.control_bg
+            },
+        );
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(5),
+            stroke_control(p, custom_active, resp.hovered(), ppp),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().galley(
+            Pos2::new(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            fg,
+        );
+        if resp
+            .on_hover_text(loc.pick("自定义笔刷预设", "Custom Brush Presets"))
+            .clicked()
+        {
+            state.brush_shelf_tab = BrushShelfTab::Custom;
+        }
+    });
+
+    ui.add_space(4.0);
+
+    if state.brush_shelf_tab == BrushShelfTab::Custom {
+        render_custom_brushes_section(ui, p, loc, vm, state, actions, inner_w);
+        return;
+    }
+
+    let group = BUILTIN_BRUSH_GROUPS
+        .iter()
+        .find(|g| g.tab == state.brush_shelf_tab)
+        .unwrap_or(&BUILTIN_BRUSH_GROUPS[0]);
+    let col_gap = 5.0;
+    let col_w = ((inner_w - col_gap) * 0.5).floor().max(84.0);
+    let card_h = 26.0;
+    let label_max_w = (col_w - 28.0).max(24.0);
+
+    egui::Grid::new(ui.scope_id().with("brush_shelf_grid"))
+        .num_columns(2)
+        .spacing([col_gap, 4.0])
+        .show(ui, |ui| {
+            for (idx, entry) in group.presets.iter().enumerate() {
+                let active = vm.active_custom_preset_id.is_none()
+                    && vm.active_builtin_preset_id.as_deref() == Some(entry.id);
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(col_w, card_h), egui::Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    CornerRadius::same(6),
+                    if active {
+                        p.accent_fill
+                    } else if resp.hovered() {
+                        p.control_hover
+                    } else {
+                        p.control_bg
+                    },
+                );
+                ui.painter().rect_stroke(
+                    rect,
+                    CornerRadius::same(6),
+                    stroke_control(p, active, resp.hovered(), ppp),
+                    egui::StrokeKind::Inside,
+                );
+                let fg = if active { p.accent } else { p.text_primary };
+                let icon_rect = Rect::from_min_size(
+                    Pos2::new(rect.min.x + 5.0, rect.center().y - 8.0),
+                    Vec2::splat(16.0),
+                );
+                paint_brush_icon(
+                    ui.painter(),
+                    icon_rect,
+                    entry.icon_id,
+                    &state.custom_brush_icon_textures,
+                    fg,
+                    1.3,
+                );
+                let label = loc.pick(entry.zh, entry.en);
+                let mut job = egui::text::LayoutJob::simple_singleline(
+                    label.to_owned(),
+                    egui::FontId::proportional(10.5),
+                    fg,
+                );
+                job.wrap = egui::text::TextWrapping::truncate_at_width(label_max_w);
+                let galley = ui.painter().layout_job(job);
+                ui.painter().galley(
+                    Pos2::new(
+                        icon_rect.max.x + 4.0,
+                        rect.center().y - galley.size().y * 0.5,
+                    ),
+                    galley,
+                    fg,
+                );
+                let tooltip = format!("{label} · {}", loc.pick(entry.trait_zh, entry.trait_en));
+                if resp.on_hover_text(tooltip).clicked() {
+                    actions.push(StudioAction::SelectBuiltinBrushPreset(entry.id.to_owned()));
+                }
+                if idx % 2 == 1 {
+                    ui.end_row();
+                }
+            }
+            if group.presets.len() % 2 == 1 {
+                ui.end_row();
+            }
+        });
 }
 
 pub(crate) fn pen_button_action_label(loc: Locale, action: PenButtonAction) -> &'static str {
@@ -4182,6 +4892,7 @@ fn render_global_pressure_section(
             .size(11.0)
             .color(p.text_muted),
     )
+    .icon(chevron_collapsing_icon)
     .default_open(false)
     .show(ui, |ui| {
         let curve = &vm.global_pressure_curve;
@@ -4340,10 +5051,15 @@ fn render_global_pressure_section(
             ui.horizontal(|ui| {
                 ui.label(RichText::new(label).size(10.5).color(p.text_muted));
                 let combo_w = (ui.available_width() - 4.0).max(88.0);
-                egui::ComboBox::from_id_salt(format!("pen_btn_combo_{btn_idx}"))
-                    .width(combo_w)
-                    .selected_text(RichText::new(pen_button_action_label(loc, current)).size(10.5))
-                    .show_ui(ui, |ui| {
+                studio_combo(
+                    ui,
+                    p,
+                    egui::ComboBox::from_id_salt(format!("pen_btn_combo_{btn_idx}"))
+                        .width(combo_w)
+                        .selected_text(
+                            RichText::new(pen_button_action_label(loc, current)).size(10.5),
+                        ),
+                    |ui| {
                         for &opt in &PenButtonAction::ALL {
                             if ui
                                 .selectable_label(current == opt, pen_button_action_label(loc, opt))
@@ -4355,7 +5071,8 @@ fn render_global_pressure_section(
                                 });
                             }
                         }
-                    });
+                    },
+                );
             });
         }
         let supported = saier_studio::stylus_backend::supported_backends();
@@ -4372,10 +5089,13 @@ fn render_global_pressure_section(
                 };
                 let displayed =
                     saier_studio::stylus_backend::resolve_effective_backend(vm.stylus_backend);
-                egui::ComboBox::from_id_salt("stylus_backend_combo")
-                    .width(combo_w)
-                    .selected_text(RichText::new(backend_label(displayed)).size(10.5))
-                    .show_ui(ui, |ui| {
+                studio_combo(
+                    ui,
+                    p,
+                    egui::ComboBox::from_id_salt("stylus_backend_combo")
+                        .width(combo_w)
+                        .selected_text(RichText::new(backend_label(displayed)).size(10.5)),
+                    |ui| {
                         for &opt in supported {
                             if ui
                                 .selectable_label(displayed == opt, backend_label(opt))
@@ -4384,7 +5104,8 @@ fn render_global_pressure_section(
                                 actions.push(StudioAction::SetStylusBackend(opt));
                             }
                         }
-                    });
+                    },
+                );
             });
             let runtime_summary = vm.stylus_runtime.summary_label(matches!(loc, Locale::ZhCn));
             let runtime_color = if vm.stylus_runtime.fallback_reason.is_some() {
@@ -4439,44 +5160,46 @@ fn render_dock_section_header(
     let loc = vm.locale;
     let collapsed = vm.workspace_layout.is_collapsed(panel);
     let current_side = vm.workspace_layout.panel_side(panel);
-    ui.horizontal(|ui| {
-        if chevron_toggle_button(
-            ui,
-            collapsed,
-            p.text_muted,
-            p.ghost_hover,
-            loc.pick("折叠 / 展开面板", "Collapse / Expand"),
-        )
-        .clicked()
-        {
-            actions.push(StudioAction::TogglePanelCollapsed(panel));
-        }
-        ui.label(
-            RichText::new(panel_title(loc, panel))
-                .strong()
-                .size(11.5)
-                .color(p.text_primary),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let swap_tip = match current_side {
-                DockSide::Left => loc.pick("移至右侧停靠栏", "Move to Right Dock"),
-                DockSide::Right => loc.pick("移至左侧停靠栏", "Move to Left Dock"),
-            };
-            if dock_swap_button(ui, p.text_muted, p.ghost_hover, swap_tip).clicked() {
-                actions.push(StudioAction::TogglePanelSide(panel));
-            }
-            if dock_float_button(
+    let row_w = ui.available_width();
+    ui.allocate_ui_with_layout(
+        Vec2::new(row_w, 28.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_height(28.0);
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if chevron_toggle_button(
                 ui,
+                collapsed,
                 p.text_muted,
                 p.ghost_hover,
-                loc.pick("弹出浮动窗口", "Float Panel"),
+                loc.pick("折叠 / 展开面板", "Collapse / Expand"),
             )
             .clicked()
             {
-                actions.push(StudioAction::TogglePanelFloating(panel));
+                actions.push(StudioAction::TogglePanelCollapsed(panel));
             }
-        });
-    });
+            ui.label(title_text(ui.ctx(), panel_title(loc, panel), 12.0).color(p.text_primary));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let swap_tip = match current_side {
+                    DockSide::Left => loc.pick("移至右侧停靠栏", "Move to Right Dock"),
+                    DockSide::Right => loc.pick("移至左侧停靠栏", "Move to Left Dock"),
+                };
+                if dock_swap_button(ui, p.text_muted, p.ghost_hover, swap_tip).clicked() {
+                    actions.push(StudioAction::TogglePanelSide(panel));
+                }
+                if dock_float_button(
+                    ui,
+                    p.text_muted,
+                    p.ghost_hover,
+                    loc.pick("弹出浮动窗口", "Float Panel"),
+                )
+                .clicked()
+                {
+                    actions.push(StudioAction::TogglePanelFloating(panel));
+                }
+            });
+        },
+    );
 }
 
 fn render_dock_panel_body(
@@ -4494,7 +5217,7 @@ fn render_dock_panel_body(
                 ui,
                 &mut state.color_wheel,
                 vm,
-                (inner_w - 16.0).clamp(136.0, 210.0),
+                (inner_w - 16.0).clamp(136.0, 212.0),
                 p,
                 actions,
             );
@@ -4615,7 +5338,7 @@ fn render_dock_column(
             );
             ui.add_space(6.0);
             if ui
-                .small_button(loc.pick("恢复 SAI2 经典布局", "Reset to SAI2 Classic"))
+                .compact_button(p, loc.pick("恢复 SAI2 经典布局", "Reset to SAI2 Classic"))
                 .clicked()
             {
                 actions.push(StudioAction::SetWorkspacePreset(
@@ -4767,56 +5490,71 @@ fn render_floating_panels(
             |r| Vec2::new(r.width, r.height),
         );
 
-        let mut open = true;
         let win_resp = egui::Window::new(panel_title(loc, panel))
             .id(egui::Id::unique((
                 "saier_floating_panel",
                 panel.as_str(),
                 epoch,
             )))
-            .open(&mut open)
+            .title_bar(false)
             .default_pos(default_pos)
             .default_size(default_size)
             .min_width(200.0)
             .min_height(140.0)
             .resizable(true)
-            .collapsible(true)
-            .frame(dock_frame(p, 8, ctx.pixels_per_point()))
+            .frame(floating_card_frame(p))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if ui
-                        .small_button(RichText::new(loc.pick("停靠左", "Dock Left")).size(10.0))
-                        .clicked()
-                    {
-                        actions.push(StudioAction::DockPanelToSide {
-                            panel,
-                            side: DockSide::Left,
-                        });
-                    }
-                    if ui
-                        .small_button(RichText::new(loc.pick("停靠右", "Dock Right")).size(10.0))
-                        .clicked()
-                    {
-                        actions.push(StudioAction::DockPanelToSide {
-                            panel,
-                            side: DockSide::Right,
-                        });
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .small_button(RichText::new("×").size(11.0))
-                            .on_hover_text(loc.pick("隐藏面板", "Hide Panel"))
+                // Unified 28px header: semibold title + dock-left / dock-right / hide ghost icons.
+                let row_w = ui.available_width();
+                ui.allocate_ui_with_layout(
+                    Vec2::new(row_w, 28.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_height(28.0);
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(
+                                title_text(ui.ctx(), panel_title(loc, panel), 12.0)
+                                    .color(p.text_primary),
+                            )
+                            .selectable(false),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ghost_icon_button(
+                                ui,
+                                p,
+                                GlyphKind::Close,
+                                22.0,
+                                loc.pick("隐藏面板", "Hide Panel"),
+                            )
                             .clicked()
-                        {
-                            actions.push(StudioAction::SetPanelHidden {
-                                panel,
-                                hidden: true,
-                            });
-                        }
-                    });
-                });
-                ui.separator();
+                            {
+                                actions.push(StudioAction::SetPanelHidden {
+                                    panel,
+                                    hidden: true,
+                                });
+                            }
+                            for (side, glyph, tip) in [
+                                (
+                                    DockSide::Right,
+                                    GlyphKind::DockRight,
+                                    loc.pick("停靠到右侧", "Dock Right"),
+                                ),
+                                (
+                                    DockSide::Left,
+                                    GlyphKind::DockLeft,
+                                    loc.pick("停靠到左侧", "Dock Left"),
+                                ),
+                            ] {
+                                if ghost_icon_button(ui, p, glyph, 22.0, tip).clicked() {
+                                    actions.push(StudioAction::DockPanelToSide { panel, side });
+                                }
+                            }
+                        });
+                    },
+                );
+                ui.add_space(2.0);
                 egui::ScrollArea::vertical()
                     .id_salt(("floating_scroll", panel.as_str()))
                     .auto_shrink([false, false])
@@ -4825,12 +5563,7 @@ fn render_floating_panels(
                     });
             });
 
-        if !open {
-            actions.push(StudioAction::SetPanelHidden {
-                panel,
-                hidden: true,
-            });
-        } else if let Some(inner) = win_resp {
+        if let Some(inner) = win_resp {
             let rect = inner.response.rect;
             let current = saier_studio::prefs::FloatingPanelRect {
                 x: rect.min.x,
@@ -4892,10 +5625,14 @@ fn render_split_preview_pane(
             actions.push(StudioAction::ToggleSplitGrayscale);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .small_button("✕")
-                .on_hover_text(loc.pick("关闭分屏视图", "Close Split View"))
-                .clicked()
+            if ghost_icon_button(
+                ui,
+                p,
+                GlyphKind::Close,
+                20.0,
+                loc.pick("关闭分屏视图", "Close Split View"),
+            )
+            .clicked()
             {
                 actions.push(StudioAction::SetSplitViewMode(SplitViewMode::Off));
             }
@@ -5147,7 +5884,12 @@ fn render_navigator_section(
                 actions.push(StudioAction::RotateBy(-15.0_f32.to_radians()));
             }
             if ui
-                .small_button(format!("{:.0} DPI", vm.canvas_dpi))
+                .add(StudioButton::new(
+                    p,
+                    ButtonVariant::Ghost,
+                    ButtonSize::Compact,
+                    format!("{:.0} DPI", vm.canvas_dpi),
+                ))
                 .on_hover_text(loc.pick(
                     "切换画布分辨率 (72/150/300/600 DPI)",
                     "Cycle DPI (72/150/300/600)",
@@ -5272,10 +6014,15 @@ fn render_layers_section(
                     .color(p.text_muted),
             );
             let combo_w = (ui.available_width() - 4.0).max(96.0);
-            egui::ComboBox::from_id_salt("layer_blend_combo")
-                .width(combo_w)
-                .selected_text(RichText::new(i18n::blend_label(loc, active.blend_mode)).size(11.0))
-                .show_ui(ui, |ui| {
+            studio_combo(
+                ui,
+                p,
+                egui::ComboBox::from_id_salt("layer_blend_combo")
+                    .width(combo_w)
+                    .selected_text(
+                        RichText::new(i18n::blend_label(loc, active.blend_mode)).size(11.0),
+                    ),
+                |ui| {
                     for mode in USER_BLEND_MODES {
                         if ui
                             .selectable_label(
@@ -5287,55 +6034,60 @@ fn render_layers_section(
                             actions.push(StudioAction::SetLayerBlendMode(active.id, mode));
                         }
                     }
-                });
+                },
+            );
         });
 
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
             let mut clip = active.clipping_mask;
-            if ui
-                .checkbox(
-                    &mut clip,
-                    RichText::new(loc.pick("剪贴蒙版", "Clip")).size(10.5),
-                )
-                .on_hover_text(loc.pick("剪贴至下方图层轮廓", "Clip to layer below"))
-                .changed()
+            if studio_checkbox(
+                ui,
+                p,
+                &mut clip,
+                RichText::new(loc.pick("剪贴蒙版", "Clip")).size(10.5),
+            )
+            .on_hover_text(loc.pick("剪贴至下方图层轮廓", "Clip to layer below"))
+            .changed()
             {
                 actions.push(StudioAction::SetLayerClipping(active.id, clip));
             }
             let mut lock_a = active.lock_alpha;
-            if ui
-                .checkbox(
-                    &mut lock_a,
-                    RichText::new(loc.pick("保护透明", "Lock α")).size(10.5),
-                )
-                .on_hover_text(loc.pick("保护不透明区域不被涂出", "Lock transparent pixels"))
-                .changed()
+            if studio_checkbox(
+                ui,
+                p,
+                &mut lock_a,
+                RichText::new(loc.pick("保护透明", "Lock α")).size(10.5),
+            )
+            .on_hover_text(loc.pick("保护不透明区域不被涂出", "Lock transparent pixels"))
+            .changed()
             {
                 actions.push(StudioAction::SetLayerLockAlpha(active.id, lock_a));
             }
             let mut locked = active.locked;
-            if ui
-                .checkbox(
-                    &mut locked,
-                    RichText::new(loc.pick("锁定", "Lock")).size(10.5),
-                )
-                .on_hover_text(loc.pick("防止误修改此图层", "Prevent edits on this layer"))
-                .changed()
+            if studio_checkbox(
+                ui,
+                p,
+                &mut locked,
+                RichText::new(loc.pick("锁定", "Lock")).size(10.5),
+            )
+            .on_hover_text(loc.pick("防止误修改此图层", "Prevent edits on this layer"))
+            .changed()
             {
                 actions.push(StudioAction::SetLayerLocked(active.id, locked));
             }
             let mut sel_src = active.selection_source;
-            if ui
-                .checkbox(
-                    &mut sel_src,
-                    RichText::new(loc.pick("选区源", "Sel Src")).size(10.5),
-                )
-                .on_hover_text(loc.pick(
-                    "设为魔棒/填充参考选区源图层",
-                    "Mark as reference layer for Magic Wand / Fill",
-                ))
-                .changed()
+            if studio_checkbox(
+                ui,
+                p,
+                &mut sel_src,
+                RichText::new(loc.pick("选区源", "Sel Src")).size(10.5),
+            )
+            .on_hover_text(loc.pick(
+                "设为魔棒/填充参考选区源图层",
+                "Mark as reference layer for Magic Wand / Fill",
+            ))
+            .changed()
             {
                 actions.push(StudioAction::SetLayerSelectionSource(active.id, sel_src));
             }
@@ -5550,18 +6302,19 @@ fn render_layers_section(
                     .size(10.5)
                     .color(p.accent),
             )
+            .icon(chevron_collapsing_icon)
             .default_open(false)
             .show(ui, |ui| {
                 let mut lighting = vm.impasto_lighting;
                 let mut preview_changed = false;
                 let mut commit_now = false;
-                if ui
-                    .checkbox(
-                        &mut lighting.enabled,
-                        RichText::new(loc.pick("厚涂浮雕光照", "Impasto Relief Shading"))
-                            .size(10.5),
-                    )
-                    .changed()
+                if toggle_switch(
+                    ui,
+                    p,
+                    &mut lighting.enabled,
+                    RichText::new(loc.pick("厚涂浮雕光照", "Impasto Relief Shading")).size(10.5),
+                )
+                .changed()
                 {
                     commit_now = true;
                 }
@@ -5667,7 +6420,7 @@ fn render_layers_section(
                     .size(10.5)
                     .color(p.accent),
                 );
-                if ui.small_button(loc.pick("编组", "Group")).clicked() {
+                if ui.compact_button(p, loc.pick("编组", "Group")).clicked() {
                     actions.push(StudioAction::GroupSelectedLayers);
                 }
             });
@@ -5675,7 +6428,7 @@ fn render_layers_section(
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
             if !active.has_mask {
-                if ui.small_button(loc.pick("+ 蒙版", "+ Mask")).clicked() {
+                if ui.compact_button(p, loc.pick("+ 蒙版", "+ Mask")).clicked() {
                     actions.push(StudioAction::AddLayerMask(active.id));
                 }
             } else {
@@ -5691,11 +6444,14 @@ fn render_layers_section(
                 {
                     actions.push(StudioAction::ToggleLayerMaskEnabled(active.id));
                 }
-                if ui.small_button(loc.pick("删蒙版", "Del Mask")).clicked() {
+                if ui
+                    .compact_button(p, loc.pick("删蒙版", "Del Mask"))
+                    .clicked()
+                {
                     actions.push(StudioAction::DeleteLayerMask(active.id));
                 }
             }
-            if active.depth > 0 && ui.small_button(loc.pick("移出组", "Unnest")).clicked() {
+            if active.depth > 0 && ui.compact_button(p, loc.pick("移出组", "Unnest")).clicked() {
                 actions.push(StudioAction::MoveLayerOutOfGroup(active.id));
             }
             if let Some(target_group) = vm
@@ -5704,7 +6460,7 @@ fn render_layers_section(
                 .find(|l| l.is_group && l.id != active.id && active.parent_id != Some(l.id))
             {
                 if ui
-                    .small_button(loc.pick("入组", "Nest"))
+                    .compact_button(p, loc.pick("入组", "Nest"))
                     .on_hover_text(&target_group.name)
                     .clicked()
                 {
@@ -5724,13 +6480,22 @@ fn render_layers_section(
                 } => {
                     let mut changed = false;
                     changed |= ui
-                        .add(egui::Slider::new(&mut hue, -180.0..=180.0).text("H"))
+                        .add(StudioSlider(
+                            egui::Slider::new(&mut hue, -180.0..=180.0).text("H"),
+                            p,
+                        ))
                         .changed();
                     changed |= ui
-                        .add(egui::Slider::new(&mut saturation, -1.0..=1.0).text("S"))
+                        .add(StudioSlider(
+                            egui::Slider::new(&mut saturation, -1.0..=1.0).text("S"),
+                            p,
+                        ))
                         .changed();
                     changed |= ui
-                        .add(egui::Slider::new(&mut lightness, -1.0..=1.0).text("L"))
+                        .add(StudioSlider(
+                            egui::Slider::new(&mut lightness, -1.0..=1.0).text("L"),
+                            p,
+                        ))
                         .changed();
                     if changed {
                         actions.push(StudioAction::UpdateAdjustmentLayer {
@@ -5749,10 +6514,16 @@ fn render_layers_section(
                 } => {
                     let mut changed = false;
                     changed |= ui
-                        .add(egui::Slider::new(&mut brightness, -0.5..=0.5).text("B"))
+                        .add(StudioSlider(
+                            egui::Slider::new(&mut brightness, -0.5..=0.5).text("B"),
+                            p,
+                        ))
                         .changed();
                     changed |= ui
-                        .add(egui::Slider::new(&mut contrast, -0.5..=1.0).text("C"))
+                        .add(StudioSlider(
+                            egui::Slider::new(&mut contrast, -0.5..=1.0).text("C"),
+                            p,
+                        ))
                         .changed();
                     if changed {
                         actions.push(StudioAction::UpdateAdjustmentLayer {
@@ -5771,13 +6542,22 @@ fn render_layers_section(
                 } => {
                     let mut changed = false;
                     changed |= ui
-                        .add(egui::Slider::new(&mut black, 0.0..=0.45).text("Blk"))
+                        .add(StudioSlider(
+                            egui::Slider::new(&mut black, 0.0..=0.45).text("Blk"),
+                            p,
+                        ))
                         .changed();
                     changed |= ui
-                        .add(egui::Slider::new(&mut gamma, 0.2..=3.0).text("Gam"))
+                        .add(StudioSlider(
+                            egui::Slider::new(&mut gamma, 0.2..=3.0).text("Gam"),
+                            p,
+                        ))
                         .changed();
                     changed |= ui
-                        .add(egui::Slider::new(&mut white, 0.55..=1.0).text("Wht"))
+                        .add(StudioSlider(
+                            egui::Slider::new(&mut white, 0.55..=1.0).text("Wht"),
+                            p,
+                        ))
                         .changed();
                     if changed {
                         actions.push(StudioAction::UpdateAdjustmentLayer {
@@ -5860,13 +6640,13 @@ fn render_layers_section(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(5.0, 3.0);
                 if ui
-                    .small_button(loc.pick("前景色统一改线色", "Recolor Strokes"))
+                    .compact_button(p, loc.pick("前景色统一改线色", "Recolor Strokes"))
                     .clicked()
                 {
                     actions.push(StudioAction::RecolorActiveVectorLayer(vm.color));
                 }
                 if ui
-                    .small_button(loc.pick("栅格化图层", "Rasterize"))
+                    .compact_button(p, loc.pick("栅格化图层", "Rasterize"))
                     .clicked()
                 {
                     actions.push(StudioAction::RasterizeVectorLayer(active.id));
@@ -5874,7 +6654,7 @@ fn render_layers_section(
                 if vm.has_active_vector_curve
                     && matches!(vm.tool, ActiveTool::VectorCurve | ActiveTool::VectorLine)
                     && ui
-                        .small_button(loc.pick("确认路径 (Enter)", "Commit Path"))
+                        .compact_button(p, loc.pick("确认路径 (Enter)", "Commit Path"))
                         .clicked()
                 {
                     actions.push(StudioAction::CommitActiveVectorCurve);
@@ -5889,13 +6669,13 @@ fn render_layers_section(
                         ));
                     }
                     if ui
-                        .small_button(loc.pick("改选中线色", "Color Selected"))
+                        .compact_button(p, loc.pick("改选中线色", "Color Selected"))
                         .clicked()
                     {
                         actions.push(StudioAction::SetSelectedVectorStrokesColor(vm.color));
                     }
                     if ui
-                        .small_button(loc.pick("应用当前笔宽", "Apply Width"))
+                        .compact_button(p, loc.pick("应用当前笔宽", "Apply Width"))
                         .clicked()
                     {
                         actions.push(StudioAction::SetSelectedVectorStrokesWidth(
@@ -5903,7 +6683,7 @@ fn render_layers_section(
                         ));
                     }
                     if ui
-                        .small_button(loc.pick("删除选中路径", "Delete Selected"))
+                        .compact_button(p, loc.pick("删除选中路径", "Delete Selected"))
                         .clicked()
                     {
                         actions.push(StudioAction::DeleteSelectedVectorStrokes);
@@ -5932,11 +6712,11 @@ fn render_layers_section(
                         Some(true) => loc.pick("切换平滑", "Make Smooth"),
                         _ => loc.pick("切换尖角", "Make Corner"),
                     };
-                    if ui.small_button(corner_lbl).clicked() {
+                    if ui.compact_button(p, corner_lbl).clicked() {
                         actions.push(StudioAction::ToggleSelectedVectorAnchorCorner);
                     }
                     if ui
-                        .small_button(loc.pick("在此拆分路径", "Split at Anchor"))
+                        .compact_button(p, loc.pick("在此拆分路径", "Split at Anchor"))
                         .clicked()
                     {
                         actions.push(StudioAction::SplitSelectedVectorStroke);
@@ -5944,7 +6724,7 @@ fn render_layers_section(
                 }
                 if vm.selected_vector_stroke_ids.len() >= 2
                     && ui
-                        .small_button(loc.pick("合并选中路径", "Join Strokes"))
+                        .compact_button(p, loc.pick("合并选中路径", "Join Strokes"))
                         .clicked()
                 {
                     actions.push(StudioAction::JoinSelectedVectorStrokes);
@@ -5970,11 +6750,11 @@ fn render_layers_section(
                         .color(p.accent),
                 );
                 if live_editing_this {
-                    if ui.small_button(loc.pick("完成编辑", "Done")).clicked() {
+                    if ui.compact_button(p, loc.pick("完成编辑", "Done")).clicked() {
                         actions.push(StudioAction::CommitTextEdit);
                     }
                 } else if ui
-                    .small_button(loc.pick("画布编辑", "Edit on Canvas"))
+                    .compact_button(p, loc.pick("画布编辑", "Edit on Canvas"))
                     .clicked()
                 {
                     actions.push(StudioAction::BeginTextEdit(active.id));
@@ -5993,10 +6773,13 @@ fn render_layers_section(
                         .size(10.5)
                         .color(p.text_muted),
                 );
-                egui::ComboBox::from_id_salt("active_text_font_combo")
-                    .width((inner_w - 64.0).max(80.0))
-                    .selected_text(RichText::new(&next.font_family).size(10.5))
-                    .show_ui(ui, |ui| {
+                studio_combo(
+                    ui,
+                    p,
+                    egui::ComboBox::from_id_salt("active_text_font_combo")
+                        .width((inner_w - 64.0).max(80.0))
+                        .selected_text(RichText::new(&next.font_family).size(10.5)),
+                    |ui| {
                         for font in &vm.system_fonts {
                             if ui
                                 .selectable_label(next.font_family == *font, font)
@@ -6006,7 +6789,8 @@ fn render_layers_section(
                                 changed = true;
                             }
                         }
-                    });
+                    },
+                );
             });
             ui.horizontal(|ui| {
                 let bold_on = next.font_weight >= 600;
@@ -6039,35 +6823,40 @@ fn render_layers_section(
                 }
             });
             changed |= ui
-                .add(
+                .add(StudioSlider(
                     egui::Slider::new(&mut next.font_size, 8.0..=200.0)
                         .text(loc.pick("字号", "Size")),
-                )
+                    p,
+                ))
                 .changed();
             changed |= ui
-                .add(
+                .add(StudioSlider(
                     egui::Slider::new(&mut next.letter_spacing, -4.0..=48.0)
                         .text(loc.pick("字距", "Tracking")),
-                )
+                    p,
+                ))
                 .changed();
             changed |= ui
-                .add(
+                .add(StudioSlider(
                     egui::Slider::new(&mut next.line_height, 0.8..=3.0)
                         .text(loc.pick("行高", "Leading")),
-                )
+                    p,
+                ))
                 .changed();
             changed |= ui
-                .add(
+                .add(StudioSlider(
                     egui::Slider::new(&mut next.outline_width, 0.0..=16.0)
                         .text(loc.pick("描边", "Outline")),
-                )
+                    p,
+                ))
                 .changed();
             changed |= ui
-                .add(
+                .add(StudioSlider(
                     egui::Slider::new(&mut next.rotation_deg, -180.0..=180.0)
                         .suffix("°")
                         .text(loc.pick("旋转", "Rotate")),
-                )
+                    p,
+                ))
                 .changed();
             ui.horizontal(|ui| {
                 if ui
@@ -6090,7 +6879,10 @@ fn render_layers_section(
                     next.orientation = TextOrientation::Vertical;
                     changed = true;
                 }
-                if ui.small_button(loc.pick("栅格化", "Rasterize")).clicked() {
+                if ui
+                    .compact_button(p, loc.pick("栅格化", "Rasterize"))
+                    .clicked()
+                {
                     actions.push(StudioAction::RasterizeTextLayer(active.id));
                 }
             });
@@ -6129,10 +6921,13 @@ fn render_layers_section(
                         .size(10.5)
                         .color(p.text_muted),
                 );
-                egui::ComboBox::from_id_salt("active_ruler_kind_combo")
-                    .width((inner_w - 64.0).max(80.0))
-                    .selected_text(RichText::new(kind_label(next.kind)).size(10.5))
-                    .show_ui(ui, |ui| {
+                studio_combo(
+                    ui,
+                    p,
+                    egui::ComboBox::from_id_salt("active_ruler_kind_combo")
+                        .width((inner_w - 64.0).max(80.0))
+                        .selected_text(RichText::new(kind_label(next.kind)).size(10.5)),
+                    |ui| {
                         for k in [
                             RulerLayerKind::Parallel,
                             RulerLayerKind::Ellipse,
@@ -6147,29 +6942,33 @@ fn render_layers_section(
                                 changed = true;
                             }
                         }
-                    });
+                    },
+                );
             });
-            changed |= ui
-                .checkbox(
-                    &mut next.snap_enabled,
-                    loc.pick("启用笔刷吸附", "Snap Strokes"),
-                )
-                .changed();
-            changed |= ui
-                .checkbox(
-                    &mut next.snap_vertical,
-                    loc.pick("透视垂直线吸附", "Vertical Snap"),
-                )
-                .changed();
+            changed |= toggle_switch(
+                ui,
+                p,
+                &mut next.snap_enabled,
+                loc.pick("启用笔刷吸附", "Snap Strokes"),
+            )
+            .changed();
+            changed |= toggle_switch(
+                ui,
+                p,
+                &mut next.snap_vertical,
+                loc.pick("透视垂直线吸附", "Vertical Snap"),
+            )
+            .changed();
             let mut preview_changed = false;
             if matches!(
                 next.kind,
                 RulerLayerKind::Parallel | RulerLayerKind::Ellipse | RulerLayerKind::Perspective1P
             ) {
                 let mut deg = next.angle_rad.to_degrees();
-                let resp = ui.add(
+                let resp = ui.add(StudioSlider(
                     egui::Slider::new(&mut deg, -180.0..=180.0).text(loc.pick("角度°", "Angle°")),
-                );
+                    p,
+                ));
                 if resp.changed() || resp.drag_stopped() {
                     next.angle_rad = deg.to_radians();
                     if resp.drag_stopped() || !resp.dragged() {
@@ -6188,10 +6987,11 @@ fn render_layers_section(
                     | RulerLayerKind::Perspective3P
             ) {
                 let mut density = i32::from(next.grid_density.clamp(2, 32));
-                let resp = ui.add(
+                let resp = ui.add(StudioSlider(
                     egui::Slider::new(&mut density, 2..=32)
                         .text(loc.pick("网格密度", "Grid Density")),
-                );
+                    p,
+                ));
                 if resp.changed() || resp.drag_stopped() {
                     next.grid_density = density as u8;
                     if resp.drag_stopped() || !resp.dragged() {
@@ -6207,7 +7007,7 @@ fn render_layers_section(
                     | RulerLayerKind::Perspective2P
                     | RulerLayerKind::Perspective3P
             ) && ui
-                .small_button(loc.pick("水平归零", "Level Horizon"))
+                .compact_button(p, loc.pick("水平归零", "Level Horizon"))
                 .clicked()
             {
                 level_ruler_horizon(&mut next);
@@ -6542,17 +7342,27 @@ fn render_layers_section(
             {
                 actions.push(StudioAction::MoveLayerDown(active.id));
             }
-            if ui
-                .small_button("⧉")
-                .on_hover_text(loc.pick("复制当前图层 (⌘J)", "Duplicate Layer (⌘J)"))
-                .clicked()
+            if studio_icon_button(
+                ui,
+                p,
+                ButtonVariant::Ghost,
+                ButtonSize::Compact,
+                GlyphKind::Duplicate,
+                loc.pick("复制当前图层 (⌘J)", "Duplicate Layer (⌘J)"),
+            )
+            .clicked()
             {
                 actions.push(StudioAction::DuplicateLayer(active.id));
             }
-            if ui
-                .small_button("✎")
-                .on_hover_text(loc.pick("重命名图层", "Rename Layer"))
-                .clicked()
+            if studio_icon_button(
+                ui,
+                p,
+                ButtonVariant::Ghost,
+                ButtonSize::Compact,
+                GlyphKind::Icon(IconKind::VectorEdit),
+                loc.pick("重命名图层", "Rename Layer"),
+            )
+            .clicked()
             {
                 state.renaming_layer = Some((active.id, active.name.clone()));
             }
@@ -7295,7 +8105,10 @@ fn render_replay_bar(
                     }
                     let mut prog = vm.replay_progress;
                     if ui
-                        .add(egui::Slider::new(&mut prog, 0.0..=1.0).show_value(false))
+                        .add(StudioSlider(
+                            egui::Slider::new(&mut prog, 0.0..=1.0).show_value(false),
+                            p,
+                        ))
                         .changed()
                     {
                         actions.push(StudioAction::SetReplayProgress(prog));
@@ -7403,7 +8216,7 @@ fn render_ai_cleanup_progress_capsule(
                     ui.label(RichText::new(status).size(11.5).strong());
 
                     if ui
-                        .small_button(RichText::new(loc.pick("取消", "Cancel")).size(11.0))
+                        .compact_button(p, RichText::new(loc.pick("取消", "Cancel")).size(11.0))
                         .clicked()
                     {
                         actions.push(StudioAction::CancelAiLineartCleanup);
@@ -7476,7 +8289,10 @@ fn render_ai_proposal_bar(
                         if compare_mode == ProposalCompareMode::Split {
                             let mut sx = vm.proposal_split_x;
                             if ui
-                                .add(egui::Slider::new(&mut sx, 0.05..=0.95).show_value(false))
+                                .add(StudioSlider(
+                                    egui::Slider::new(&mut sx, 0.05..=0.95).show_value(false),
+                                    p,
+                                ))
                                 .changed()
                             {
                                 actions.push(StudioAction::ProposalSetSplitX(sx));
@@ -7484,7 +8300,10 @@ fn render_ai_proposal_bar(
                         } else {
                             let mut alpha = vm.proposal_opacity;
                             if ui
-                                .add(egui::Slider::new(&mut alpha, 0.0..=1.0).show_value(false))
+                                .add(StudioSlider(
+                                    egui::Slider::new(&mut alpha, 0.0..=1.0).show_value(false),
+                                    p,
+                                ))
                                 .changed()
                             {
                                 actions.push(StudioAction::ProposalSetOpacity(alpha));
@@ -7532,19 +8351,43 @@ fn render_ai_proposal_bar(
                                         .size(11.0)
                                         .color(p.text_muted),
                                 );
-                                if ui.small_button("←").clicked() {
+                                let nudge = |ui: &mut egui::Ui, glyph: GlyphKind, tip: &str| {
+                                    studio_icon_button(
+                                        ui,
+                                        p,
+                                        ButtonVariant::Ghost,
+                                        ButtonSize::Compact,
+                                        glyph,
+                                        tip,
+                                    )
+                                    .clicked()
+                                };
+                                if nudge(
+                                    ui,
+                                    GlyphKind::ArrowLeft,
+                                    loc.pick("左移 1px", "Nudge left"),
+                                ) {
                                     actions
                                         .push(StudioAction::ProposalNudgeOffset { dx: -1, dy: 0 });
                                 }
-                                if ui.small_button("→").clicked() {
+                                if nudge(
+                                    ui,
+                                    GlyphKind::ArrowRight,
+                                    loc.pick("右移 1px", "Nudge right"),
+                                ) {
                                     actions
                                         .push(StudioAction::ProposalNudgeOffset { dx: 1, dy: 0 });
                                 }
-                                if ui.small_button("↑").clicked() {
+                                if nudge(ui, GlyphKind::ArrowUp, loc.pick("上移 1px", "Nudge up"))
+                                {
                                     actions
                                         .push(StudioAction::ProposalNudgeOffset { dx: 0, dy: -1 });
                                 }
-                                if ui.small_button("↓").clicked() {
+                                if nudge(
+                                    ui,
+                                    GlyphKind::ArrowDown,
+                                    loc.pick("下移 1px", "Nudge down"),
+                                ) {
                                     actions
                                         .push(StudioAction::ProposalNudgeOffset { dx: 0, dy: 1 });
                                 }
@@ -7558,7 +8401,7 @@ fn render_ai_proposal_bar(
                                     .color(p.text_muted),
                                 );
                                 if (vm.proposal_nudge_x != 0 || vm.proposal_nudge_y != 0)
-                                    && ui.small_button(loc.pick("重置", "Reset")).clicked()
+                                    && ui.compact_button(p, loc.pick("重置", "Reset")).clicked()
                                 {
                                     actions.push(StudioAction::ProposalResetOffset);
                                 }
@@ -7566,12 +8409,13 @@ fn render_ai_proposal_bar(
                                 ui.separator();
 
                                 let mut force_luma = vm.proposal_force_luma_alpha;
-                                if ui
-                                    .checkbox(
-                                        &mut force_luma,
-                                        RichText::new(loc.pick("去白底", "Luma Alpha")).size(11.0),
-                                    )
-                                    .changed()
+                                if studio_checkbox(
+                                    ui,
+                                    p,
+                                    &mut force_luma,
+                                    RichText::new(loc.pick("去白底", "Luma Alpha")).size(11.0),
+                                )
+                                .changed()
                                 {
                                     actions
                                         .push(StudioAction::ProposalSetForceLumaAlpha(force_luma));
@@ -7614,11 +8458,12 @@ fn render_ai_proposal_bar(
                                             .desired_width(110.0)
                                             .show_percentage(),
                                     );
-                                    if ui.small_button(loc.pick("跳过动画", "Skip")).clicked() {
+                                    if ui.compact_button(p, loc.pick("跳过动画", "Skip")).clicked()
+                                    {
                                         actions.push(StudioAction::ProposalSkipInkingAnimation);
                                     }
                                 } else if ui
-                                    .small_button(loc.pick("重播勾线", "Replay Inking"))
+                                    .compact_button(p, loc.pick("重播勾线", "Replay Inking"))
                                     .clicked()
                                 {
                                     actions.push(StudioAction::ProposalReplayInkingAnimation);
@@ -8092,7 +8937,15 @@ fn draw_text_edit_overlay(
                         loc.pick("竖", "V")
                     };
                     if ui
-                        .small_button(orient_lbl)
+                        .add(
+                            StudioButton::new(
+                                p,
+                                ButtonVariant::Ghost,
+                                ButtonSize::Compact,
+                                orient_lbl,
+                            )
+                            .selected(next.orientation == TextOrientation::Vertical),
+                        )
                         .on_hover_text(loc.pick("横排 / 竖排", "Horizontal / Vertical"))
                         .clicked()
                     {
@@ -8128,10 +8981,15 @@ fn draw_text_edit_overlay(
                         )
                         .changed();
                     ui.separator();
-                    if ui
-                        .small_button("×")
-                        .on_hover_text(loc.pick("取消", "Cancel"))
-                        .clicked()
+                    if studio_icon_button(
+                        ui,
+                        p,
+                        ButtonVariant::Ghost,
+                        ButtonSize::Compact,
+                        GlyphKind::Close,
+                        loc.pick("取消", "Cancel"),
+                    )
+                    .clicked()
                     {
                         actions.push(StudioAction::CancelTextEdit);
                     }
@@ -8342,17 +9200,18 @@ fn render_actions_popover(
         .constrain_to(screen)
         .anchor(Align2::LEFT_TOP, Vec2::new(64.0, 66.0))
         .show(ctx, |ui| {
-            floating_pill_frame(p, (14, 12), 12).show(ui, |ui| {
+            modal_card_frame_padded(p, (14, 12)).show(ui, |ui| {
                 ui.set_width(pop_w);
                 let mut closed = false;
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(loc.pick("画布与工程文件", "Canvas & Files"))
-                            .strong()
-                            .size(13.0),
-                    );
+                    ui.label(title_text(
+                        ui.ctx(),
+                        loc.pick("画布与工程文件", "Canvas & Files"),
+                        13.0,
+                    ));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        closed = ui.button("✕").clicked();
+                        let close_tip = loc.pick("关闭", "Close");
+                        closed = ghost_icon_button(ui, p, GlyphKind::Close, 22.0, close_tip).clicked();
                     });
                 });
                 if closed {
@@ -8409,7 +9268,9 @@ fn render_actions_popover(
                         ("2048²", 2048, 2048),
                         ("4K", 3840, 2160),
                     ] {
-                        if ui.small_button(label).clicked() {
+                        if studio_button(ui, p, ButtonVariant::Ghost, ButtonSize::Compact, label)
+                            .clicked()
+                        {
                             state.doc_edit_w = w;
                             state.doc_edit_h = h;
                         }
@@ -8428,25 +9289,30 @@ fn render_actions_popover(
                             .range(64..=32768)
                             .speed(8.0),
                     );
-                    ui.checkbox(&mut state.resize_anchor_center, loc.pick("居中", "Center"));
+                    studio_checkbox(
+                        ui,
+                        p,
+                        &mut state.resize_anchor_center,
+                        loc.pick("居中", "Center"),
+                    );
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
-                    if ui.small_button(loc.pick("新建画布", "New")).clicked() {
+                    if ui.compact_button(p, loc.pick("新建画布", "New")).clicked() {
                         actions.push(StudioAction::NewCanvas {
                             width: state.doc_edit_w,
                             height: state.doc_edit_h,
                         });
                         actions.push(StudioAction::ClosePopovers);
                     }
-                    if ui.small_button(loc.pick("改画布尺寸", "Resize")).clicked() {
+                    if ui.compact_button(p, loc.pick("改画布尺寸", "Resize")).clicked() {
                         actions.push(StudioAction::ResizeCanvas {
                             width: state.doc_edit_w,
                             height: state.doc_edit_h,
                             anchor_center: state.resize_anchor_center,
                         });
                     }
-                    if ui.small_button(loc.pick("缩放分辨率", "Rescale")).clicked() {
+                    if ui.compact_button(p, loc.pick("缩放分辨率", "Rescale")).clicked() {
                         actions.push(StudioAction::RescaleImage {
                             width: state.doc_edit_w,
                             height: state.doc_edit_h,
@@ -8455,19 +9321,19 @@ fn render_actions_popover(
                     if ui
                         .add_enabled(
                             vm.has_selection,
-                            egui::Button::new(loc.pick("按选区裁剪", "Crop")).small(),
+                            StudioButton::new(p, ButtonVariant::Secondary, ButtonSize::Compact, loc.pick("按选区裁剪", "Crop")),
                         )
                         .clicked()
                     {
                         actions.push(StudioAction::CropToSelection);
                     }
-                    if ui.small_button(loc.pick("全图水平翻", "Flip H")).clicked() {
+                    if ui.compact_button(p, loc.pick("全图水平翻", "Flip H")).clicked() {
                         actions.push(StudioAction::FlipCanvasDocumentHorizontal);
                     }
-                    if ui.small_button(loc.pick("全图垂直翻", "Flip V")).clicked() {
+                    if ui.compact_button(p, loc.pick("全图垂直翻", "Flip V")).clicked() {
                         actions.push(StudioAction::FlipCanvasDocumentVertical);
                     }
-                    if ui.small_button(loc.pick("全图旋 90°", "Rot 90°")).clicked() {
+                    if ui.compact_button(p, loc.pick("全图旋 90°", "Rot 90°")).clicked() {
                         actions.push(StudioAction::RotateCanvasDocument90Cw);
                     }
                 });
@@ -8548,18 +9414,18 @@ fn render_actions_popover(
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
                     if ui
-                        .small_button(loc.pick("复制 (⌘C)", "Copy (⌘C)"))
+                        .compact_button(p, loc.pick("复制 (⌘C)", "Copy (⌘C)"))
                         .clicked()
                     {
                         actions.push(StudioAction::CopySelection);
                     }
-                    if ui.small_button(loc.pick("剪切 (⌘X)", "Cut (⌘X)")).clicked() {
+                    if ui.compact_button(p, loc.pick("剪切 (⌘X)", "Cut (⌘X)")).clicked() {
                         actions.push(StudioAction::CutSelection);
                     }
                     if ui
                         .add_enabled(
                             vm.has_clipboard,
-                            egui::Button::new(loc.pick("粘贴 (⌘V)", "Paste (⌘V)")).small(),
+                            StudioButton::new(p, ButtonVariant::Secondary, ButtonSize::Compact, loc.pick("粘贴 (⌘V)", "Paste (⌘V)")),
                         )
                         .clicked()
                     {
@@ -8578,7 +9444,10 @@ fn render_actions_popover(
                             .file_name()
                             .and_then(|s| s.to_str())
                             .unwrap_or(recent.as_str());
-                        if ui.small_button(name).on_hover_text(recent).clicked() {
+                        if studio_button(ui, p, ButtonVariant::Ghost, ButtonSize::Compact, name)
+                            .on_hover_text(recent)
+                            .clicked()
+                        {
                             actions.push(StudioAction::LoadProjectFrom(std::path::PathBuf::from(
                                 recent,
                             )));
@@ -8649,7 +9518,7 @@ fn render_actions_popover(
                     } else {
                         loc.pick("⏸ 已暂停 (恢复)", "⏸ Paused (Resume)")
                     };
-                    if ui.small_button(rec_label).clicked() {
+                    if ui.compact_button(p, rec_label).clicked() {
                         actions.push(StudioAction::ToggleTimelapseRecording);
                     }
                     if ui
@@ -8662,7 +9531,7 @@ fn render_actions_popover(
                         actions.push(StudioAction::ToggleHoverTrajectory);
                     }
                     if ui
-                        .small_button(loc.pick("清空", "Clear"))
+                        .compact_button(p, loc.pick("清空", "Clear"))
                         .clicked()
                     {
                         actions.push(StudioAction::ClearTimelapseRecording);
@@ -8707,7 +9576,7 @@ fn render_actions_popover(
                         if ui
                             .add_enabled(
                                 !busy,
-                                egui::Button::new(loc.pick("按需安装 FFmpeg", "Install FFmpeg")).small(),
+                                StudioButton::new(p, ButtonVariant::Secondary, ButtonSize::Compact, loc.pick("按需安装 FFmpeg", "Install FFmpeg")),
                             )
                             .on_hover_text(loc.pick(
                                 "按需下载独立 FFmpeg 至应用数据目录以获得最高压缩比 H.264 MP4；不安装也可直接导出",
@@ -8881,10 +9750,10 @@ fn render_actions_popover(
                 );
                 ui.horizontal(|ui| {
                     ui.add(
-                        egui::Slider::new(&mut state.filter_hue_deg, -180.0..=180.0)
-                            .text(loc.pick("色相", "H")),
+                        StudioSlider(egui::Slider::new(&mut state.filter_hue_deg, -180.0..=180.0)
+                            .text(loc.pick("色相", "H")), p),
                     );
-                    if ui.small_button(loc.pick("应用HSL", "Apply HSL")).clicked() {
+                    if ui.compact_button(p, loc.pick("应用HSL", "Apply HSL")).clicked() {
                         actions.push(StudioAction::ApplyHueSaturation {
                             hue_deg: state.filter_hue_deg,
                             sat_delta: state.filter_sat_delta,
@@ -8894,33 +9763,33 @@ fn render_actions_popover(
                 });
                 ui.horizontal(|ui| {
                     ui.add(
-                        egui::Slider::new(&mut state.filter_sat_delta, -1.0..=1.0)
-                            .text(loc.pick("饱和", "S")),
+                        StudioSlider(egui::Slider::new(&mut state.filter_sat_delta, -1.0..=1.0)
+                            .text(loc.pick("饱和", "S")), p),
                     );
                     ui.add(
-                        egui::Slider::new(&mut state.filter_light_delta, -1.0..=1.0)
-                            .text(loc.pick("明度", "L")),
+                        StudioSlider(egui::Slider::new(&mut state.filter_light_delta, -1.0..=1.0)
+                            .text(loc.pick("明度", "L")), p),
                     );
                 });
                 ui.horizontal(|ui| {
                     ui.add(
-                        egui::Slider::new(&mut state.filter_blur_radius, 0.5..=24.0)
-                            .text(loc.pick("模糊", "Blur")),
+                        StudioSlider(egui::Slider::new(&mut state.filter_blur_radius, 0.5..=24.0)
+                            .text(loc.pick("模糊", "Blur")), p),
                     );
-                    if ui.small_button(loc.pick("模糊", "Blur")).clicked() {
+                    if ui.compact_button(p, loc.pick("模糊", "Blur")).clicked() {
                         actions.push(StudioAction::ApplyGaussianBlur(state.filter_blur_radius));
                     }
                 });
                 ui.horizontal(|ui| {
                     ui.add(
-                        egui::Slider::new(&mut state.filter_brightness, -0.5..=0.5)
-                            .text(loc.pick("亮度", "Bright")),
+                        StudioSlider(egui::Slider::new(&mut state.filter_brightness, -0.5..=0.5)
+                            .text(loc.pick("亮度", "Bright")), p),
                     );
                     ui.add(
-                        egui::Slider::new(&mut state.filter_contrast, -0.5..=1.0)
-                            .text(loc.pick("对比", "Cont")),
+                        StudioSlider(egui::Slider::new(&mut state.filter_contrast, -0.5..=1.0)
+                            .text(loc.pick("对比", "Cont")), p),
                     );
-                    if ui.small_button(loc.pick("明暗", "B/C")).clicked() {
+                    if ui.compact_button(p, loc.pick("明暗", "B/C")).clicked() {
                         actions.push(StudioAction::ApplyBrightnessContrast {
                             brightness: state.filter_brightness,
                             contrast: state.filter_contrast,
@@ -8929,13 +9798,13 @@ fn render_actions_popover(
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
-                    if ui.small_button(loc.pick("描边", "Outline")).clicked() {
+                    if ui.compact_button(p, loc.pick("描边", "Outline")).clicked() {
                         actions.push(StudioAction::ApplyOutlineStroke {
                             width_px: state.filter_outline_width,
                             color: vm.color,
                         });
                     }
-                    if ui.small_button(loc.pick("投影", "Shadow")).clicked() {
+                    if ui.compact_button(p, loc.pick("投影", "Shadow")).clicked() {
                         actions.push(StudioAction::ApplyDropShadow {
                             offset_x: state.filter_shadow_offset,
                             offset_y: state.filter_shadow_offset,
@@ -8943,30 +9812,30 @@ fn render_actions_popover(
                             color: [0.0, 0.0, 0.0, 0.72],
                         });
                     }
-                    if ui.small_button(loc.pick("纸纹噪点", "Grain")).clicked() {
+                    if ui.compact_button(p, loc.pick("纸纹噪点", "Grain")).clicked() {
                         actions.push(StudioAction::ApplyFilmGrain {
                             amount: state.filter_grain_amount,
                             monochrome: true,
                             seed: 42,
                         });
                     }
-                    if ui.small_button(loc.pick("色散", "Chromatic")).clicked() {
+                    if ui.compact_button(p, loc.pick("色散", "Chromatic")).clicked() {
                         actions.push(StudioAction::ApplyChromaticAberration {
                             shift_px: state.filter_aberration_shift,
                             radial: false,
                         });
                     }
-                    if ui.small_button(loc.pick("半调网点", "Halftone")).clicked() {
+                    if ui.compact_button(p, loc.pick("半调网点", "Halftone")).clicked() {
                         actions.push(StudioAction::ApplyHalftoneDots {
                             cell_size: state.filter_halftone_cell,
                             contrast: 0.75,
                             angle_deg: 30.0,
                         });
                     }
-                    if ui.small_button(loc.pick("反相", "Invert")).clicked() {
+                    if ui.compact_button(p, loc.pick("反相", "Invert")).clicked() {
                         actions.push(StudioAction::ApplyInvertColors);
                     }
-                    if ui.small_button(loc.pick("自动色阶", "Levels")).clicked() {
+                    if ui.compact_button(p, loc.pick("自动色阶", "Levels")).clicked() {
                         actions.push(StudioAction::ApplyLevels {
                             black: 0.05,
                             gamma: 1.0,
@@ -9283,19 +10152,20 @@ fn render_plugins_keys_popover(
         .constrain_to(screen)
         .anchor(Align2::RIGHT_TOP, Vec2::new(-16.0, 68.0))
         .show(ctx, |ui| {
-            floating_pill_frame(p, (14, 12), 12).show(ui, |ui| {
+            modal_card_frame_padded(p, (14, 12)).show(ui, |ui| {
                 ui.set_width(pop_w);
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(loc.pick(
+                    ui.label(title_text(
+                        ui.ctx(),
+                        loc.pick(
                             "语言 · 皮肤 · 快捷键 · 插件",
                             "Language · Skins · Keymap · Plugins",
-                        ))
-                        .strong()
-                        .size(13.0),
-                    );
+                        ),
+                        13.0,
+                    ));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("✕").clicked() {
+                        let close_tip = loc.pick("关闭", "Close");
+                        if ghost_icon_button(ui, p, GlyphKind::Close, 22.0, close_tip).clicked() {
                             actions.push(StudioAction::ClosePopovers);
                         }
                     });
@@ -9545,9 +10415,13 @@ fn render_plugins_keys_popover(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
                                                 let mut on = *enabled;
-                                                if ui
-                                                    .checkbox(&mut on, loc.pick("启用", "Enable"))
-                                                    .changed()
+                                                if toggle_switch(
+                                                    ui,
+                                                    p,
+                                                    &mut on,
+                                                    loc.pick("启用", "Enable"),
+                                                )
+                                                .changed()
                                                 {
                                                     actions.push(
                                                         StudioAction::TogglePluginEnabled(
@@ -9686,19 +10560,20 @@ fn render_blender_bridge_popover(
         .constrain_to(screen)
         .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 66.0))
         .show(ctx, |ui| {
-            floating_pill_frame(p, (14, 12), 12).show(ui, |ui| {
+            modal_card_frame_padded(p, (14, 12)).show(ui, |ui| {
                 ui.set_width(pop_w);
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(loc.pick(
+                    ui.label(title_text(
+                        ui.ctx(),
+                        loc.pick(
                             "Blender 3D 联动 · 空间白模与 2D 融合",
                             "Blender 3D Bridge · 2D/3D Interleaving",
-                        ))
-                        .strong()
-                        .size(13.0),
-                    );
+                        ),
+                        13.0,
+                    ));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("✕").clicked() {
+                        let close_tip = loc.pick("关闭", "Close");
+                        if ghost_icon_button(ui, p, GlyphKind::Close, 22.0, close_tip).clicked() {
                             actions.push(StudioAction::ClosePopovers);
                         }
                     });
@@ -9740,7 +10615,7 @@ fn render_blender_bridge_popover(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             if ui
-                                                .small_button(loc.pick("检测", "Scan"))
+                                                .compact_button(p, loc.pick("检测", "Scan"))
                                                 .clicked()
                                             {
                                                 actions.push(StudioAction::RefreshBlenderDetection);
@@ -9956,7 +10831,10 @@ fn render_blender_bridge_popover(
                                     .color(p.text_muted),
                             );
                             if ui
-                                .add(egui::Slider::new(&mut persp_op, 0.1..=1.0).show_value(false))
+                                .add(StudioSlider(
+                                    egui::Slider::new(&mut persp_op, 0.1..=1.0).show_value(false),
+                                    p,
+                                ))
                                 .changed()
                             {
                                 actions.push(StudioAction::SetPerspectiveGuideOpacity(persp_op));
@@ -9976,7 +10854,10 @@ fn render_blender_bridge_popover(
                                     .color(p.accent),
                                 );
                                 if ui
-                                    .add(egui::Slider::new(&mut b_split, 0.05..=0.95).show_value(false))
+                                    .add(StudioSlider(
+                                        egui::Slider::new(&mut b_split, 0.05..=0.95).show_value(false),
+                                        p,
+                                    ))
                                     .changed()
                                 {
                                     actions.push(StudioAction::SplitBlenderByDepth(b_split));
@@ -9998,7 +10879,15 @@ fn render_blender_bridge_popover(
                                 ("gradient_map_angel_cyan", "青柠", "Cyan"),
                                 ("gradient_map_acid_pop", "霓虹", "Acid"),
                             ] {
-                                if ui.small_button(loc.pick(lbl_zh, lbl_en)).clicked() {
+                                if studio_button(
+                                    ui,
+                                    p,
+                                    ButtonVariant::Ghost,
+                                    ButtonSize::Compact,
+                                    loc.pick(lbl_zh, lbl_en),
+                                )
+                                .clicked()
+                                {
                                     actions.push(StudioAction::ApplyPosterGradientMapPreset(
                                         preset.to_owned(),
                                     ));
@@ -10044,13 +10933,14 @@ fn render_ai_assist_settings_section(
     );
 
     let mut ai_enabled = vm.ai_assist.enabled;
-    if ui
-        .checkbox(
-            &mut ai_enabled,
-            RichText::new(loc.pick("启用 AI 线稿清稿协同", "Enable AI Lineart Cleanup Assist"))
-                .size(11.5),
-        )
-        .changed()
+    if toggle_switch(
+        ui,
+        p,
+        &mut ai_enabled,
+        RichText::new(loc.pick("启用 AI 线稿清稿协同", "Enable AI Lineart Cleanup Assist"))
+            .size(11.5),
+    )
+    .changed()
     {
         actions.push(StudioAction::SetAiAssistEnabled(ai_enabled));
     }
@@ -10168,9 +11058,13 @@ fn render_ai_assist_settings_section(
 
                 // Thinking toggle
                 let mut thinking = vm.ai_assist.gemini_thinking;
-                if ui
-                    .checkbox(&mut thinking, RichText::new("Visual Thinking").size(10.5))
-                    .changed()
+                if toggle_switch(
+                    ui,
+                    p,
+                    &mut thinking,
+                    RichText::new("Visual Thinking").size(10.5),
+                )
+                .changed()
                 {
                     actions.push(StudioAction::SetAiGeminiThinking(thinking));
                 }
@@ -10333,35 +11227,38 @@ fn render_ai_assist_settings_section(
         });
 
         let mut auto_align = vm.ai_assist.auto_align;
-        if ui
-            .checkbox(
-                &mut auto_align,
-                RichText::new(loc.pick("自动像素对齐 (±12px)", "Auto-Align (±12px)")).size(10.5),
-            )
-            .changed()
+        if toggle_switch(
+            ui,
+            p,
+            &mut auto_align,
+            RichText::new(loc.pick("自动像素对齐 (±12px)", "Auto-Align (±12px)")).size(10.5),
+        )
+        .changed()
         {
             actions.push(StudioAction::SetAiAutoAlign(auto_align));
         }
 
         let mut show_anim = vm.ai_assist.show_inking_animation;
-        if ui
-            .checkbox(
-                &mut show_anim,
-                RichText::new(loc.pick("逐笔勾线演示动画", "Animated Inking Preview")).size(10.5),
-            )
-            .changed()
+        if toggle_switch(
+            ui,
+            p,
+            &mut show_anim,
+            RichText::new(loc.pick("逐笔勾线演示动画", "Animated Inking Preview")).size(10.5),
+        )
+        .changed()
         {
             actions.push(StudioAction::SetAiShowInkingAnimation(show_anim));
         }
 
         let mut rec_strokes = vm.ai_assist.timelapse_record_strokes;
-        if ui
-            .checkbox(
-                &mut rec_strokes,
-                RichText::new(loc.pick("延时记录矢量笔顺", "Record Vector Strokes in Timelapse"))
-                    .size(10.5),
-            )
-            .changed()
+        if toggle_switch(
+            ui,
+            p,
+            &mut rec_strokes,
+            RichText::new(loc.pick("延时记录矢量笔顺", "Record Vector Strokes in Timelapse"))
+                .size(10.5),
+        )
+        .changed()
         {
             actions.push(StudioAction::SetAiTimelapseRecordStrokes(rec_strokes));
         }
@@ -10384,19 +11281,20 @@ fn render_ai_cleanup_popover(
         .constrain_to(screen)
         .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 66.0))
         .show(ctx, |ui| {
-            floating_pill_frame(p, (14, 12), 12).show(ui, |ui| {
+            modal_card_frame_padded(p, (14, 12)).show(ui, |ui| {
                 ui.set_width(pop_w);
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(loc.pick(
+                    ui.label(title_text(
+                        ui.ctx(),
+                        loc.pick(
                             "AI 线稿清稿 · 矢量重绘",
                             "AI Lineart Cleanup & Vector Re-ink",
-                        ))
-                        .strong()
-                        .size(13.0),
-                    );
+                        ),
+                        13.0,
+                    ));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("✕").clicked() {
+                        let close_tip = loc.pick("关闭", "Close");
+                        if ghost_icon_button(ui, p, GlyphKind::Close, 22.0, close_tip).clicked() {
                             actions.push(StudioAction::ClosePopovers);
                         }
                     });
@@ -10831,7 +11729,12 @@ fn render_gradient_map_editor(
         let popup_id = ui.scope_id().with("gradient_stop_color");
         let mut color = gradient_stop_color(editor.stops[editor.selected].1);
         let button = ui
-            .add(egui::Button::new(loc.pick("色标颜色", "Stop Color")).small())
+            .add(StudioButton::new(
+                p,
+                ButtonVariant::Secondary,
+                ButtonSize::Compact,
+                loc.pick("色标颜色", "Stop Color"),
+            ))
             .on_hover_text(format!(
                 "#{:02X}{:02X}{:02X}",
                 color.r(),
@@ -10874,7 +11777,7 @@ fn render_gradient_map_editor(
         if position_edit.drag_stopped() {
             editor.dragging = false;
         }
-        if ui.small_button(loc.pick("反转", "Reverse")).clicked() {
+        if ui.compact_button(p, loc.pick("反转", "Reverse")).clicked() {
             editor.stops.reverse();
             for (position, _) in &mut editor.stops {
                 *position = 1.0 - *position;
@@ -10884,7 +11787,12 @@ fn render_gradient_map_editor(
         if ui
             .add_enabled(
                 editor.stops.len() > 2,
-                egui::Button::new(loc.pick("删除色标", "Delete Stop")).small(),
+                StudioButton::new(
+                    p,
+                    ButtonVariant::Secondary,
+                    ButtonSize::Compact,
+                    loc.pick("删除色标", "Delete Stop"),
+                ),
             )
             .clicked()
         {
@@ -10892,9 +11800,12 @@ fn render_gradient_map_editor(
             editor.selected = editor.selected.min(editor.stops.len() - 1);
         }
     });
-    egui::ComboBox::from_id_salt("gradient_map_presets")
-        .selected_text(loc.pick("渐变预设", "Gradient Presets"))
-        .show_ui(ui, |ui| {
+    studio_combo(
+        ui,
+        p,
+        egui::ComboBox::from_id_salt("gradient_map_presets")
+            .selected_text(loc.pick("渐变预设", "Gradient Presets")),
+        |ui| {
             for &(id, zh, en) in GRADIENT_MAP_PRESETS {
                 if ui.selectable_label(false, loc.pick(zh, en)).clicked() {
                     if let Some(AdjustmentSpec::GradientMap { stops }) =
@@ -10904,7 +11815,8 @@ fn render_gradient_map_editor(
                     }
                 }
             }
-        });
+        },
+    );
     previous != editor.stops
 }
 
@@ -10939,7 +11851,12 @@ fn render_gradient_map_filter(
         if ui
             .add_enabled(
                 raster_layer.is_some(),
-                egui::Button::new(loc.pick("应用到当前图层", "Apply to Layer")).small(),
+                StudioButton::new(
+                    p,
+                    ButtonVariant::Secondary,
+                    ButtonSize::Compact,
+                    loc.pick("应用到当前图层", "Apply to Layer"),
+                ),
             )
             .clicked()
         {
@@ -10948,7 +11865,7 @@ fn render_gradient_map_filter(
             ));
         }
         if ui
-            .small_button(loc.pick("新建为调整层", "Add Adjustment Layer"))
+            .compact_button(p, loc.pick("新建为调整层", "Add Adjustment Layer"))
             .clicked()
         {
             actions.push(StudioAction::ClearFilterPreview);
@@ -10978,7 +11895,7 @@ fn render_tone_curves_section(
                 .color(p.accent),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button(loc.pick("重置", "Reset")).clicked() {
+            if ui.compact_button(p, loc.pick("重置", "Reset")).clicked() {
                 state.curve_rgb = vec![[0.0, 0.0], [1.0, 1.0]];
                 state.curve_r = vec![[0.0, 0.0], [1.0, 1.0]];
                 state.curve_g = vec![[0.0, 0.0], [1.0, 1.0]];
@@ -11104,7 +12021,7 @@ fn render_tone_curves_section(
 
     ui.horizontal(|ui| {
         if ui
-            .small_button(loc.pick("应用曲线", "Apply Curves"))
+            .compact_button(p, loc.pick("应用曲线", "Apply Curves"))
             .clicked()
         {
             actions.push(StudioAction::ApplyToneCurves {
@@ -11115,7 +12032,7 @@ fn render_tone_curves_section(
             });
         }
         if ui
-            .small_button(loc.pick("添加曲线调整层", "+ Curves Layer"))
+            .compact_button(p, loc.pick("添加曲线调整层", "+ Curves Layer"))
             .clicked()
         {
             actions.push(StudioAction::AddAdjustmentLayer(AdjustmentSpec::Curves {
@@ -11139,7 +12056,7 @@ fn render_reference_image_contents(
     let loc = vm.locale;
     ui.horizontal_wrapped(|ui| {
         if ui
-            .small_button(loc.pick("打开图片...", "Load..."))
+            .compact_button(p, loc.pick("打开图片...", "Load..."))
             .clicked()
         {
             if let Some(path) = pick_open_file(
@@ -11161,10 +12078,12 @@ fn render_reference_image_contents(
         {
             actions.push(StudioAction::ToggleReferenceGrayscale);
         }
-        if vm.ref_image.loaded && ui.small_button(loc.pick("清空", "Clear")).clicked() {
+        if vm.ref_image.loaded && ui.compact_button(p, loc.pick("清空", "Clear")).clicked() {
             actions.push(StudioAction::ClearReferenceImage);
         }
-        if !docked && ui.small_button("✕").clicked() {
+        if !docked
+            && ghost_icon_button(ui, p, GlyphKind::Close, 20.0, loc.pick("关闭", "Close")).clicked()
+        {
             actions.push(StudioAction::ToggleReferenceWindow);
         }
     });
@@ -11174,7 +12093,10 @@ fn render_reference_image_contents(
         ui.horizontal(|ui| {
             ui.label(RichText::new(loc.pick("缩放", "Zoom")).size(10.5));
             if ui
-                .add(egui::Slider::new(&mut z, 0.25..=3.0).show_value(false))
+                .add(StudioSlider(
+                    egui::Slider::new(&mut z, 0.25..=3.0).show_value(false),
+                    p,
+                ))
                 .changed()
             {
                 actions.push(StudioAction::SetReferenceZoom(z));
@@ -11261,7 +12183,7 @@ fn render_animation_timeline_bar(
                     } else {
                         loc.pick("播放", "Play")
                     };
-                    if ui.small_button(play_txt).clicked() {
+                    if ui.compact_button(p, play_txt).clicked() {
                         actions.push(StudioAction::ToggleAnimationPlayback);
                     }
                     let mut fps = vm.animation.fps;
@@ -11285,13 +12207,23 @@ fn render_animation_timeline_bar(
                     {
                         actions.push(StudioAction::ToggleOnionSkin);
                     }
-                    if ui.small_button(loc.pick("+ 帧", "+ Frame")).clicked() {
+                    if ui.compact_button(p, loc.pick("+ 帧", "+ Frame")).clicked() {
                         actions.push(StudioAction::AddAnimationFrame);
                     }
-                    if ui.small_button(loc.pick("复制帧", "Dup")).clicked() {
+                    if ui.compact_button(p, loc.pick("复制帧", "Dup")).clicked() {
                         actions.push(StudioAction::DuplicateAnimationFrame);
                     }
-                    if vm.animation.frame_count > 1 && ui.small_button("🗑").clicked() {
+                    if vm.animation.frame_count > 1
+                        && studio_icon_button(
+                            ui,
+                            p,
+                            ButtonVariant::Ghost,
+                            ButtonSize::Compact,
+                            GlyphKind::Icon(IconKind::Trash),
+                            loc.pick("删除当前帧", "Delete Frame"),
+                        )
+                        .clicked()
+                    {
                         actions.push(StudioAction::DeleteAnimationFrame);
                     }
                     ui.separator();
@@ -11304,7 +12236,9 @@ fn render_animation_timeline_bar(
                             actions.push(StudioAction::SelectAnimationFrame(idx));
                         }
                     }
-                    if ui.small_button("✕").clicked() {
+                    if ghost_icon_button(ui, p, GlyphKind::Close, 20.0, loc.pick("关闭", "Close"))
+                        .clicked()
+                    {
                         actions.push(StudioAction::ToggleAnimationTimeline);
                     }
                 });
@@ -11326,7 +12260,7 @@ fn render_autosave_banner(
         .anchor(Align2::CENTER_TOP, Vec2::new(0.0, top_y))
         .show(ctx, |ui| {
             floating_pill_frame(p, (12, 8), 10)
-                .show(ui, |ui| render_recovery_items(ui, vm, actions));
+                .show(ui, |ui| render_recovery_items(ui, p, vm, actions));
         })
         .response
         .rect
@@ -11337,6 +12271,7 @@ fn render_autosave_banner(
 
 pub(crate) fn render_recovery_items(
     ui: &mut egui::Ui,
+    p: &ThemePalette,
     vm: &StudioViewModel,
     actions: &mut Vec<StudioAction>,
 ) {
@@ -11352,7 +12287,29 @@ pub(crate) fn render_recovery_items(
                 (false, true) => loc.pick("全部丢弃", "Discard All"),
                 (false, false) => loc.pick("丢弃", "Discard"),
             };
-            if ui.button(label).clicked() {
+            // Primary filled restore + borderless ghost discard.
+            let clicked = if restore {
+                crate::ui_kit::dialog_button_sized(
+                    ui,
+                    p,
+                    DialogButtonKind::Primary,
+                    label,
+                    0.0,
+                    24.0,
+                    12.0,
+                )
+                .clicked()
+            } else {
+                ghost_scope(ui, p, |ui| {
+                    ui.add(
+                        egui::Button::new(RichText::new(label).size(12.0).color(p.text_muted))
+                            .min_size(Vec2::new(0.0, 24.0)),
+                    )
+                })
+                .inner
+                .clicked()
+            };
+            if clicked {
                 actions.push(match (restore, id) {
                     (true, Some(id)) => StudioAction::RestoreRecoveryItem(id.clone()),
                     (false, Some(id)) => StudioAction::DiscardRecoveryItem(id.clone()),
@@ -11449,24 +12406,39 @@ fn render_crash_recovery_banner(
                     if let Some(summary) = &vm.pending_crash_summary {
                         msg.on_hover_text(summary);
                     }
-                    if ui
-                        .button(
-                            RichText::new(loc.pick("导出调试包", "Export Diagnostics")).strong(),
-                        )
-                        .clicked()
+                    if crate::ui_kit::dialog_button_sized(
+                        ui,
+                        p,
+                        DialogButtonKind::Primary,
+                        loc.pick("导出调试包", "Export Diagnostics"),
+                        0.0,
+                        24.0,
+                        12.0,
+                    )
+                    .clicked()
                     {
                         actions.push(StudioAction::ExportDiagnostics);
                     }
-                    if ui
-                        .button(loc.pick("去 GitHub 上报", "Report on GitHub"))
+                    ghost_scope(ui, p, |ui| {
+                        if ui
+                            .button(
+                                RichText::new(loc.pick("去 GitHub 上报", "Report on GitHub"))
+                                    .size(12.0),
+                            )
+                            .clicked()
+                        {
+                            actions.push(StudioAction::OpenGitHubIssue);
+                        }
+                        if ui
+                            .button(RichText::new(loc.pick("打开日志目录", "Open Logs")).size(12.0))
+                            .clicked()
+                        {
+                            actions.push(StudioAction::OpenCrashLogsDir);
+                        }
+                    });
+                    if ghost_icon_button(ui, p, GlyphKind::Close, 22.0, loc.pick("忽略", "Dismiss"))
                         .clicked()
                     {
-                        actions.push(StudioAction::OpenGitHubIssue);
-                    }
-                    if ui.button(loc.pick("打开日志目录", "Open Logs")).clicked() {
-                        actions.push(StudioAction::OpenCrashLogsDir);
-                    }
-                    if ui.button(loc.pick("忽略", "Dismiss")).clicked() {
                         actions.push(StudioAction::DismissCrashNotice);
                     }
                 });
@@ -11504,7 +12476,16 @@ fn render_external_conflict_banner(
         .show(ctx, |ui| {
             floating_pill_frame(p, (12, 8), 10).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("⚠").size(12.5).color(p.warning));
+                    let (badge, _) =
+                        ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(badge, CornerRadius::same(6), p.warning_fill);
+                    paint_glyph(
+                        ui.painter(),
+                        Rect::from_center_size(badge.center(), Vec2::splat(15.0)),
+                        GlyphKind::Warning,
+                        p.warning,
+                    );
                     let msg = ui.label(
                         RichText::new(format!(
                             "{} ({file_name})",
@@ -11514,24 +12495,40 @@ fn render_external_conflict_banner(
                         .color(p.text_primary),
                     );
                     msg.on_hover_text(conflict_path);
-                    if ui
-                        .button(
-                            RichText::new(loc.pick("另存冲突副本", "Save Conflict Copy")).strong(),
-                        )
-                        .clicked()
+                    if crate::ui_kit::dialog_button_sized(
+                        ui,
+                        p,
+                        DialogButtonKind::Primary,
+                        loc.pick("另存冲突副本", "Save Conflict Copy"),
+                        0.0,
+                        24.0,
+                        12.0,
+                    )
+                    .clicked()
                     {
                         actions.push(StudioAction::ResolveConflictSaveCopy);
                     }
-                    if ui.button(loc.pick("重新加载", "Reload")).clicked() {
-                        actions.push(StudioAction::ResolveConflictReload);
-                    }
-                    if ui
-                        .button(RichText::new(loc.pick("覆盖磁盘", "Overwrite")).color(p.danger))
+                    ghost_scope(ui, p, |ui| {
+                        if ui
+                            .button(RichText::new(loc.pick("重新加载", "Reload")).size(12.0))
+                            .clicked()
+                        {
+                            actions.push(StudioAction::ResolveConflictReload);
+                        }
+                        if ui
+                            .button(
+                                RichText::new(loc.pick("覆盖磁盘", "Overwrite"))
+                                    .size(12.0)
+                                    .color(p.danger),
+                            )
+                            .clicked()
+                        {
+                            actions.push(StudioAction::ResolveConflictOverwrite);
+                        }
+                    });
+                    if ghost_icon_button(ui, p, GlyphKind::Close, 22.0, loc.pick("忽略", "Dismiss"))
                         .clicked()
                     {
-                        actions.push(StudioAction::ResolveConflictOverwrite);
-                    }
-                    if ui.button(loc.pick("忽略", "Dismiss")).clicked() {
                         actions.push(StudioAction::DismissExternalConflict);
                     }
                 });
@@ -11539,22 +12536,14 @@ fn render_external_conflict_banner(
         });
 }
 
-fn render_modal_backdrop(ctx: &egui::Context, backdrop_color: Color32) {
-    let screen_rect = ctx.input(|i| i.content_rect());
-    Area::new(Id::unique("saier_modal_backdrop"))
-        .order(Order::Middle)
-        .fixed_pos(screen_rect.min)
-        .show(ctx, |ui| {
-            let (rect, _resp) =
-                ui.allocate_exact_size(screen_rect.size(), egui::Sense::click_and_drag());
-            let fill = Color32::from_rgba_unmultiplied(
-                backdrop_color.r(),
-                backdrop_color.g(),
-                backdrop_color.b(),
-                120,
-            );
-            ui.painter().rect_filled(rect, 0.0, fill);
-        });
+/// Destructive button caption; appends the `Alt+N` accelerator hint on Windows / Linux.
+fn dont_save_label(loc: Locale) -> String {
+    if DialogButtonOrder::current().primary_on_right() {
+        loc.pick("不保存", "Don't Save").to_owned()
+    } else {
+        // Windows convention: CJK accelerators hug the label, Latin ones keep a space.
+        loc.pick("不保存(N)", "Don't Save (N)").to_owned()
+    }
 }
 
 fn render_quit_confirm_modal(
@@ -11564,61 +12553,65 @@ fn render_quit_confirm_modal(
     actions: &mut Vec<StudioAction>,
 ) {
     let loc = vm.locale;
-    egui::Window::new(loc.pick("退出前保存更改？", "Save changes before quitting?"))
-        .order(Order::Foreground)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .show(ctx, |ui| {
-            ui.set_min_width(300.0);
-            ui.label(
-                RichText::new(loc.pick(
-                    "当前画布包含尚未保存的编辑记录，确定要直接退出吗？",
-                    "You have unsaved changes. Save before closing Saier Studio?",
-                ))
-                .size(12.0)
-                .color(p.text_primary),
-            );
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                let save_btn = egui::Button::new(
-                    RichText::new(loc.pick("保存并退出", "Save & Quit"))
-                        .strong()
-                        .color(p.on_accent),
-                )
-                .fill(p.accent);
-                let discard_btn = egui::Button::new(
-                    RichText::new(loc.pick("不保存退出", "Discard & Quit")).color(p.danger),
-                );
-                let cancel_btn = egui::Button::new(loc.pick("取消", "Cancel"));
-
-                if DialogButtonOrder::current().primary_on_right() {
-                    if ui.add(discard_btn).clicked() {
-                        actions.push(StudioAction::ConfirmQuitDiscard);
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(save_btn).clicked() {
-                            actions.push(StudioAction::SaveAndQuit);
-                        }
-                        if ui.add(cancel_btn).clicked() {
-                            actions.push(StudioAction::CancelQuit);
-                        }
-                    });
-                } else {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(cancel_btn).clicked() {
-                            actions.push(StudioAction::CancelQuit);
-                        }
-                        if ui.add(discard_btn).clicked() {
-                            actions.push(StudioAction::ConfirmQuitDiscard);
-                        }
-                        if ui.add(save_btn).clicked() {
-                            actions.push(StudioAction::SaveAndQuit);
-                        }
-                    });
-                }
-            });
-        });
+    // Copy aligned with macOS `UnsavedChangesPrompt.quitSingle`.
+    let dirty_count = vm.tabs.iter().filter(|t| t.dirty).count().max(1);
+    let doc_title = vm
+        .tabs
+        .iter()
+        .find(|t| t.dirty)
+        .or_else(|| vm.tabs.get(vm.active_tab_index))
+        .map_or_else(|| loc.app_name().to_owned(), |t| t.title.clone());
+    let (title, body, primary) = if dirty_count > 1 {
+        (
+            loc.pick(
+                &format!("退出前是否保存 {dirty_count} 个未保存标签页？"),
+                &format!(
+                    "Do you want to save changes to {dirty_count} unsaved tabs before quitting?"
+                ),
+            )
+            .to_owned(),
+            loc.pick(
+                "如果不保存，这些标签页的更改将会丢失。",
+                "Your changes in these tabs will be lost if you don't save them.",
+            ),
+            loc.pick("全部保存", "Save All"),
+        )
+    } else {
+        (
+            loc.pick(
+                &format!("退出前是否保存「{doc_title}」？"),
+                &format!("Do you want to save the changes made to \"{doc_title}\"?"),
+            )
+            .to_owned(),
+            loc.pick(
+                "如果不保存，自上次保存以来的更改将会丢失。",
+                "Your changes will be lost if you don't save them.",
+            ),
+            loc.pick("保存", "Save"),
+        )
+    };
+    let dont_save = dont_save_label(loc);
+    let resp = confirm_modal(
+        ctx,
+        p,
+        &ConfirmModal {
+            id: Id::unique("saier_quit_confirm_modal"),
+            icon: ModalIcon::Save,
+            title: &title,
+            body,
+            primary,
+            destructive: Some(&dont_save),
+            cancel: loc.pick("取消", "Cancel"),
+            width: 420.0,
+        },
+        |_, _| {},
+    );
+    match resp.choice {
+        Some(ModalChoice::Primary) => actions.push(StudioAction::SaveAndQuit),
+        Some(ModalChoice::Destructive) => actions.push(StudioAction::ConfirmQuitDiscard),
+        Some(ModalChoice::Cancel) => actions.push(StudioAction::CancelQuit),
+        None => {}
+    }
 }
 
 fn render_close_tab_confirm_modal(
@@ -11629,61 +12622,38 @@ fn render_close_tab_confirm_modal(
     actions: &mut Vec<StudioAction>,
 ) {
     let loc = vm.locale;
-    egui::Window::new(loc.pick("关闭前保存标签页？", "Save tab changes before closing?"))
-        .order(Order::Foreground)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .show(ctx, |ui| {
-            ui.set_min_width(300.0);
-            ui.label(
-                RichText::new(loc.pick(
-                    &format!("标签页「{tab_title}」包含尚未保存的编辑记录，是否在关闭前保存？"),
-                    &format!("Tab \"{tab_title}\" has unsaved changes. Save before closing?"),
-                ))
-                .size(12.0)
-                .color(p.text_primary),
-            );
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                let save_btn = egui::Button::new(
-                    RichText::new(loc.pick("保存并关闭", "Save & Close"))
-                        .strong()
-                        .color(p.on_accent),
-                )
-                .fill(p.accent);
-                let discard_btn = egui::Button::new(
-                    RichText::new(loc.pick("不保存关闭", "Don't Save")).color(p.danger),
-                );
-                let cancel_btn = egui::Button::new(loc.pick("取消", "Cancel"));
-
-                if DialogButtonOrder::current().primary_on_right() {
-                    if ui.add(discard_btn).clicked() {
-                        actions.push(StudioAction::ConfirmCloseTabDiscard);
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(save_btn).clicked() {
-                            actions.push(StudioAction::SaveAndCloseTab);
-                        }
-                        if ui.add(cancel_btn).clicked() {
-                            actions.push(StudioAction::CancelCloseTab);
-                        }
-                    });
-                } else {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(cancel_btn).clicked() {
-                            actions.push(StudioAction::CancelCloseTab);
-                        }
-                        if ui.add(discard_btn).clicked() {
-                            actions.push(StudioAction::ConfirmCloseTabDiscard);
-                        }
-                        if ui.add(save_btn).clicked() {
-                            actions.push(StudioAction::SaveAndCloseTab);
-                        }
-                    });
-                }
-            });
-        });
+    // Copy aligned with macOS `UnsavedChangesPrompt.closeTab`.
+    let title = loc
+        .pick(
+            &format!("关闭前是否保存「{tab_title}」？"),
+            &format!("Do you want to save the changes made to \"{tab_title}\"?"),
+        )
+        .to_owned();
+    let dont_save = dont_save_label(loc);
+    let resp = confirm_modal(
+        ctx,
+        p,
+        &ConfirmModal {
+            id: Id::unique("saier_close_tab_confirm_modal"),
+            icon: ModalIcon::Save,
+            title: &title,
+            body: loc.pick(
+                "如果不保存，此标签页的更改将会丢失。",
+                "Your changes in this tab will be lost if you don't save them.",
+            ),
+            primary: loc.pick("保存", "Save"),
+            destructive: Some(&dont_save),
+            cancel: loc.pick("取消", "Cancel"),
+            width: 420.0,
+        },
+        |_, _| {},
+    );
+    match resp.choice {
+        Some(ModalChoice::Primary) => actions.push(StudioAction::SaveAndCloseTab),
+        Some(ModalChoice::Destructive) => actions.push(StudioAction::ConfirmCloseTabDiscard),
+        Some(ModalChoice::Cancel) => actions.push(StudioAction::CancelCloseTab),
+        None => {}
+    }
 }
 
 fn render_psd_export_confirm_modal(
@@ -11694,71 +12664,66 @@ fn render_psd_export_confirm_modal(
     actions: &mut Vec<StudioAction>,
 ) -> Option<egui::Rect> {
     let loc = vm.locale;
-    let inner = egui::Window::new(loc.pick("导出 PSD 兼容性提示", "PSD Export Compatibility Notice"))
-        .order(Order::Foreground)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .show(ctx, |ui| {
-            ui.set_min_width(340.0);
-            ui.set_max_width(460.0);
-            ui.label(
-                RichText::new(loc.pick(
-                    "以下可编辑图层组将在导出 PSD 时被栅格化合并；其中的隐藏子图层无法恢复，确定继续导出吗？",
-                    "The following editable groups will be flattened to a single raster layer on PSD export (hidden children cannot be recovered). Continue exporting?",
-                ))
-                .size(12.0)
-                .color(p.text_primary),
-            );
-            ui.add_space(6.0);
-            let max_scroll_h = (ctx.content_rect().height() - 200.0).clamp(100.0, 320.0);
-            egui::ScrollArea::vertical()
-                .id_salt("psd_export_warnings_scroll")
-                .max_height(max_scroll_h)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    for line in &vm.psd_export_warnings {
-                        ui.label(RichText::new(format!("• {line}")).size(11.0).color(p.danger));
-                    }
-                });
+    let screen_h = ctx.content_rect().height();
+    let resp = confirm_modal(
+        ctx,
+        p,
+        &ConfirmModal {
+            id: Id::unique("saier_psd_export_confirm_modal"),
+            icon: ModalIcon::Warning,
+            title: loc.pick("导出 PSD 兼容性提示", "PSD Export Compatibility Notice"),
+            body: loc.pick(
+                "以下可编辑图层组将在导出 PSD 时被栅格化合并；其中的隐藏子图层无法恢复，确定继续导出吗？",
+                "The following editable groups will be flattened to a single raster layer on PSD export (hidden children cannot be recovered). Continue exporting?",
+            ),
+            primary: loc.pick("继续导出 PSD", "Export PSD"),
+            destructive: None,
+            cancel: loc.pick("取消", "Cancel"),
+            width: 460.0,
+        },
+        |ui, budget_h| {
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                let confirm_btn = egui::Button::new(
-                    RichText::new(loc.pick("继续导出 PSD", "Export PSD"))
-                        .strong()
-                        .color(p.on_accent),
-                )
-                .fill(p.accent);
-                let cancel_btn = egui::Button::new(loc.pick("取消", "Cancel"));
-
-                let mut confirm_clicked = false;
-                let mut cancel_clicked = false;
-                if DialogButtonOrder::current().primary_on_right() {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        confirm_clicked = ui.add(confirm_btn).clicked();
-                        cancel_clicked = ui.add(cancel_btn).clicked();
+            let max_scroll_h = (screen_h - 260.0).clamp(80.0, 300.0).min(budget_h);
+            well_frame(p, 8).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("psd_export_warnings_scroll")
+                    .max_height(max_scroll_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        for line in &vm.psd_export_warnings {
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let (dot_rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(6.0, 15.0), egui::Sense::hover());
+                                ui.painter().circle_filled(dot_rect.center(), 3.0, p.warning);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(line).size(11.5).color(p.text_muted),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        }
                     });
-                } else {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        cancel_clicked = ui.add(cancel_btn).clicked();
-                        confirm_clicked = ui.add(confirm_btn).clicked();
-                    });
-                }
-                if cancel_clicked {
-                    state.pending_psd_export_confirm = false;
-                } else if confirm_clicked {
-                    state.pending_psd_export_confirm = false;
-                    if let Some(path) = pick_save_file(
-                        loc.pick("导出 Adobe PSD", "Export Adobe PSD"),
-                        "artwork.psd",
-                        &["psd"],
-                    ) {
-                        actions.push(StudioAction::ExportPsdTo(path));
-                    }
-                }
             });
-        });
-    inner.map(|r| r.response.rect)
+        },
+    );
+    match resp.choice {
+        Some(ModalChoice::Cancel) => state.pending_psd_export_confirm = false,
+        Some(ModalChoice::Primary) => {
+            state.pending_psd_export_confirm = false;
+            if let Some(path) = pick_save_file(
+                loc.pick("导出 Adobe PSD", "Export Adobe PSD"),
+                "artwork.psd",
+                &["psd"],
+            ) {
+                actions.push(StudioAction::ExportPsdTo(path));
+            }
+        }
+        Some(ModalChoice::Destructive) | None => {}
+    }
+    Some(resp.card_rect)
 }
 
 #[cfg(test)]
@@ -11832,5 +12797,83 @@ mod tests {
         let (top, bottom) = compute_dock_slot_heights(200.0, 0.4, 8.0, 148.0, 160.0);
         assert!(top >= 0.0 && bottom >= 0.0);
         assert!((top + bottom - 192.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn builtin_brush_groups_have_valid_icons_and_clean_structure() {
+        use std::collections::HashSet;
+
+        assert_eq!(super::BUILTIN_BRUSH_GROUPS.len(), 5);
+        assert_eq!(
+            super::BUILTIN_BRUSH_GROUPS[0].tab,
+            super::BrushShelfTab::Classic
+        );
+        assert_eq!(super::BUILTIN_BRUSH_GROUPS[0].presets.len(), 8);
+
+        for group in super::BUILTIN_BRUSH_GROUPS {
+            let mut seen = HashSet::new();
+            for entry in group.presets {
+                assert!(
+                    crate::ui_icons::icon_kind_from_id(entry.icon_id).is_some(),
+                    "unknown icon_id '{}' for preset '{}'",
+                    entry.icon_id,
+                    entry.id
+                );
+                assert!(
+                    seen.insert(entry.id),
+                    "duplicate preset id '{}' in group '{}'",
+                    entry.id,
+                    group.short_en
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn brush_shelf_stays_compact_for_above_the_fold_sliders() {
+        let ctx = egui::Context::default();
+        let ctrl = saier_studio::controller::StudioController::new();
+        let vm = ctrl.view_model();
+        let palette = crate::ui_kit::ThemePalette::from_spec(&vm.active_theme);
+        let mut state = super::UiRuntimeState::default();
+        let mut actions = Vec::new();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(272.0, 640.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut measured_height = 0.0;
+        let mut full_output = ctx.run_ui(raw_input, |ui| {
+            let start_y = ui.cursor().top();
+            let inner_w = ui.available_width();
+            super::render_core_engine_icon_strip(
+                ui,
+                &palette,
+                vm.locale,
+                &vm,
+                &state,
+                &mut actions,
+                inner_w,
+            );
+            ui.add_space(4.0);
+            super::render_brush_shelf(
+                ui,
+                &palette,
+                vm.locale,
+                &vm,
+                &mut state,
+                &mut actions,
+                inner_w,
+            );
+            measured_height = ui.cursor().top() - start_y;
+        });
+        full_output.textures_delta.clear();
+        assert!(
+            measured_height <= 210.0,
+            "classic brush engine strip + shelf must stay compact (got {measured_height}px)"
+        );
     }
 }

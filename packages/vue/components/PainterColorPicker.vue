@@ -11,7 +11,11 @@ interface PainterColorPickerLabels {
   palette: string
   red: string
   saturation: string
+  styleClassic: string
+  styleDisc: string
+  styleSquare: string
   value: string
+  wheelStyle: string
 }
 
 type ColorPickerSectionId = 'palette' | 'rgbSliders' | 'wheel'

@@ -493,6 +493,7 @@ pub struct MacStudioSnapshot {
     pub active_custom_preset_id: Option<String>,
     #[serde(default)]
     pub sai2_compact_brush_panel: bool,
+    pub color_wheel_style: String,
     pub pressure_curve_points: [[f32; 2]; 4],
     pub keymap_preset: String,
     pub stabilizer_level: u8,
@@ -863,6 +864,9 @@ pub enum MacStudioCommand {
     },
     SetSai2CompactBrushPanel {
         enabled: bool,
+    },
+    SetColorWheelStyle {
+        style: String,
     },
     ExportBrushPackage,
     ImportBrushPackage,
@@ -2082,6 +2086,7 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         active_builtin_preset_id: vm.active_builtin_preset_id,
         active_custom_preset_id: vm.active_custom_preset_id,
         sai2_compact_brush_panel: vm.sai2_compact_brush_panel,
+        color_wheel_style: vm.color_wheel_style.as_str().to_owned(),
         pressure_curve_points: vm.global_pressure_curve.points,
         keymap_preset: keymap_preset_to_str(vm.keymap_preset).to_owned(),
         stabilizer_level: vm.stabilizer_level,
@@ -2631,6 +2636,9 @@ pub fn apply_mac_command(
         MacStudioCommand::SetSai2CompactBrushPanel { enabled } => {
             StudioAction::SetSai2CompactBrushPanel(enabled)
         }
+        MacStudioCommand::SetColorWheelStyle { style } => StudioAction::SetColorWheelStyle(
+            saier_studio::prefs::ColorWheelStyle::from_str(&style).unwrap_or_default(),
+        ),
         MacStudioCommand::ExportBrushPackage => StudioAction::ExportBrushPackage,
         MacStudioCommand::ImportBrushPackage => StudioAction::ImportBrushPackage,
         MacStudioCommand::ExportBrushPackageToPath { path } => {

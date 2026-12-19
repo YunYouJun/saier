@@ -10,6 +10,40 @@ use crate::ai_cleanup::AiAssistPrefs;
 use crate::i18n::Locale;
 use crate::keymap::{KeymapOverride, KeymapPreset};
 
+/// Active geometry style for the docked Color Wheel picker.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorWheelStyle {
+    #[default]
+    Sai2Square,
+    ProcreateDisc,
+    Triangle,
+}
+
+impl ColorWheelStyle {
+    pub const ALL: [Self; 3] = [Self::Sai2Square, Self::ProcreateDisc, Self::Triangle];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sai2Square => "sai2_square",
+            Self::ProcreateDisc => "procreate_disc",
+            Self::Triangle => "triangle",
+        }
+    }
+
+    #[must_use]
+    #[allow(clippy::should_implement_trait)]
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "sai2_square" | "sai2" | "square" => Some(Self::Sai2Square),
+            "procreate_disc" | "disc" | "circle" => Some(Self::ProcreateDisc),
+            "triangle" => Some(Self::Triangle),
+            _ => None,
+        }
+    }
+}
+
 /// Stylus driver backend preference (for Windows Wintab vs Windows Ink).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -749,6 +783,8 @@ pub struct StudioPreferences {
     #[serde(default)]
     pub sai2_compact_brush_panel: bool,
     #[serde(default)]
+    pub color_wheel_style: ColorWheelStyle,
+    #[serde(default)]
     pub ai_assist: AiAssistPrefs,
 }
 
@@ -783,6 +819,7 @@ impl Default for StudioPreferences {
             library_migrated: false,
             stylus_backend: StylusBackendPref::Auto,
             sai2_compact_brush_panel: false,
+            color_wheel_style: ColorWheelStyle::default(),
             ai_assist: AiAssistPrefs::default(),
         }
     }

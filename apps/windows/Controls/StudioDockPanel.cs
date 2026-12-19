@@ -1,0 +1,423 @@
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Windows.Foundation;
+using Windows.UI;
+
+namespace SaierWin.Controls;
+
+/// <summary>
+/// Classic SAI2-style restrained collapsible panel container that seamlessly lives in either
+/// a side dock or the floating overlay canvas. Supports dragging the slim 28px header bar to
+/// detach/reposition/dock panels and resizing via the bottom-right grip when floating.
+/// </summary>
+public sealed class StudioDockPanel : Grid
+{
+    private readonly Border _chromeBorder;
+    private readonly Grid _rootGrid;
+    private readonly Grid _headerBar;
+    private readonly TextBlock _titleText;
+    private readonly FontIcon _collapseIcon;
+    private readonly FontIcon _floatIcon;
+    private readonly Button _floatButton;
+    private readonly Border _bodyHost;
+    private readonly Border _resizeGrip;
+
+    private string _panelId = "";
+    private string _title = "";
+    private bool _isFloating;
+    private bool _isCollapsed;
+
+    private bool _headerPressed;
+    private bool _dragging;
+    private Point _dragPressWorkspacePos;
+    private Point _dragOffsetInPanel;
+    private UIElement? _dragCoordSpace;
+
+    private bool _resizing;
+    private Point _resizeStartPos;
+    private double _resizeStartWidth;
+    private double _resizeStartHeight;
+
+    public string PanelId
+    {
+        get => _panelId;
+        set => _panelId = value ?? "";
+    }
+
+    public string Title
+    {
+        get => _title;
+        set
+        {
+            _title = value ?? "";
+            _titleText.Text = _title;
+        }
+    }
+
+    public UIElement? PanelBody
+    {
+        get => _bodyHost.Child;
+        set => _bodyHost.Child = value;
+    }
+
+    public bool IsFloating
+    {
+        get => _isFloating;
+        set
+        {
+            if (_isFloating == value) return;
+            _isFloating = value;
+            ApplyChromeState();
+        }
+    }
+
+    public bool IsCollapsed
+    {
+        get => _isCollapsed;
+        set
+        {
+            if (_isCollapsed == value) return;
+            _isCollapsed = value;
+            ApplyChromeState();
+        }
+    }
+
+    public bool BodyFillsHeight
+    {
+        get => _rootGrid.RowDefinitions[1].Height.IsStar;
+        set
+        {
+            _rootGrid.RowDefinitions[1].Height = value
+                ? new GridLength(1, GridUnitType.Star)
+                : GridLength.Auto;
+        }
+    }
+
+    public event Action<StudioDockPanel, Point, Point>? DragStarted;
+    public event Action<StudioDockPanel, Point>? DragMoved;
+    public event Action<StudioDockPanel, Point>? DragCompleted;
+    public event Action<StudioDockPanel, double, double>? ResizeCompleted;
+    public event Action<StudioDockPanel>? CollapseToggled;
+    public event Action<StudioDockPanel>? FloatToggled;
+    public event Action<StudioDockPanel, string>? DockSideRequested;
+    public event Action<StudioDockPanel>? HideRequested;
+    public event Action<StudioDockPanel>? Activated;
+
+    public StudioDockPanel()
+    {
+        _chromeBorder = new Border
+        {
+            CornerRadius = new CornerRadius(6),
+            BorderThickness = new Thickness(1),
+        };
+        Children.Add(_chromeBorder);
+        ApplyThemeBrushes();
+        ActualThemeChanged += (_, _) => ApplyThemeBrushes();
+
+        _rootGrid = new Grid();
+        _rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(28) });
+        _rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        // Slim 28px header bar
+        _headerBar = new Grid
+        {
+            Padding = new Thickness(8, 0, 4, 0),
+            Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0)),
+        };
+        _headerBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        _headerBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var titleStack = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 5,
+            VerticalAlignment = VerticalAlignment.Center,
+            IsHitTestVisible = false,
+        };
+        titleStack.Children.Add(new FontIcon
+        {
+            Glyph = "\uE784",
+            FontSize = 9,
+            Opacity = 0.42,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        _titleText = new TextBlock
+        {
+            FontSize = 11.5,
+            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            Opacity = 0.88,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        titleStack.Children.Add(_titleText);
+        Grid.SetColumn(titleStack, 0);
+        _headerBar.Children.Add(titleStack);
+
+        var actionStack = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 1,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+
+        _collapseIcon = new FontIcon { Glyph = "\uE70E", FontSize = 9.5 };
+        var collapseBtn = CreateMicroButton(_collapseIcon, "折叠 / 展开");
+        collapseBtn.Click += (_, _) => CollapseToggled?.Invoke(this);
+        actionStack.Children.Add(collapseBtn);
+
+        _floatIcon = new FontIcon { Glyph = "\uE8A7", FontSize = 9.5 };
+        _floatButton = CreateMicroButton(_floatIcon, "浮窗 / 停靠");
+        _floatButton.Click += (_, _) => FloatToggled?.Invoke(this);
+        actionStack.Children.Add(_floatButton);
+
+        var moreBtn = CreateMicroButton(new FontIcon { Glyph = "\uE712", FontSize = 10 }, "面板选项");
+        moreBtn.Flyout = BuildPanelMenu();
+        actionStack.Children.Add(moreBtn);
+
+        Grid.SetColumn(actionStack, 1);
+        _headerBar.Children.Add(actionStack);
+
+        Grid.SetRow(_headerBar, 0);
+        _rootGrid.Children.Add(_headerBar);
+
+        _bodyHost = new Border { Padding = new Thickness(8, 2, 8, 8) };
+        Grid.SetRow(_bodyHost, 1);
+        _rootGrid.Children.Add(_bodyHost);
+
+        // Bottom-right resize grip (visible only when floating and expanded)
+        _resizeGrip = new Border
+        {
+            Width = 14,
+            Height = 14,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0)),
+            Visibility = Visibility.Collapsed,
+            Child = new FontIcon
+            {
+                Glyph = "\uE74B",
+                FontSize = 7,
+                Opacity = 0.42,
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(0, 0, 2, 2),
+                RenderTransform = new RotateTransform { Angle = -45, CenterX = 3.5, CenterY = 3.5 },
+            },
+        };
+        Grid.SetRow(_resizeGrip, 1);
+        _rootGrid.Children.Add(_resizeGrip);
+
+        _chromeBorder.Child = _rootGrid;
+
+        // Wire interactions
+        PointerPressed += (_, _) => Activated?.Invoke(this);
+        _headerBar.PointerPressed += OnHeaderPointerPressed;
+        _headerBar.PointerMoved += OnHeaderPointerMoved;
+        _headerBar.PointerReleased += OnHeaderPointerReleased;
+        _headerBar.PointerCanceled += OnHeaderPointerReleased;
+        _headerBar.PointerCaptureLost += OnHeaderPointerReleased;
+        _headerBar.DoubleTapped += (_, _) => CollapseToggled?.Invoke(this);
+
+        _resizeGrip.PointerPressed += OnResizePointerPressed;
+        _resizeGrip.PointerMoved += OnResizePointerMoved;
+        _resizeGrip.PointerReleased += OnResizePointerReleased;
+        _resizeGrip.PointerCanceled += OnResizePointerReleased;
+        _resizeGrip.PointerCaptureLost += OnResizePointerReleased;
+
+        ApplyChromeState();
+    }
+
+    public void SetDragCoordinateSpace(UIElement space) => _dragCoordSpace = space;
+
+    public Point DragOffsetInPanel => _dragOffsetInPanel;
+
+    private static Button CreateMicroButton(UIElement content, string tooltip)
+    {
+        var btn = new Button
+        {
+            Width = 22,
+            Height = 22,
+            Padding = new Thickness(0),
+            Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0)),
+            BorderThickness = new Thickness(0),
+            Content = content,
+        };
+        ToolTipService.SetToolTip(btn, tooltip);
+        return btn;
+    }
+
+    private MenuFlyout BuildPanelMenu()
+    {
+        var menu = new MenuFlyout();
+
+        var dockLeft = new MenuFlyoutItem { Text = "停靠到左侧" };
+        dockLeft.Click += (_, _) => DockSideRequested?.Invoke(this, "left");
+        menu.Items.Add(dockLeft);
+
+        var dockRight = new MenuFlyoutItem { Text = "停靠到右侧" };
+        dockRight.Click += (_, _) => DockSideRequested?.Invoke(this, "right");
+        menu.Items.Add(dockRight);
+
+        menu.Items.Add(new MenuFlyoutSeparator());
+
+        var toggleFloat = new MenuFlyoutItem { Text = "切换浮窗模式" };
+        toggleFloat.Click += (_, _) => FloatToggled?.Invoke(this);
+        menu.Items.Add(toggleFloat);
+
+        var hide = new MenuFlyoutItem { Text = "隐藏此面板" };
+        hide.Click += (_, _) => HideRequested?.Invoke(this);
+        menu.Items.Add(hide);
+
+        return menu;
+    }
+
+    private void ApplyChromeState()
+    {
+        _bodyHost.Visibility = _isCollapsed ? Visibility.Collapsed : Visibility.Visible;
+        _collapseIcon.Glyph = _isCollapsed ? "\uE70D" : "\uE70E";
+        _floatIcon.Glyph = _isFloating ? "\uE89F" : "\uE8A7";
+        ToolTipService.SetToolTip(_floatButton, _isFloating ? "停靠回侧栏" : "弹出为浮窗");
+        _resizeGrip.Visibility = _isFloating && !_isCollapsed ? Visibility.Visible : Visibility.Collapsed;
+        _chromeBorder.CornerRadius = new CornerRadius(_isFloating ? 8 : 6);
+        ApplyThemeBrushes();
+    }
+
+    private void ApplyThemeBrushes()
+    {
+        string bgKey = _isFloating ? "StudioPillBg" : "StudioCardBg";
+        string themeKey = ActualTheme == ElementTheme.Dark ? "Dark" : "Light";
+        if (Application.Current.Resources.ThemeDictionaries.TryGetValue(themeKey, out object? tdObj) && tdObj is ResourceDictionary td)
+        {
+            if (td.TryGetValue(bgKey, out object? bg) && bg is Brush bgBrush)
+            {
+                _chromeBorder.Background = bgBrush;
+            }
+            if (td.TryGetValue("StudioBorderBrush", out object? br) && br is Brush brBrush)
+            {
+                _chromeBorder.BorderBrush = brBrush;
+            }
+            return;
+        }
+        if (Application.Current.Resources.TryGetValue(bgKey, out object? fbg) && fbg is Brush fbgBrush)
+        {
+            _chromeBorder.Background = fbgBrush;
+        }
+        if (Application.Current.Resources.TryGetValue("StudioBorderBrush", out object? fbr) && fbr is Brush fbrBrush)
+        {
+            _chromeBorder.BorderBrush = fbrBrush;
+        }
+    }
+
+    private void OnHeaderPointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        var pt = e.GetCurrentPoint(_dragCoordSpace ?? _headerBar);
+        if (!pt.Properties.IsLeftButtonPressed)
+        {
+            return;
+        }
+        // Ignore clicks originating from header buttons
+        if (IsDescendantOfButton(e.OriginalSource as DependencyObject))
+        {
+            return;
+        }
+
+        Activated?.Invoke(this);
+        _headerPressed = true;
+        _dragging = false;
+        _dragPressWorkspacePos = pt.Position;
+        _dragOffsetInPanel = e.GetCurrentPoint(this).Position;
+        _headerBar.CapturePointer(e.Pointer);
+        e.Handled = true;
+    }
+
+    private void OnHeaderPointerMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_headerPressed)
+        {
+            return;
+        }
+        Point pos = e.GetCurrentPoint(_dragCoordSpace ?? _headerBar).Position;
+        if (!_dragging)
+        {
+            double dx = pos.X - _dragPressWorkspacePos.X;
+            double dy = pos.Y - _dragPressWorkspacePos.Y;
+            double threshold = _isFloating ? 2.0 : 14.0;
+            if (dx * dx + dy * dy < threshold * threshold)
+            {
+                return;
+            }
+            _dragging = true;
+            DragStarted?.Invoke(this, pos, _dragOffsetInPanel);
+        }
+        DragMoved?.Invoke(this, pos);
+        e.Handled = true;
+    }
+
+    private void OnHeaderPointerReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_headerPressed)
+        {
+            return;
+        }
+        bool wasDragging = _dragging;
+        Point pos = e.GetCurrentPoint(_dragCoordSpace ?? _headerBar).Position;
+        _headerPressed = false;
+        _dragging = false;
+        _headerBar.ReleasePointerCapture(e.Pointer);
+        if (wasDragging)
+        {
+            DragCompleted?.Invoke(this, pos);
+            e.Handled = true;
+        }
+    }
+
+    private void OnResizePointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_isFloating) return;
+        var pt = e.GetCurrentPoint(_dragCoordSpace ?? this);
+        if (!pt.Properties.IsLeftButtonPressed) return;
+        Activated?.Invoke(this);
+        _resizing = true;
+        _resizeStartPos = pt.Position;
+        _resizeStartWidth = double.IsNaN(Width) || Width <= 0 ? ActualWidth : Width;
+        _resizeStartHeight = double.IsNaN(Height) || Height <= 0 ? ActualHeight : Height;
+        _resizeGrip.CapturePointer(e.Pointer);
+        e.Handled = true;
+    }
+
+    private void OnResizePointerMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_resizing) return;
+        Point pos = e.GetCurrentPoint(_dragCoordSpace ?? this).Position;
+        double nw = Math.Clamp(_resizeStartWidth + (pos.X - _resizeStartPos.X), 216.0, 420.0);
+        double nh = Math.Clamp(_resizeStartHeight + (pos.Y - _resizeStartPos.Y), 180.0, 720.0);
+        Width = nw;
+        Height = nh;
+        e.Handled = true;
+    }
+
+    private void OnResizePointerReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_resizing) return;
+        _resizing = false;
+        _resizeGrip.ReleasePointerCapture(e.Pointer);
+        ResizeCompleted?.Invoke(this,
+            double.IsNaN(Width) || Width <= 0 ? ActualWidth : Width,
+            double.IsNaN(Height) || Height <= 0 ? ActualHeight : Height);
+        e.Handled = true;
+    }
+
+    private static bool IsDescendantOfButton(DependencyObject? node)
+    {
+        while (node is not null)
+        {
+            if (node is Button)
+            {
+                return true;
+            }
+            node = VisualTreeHelper.GetParent(node);
+        }
+        return false;
+    }
+}

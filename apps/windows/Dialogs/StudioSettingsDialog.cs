@@ -1,0 +1,176 @@
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using SaierWin.Models;
+using SaierWin.Services;
+
+namespace SaierWin.Dialogs;
+
+/// <summary>
+/// Tabbed WinUI 3 Studio Settings & Pro Hub covering pressure/keymap/brushes,
+/// color management, AI lineart cleanup, Blender 3D bridge, plugins, and updates.
+/// </summary>
+internal static class StudioSettingsDialog
+{
+    public static async Task ShowAsync(Window owner, XamlRoot xamlRoot, StudioSnapshot snap, StudioSession session)
+    {
+        var pivot = new Pivot { MinWidth = 520, MinHeight = 360 };
+
+        // Tab 1: Brush, Pressure & Keymap
+        var inputPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 8, 0, 0) };
+        inputPanel.Children.Add(MakeComboRow("压感曲线预设", ["linear", "soft", "firm", "s_curve"], "linear",
+            v => session.ApplyPressureCurvePreset(v)));
+        inputPanel.Children.Add(MakeComboRow("快捷键预设", ["sai2", "photoshop", "csp", "procreate"], snap.KeymapPreset,
+            v => session.SetKeymapPreset(v)));
+        inputPanel.Children.Add(MakeComboRow("数位板后端", ["auto", "windows_ink", "wintab"], snap.StylusBackend,
+            v => session.SetStylusBackend(v)));
+        inputPanel.Children.Add(MakeComboRow("工作区布局", ["sai2_classic", "csp_dual_left", "left_handed", "minimal_focus"], snap.WorkspaceLayout.Preset,
+            v => session.SetWorkspacePreset(v)));
+        var brushIo = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 6, 0, 0) };
+        var impBtn = new Button { Content = "导入笔刷包…" };
+        impBtn.Click += async (_, _) =>
+        {
+            string? path = await FileDialogService.PickOpenFileAsync(owner, ".saierbrushes", ".abr", ".json");
+            if (path is not null) session.ImportBrushPackageFromPath(path);
+        };
+        var expBtn = new Button { Content = "导出笔刷包…" };
+        expBtn.Click += async (_, _) =>
+        {
+            string? path = await FileDialogService.PickSaveFileAsync(owner, "brushes", "Saier Brush Pack", ".saierbrushes");
+            if (path is not null) session.ExportBrushPackageToPath(path);
+        };
+        var resetWs = new Button { Content = "重置工作区" };
+        resetWs.Click += (_, _) => session.ResetWorkspaceLayout();
+        brushIo.Children.Add(impBtn);
+        brushIo.Children.Add(expBtn);
+        brushIo.Children.Add(resetWs);
+        inputPanel.Children.Add(brushIo);
+        pivot.Items.Add(new PivotItem { Header = "压感与布局", Content = inputPanel });
+
+        // Tab 2: Color Management
+        var colorPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 8, 0, 0) };
+        colorPanel.Children.Add(MakeComboRow("文档色域", ["srgb", "display_p3", "adobe_rgb"], snap.DocumentGamut,
+            v => session.SetDocumentColorGamut(v, convertPixels: false)));
+        colorPanel.Children.Add(MakeComboRow("软打样配置", ["none", "srgb", "display_p3", "cmyk_coated", "cmyk_uncoated"], snap.SoftProofProfile,
+            v => session.SetSoftProofProfile(v)));
+        colorPanel.Children.Add(MakeComboRow("渲染意图", ["perceptual", "relative_colorimetric", "saturation"], snap.SoftProofRenderingIntent,
+            v => session.SetProofRenderingIntent(v)));
+        var proofSw = new ToggleSwitch { Header = "启用软打样", IsOn = snap.SoftProofProfile != "none" };
+        proofSw.Toggled += (_, _) => session.ToggleSoftProof();
+        var gamutSw = new ToggleSwitch { Header = "溢色警告", IsOn = snap.SoftProofGamutWarning };
+        gamutSw.Toggled += (_, _) => session.ToggleGamutWarning();
+        var paperSw = new ToggleSwitch { Header = "模拟纸白", IsOn = snap.SoftProofSimulatePaperWhite };
+        paperSw.Toggled += (_, _) => session.ToggleSimulatePaperWhite();
+        colorPanel.Children.Add(proofSw);
+        colorPanel.Children.Add(gamutSw);
+        colorPanel.Children.Add(paperSw);
+        pivot.Items.Add(new PivotItem { Header = "色彩管理", Content = colorPanel });
+
+        // Tab 3: AI Lineart Cleanup
+        var aiPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 8, 0, 0) };
+        var aiSw = new ToggleSwitch { Header = "启用 AI 线稿辅助", IsOn = snap.AiAssistEnabled };
+        aiSw.Toggled += (_, _) => session.SetAiAssistEnabled(aiSw.IsOn);
+        aiPanel.Children.Add(aiSw);
+        aiPanel.Children.Add(MakeComboRow("AI 提供方", ["gemini", "codex"], snap.AiProvider, v => session.SetAiCleanupProvider(v)));
+        aiPanel.Children.Add(MakeComboRow("线稿风格", ["clean_ink", "soft_pencil", "bold_manga"], snap.AiLineStyle, v => session.SetAiLineStyle(v)));
+        var keyBox = new PasswordBox { Header = $"Gemini API Key（当前来源：{snap.AiGeminiKeySource}）", PlaceholderText = "输入新密钥后点击保存" };
+        aiPanel.Children.Add(keyBox);
+        var keyBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var saveKey = new Button { Content = "保存密钥" };
+        saveKey.Click += (_, _) => { if (!string.IsNullOrWhiteSpace(keyBox.Password)) session.SaveGeminiApiKey(keyBox.Password.Trim()); };
+        var delKey = new Button { Content = "删除密钥" };
+        delKey.Click += (_, _) => session.DeleteGeminiApiKey();
+        var vecBtn = new Button { Content = "当前层矢量化" };
+        vecBtn.Click += (_, _) => session.VectorizeActiveLayer();
+        keyBtns.Children.Add(saveKey);
+        keyBtns.Children.Add(delKey);
+        keyBtns.Children.Add(vecBtn);
+        aiPanel.Children.Add(keyBtns);
+        pivot.Items.Add(new PivotItem { Header = "AI 辅助", Content = aiPanel });
+
+        // Tab 4: Blender 3D Bridge
+        var bPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 8, 0, 0) };
+        var bb = snap.BlenderBridge;
+        bPanel.Children.Add(new TextBlock { Text = $"桥接服务：{(bb.Running ? $"运行中 (:{bb.Port})" : "未启动")}  ·  同步次数：{bb.SyncCount}" });
+        bPanel.Children.Add(new TextBlock { Text = $"Blender：{(bb.BlenderDetected ? bb.BlenderVersion ?? "已检测" : "未检测到")}  ·  插件：{(bb.ExtensionInstalled ? "已安装" : "未安装")}", Opacity = 0.72 });
+        var bBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var srvBtn = new Button { Content = bb.Running ? "停止服务" : "启动桥接服务" };
+        srvBtn.Click += (_, _) => session.ToggleBridgeServer();
+        var detBtn = new Button { Content = "重新检测" };
+        detBtn.Click += (_, _) => session.RefreshBlenderDetection();
+        var launchBtn = new Button { Content = "启动 Blender" };
+        launchBtn.Click += (_, _) => session.LaunchBlenderWithBridge();
+        bBtns.Children.Add(srvBtn);
+        bBtns.Children.Add(detBtn);
+        bBtns.Children.Add(launchBtn);
+        bPanel.Children.Add(bBtns);
+        var bLayerBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var splitBtn = new Button { Content = "按深度分层" };
+        splitBtn.Click += (_, _) => session.SplitBlenderByDepth();
+        var freezeBtn = new Button { Content = "冻结 3D 层" };
+        freezeBtn.Click += (_, _) => session.FreezeBlenderLayers();
+        var clearBtn = new Button { Content = "清空 3D 层" };
+        clearBtn.Click += (_, _) => session.ClearBlenderLayers();
+        bLayerBtns.Children.Add(splitBtn);
+        bLayerBtns.Children.Add(freezeBtn);
+        bLayerBtns.Children.Add(clearBtn);
+        bPanel.Children.Add(bLayerBtns);
+        pivot.Items.Add(new PivotItem { Header = "Blender 桥接", Content = bPanel });
+
+        // Tab 5: Plugins & Updates
+        var puPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 8, 0, 0) };
+        puPanel.Children.Add(new TextBlock { Text = $"当前版本：v{snap.Update.CurrentVersion}  ·  状态：{snap.Update.Status}{(snap.Update.LatestVersion is not null ? $"（最新 {snap.Update.LatestVersion}）" : "")}" });
+        var uBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var chkBtn = new Button { Content = "检查更新" };
+        chkBtn.Click += (_, _) => session.CheckForUpdates();
+        uBtns.Children.Add(chkBtn);
+        if (snap.Update.Status == "available")
+        {
+            var dlBtn = new Button { Content = "下载更新" };
+            dlBtn.Click += (_, _) => session.DownloadUpdate();
+            uBtns.Children.Add(dlBtn);
+        }
+        else if (snap.Update.Status == "ready_to_install")
+        {
+            var instBtn = new Button { Content = "安装并重启" };
+            instBtn.Click += (_, _) => session.LaunchDownloadedUpdate();
+            uBtns.Children.Add(instBtn);
+        }
+        puPanel.Children.Add(uBtns);
+        puPanel.Children.Add(new TextBlock { Text = $"已加载插件 ({snap.Plugins.Count})", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 6, 0, 0) });
+        foreach (var pl in snap.Plugins)
+        {
+            var sw = new ToggleSwitch { Header = $"{pl.Name} v{pl.Version}", IsOn = pl.Enabled };
+            sw.Toggled += (_, _) => session.TogglePluginEnabled(pl.Id);
+            puPanel.Children.Add(sw);
+        }
+        pivot.Items.Add(new PivotItem { Header = "插件与更新", Content = puPanel });
+
+        var dialog = new ContentDialog
+        {
+            XamlRoot = xamlRoot,
+            Title = "工作室设置与扩展",
+            Content = pivot,
+            CloseButtonText = "关闭",
+        };
+        await dialog.ShowAsync();
+    }
+
+    private static Grid MakeComboRow(string label, string[] options, string current, Action<string> onSelect)
+    {
+        var grid = new Grid { ColumnSpacing = 12 };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(120) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center, FontSize = 12 });
+        var combo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
+        foreach (string opt in options) combo.Items.Add(opt);
+        combo.SelectedItem = options.Contains(current) ? current : options.FirstOrDefault();
+        bool armed = true;
+        combo.SelectionChanged += (_, _) =>
+        {
+            if (armed && combo.SelectedItem is string s) onSelect(s);
+        };
+        Grid.SetColumn(combo, 1);
+        grid.Children.Add(combo);
+        return grid;
+    }
+}

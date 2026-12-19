@@ -178,3 +178,31 @@ jobs:
           if ('${{ matrix.os }}' -eq 'windows-2022') { $env:RUST_TEST_THREADS = '1' }
           $sdlWork = Join-Path $env:RUNNER_TEMP 'sdl3-vc'
           pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/test-windows-studio.ps1 -Sdl3Dir $sdlWork
+
+  windows-native-winui-check:
+    runs-on: windows-2025
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          targets: x86_64-pc-windows-msvc
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build saier-studio-ffi and SaierWin (WinUI 3 Release)
+        shell: pwsh
+        run: |
+          cargo build -p saier-studio-ffi --release
+          dotnet build apps/windows/SaierWin.csproj -c Release -p:Platform=x64

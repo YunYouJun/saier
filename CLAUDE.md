@@ -58,10 +58,13 @@ pnpm studio:macos:native       # build FFI & run native macOS SwiftUI app
 pnpm studio:macos:native:bundle # alias of studio:macos:bundle
 pnpm studio:macos:native:app   # alias of studio:macos:app
 pnpm studio:win:test            # run Windows clippy + native desktop/MediaFoundation/COM tests
-pnpm studio:win:desktop         # build and launch Windows SDL3 + wgpu + egui desktop studio
-pnpm studio:win:native          # build FFI & launch native Windows WinUI 3 + DX12 studio
-pnpm studio:win:bundle          # package Windows portable .zip and NSIS setup.exe
-pnpm studio:win:release         # build release Windows portable .zip and NSIS setup.exe
+pnpm studio:win:desktop         # build FFI & launch native Windows WinUI 3 + DX12 studio (primary)
+pnpm studio:win:native          # alias of studio:win:desktop
+pnpm studio:win:native:bundle   # package WinUI 3 portable .zip
+pnpm studio:win:native:release  # build release WinUI 3 portable .zip
+pnpm studio:win:legacy-egui     # launch legacy Windows SDL3 + wgpu + egui studio
+pnpm studio:win:bundle          # package legacy Windows portable .zip and NSIS setup.exe
+pnpm studio:win:release         # build release legacy Windows portable .zip and NSIS setup.exe
 ```
 
 ## Repository Layout

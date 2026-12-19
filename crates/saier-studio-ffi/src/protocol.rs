@@ -146,10 +146,18 @@ pub struct MacRulerLayerOverlay {
 pub struct MacRecentArtwork {
     pub path: String,
     pub title: String,
+    pub parent_dir: String,
+    pub parent_exists: bool,
     pub format_badge: String,
     pub exists: bool,
     pub pinned: bool,
 }
+
+/// Platform-neutral aliases shared by native shells (`apps/macos`, `apps/windows`).
+pub type NativeLayerItem = MacLayerItem;
+pub type NativeRecentArtwork = MacRecentArtwork;
+pub type NativeStudioSnapshot = MacStudioSnapshot;
+pub type NativeStudioCommand = MacStudioCommand;
 
 /// Document tab summary for multi-tab workspace bar.
 #[derive(Clone, Debug, Serialize)]
@@ -1418,6 +1426,10 @@ pub enum MacStudioCommand {
     },
     ClearRecentArtworks,
     PruneMissingRecentArtworks,
+    RelocateRecentArtwork {
+        old_path: String,
+        new_path: String,
+    },
     TriggerKeyChord {
         code: String,
         #[serde(default)]
@@ -1659,6 +1671,13 @@ pub enum MacStudioCommand {
         left: Option<bool>,
         right: Option<bool>,
     },
+    SetToolStripSide {
+        side: String,
+    },
+    PanToDocPoint {
+        x: f32,
+        y: f32,
+    },
     TogglePanelSide {
         panel: String,
     },
@@ -1817,6 +1836,8 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         .map(|r| MacRecentArtwork {
             path: r.path.clone(),
             title: r.title.clone(),
+            parent_dir: r.parent_dir.clone(),
+            parent_exists: r.parent_exists,
             format_badge: r.format_badge.clone(),
             exists: r.exists,
             pinned: r.pinned,
@@ -3284,6 +3305,12 @@ pub fn apply_mac_command(
         }
         MacStudioCommand::ClearRecentArtworks => StudioAction::ClearRecentArtworks,
         MacStudioCommand::PruneMissingRecentArtworks => StudioAction::PruneMissingRecentArtworks,
+        MacStudioCommand::RelocateRecentArtwork { old_path, new_path } => {
+            StudioAction::RelocateRecentArtwork {
+                old_path,
+                new_path: PathBuf::from(new_path),
+            }
+        }
         MacStudioCommand::TriggerKeyChord {
             code,
             cmd,
@@ -3710,6 +3737,13 @@ pub fn apply_mac_command(
         MacStudioCommand::SetDockVisibility { left, right } => {
             StudioAction::SetDockVisibility { left, right }
         }
+        MacStudioCommand::SetToolStripSide { side } => {
+            let Some(s) = DockSide::from_str(&side) else {
+                return false;
+            };
+            StudioAction::SetToolStripSide(s)
+        }
+        MacStudioCommand::PanToDocPoint { x, y } => StudioAction::PanToDocPoint(x, y),
         MacStudioCommand::TogglePanelSide { panel } => {
             let Some(p) = StudioPanelId::from_str(&panel) else {
                 return false;
@@ -5286,5 +5320,70 @@ mod tests {
         assert_eq!(snap_done.update.status, "available");
         assert_eq!(snap_done.update.latest_version.as_deref(), Some("99.1.0"));
         assert!(snap_done.update.show_banner);
+    }
+
+    #[test]
+    fn relocate_recent_artwork_command_and_parent_metadata_roundtrip() {
+        let mut ctrl = test_controller();
+        let temp_dir =
+            std::env::temp_dir().join(format!("saier_ffi_relocate_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let old_path = temp_dir.join("missing.saier");
+        let new_path = temp_dir.join("moved.saier");
+        std::fs::write(&new_path, b"saier-placeholder").unwrap();
+
+        ctrl.apply_action(StudioAction::SaveProjectAs(old_path.clone()), 1280.0, 720.0);
+        std::fs::remove_file(&old_path).unwrap();
+        let snap_before = build_snapshot(&ctrl, 1);
+        let item = snap_before
+            .recent_artworks
+            .iter()
+            .find(|r| r.path == old_path.to_string_lossy())
+            .expect("missing entry projected");
+        assert!(!item.exists);
+        assert!(item.parent_exists);
+        assert_eq!(item.parent_dir, temp_dir.to_string_lossy());
+
+        let cmd_json = serde_json::json!({
+            "type": "relocate_recent_artwork",
+            "old_path": old_path.to_string_lossy(),
+            "new_path": new_path.to_string_lossy(),
+        });
+        let cmd: NativeStudioCommand = serde_json::from_value(cmd_json).unwrap();
+        assert!(apply_mac_command(&mut ctrl, cmd, 1280.0, 720.0));
+
+        let snap_after: NativeStudioSnapshot = build_snapshot(&ctrl, 2);
+        assert!(snap_after
+            .recent_artworks
+            .iter()
+            .any(|r| r.path == new_path.to_string_lossy() && r.exists));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn set_tool_strip_side_and_pan_to_doc_point_roundtrip() {
+        let mut ctrl = test_controller();
+        let right_cmd: NativeStudioCommand = serde_json::from_value(
+            serde_json::json!({ "type": "set_tool_strip_side", "side": "right" }),
+        )
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, right_cmd, 1280.0, 720.0));
+        assert_eq!(
+            build_snapshot(&ctrl, 1).workspace_layout.tool_strip_side,
+            "right"
+        );
+
+        let invalid_cmd: NativeStudioCommand = serde_json::from_value(
+            serde_json::json!({ "type": "set_tool_strip_side", "side": "top" }),
+        )
+        .unwrap();
+        assert!(!apply_mac_command(&mut ctrl, invalid_cmd, 1280.0, 720.0));
+
+        let pan_cmd: NativeStudioCommand = serde_json::from_value(
+            serde_json::json!({ "type": "pan_to_doc_point", "x": 120.0, "y": 240.0 }),
+        )
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, pan_cmd, 1280.0, 720.0));
     }
 }

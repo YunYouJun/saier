@@ -117,32 +117,14 @@ impl SaierStudioHandle {
         self.viewport_dirty = true;
     }
 
-    #[cfg(target_os = "macos")]
-    fn attach_metal_layer(
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn attach_surface_with_instance(
         &mut self,
-        ca_metal_layer: *mut c_void,
+        instance: wgpu::Instance,
+        surface: wgpu::Surface<'static>,
         pixel_w: u32,
         pixel_h: u32,
-        logical_w: f32,
-        logical_h: f32,
     ) -> bool {
-        if ca_metal_layer.is_null() || pixel_w == 0 || pixel_h == 0 {
-            return false;
-        }
-        self.gpu_state = None;
-        self.logical_w = logical_w.max(1.0);
-        self.logical_h = logical_h.max(1.0);
-
-        let instance = wgpu::Instance::default();
-        let surface_res = unsafe {
-            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(
-                ca_metal_layer,
-            ))
-        };
-        let Ok(surface) = surface_res else {
-            return false;
-        };
-
         let gpu_cfg = GpuConfig {
             latency_mode: SwapchainLatencyMode::MailboxLowLatency,
             ..GpuConfig::default()
@@ -181,6 +163,34 @@ impl SaierStudioHandle {
         self.viewport_dirty = true;
         self.bump_revision();
         true
+    }
+
+    #[cfg(target_os = "macos")]
+    fn attach_metal_layer(
+        &mut self,
+        ca_metal_layer: *mut c_void,
+        pixel_w: u32,
+        pixel_h: u32,
+        logical_w: f32,
+        logical_h: f32,
+    ) -> bool {
+        if ca_metal_layer.is_null() || pixel_w == 0 || pixel_h == 0 {
+            return false;
+        }
+        self.gpu_state = None;
+        self.logical_w = logical_w.max(1.0);
+        self.logical_h = logical_h.max(1.0);
+
+        let instance = wgpu::Instance::default();
+        let surface_res = unsafe {
+            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(
+                ca_metal_layer,
+            ))
+        };
+        let Ok(surface) = surface_res else {
+            return false;
+        };
+        self.attach_surface_with_instance(instance, surface, pixel_w, pixel_h)
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -222,45 +232,7 @@ impl SaierStudioHandle {
         let Ok(surface) = surface_res else {
             return false;
         };
-
-        let gpu_cfg = GpuConfig {
-            latency_mode: SwapchainLatencyMode::MailboxLowLatency,
-            ..GpuConfig::default()
-        };
-        let Ok((gpu, surface_config)) =
-            GpuEngine::new_for_surface(&instance, &surface, pixel_w, pixel_h, gpu_cfg)
-        else {
-            return false;
-        };
-        let gpu = Arc::new(gpu);
-        let (cw, ch) = self.ctrl.canvas_size();
-        let Ok(present) = gpu.create_present_renderer(surface_config.format, cw, ch) else {
-            return false;
-        };
-
-        self.ctrl
-            .set_output_color_space(saier_gpu::surface_output_color_space(&surface_config));
-        self.ctrl.set_gpu_engine(gpu.clone());
-        self.ctrl.set_gpu_live_stroke_enabled(true);
-        self.ctrl.committed_dirty = true;
-        if !self.has_centered {
-            self.ctrl.center_canvas(self.logical_w, self.logical_h);
-            self.has_centered = true;
-        }
-        Self::record_display(&gpu, pixel_w, pixel_h, self.logical_w, self.logical_h);
-        self.gpu_state = Some(GpuSurfaceState {
-            _instance: instance,
-            surface,
-            gpu,
-            surface_config,
-            present,
-            pixel_w,
-            pixel_h,
-            needs_reconfigure: false,
-        });
-        self.viewport_dirty = true;
-        self.bump_revision();
-        true
+        self.attach_surface_with_instance(instance, surface, pixel_w, pixel_h)
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -275,7 +247,7 @@ impl SaierStudioHandle {
         false
     }
 
-    fn detach_metal_layer(&mut self) {
+    fn detach_surface(&mut self) {
         self.ctrl.set_gpu_live_stroke_enabled(false);
         self.gpu_state = None;
     }
@@ -600,7 +572,7 @@ pub unsafe extern "C" fn saier_studio_attach_metal_layer(
 #[no_mangle]
 pub unsafe extern "C" fn saier_studio_detach_metal_layer(handle: *mut SaierStudioHandle) {
     if let Some(studio) = unsafe { handle.as_mut() } {
-        studio.detach_metal_layer();
+        studio.detach_surface();
     }
 }
 
@@ -634,7 +606,7 @@ pub unsafe extern "C" fn saier_studio_attach_swapchain_panel(
 #[no_mangle]
 pub unsafe extern "C" fn saier_studio_detach_surface(handle: *mut SaierStudioHandle) {
     if let Some(studio) = unsafe { handle.as_mut() } {
-        studio.detach_metal_layer();
+        studio.detach_surface();
     }
 }
 

@@ -1786,6 +1786,59 @@ fn hsl_to_rgb_f32(h: f32, s: f32, l: f32) -> [f32; 3] {
     ]
 }
 
+const LEVELS_LUT_LEN: usize = 2048;
+
+/// Non-uniform sqrt-indexed lookup table for Levels (`black`, `gamma`, `white`) adjustments.
+/// Exact `powf` is used in the near-black region (`norm < 1/256`) to preserve shadow precision.
+pub struct LevelsLut {
+    black: f32,
+    span: f32,
+    inv_gamma: f32,
+    lut: Box<[f32; LEVELS_LUT_LEN]>,
+}
+
+impl LevelsLut {
+    /// Builds a [`LevelsLut`] matching `((c - black) / (white - black)).clamp(0, 1).powf(1 / gamma)`.
+    #[must_use]
+    pub fn new(black: f32, gamma: f32, white: f32) -> Self {
+        let span = (white - black).max(1e-4);
+        let inv_gamma = 1.0 / gamma.max(0.05);
+        let mut lut = Vec::with_capacity(LEVELS_LUT_LEN);
+        let denom = (LEVELS_LUT_LEN - 1) as f32;
+        for i in 0..LEVELS_LUT_LEN {
+            let u = (i as f32) / denom;
+            let norm = u * u;
+            lut.push(norm.powf(inv_gamma));
+        }
+        Self {
+            black,
+            span,
+            inv_gamma,
+            lut: lut.into_boxed_slice().try_into().expect("LEVELS_LUT_LEN"),
+        }
+    }
+
+    /// Evaluates the Levels curve for a single sRGB channel value.
+    #[inline]
+    #[must_use]
+    pub fn sample(&self, c: f32) -> f32 {
+        let norm = ((c - self.black) / self.span).clamp(0.0, 1.0);
+        if norm <= 0.0 {
+            return 0.0;
+        }
+        if norm >= 1.0 {
+            return 1.0;
+        }
+        if norm < (1.0 / 256.0) {
+            return norm.powf(self.inv_gamma);
+        }
+        let pos = norm.sqrt() * ((LEVELS_LUT_LEN - 1) as f32);
+        let i = (pos as usize).min(LEVELS_LUT_LEN - 2);
+        let t = pos - (i as f32);
+        self.lut[i] + (self.lut[i + 1] - self.lut[i]) * t
+    }
+}
+
 fn apply_adjustment_to_buffer(
     acc: &mut [[f32; 4]],
     spec: &AdjustmentSpec,
@@ -1796,6 +1849,23 @@ fn apply_adjustment_to_buffer(
     if opacity <= 0.0 {
         return;
     }
+    let levels_lut = match spec {
+        AdjustmentSpec::Levels {
+            black,
+            gamma,
+            white,
+        } if acc.len() >= 256 => Some(LevelsLut::new(*black, *gamma, *white)),
+        _ => None,
+    };
+    let curves_luts = match spec {
+        AdjustmentSpec::Curves { rgb, r, g, b } => Some((
+            build_curve_lut(rgb),
+            build_curve_lut(r),
+            build_curve_lut(g),
+            build_curve_lut(b),
+        )),
+        _ => None,
+    };
     for (idx, px) in acc.iter_mut().enumerate() {
         let da = px[3].clamp(0.0, 1.0);
         if da <= 1e-6 {
@@ -1830,10 +1900,14 @@ fn apply_adjustment_to_buffer(
                 gamma,
                 white,
             } => {
-                let span = (white - black).max(1e-4);
-                let inv_gamma = 1.0 / gamma.max(0.05);
-                let map_c = |c: f32| ((c - black) / span).clamp(0.0, 1.0).powf(inv_gamma);
-                [map_c(sr), map_c(sg), map_c(sb)]
+                if let Some(lut) = levels_lut.as_ref() {
+                    [lut.sample(sr), lut.sample(sg), lut.sample(sb)]
+                } else {
+                    let span = (white - black).max(1e-4);
+                    let inv_gamma = 1.0 / gamma.max(0.05);
+                    let map_c = |c: f32| ((c - black) / span).clamp(0.0, 1.0).powf(inv_gamma);
+                    [map_c(sr), map_c(sg), map_c(sb)]
+                }
             }
             AdjustmentSpec::BrightnessContrast {
                 brightness,
@@ -1859,15 +1933,12 @@ fn apply_adjustment_to_buffer(
                 ]
             }
             AdjustmentSpec::GradientMap { stops } => evaluate_gradient_map(stops, [sr, sg, sb]),
-            AdjustmentSpec::Curves { rgb, r, g, b } => {
-                let lut_rgb = build_curve_lut(rgb);
-                let lut_r = build_curve_lut(r);
-                let lut_g = build_curve_lut(g);
-                let lut_b = build_curve_lut(b);
+            AdjustmentSpec::Curves { .. } => {
+                let (lut_rgb, lut_r, lut_g, lut_b) = curves_luts.as_ref().unwrap();
                 [
-                    sample_curve_lut(&lut_r, sample_curve_lut(&lut_rgb, sr)),
-                    sample_curve_lut(&lut_g, sample_curve_lut(&lut_rgb, sg)),
-                    sample_curve_lut(&lut_b, sample_curve_lut(&lut_rgb, sb)),
+                    sample_curve_lut(lut_r, sample_curve_lut(lut_rgb, sr)),
+                    sample_curve_lut(lut_g, sample_curve_lut(lut_rgb, sg)),
+                    sample_curve_lut(lut_b, sample_curve_lut(lut_rgb, sb)),
                 ]
             }
         };
@@ -2426,5 +2497,51 @@ mod tests {
         assert_eq!(f32_to_u16(0.5), 32768);
         assert_eq!(f32_to_u16(1.25), u16::MAX);
         assert_eq!(f32_to_u16(f32::INFINITY), u16::MAX);
+    }
+
+    #[test]
+    fn levels_lut_matches_exact_powf_across_gammas_and_shadows() {
+        let mut samples = vec![
+            0.0_f32,
+            1.0 / 65535.0,
+            linear_to_srgb_f32(1.0 / 65535.0),
+            1.0 / 4096.0,
+            1.0 / 512.0,
+            1.0 / 256.0,
+            1.0 / 255.0,
+            1.0,
+        ];
+        for i in 0..=255 {
+            samples.push(i as f32 / 255.0);
+        }
+        for &gamma in &[0.1_f32, 0.5, 1.0, 2.2, 3.0, 5.0] {
+            let lut = LevelsLut::new(0.0, gamma, 1.0);
+            let inv_gamma = 1.0 / gamma;
+            for &c in &samples {
+                let exact = c.clamp(0.0, 1.0).powf(inv_gamma);
+                let got = lut.sample(c);
+                let err = (got - exact).abs();
+                if c < 1.0 / 256.0 {
+                    assert!(
+                        err < 1e-7,
+                        "shadow gamma={gamma} c={c}: got={got} exact={exact} err={err}"
+                    );
+                } else {
+                    assert!(
+                        err < 1e-4,
+                        "gamma={gamma} c={c}: got={got} exact={exact} err={err}"
+                    );
+                }
+            }
+        }
+        // Regression check for the exact Codex counterexample (linear 1/65535, gamma=3).
+        let lut = LevelsLut::new(0.0, 3.0, 1.0);
+        let c = linear_to_srgb_f32(1.0 / 65535.0);
+        let exact = c.powf(1.0 / 3.0);
+        assert!((lut.sample(c) - exact).abs() < 1e-7);
+        assert_eq!(
+            (lut.sample(c) * 255.0).round() as u8,
+            (exact * 255.0).round() as u8
+        );
     }
 }

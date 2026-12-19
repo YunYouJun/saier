@@ -19,8 +19,39 @@ pub const MEDIA_CH_PRESENCE: usize = 3;
 
 const INV_U16_MAX: f32 = 1.0 / 65535.0;
 
+const SRGB_FLOAT_LUT_N: usize = 8192;
+
 static LINEAR_TO_SRGB_LUT: OnceLock<Box<[u8; 65536]>> = OnceLock::new();
 static SRGB_TO_LINEAR_LUT: OnceLock<[f32; 256]> = OnceLock::new();
+static SRGB_TO_LINEAR_F32_LUT: OnceLock<Box<[f32; SRGB_FLOAT_LUT_N + 1]>> = OnceLock::new();
+static LINEAR_TO_SRGB_F32_LUT: OnceLock<Box<[f32; SRGB_FLOAT_LUT_N + 1]>> = OnceLock::new();
+
+#[inline]
+fn init_srgb_to_linear_f32_lut() -> &'static [f32; SRGB_FLOAT_LUT_N + 1] {
+    SRGB_TO_LINEAR_F32_LUT.get_or_init(|| {
+        let mut lut = vec![0.0_f32; SRGB_FLOAT_LUT_N + 1].into_boxed_slice();
+        for (i, dst) in lut.iter_mut().enumerate() {
+            let x = (i as f32) / (SRGB_FLOAT_LUT_N as f32);
+            *dst = ((x + 0.055) / 1.055).powf(2.4);
+        }
+        lut[SRGB_FLOAT_LUT_N] = 1.0;
+        lut.try_into().expect("LUT length matches 8193")
+    })
+}
+
+#[inline]
+fn init_linear_to_srgb_f32_lut() -> &'static [f32; SRGB_FLOAT_LUT_N + 1] {
+    LINEAR_TO_SRGB_F32_LUT.get_or_init(|| {
+        let mut lut = vec![0.0_f32; SRGB_FLOAT_LUT_N + 1].into_boxed_slice();
+        for (i, dst) in lut.iter_mut().enumerate() {
+            let u = (i as f32) / (SRGB_FLOAT_LUT_N as f32);
+            let x = u * u;
+            *dst = 1.055 * x.powf(1.0 / 2.4) - 0.055;
+        }
+        lut[SRGB_FLOAT_LUT_N] = 1.0;
+        lut.try_into().expect("LUT length matches 8193")
+    })
+}
 
 #[inline]
 fn init_linear_to_srgb_lut() -> &'static [u8; 65536] {
@@ -112,10 +143,16 @@ pub fn srgb_u8_to_linear(srgb: u8) -> f32 {
 pub fn srgb_to_linear_f32(srgb: f32) -> f32 {
     let c = srgb.clamp(0.0, 1.0);
     if c <= 0.04045 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
+        return c / 12.92;
     }
+    if c >= 1.0 {
+        return 1.0;
+    }
+    let lut = init_srgb_to_linear_f32_lut();
+    let idx_f = c * (SRGB_FLOAT_LUT_N as f32);
+    let i = (idx_f as usize).min(SRGB_FLOAT_LUT_N - 1);
+    let t = idx_f - (i as f32);
+    lut[i] + (lut[i + 1] - lut[i]) * t
 }
 
 /// Converts a normalized linear light channel value in `[0.0, 1.0]` to sRGB `[0.0, 1.0]`.
@@ -124,10 +161,16 @@ pub fn srgb_to_linear_f32(srgb: f32) -> f32 {
 pub fn linear_to_srgb_f32(linear: f32) -> f32 {
     let c = linear.clamp(0.0, 1.0);
     if c <= 0.003_130_8 {
-        c * 12.92
-    } else {
-        1.055 * c.powf(1.0 / 2.4) - 0.055
+        return c * 12.92;
     }
+    if c >= 1.0 {
+        return 1.0;
+    }
+    let lut = init_linear_to_srgb_f32_lut();
+    let idx_f = c.sqrt() * (SRGB_FLOAT_LUT_N as f32);
+    let i = (idx_f as usize).min(SRGB_FLOAT_LUT_N - 1);
+    let t = idx_f - (i as f32);
+    lut[i] + (lut[i + 1] - lut[i]) * t
 }
 
 /// Premultiplied linear 16-bit RGBA pixel buffer for a single `256x256` tile.
@@ -1549,4 +1592,56 @@ pub fn build_tiles_thumbnail_rgba8_area(
     }
 
     finalize_thumbnail_accum(&accum)
+}
+
+#[cfg(test)]
+mod srgb_lut_tests {
+    use super::*;
+
+    #[test]
+    fn srgb_float_luts_match_exact_powf_within_sub_micro() {
+        let exact_srgb_to_lin = |s: f32| -> f32 {
+            let c = s.clamp(0.0, 1.0);
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let exact_lin_to_srgb = |l: f32| -> f32 {
+            let c = l.clamp(0.0, 1.0);
+            if c <= 0.003_130_8 {
+                c * 12.92
+            } else {
+                1.055 * c.powf(1.0 / 2.4) - 0.055
+            }
+        };
+
+        let mut max_s2l = 0.0_f32;
+        let mut max_l2s = 0.0_f32;
+        const SAMPLES: usize = 100_000;
+        for i in 0..=SAMPLES {
+            let x = (i as f32) / (SAMPLES as f32);
+            max_s2l = max_s2l.max((srgb_to_linear_f32(x) - exact_srgb_to_lin(x)).abs());
+            max_l2s = max_l2s.max((linear_to_srgb_f32(x) - exact_lin_to_srgb(x)).abs());
+        }
+        for b in [
+            -0.1_f32,
+            0.0,
+            0.003_130_7,
+            0.003_130_8,
+            0.003_130_9,
+            0.040_44,
+            0.040_45,
+            0.040_46,
+            0.5,
+            1.0,
+            1.2,
+        ] {
+            max_s2l = max_s2l.max((srgb_to_linear_f32(b) - exact_srgb_to_lin(b)).abs());
+            max_l2s = max_l2s.max((linear_to_srgb_f32(b) - exact_lin_to_srgb(b)).abs());
+        }
+        assert!(max_s2l < 5e-7, "srgb_to_linear_f32 max err = {max_s2l:e}");
+        assert!(max_l2s < 5e-7, "linear_to_srgb_f32 max err = {max_l2s:e}");
+    }
 }

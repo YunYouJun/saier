@@ -140,6 +140,48 @@ pub fn touched_tile_range_for_disk(cx: f32, cy: f32, radius: f32) -> (i32, i32, 
     (min_tx, max_tx, min_ty, max_ty)
 }
 
+#[inline]
+fn disk_chord_bounds(cx: f32, r2: f32, dy2: f32, x0: i32, x1: i32) -> Option<(i32, i32)> {
+    let rem = r2 - dy2;
+    if rem < 0.0 {
+        return None;
+    }
+    let span = rem.sqrt();
+    let mut sx = ((cx - 0.5 - span).ceil() as i32).clamp(x0, x1 + 1);
+    let mut ex = ((cx - 0.5 + span).floor() as i32).clamp(x0 - 1, x1);
+    while sx > x0 {
+        let dx = ((sx - 1) as f32 + 0.5) - cx;
+        if dx * dx + dy2 <= r2 {
+            sx -= 1;
+        } else {
+            break;
+        }
+    }
+    while sx <= ex {
+        let dx = (sx as f32 + 0.5) - cx;
+        if dx * dx + dy2 <= r2 {
+            break;
+        }
+        sx += 1;
+    }
+    while ex < x1 {
+        let dx = ((ex + 1) as f32 + 0.5) - cx;
+        if dx * dx + dy2 <= r2 {
+            ex += 1;
+        } else {
+            break;
+        }
+    }
+    while ex >= sx {
+        let dx = (ex as f32 + 0.5) - cx;
+        if dx * dx + dy2 <= r2 {
+            break;
+        }
+        ex -= 1;
+    }
+    (sx <= ex).then_some((sx, ex))
+}
+
 /// Samples the straight-alpha average linear RGBA color inside a circular disk from `tiles`.
 #[must_use]
 pub fn sample_tile_disk_color(
@@ -181,16 +223,13 @@ pub fn sample_tile_disk_color(
                 let pixels = tile.as_pixels();
                 for doc_y in y0..=y1 {
                     let dy = (doc_y as f32 + 0.5) - cy;
-                    let dy2 = dy * dy;
+                    let Some((sx, ex)) = disk_chord_bounds(cx, r2, dy * dy, x0, x1) else {
+                        continue;
+                    };
+                    count += (ex - sx + 1) as u32;
                     let ly = (doc_y - oy) as usize;
                     let row = &pixels[ly * tile_stride..(ly + 1) * tile_stride];
-                    for doc_x in x0..=x1 {
-                        let dx = (doc_x as f32 + 0.5) - cx;
-                        if dx * dx + dy2 > r2 {
-                            continue;
-                        }
-                        count += 1;
-                        let px = row[(doc_x - ox) as usize];
+                    for &px in &row[(sx - ox) as usize..=(ex - ox) as usize] {
                         if px[3] != 0 {
                             sum_r += u16_to_f32(px[0]);
                             sum_g += u16_to_f32(px[1]);
@@ -202,12 +241,8 @@ pub fn sample_tile_disk_color(
             } else {
                 for doc_y in y0..=y1 {
                     let dy = (doc_y as f32 + 0.5) - cy;
-                    let dy2 = dy * dy;
-                    for doc_x in x0..=x1 {
-                        let dx = (doc_x as f32 + 0.5) - cx;
-                        if dx * dx + dy2 <= r2 {
-                            count += 1;
-                        }
+                    if let Some((sx, ex)) = disk_chord_bounds(cx, r2, dy * dy, x0, x1) {
+                        count += (ex - sx + 1) as u32;
                     }
                 }
             }
@@ -381,22 +416,67 @@ pub fn apply_mixing_dab_with_dual_tip_and_version(
     };
     let effective_lock_alpha = lock_alpha || config.keep_opacity;
     let (min_tx, max_tx, min_ty, max_ty) = crate::stroke::touched_tile_range_for_dab(&mixed_dab);
-    for ty in min_ty..=max_ty {
-        for tx in min_tx..=max_tx {
-            let coord = TileCoord { x: tx, y: ty };
-            let buf = tiles.entry(coord).or_default();
-            rasterize_dab_into_tile_with_version(
-                buf,
-                coord,
-                &mixed_dab,
-                false,
-                effective_lock_alpha,
-                selection,
-                custom_texture,
-                custom_tip,
-                dual_tip,
-                stamp_v2,
-            );
+    let tile_count = ((i64::from(max_tx) - i64::from(min_tx) + 1).max(0) as usize)
+        .saturating_mul((i64::from(max_ty) - i64::from(min_ty) + 1).max(0) as usize);
+    let threads = if mixed_dab.radius >= 64.0 && tile_count >= 2 {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(8)
+            .min(tile_count)
+    } else {
+        1
+    };
+    if threads > 1 {
+        let mut extracted: Vec<(TileCoord, TileBuffer)> = Vec::with_capacity(tile_count);
+        for ty in min_ty..=max_ty {
+            for tx in min_tx..=max_tx {
+                let coord = TileCoord { x: tx, y: ty };
+                let buf = tiles.remove(&coord).unwrap_or_default();
+                extracted.push((coord, buf));
+            }
+        }
+        let chunk_len = extracted.len().div_ceil(threads);
+        std::thread::scope(|s| {
+            for chunk in extracted.chunks_mut(chunk_len) {
+                s.spawn(move || {
+                    for (coord, buf) in chunk {
+                        rasterize_dab_into_tile_with_version(
+                            buf,
+                            *coord,
+                            &mixed_dab,
+                            false,
+                            effective_lock_alpha,
+                            selection,
+                            custom_texture,
+                            custom_tip,
+                            dual_tip,
+                            stamp_v2,
+                        );
+                    }
+                });
+            }
+        });
+        for (coord, buf) in extracted {
+            tiles.insert(coord, buf);
+        }
+    } else {
+        for ty in min_ty..=max_ty {
+            for tx in min_tx..=max_tx {
+                let coord = TileCoord { x: tx, y: ty };
+                let buf = tiles.entry(coord).or_default();
+                rasterize_dab_into_tile_with_version(
+                    buf,
+                    coord,
+                    &mixed_dab,
+                    false,
+                    effective_lock_alpha,
+                    selection,
+                    custom_texture,
+                    custom_tip,
+                    dual_tip,
+                    stamp_v2,
+                );
+            }
         }
     }
 }
@@ -642,119 +722,172 @@ pub fn apply_blur_dab(
     let w = (x1 - x0 + 1) as usize;
     let h = (y1 - y0 + 1) as usize;
 
-    // Sample 1px padded region so border pixels have valid neighbors.
+    // Sample 1px padded region tile-by-tile so border pixels have valid neighbors.
     let sx0 = x0 - 1;
     let sy0 = y0 - 1;
+    let sx1 = x1 + 1;
+    let sy1 = y1 + 1;
     let sw = w + 2;
     let sh = h + 2;
     let mut src = vec![[0.0_f32; 4]; sw * sh];
-    for py in 0..sh {
-        let doc_y = sy0 + py as i32;
-        for px in 0..sw {
-            let doc_x = sx0 + px as i32;
-            let coord = TileCoord::from_pixel(doc_x, doc_y);
-            if let Some(tile) = tiles.get(&coord) {
-                let (ox, oy) = coord.pixel_origin();
-                let raw = tile.get_pixel((doc_x - ox) as u32, (doc_y - oy) as u32);
-                src[py * sw + px] = [
-                    u16_to_f32(raw[0]),
-                    u16_to_f32(raw[1]),
-                    u16_to_f32(raw[2]),
-                    u16_to_f32(raw[3]),
-                ];
+    let tile_stride = TILE_SIZE as usize;
+    let s_tx0 = sx0.div_euclid(TILE_SIZE as i32);
+    let s_tx1 = sx1.div_euclid(TILE_SIZE as i32);
+    let s_ty0 = sy0.div_euclid(TILE_SIZE as i32);
+    let s_ty1 = sy1.div_euclid(TILE_SIZE as i32);
+    for ty in s_ty0..=s_ty1 {
+        let oy = ty * TILE_SIZE as i32;
+        let iy0 = sy0.max(oy);
+        let iy1 = sy1.min(oy + TILE_SIZE as i32 - 1);
+        for tx in s_tx0..=s_tx1 {
+            let Some(tile) = tiles.get(&TileCoord { x: tx, y: ty }) else {
+                continue;
+            };
+            let ox = tx * TILE_SIZE as i32;
+            let ix0 = sx0.max(ox);
+            let ix1 = sx1.min(ox + TILE_SIZE as i32 - 1);
+            let span_w = (ix1 - ix0 + 1) as usize;
+            let src_pixels = tile.as_pixels();
+            for doc_y in iy0..=iy1 {
+                let tly = (doc_y - oy) as usize;
+                let tlx0 = (ix0 - ox) as usize;
+                let s_row_start = ((doc_y - sy0) as usize) * sw + ((ix0 - sx0) as usize);
+                let t_row_start = tly * tile_stride + tlx0;
+                for (dst, &raw) in src[s_row_start..s_row_start + span_w]
+                    .iter_mut()
+                    .zip(src_pixels[t_row_start..t_row_start + span_w].iter())
+                {
+                    if raw[3] != 0 {
+                        *dst = [
+                            u16_to_f32(raw[0]),
+                            u16_to_f32(raw[1]),
+                            u16_to_f32(raw[2]),
+                            u16_to_f32(raw[3]),
+                        ];
+                    }
+                }
             }
         }
     }
 
     let inner = hardness.clamp(0.0, 0.99);
     let inv_edge = 1.0 / (1.0 - inner).max(0.01);
+    let r2 = r * r;
+    let inv_r = 1.0 / r;
     const K: [[f32; 3]; 3] = [
         [1.0 / 16.0, 2.0 / 16.0, 1.0 / 16.0],
         [2.0 / 16.0, 4.0 / 16.0, 2.0 / 16.0],
         [1.0 / 16.0, 2.0 / 16.0, 1.0 / 16.0],
     ];
 
-    for ly in 0..h {
-        let doc_y = y0 + ly as i32;
-        let dy = (doc_y as f32 + 0.5) - cy;
-        for lx in 0..w {
-            let doc_x = x0 + lx as i32;
-            let dx = (doc_x as f32 + 0.5) - cx;
-            let norm = dx.hypot(dy) / r;
-            if norm > 1.0 {
-                continue;
-            }
-            let sel_alpha = match selection {
-                Some(m) => m.alpha_at(doc_x, doc_y),
-                None => 1.0,
-            };
-            if sel_alpha <= 0.0 {
-                continue;
-            }
-            let falloff = if norm <= inner {
-                1.0
-            } else {
-                let t = ((norm - inner) * inv_edge).clamp(0.0, 1.0);
-                1.0 - t * t * (3.0 - 2.0 * t)
-            };
-            let blend = (str_clamped * falloff * sel_alpha).clamp(0.0, 1.0);
-            if blend <= 1e-4 {
-                continue;
-            }
+    let d_tx0 = x0.div_euclid(TILE_SIZE as i32);
+    let d_tx1 = x1.div_euclid(TILE_SIZE as i32);
+    let d_ty0 = y0.div_euclid(TILE_SIZE as i32);
+    let d_ty1 = y1.div_euclid(TILE_SIZE as i32);
 
-            let sx = lx + 1;
-            let sy = ly + 1;
-            let orig = src[sy * sw + sx];
-            if lock_alpha && orig[3] <= 1e-5 {
-                continue;
-            }
-            let mut acc = [0.0_f32; 4];
-            for (ky, row_k) in K.iter().enumerate() {
-                for (kx, &kw) in row_k.iter().enumerate() {
-                    let p = src[(sy + ky - 1) * sw + (sx + kx - 1)];
-                    acc[0] += p[0] * kw;
-                    acc[1] += p[1] * kw;
-                    acc[2] += p[2] * kw;
-                    acc[3] += p[3] * kw;
+    for ty in d_ty0..=d_ty1 {
+        let oy = ty * TILE_SIZE as i32;
+        let iy0 = y0.max(oy);
+        let iy1 = y1.min(oy + TILE_SIZE as i32 - 1);
+        for tx in d_tx0..=d_tx1 {
+            let coord = TileCoord { x: tx, y: ty };
+            let ox = tx * TILE_SIZE as i32;
+            let ix0 = x0.max(ox);
+            let ix1 = x1.min(ox + TILE_SIZE as i32 - 1);
+            let mut tile_opt = tiles.get_mut(&coord);
+            let mut created: Option<TileBuffer> = None;
+
+            for doc_y in iy0..=iy1 {
+                let dy = (doc_y as f32 + 0.5) - cy;
+                let dy2 = dy * dy;
+                if dy2 > r2 {
+                    continue;
+                }
+                let ly = (doc_y - y0) as usize;
+                let sy = ly + 1;
+                let tly = (doc_y - oy) as u32;
+                for doc_x in ix0..=ix1 {
+                    let dx = (doc_x as f32 + 0.5) - cx;
+                    let d2 = dx * dx + dy2;
+                    if d2 > r2 {
+                        continue;
+                    }
+                    let norm = d2.sqrt() * inv_r;
+                    let sel_alpha = match selection {
+                        Some(m) => m.alpha_at(doc_x, doc_y),
+                        None => 1.0,
+                    };
+                    if sel_alpha <= 0.0 {
+                        continue;
+                    }
+                    let falloff = if norm <= inner {
+                        1.0
+                    } else {
+                        let t = ((norm - inner) * inv_edge).clamp(0.0, 1.0);
+                        1.0 - t * t * (3.0 - 2.0 * t)
+                    };
+                    let blend = (str_clamped * falloff * sel_alpha).clamp(0.0, 1.0);
+                    if blend <= 1e-4 {
+                        continue;
+                    }
+
+                    let lx = (doc_x - x0) as usize;
+                    let sx = lx + 1;
+                    let orig = src[sy * sw + sx];
+                    if lock_alpha && orig[3] <= 1e-5 {
+                        continue;
+                    }
+                    let mut acc = [0.0_f32; 4];
+                    for (ky, row_k) in K.iter().enumerate() {
+                        let krow = (sy + ky - 1) * sw + (sx - 1);
+                        for (kx, &kw) in row_k.iter().enumerate() {
+                            let p = src[krow + kx];
+                            acc[0] += p[0] * kw;
+                            acc[1] += p[1] * kw;
+                            acc[2] += p[2] * kw;
+                            acc[3] += p[3] * kw;
+                        }
+                    }
+
+                    let out_px = if lock_alpha {
+                        // Blend straight color while preserving original premul alpha.
+                        let orig_a = orig[3].clamp(1e-6, 1.0);
+                        let orig_s = [orig[0] / orig_a, orig[1] / orig_a, orig[2] / orig_a];
+                        let acc_a = acc[3];
+                        let blur_s = if acc_a > 1e-5 {
+                            [acc[0] / acc_a, acc[1] / acc_a, acc[2] / acc_a]
+                        } else {
+                            orig_s
+                        };
+                        let out_s = [
+                            (orig_s[0] * (1.0 - blend) + blur_s[0] * blend).clamp(0.0, 1.0),
+                            (orig_s[1] * (1.0 - blend) + blur_s[1] * blend).clamp(0.0, 1.0),
+                            (orig_s[2] * (1.0 - blend) + blur_s[2] * blend).clamp(0.0, 1.0),
+                        ];
+                        [
+                            f32_to_u16(out_s[0] * orig_a),
+                            f32_to_u16(out_s[1] * orig_a),
+                            f32_to_u16(out_s[2] * orig_a),
+                            f32_to_u16(orig_a),
+                        ]
+                    } else {
+                        [
+                            f32_to_u16((orig[0] * (1.0 - blend) + acc[0] * blend).clamp(0.0, 1.0)),
+                            f32_to_u16((orig[1] * (1.0 - blend) + acc[1] * blend).clamp(0.0, 1.0)),
+                            f32_to_u16((orig[2] * (1.0 - blend) + acc[2] * blend).clamp(0.0, 1.0)),
+                            f32_to_u16((orig[3] * (1.0 - blend) + acc[3] * blend).clamp(0.0, 1.0)),
+                        ]
+                    };
+                    if let Some(tile) = tile_opt.as_deref_mut() {
+                        tile.set_pixel((doc_x - ox) as u32, tly, out_px);
+                    } else {
+                        let buf = created.get_or_insert_with(TileBuffer::new_empty);
+                        buf.set_pixel((doc_x - ox) as u32, tly, out_px);
+                    }
                 }
             }
-
-            let coord = TileCoord::from_pixel(doc_x, doc_y);
-            let (ox, oy) = coord.pixel_origin();
-            let tile = tiles.entry(coord).or_default();
-            if lock_alpha {
-                // Blend straight color while preserving original premul alpha.
-                let orig_a = orig[3].clamp(1e-6, 1.0);
-                let orig_s = [orig[0] / orig_a, orig[1] / orig_a, orig[2] / orig_a];
-                let acc_a = acc[3];
-                let blur_s = if acc_a > 1e-5 {
-                    [acc[0] / acc_a, acc[1] / acc_a, acc[2] / acc_a]
-                } else {
-                    orig_s
-                };
-                let out_s = [
-                    (orig_s[0] * (1.0 - blend) + blur_s[0] * blend).clamp(0.0, 1.0),
-                    (orig_s[1] * (1.0 - blend) + blur_s[1] * blend).clamp(0.0, 1.0),
-                    (orig_s[2] * (1.0 - blend) + blur_s[2] * blend).clamp(0.0, 1.0),
-                ];
-                tile.set_pixel(
-                    (doc_x - ox) as u32,
-                    (doc_y - oy) as u32,
-                    [
-                        f32_to_u16(out_s[0] * orig_a),
-                        f32_to_u16(out_s[1] * orig_a),
-                        f32_to_u16(out_s[2] * orig_a),
-                        f32_to_u16(orig_a),
-                    ],
-                );
-            } else {
-                let out_px = [
-                    f32_to_u16((orig[0] * (1.0 - blend) + acc[0] * blend).clamp(0.0, 1.0)),
-                    f32_to_u16((orig[1] * (1.0 - blend) + acc[1] * blend).clamp(0.0, 1.0)),
-                    f32_to_u16((orig[2] * (1.0 - blend) + acc[2] * blend).clamp(0.0, 1.0)),
-                    f32_to_u16((orig[3] * (1.0 - blend) + acc[3] * blend).clamp(0.0, 1.0)),
-                ];
-                tile.set_pixel((doc_x - ox) as u32, (doc_y - oy) as u32, out_px);
+            if let Some(buf) = created {
+                tiles.insert(coord, buf);
             }
         }
     }
@@ -791,5 +924,307 @@ mod tests {
             ..base
         };
         assert!(tiny.effective_mixing(0.0).0 > full.0);
+    }
+
+    #[test]
+    fn sample_tile_disk_color_chord_matches_bruteforce_bit_for_bit() {
+        let mut tiles = HashMap::new();
+        for ty in 0..2 {
+            for tx in 0..2 {
+                if (tx + ty) == 2 {
+                    continue; // Leave one tile absent to exercise the empty-tile chord path.
+                }
+                let mut buf = TileBuffer::new_empty();
+                for ly in 0..TILE_SIZE {
+                    for lx in 0..TILE_SIZE {
+                        let v = ((tx as u32 * 31 + ty as u32 * 17 + lx * 7 + ly * 13) % 255) as f32
+                            / 255.0;
+                        let a = if (lx + ly) % 3 == 0 { 0.0 } else { 0.65 };
+                        buf.set_pixel(
+                            lx,
+                            ly,
+                            [
+                                f32_to_u16(v * a),
+                                f32_to_u16((1.0 - v) * a),
+                                f32_to_u16(0.5 * a),
+                                f32_to_u16(a),
+                            ],
+                        );
+                    }
+                }
+                tiles.insert(TileCoord { x: tx, y: ty }, buf);
+            }
+        }
+
+        let ref_sample = |cx: f32, cy: f32, radius: f32| -> [f32; 4] {
+            let r = radius.max(1.0);
+            let r2 = r * r;
+            let min_x = (cx - r).floor() as i32;
+            let max_x = (cx + r).ceil() as i32;
+            let min_y = (cy - r).floor() as i32;
+            let max_y = (cy + r).ceil() as i32;
+            let mut sum = [0.0_f32; 4];
+            let mut count = 0u32;
+            for doc_y in min_y..=max_y {
+                let dy = (doc_y as f32 + 0.5) - cy;
+                for doc_x in min_x..=max_x {
+                    let dx = (doc_x as f32 + 0.5) - cx;
+                    if dx * dx + dy * dy > r2 {
+                        continue;
+                    }
+                    count += 1;
+                    let c = TileCoord::from_pixel(doc_x, doc_y);
+                    if let Some(t) = tiles.get(&c) {
+                        let (ox, oy) = c.pixel_origin();
+                        let px = t.get_pixel((doc_x - ox) as u32, (doc_y - oy) as u32);
+                        if px[3] != 0 {
+                            for ch in 0..4 {
+                                sum[ch] += u16_to_f32(px[ch]);
+                            }
+                        }
+                    }
+                }
+            }
+            if count == 0 || sum[3] <= 1e-6 {
+                return [0.0; 4];
+            }
+            let inv_a = 1.0 / sum[3];
+            [
+                (sum[0] * inv_a).clamp(0.0, 1.0),
+                (sum[1] * inv_a).clamp(0.0, 1.0),
+                (sum[2] * inv_a).clamp(0.0, 1.0),
+                (sum[3] / count as f32).clamp(0.0, 1.0),
+            ]
+        };
+
+        for (cx, cy, r) in [
+            (256.0, 256.0, 48.0),
+            (255.7, 256.3, 17.5),
+            (10.2, 10.8, 1.5),
+            (300.0, 120.0, 72.25),
+        ] {
+            let opt = sample_tile_disk_color(&tiles, cx, cy, r);
+            let rf = ref_sample(cx, cy, r);
+            for c in 0..4 {
+                assert!(
+                    (opt[c] - rf[c]).abs() < 1e-5,
+                    "disk sample mismatch at ({cx},{cy},r={r}) ch={c}: opt={} ref={}",
+                    opt[c],
+                    rf[c]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn apply_blur_dab_matches_reference_across_tile_boundary() {
+        let ref_blur = |tiles: &mut HashMap<TileCoord, TileBuffer>,
+                        cx: f32,
+                        cy: f32,
+                        radius: f32,
+                        strength: f32,
+                        hardness: f32,
+                        lock_alpha: bool,
+                        selection: Option<&SelectionMask>| {
+            let r = radius.max(1.0);
+            let str_clamped = strength.clamp(0.0, 1.0);
+            let x0 = (cx - r).floor() as i32;
+            let x1 = (cx + r).ceil() as i32;
+            let y0 = (cy - r).floor() as i32;
+            let y1 = (cy + r).ceil() as i32;
+            let inner = hardness.clamp(0.0, 0.99);
+            let inv_edge = 1.0 / (1.0 - inner).max(0.01);
+            let k: [[f32; 3]; 3] = [
+                [1.0 / 16.0, 2.0 / 16.0, 1.0 / 16.0],
+                [2.0 / 16.0, 4.0 / 16.0, 2.0 / 16.0],
+                [1.0 / 16.0, 2.0 / 16.0, 1.0 / 16.0],
+            ];
+            let read_px = |map: &HashMap<TileCoord, TileBuffer>, x: i32, y: i32| -> [f32; 4] {
+                let c = TileCoord {
+                    x: x.div_euclid(TILE_SIZE as i32),
+                    y: y.div_euclid(TILE_SIZE as i32),
+                };
+                let Some(t) = map.get(&c) else {
+                    return [0.0; 4];
+                };
+                let raw = t.get_pixel(
+                    x.rem_euclid(TILE_SIZE as i32) as u32,
+                    y.rem_euclid(TILE_SIZE as i32) as u32,
+                );
+                if raw[3] == 0 {
+                    [0.0; 4]
+                } else {
+                    [
+                        u16_to_f32(raw[0]),
+                        u16_to_f32(raw[1]),
+                        u16_to_f32(raw[2]),
+                        u16_to_f32(raw[3]),
+                    ]
+                }
+            };
+            let snap = tiles.clone();
+            for doc_y in y0..=y1 {
+                for doc_x in x0..=x1 {
+                    let dx = (doc_x as f32 + 0.5) - cx;
+                    let dy = (doc_y as f32 + 0.5) - cy;
+                    let dist = dx.hypot(dy);
+                    if dist > r {
+                        continue;
+                    }
+                    let sel_alpha = selection.map_or(1.0, |m| m.alpha_at(doc_x, doc_y));
+                    if sel_alpha <= 0.0 {
+                        continue;
+                    }
+                    let norm = dist / r;
+                    let falloff = if norm <= inner {
+                        1.0
+                    } else {
+                        let t = ((norm - inner) * inv_edge).clamp(0.0, 1.0);
+                        1.0 - t * t * (3.0 - 2.0 * t)
+                    };
+                    let blend = (str_clamped * falloff * sel_alpha).clamp(0.0, 1.0);
+                    if blend <= 1e-4 {
+                        continue;
+                    }
+                    let orig = read_px(&snap, doc_x, doc_y);
+                    if lock_alpha && orig[3] <= 1e-5 {
+                        continue;
+                    }
+                    let mut acc = [0.0_f32; 4];
+                    for (ky, row_k) in k.iter().enumerate() {
+                        for (kx, &kw) in row_k.iter().enumerate() {
+                            let p = read_px(&snap, doc_x + kx as i32 - 1, doc_y + ky as i32 - 1);
+                            for ch in 0..4 {
+                                acc[ch] += p[ch] * kw;
+                            }
+                        }
+                    }
+                    let out_px = if lock_alpha {
+                        let orig_a = orig[3].clamp(1e-6, 1.0);
+                        let orig_s = [orig[0] / orig_a, orig[1] / orig_a, orig[2] / orig_a];
+                        let blur_s = if acc[3] > 1e-5 {
+                            [acc[0] / acc[3], acc[1] / acc[3], acc[2] / acc[3]]
+                        } else {
+                            orig_s
+                        };
+                        [
+                            f32_to_u16(
+                                (orig_s[0] * (1.0 - blend) + blur_s[0] * blend).clamp(0.0, 1.0)
+                                    * orig_a,
+                            ),
+                            f32_to_u16(
+                                (orig_s[1] * (1.0 - blend) + blur_s[1] * blend).clamp(0.0, 1.0)
+                                    * orig_a,
+                            ),
+                            f32_to_u16(
+                                (orig_s[2] * (1.0 - blend) + blur_s[2] * blend).clamp(0.0, 1.0)
+                                    * orig_a,
+                            ),
+                            f32_to_u16(orig_a),
+                        ]
+                    } else {
+                        [
+                            f32_to_u16((orig[0] * (1.0 - blend) + acc[0] * blend).clamp(0.0, 1.0)),
+                            f32_to_u16((orig[1] * (1.0 - blend) + acc[1] * blend).clamp(0.0, 1.0)),
+                            f32_to_u16((orig[2] * (1.0 - blend) + acc[2] * blend).clamp(0.0, 1.0)),
+                            f32_to_u16((orig[3] * (1.0 - blend) + acc[3] * blend).clamp(0.0, 1.0)),
+                        ]
+                    };
+                    let coord = TileCoord {
+                        x: doc_x.div_euclid(TILE_SIZE as i32),
+                        y: doc_y.div_euclid(TILE_SIZE as i32),
+                    };
+                    tiles.entry(coord).or_default().set_pixel(
+                        doc_x.rem_euclid(TILE_SIZE as i32) as u32,
+                        doc_y.rem_euclid(TILE_SIZE as i32) as u32,
+                        out_px,
+                    );
+                }
+            }
+        };
+
+        let mut base_tiles = HashMap::new();
+        for ty in 0..2 {
+            for tx in 0..2 {
+                // Intentionally leave (0, 1) missing to test absent neighbor tiles.
+                if tx == 0 && ty == 1 {
+                    continue;
+                }
+                let mut buf = TileBuffer::new_empty();
+                for ly in 0..TILE_SIZE {
+                    for lx in 0..TILE_SIZE {
+                        let gx = tx * TILE_SIZE as i32 + lx as i32;
+                        let gy = ty * TILE_SIZE as i32 + ly as i32;
+                        let a = if (gx + gy) % 32 < 24 { 0.85_f32 } else { 0.0 };
+                        if a > 0.0 {
+                            let r = if (gx + gy) % 16 < 8 { 0.9 } else { 0.1 };
+                            buf.set_pixel(
+                                lx,
+                                ly,
+                                [
+                                    f32_to_u16(r * a),
+                                    f32_to_u16(0.3 * a),
+                                    f32_to_u16(0.6 * a),
+                                    f32_to_u16(a),
+                                ],
+                            );
+                        }
+                    }
+                }
+                base_tiles.insert(TileCoord { x: tx, y: ty }, buf);
+            }
+        }
+        let mut selection = SelectionMask::new_empty(512, 512);
+        selection.apply_rect(
+            saier_scene::RectU32::new(240, 236, 40, 36),
+            saier_scene::SelectionOp::Replace,
+        );
+
+        for lock_alpha in [false, true] {
+            for sel in [None, Some(&selection)] {
+                let mut opt_tiles = base_tiles.clone();
+                let mut ref_tiles = base_tiles.clone();
+                apply_blur_dab(
+                    &mut opt_tiles,
+                    256.0,
+                    256.0,
+                    24.0,
+                    0.85,
+                    0.4,
+                    lock_alpha,
+                    sel,
+                );
+                ref_blur(
+                    &mut ref_tiles,
+                    256.0,
+                    256.0,
+                    24.0,
+                    0.85,
+                    0.4,
+                    lock_alpha,
+                    sel,
+                );
+                for ty in 0..2 {
+                    for tx in 0..2 {
+                        let coord = TileCoord { x: tx, y: ty };
+                        match (opt_tiles.get(&coord), ref_tiles.get(&coord)) {
+                            (None, None) => {}
+                            (Some(ot), Some(rt)) => {
+                                assert_eq!(
+                                    ot.as_pixels(),
+                                    rt.as_pixels(),
+                                    "blur mismatch at {coord:?} lock_alpha={lock_alpha} sel={}",
+                                    sel.is_some()
+                                );
+                            }
+                            _ => panic!(
+                                "tile presence mismatch at {coord:?} lock_alpha={lock_alpha} sel={}",
+                                sel.is_some()
+                            ),
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -232,13 +232,7 @@ pub fn working_to_output_matrix(
 pub fn encoded_to_linear_gamut(v: f32, gamut: ColorGamut) -> f32 {
     let x = v.clamp(0.0, 1.0);
     match gamut {
-        ColorGamut::Srgb | ColorGamut::DisplayP3 => {
-            if x <= 0.04045 {
-                x / 12.92
-            } else {
-                ((x + 0.055) / 1.055).powf(2.4)
-            }
-        }
+        ColorGamut::Srgb | ColorGamut::DisplayP3 => crate::tile::srgb_to_linear_f32(x),
         ColorGamut::AdobeRgb => x.powf(563.0 / 256.0),
         ColorGamut::Rec2020 => {
             const A: f32 = 1.099_296_8;
@@ -258,13 +252,7 @@ pub fn encoded_to_linear_gamut(v: f32, gamut: ColorGamut) -> f32 {
 pub fn linear_to_encoded_gamut(linear: f32, gamut: ColorGamut) -> f32 {
     let x = linear.clamp(0.0, 1.0);
     match gamut {
-        ColorGamut::Srgb | ColorGamut::DisplayP3 => {
-            if x <= 0.003_130_8 {
-                x * 12.92
-            } else {
-                1.055 * x.powf(1.0 / 2.4) - 0.055
-            }
-        }
+        ColorGamut::Srgb | ColorGamut::DisplayP3 => crate::tile::linear_to_srgb_f32(x),
         ColorGamut::AdobeRgb => x.powf(256.0 / 563.0),
         ColorGamut::Rec2020 => {
             const A: f32 = 1.099_296_8;

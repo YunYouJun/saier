@@ -1,11 +1,14 @@
 use serde::{Deserialize, Serialize};
 
-use saier_scene::{f32_to_u16, u16_to_f32, SelectionMask, TileBuffer, TileCoord, TILE_SIZE};
+use saier_scene::{
+    f32_to_u16, linear_to_srgb_f32, srgb_to_linear_f32, u16_to_f32, SelectionMask, TileBuffer,
+    TileCoord, TILE_SIZE,
+};
 
 use crate::input::{PressureCurve, StrokePoint};
 use crate::pigment::{
-    composite_pigment_over_premul, composite_srgb_over_premul, mix_linear_rgb_with_pigment,
-    ColorMixSpace, DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+    composite_pigment_over_premul, composite_srgb_over_premul_with_src_srgb, linear_rgb_to_srgb,
+    mix_linear_rgb_with_pigment, ColorMixSpace, DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
 };
 use crate::rng::SplitMix64;
 use crate::texture::{sample_brush_texture, BrushTextureKind, CustomBrushTexture, CustomBrushTip};
@@ -1674,22 +1677,12 @@ pub fn subdivide_catmull_rom_segment(
 
 #[inline]
 fn linear_to_srgb_channel(c: f32) -> f32 {
-    let c = c.clamp(0.0, 1.0);
-    if c <= 0.003_130_8 {
-        c * 12.92
-    } else {
-        1.055 * c.powf(1.0 / 2.4) - 0.055
-    }
+    linear_to_srgb_f32(c)
 }
 
 #[inline]
 fn srgb_to_linear_channel(c: f32) -> f32 {
-    let c = c.clamp(0.0, 1.0);
-    if c <= 0.040_45 {
-        c / 12.92
-    } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
+    srgb_to_linear_f32(c)
 }
 
 #[inline]
@@ -2277,6 +2270,13 @@ pub fn rasterize_dab_into_tile_with_version(
     let col_r = dab.color[0].clamp(0.0, 1.0);
     let col_g = dab.color[1].clamp(0.0, 1.0);
     let col_b = dab.color[2].clamp(0.0, 1.0);
+    let is_srgb_mix =
+        dab.color_mix_space == ColorMixSpace::Srgb && dab.pigment_mix <= 1e-4 && !erase;
+    let src_srgb = if is_srgb_mix {
+        linear_rgb_to_srgb([col_r, col_g, col_b])
+    } else {
+        [0.0; 3]
+    };
 
     let tile_stride = TILE_SIZE as usize;
     let tile_pixels = tile.as_pixels_mut();
@@ -2290,7 +2290,6 @@ pub fn rasterize_dab_into_tile_with_version(
         && !has_dual_tip
         && !dab.binary_mode
         && dab.pigment_mix <= 1e-4
-        && dab.color_mix_space == ColorMixSpace::Linear
     {
         let solid_fill = eff_opacity >= 1.0 - 1e-6 && !erase && !lock_alpha;
         let solid_px = [
@@ -2299,10 +2298,72 @@ pub fn rasterize_dab_into_tile_with_version(
             f32_to_u16(col_b),
             65535_u16,
         ];
+        if dab.color_mix_space == ColorMixSpace::Srgb && !erase {
+            for doc_y in y0..=y1 {
+                let ly = (doc_y - oy) as usize;
+                let row = &mut tile_pixels[ly * tile_stride..(ly + 1) * tile_stride];
+                let ry = ((doc_y as f32 + 0.5) - dab.y) * inv_r * inv_roundness;
+                let ry2 = ry * ry;
+                if ry2 >= outer_sq {
+                    continue;
+                }
+                for doc_x in x0..=x1 {
+                    let lx = (doc_x - ox) as usize;
+                    let rx = ((doc_x as f32 + 0.5) - dab.x) * inv_r;
+                    let d2 = rx * rx + ry2;
+                    if d2 >= outer_sq {
+                        continue;
+                    }
+                    if solid_fill && d2 <= inner_norm_sq {
+                        row[lx] = solid_px;
+                        continue;
+                    }
+                    let falloff = if d2 <= inner_norm_sq {
+                        1.0
+                    } else {
+                        let t = ((d2.sqrt() - inner_norm) * inv_edge).clamp(0.0, 1.0);
+                        1.0 - t * t * (3.0 - 2.0 * t)
+                    };
+                    let alpha = (eff_opacity * falloff).clamp(0.0, 1.0);
+                    if alpha <= 0.0 {
+                        continue;
+                    }
+                    let dst = row[lx];
+                    let dst_a = u16_to_f32(dst[3]);
+                    if lock_alpha && dst_a <= 0.0 {
+                        continue;
+                    }
+                    let dst_premul = [
+                        u16_to_f32(dst[0]),
+                        u16_to_f32(dst[1]),
+                        u16_to_f32(dst[2]),
+                        dst_a,
+                    ];
+                    let out = composite_srgb_over_premul_with_src_srgb(
+                        dst_premul,
+                        [col_r, col_g, col_b],
+                        src_srgb,
+                        alpha,
+                        lock_alpha,
+                    );
+                    row[lx] = [
+                        f32_to_u16(out[0]),
+                        f32_to_u16(out[1]),
+                        f32_to_u16(out[2]),
+                        if lock_alpha {
+                            dst[3]
+                        } else {
+                            f32_to_u16(out[3])
+                        },
+                    ];
+                }
+            }
+            return;
+        }
         for doc_y in y0..=y1 {
             let ly = (doc_y - oy) as usize;
             let row = &mut tile_pixels[ly * tile_stride..(ly + 1) * tile_stride];
-            let ry = ((doc_y as f32 + 0.5) - dab.y) * inv_r;
+            let ry = ((doc_y as f32 + 0.5) - dab.y) * inv_r * inv_roundness;
             let ry2 = ry * ry;
             if ry2 >= outer_sq {
                 continue;
@@ -2553,9 +2614,10 @@ pub fn rasterize_dab_into_tile_with_version(
                     u16_to_f32(dst[2]),
                     dst_a,
                 ];
-                let out = composite_srgb_over_premul(
+                let out = composite_srgb_over_premul_with_src_srgb(
                     dst_premul,
                     [col_r, col_g, col_b],
+                    src_srgb,
                     alpha,
                     lock_alpha,
                 );

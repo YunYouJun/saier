@@ -15,7 +15,7 @@ pub use trajectory::{
     resolve_clip_base_ref, AncestorClipGroup, ClipBaseRef, ClipGroupChild, ClipGroupSpec,
     RecordedBrushOverrides, RecordedFillOp, RecordedLayerMeta, RecordedMixKind, RecordedMixOp,
     RecordedSelectionClip, RecordedStroke, RecordedTipBitmap, TrajectoryPointDelta,
-    TrajectoryRecorder, TrajectoryReplayOptions, TrajectoryStats,
+    TrajectoryRecorder, TrajectoryReplayOptions, TrajectoryReplayPlayer, TrajectoryStats,
 };
 #[cfg(target_os = "windows")]
 pub use video_io::encode_png_frames_to_mp4_windows_mf;

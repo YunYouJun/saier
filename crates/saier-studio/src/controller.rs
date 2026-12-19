@@ -3939,6 +3939,7 @@ pub struct StudioController {
     replay_playing: bool,
     replay_source: ReplaySource,
     replay_show_cursor: bool,
+    trajectory_player: Option<saier_timelapse::TrajectoryReplayPlayer>,
     video_backend: VideoEncoderBackend,
     bg_job_label: Option<String>,
     bg_job_rx: Option<std::sync::mpsc::Receiver<BgJobResult>>,
@@ -4155,6 +4156,7 @@ pub struct StudioController {
     selection_op: SelectionOp,
     selection_loops_doc: Vec<Vec<[f32; 2]>>,
     selection_revision: u64,
+    selection_contours_dirty: bool,
     active_selection_drag: Option<SelectionDragState>,
     free_transform: Option<FreeTransformSession>,
     active_vector_freehand: Option<Vec<VectorPoint>>,
@@ -4475,6 +4477,7 @@ impl StudioController {
             replay_playing: false,
             replay_source: ReplaySource::TimelapseFrames,
             replay_show_cursor: true,
+            trajectory_player: None,
             video_backend: detect_video_backend().0,
             bg_job_label: None,
             bg_job_rx: None,
@@ -4706,6 +4709,7 @@ impl StudioController {
             selection_op: SelectionOp::Replace,
             selection_loops_doc: Vec::new(),
             selection_revision: 0,
+            selection_contours_dirty: false,
             active_selection_drag: None,
             free_transform: None,
             active_vector_freehand: None,
@@ -5649,8 +5653,29 @@ impl StudioController {
             self.active_layer_cache.invalidate();
             return None;
         }
-        let rgba = self.composite_committed_rgba()?;
-        self.committed_rgba_cache = rgba;
+        if self.replay_mode && self.replay_source == ReplaySource::StrokeTrajectory {
+            let opts = TrajectoryReplayOptions {
+                paper_rgba: [251, 250, 247, 255],
+                show_cursor: self.replay_show_cursor,
+                include_hover: self.hover_trajectory_enabled,
+                animate_fills: true,
+            };
+            let frame = self
+                .trajectory_player
+                .get_or_insert_with(saier_timelapse::TrajectoryReplayPlayer::new)
+                .render_progress(
+                    &self.trajectory,
+                    self.canvas_w,
+                    self.canvas_h,
+                    self.replay_progress,
+                    opts,
+                );
+            self.committed_rgba_cache.clear();
+            self.committed_rgba_cache.extend_from_slice(frame);
+        } else {
+            let rgba = self.composite_committed_rgba()?;
+            self.committed_rgba_cache = rgba;
+        }
         self.live_dirty_tiles.clear();
         self.committed_dirty = false;
         self.navigator_dirty_rects.clear();
@@ -5998,6 +6023,66 @@ impl StudioController {
             }
         }
         let prepared = self.prepare_composite(false)?;
+        let is_plain_committed = !matches!(prepared.source, PreparedTileSource::Override { .. })
+            && self.live_session.is_none()
+            && !self.smudge_dirty
+            && self.live_media_tiles.is_empty()
+            && self.text_edit.is_none()
+            && !(self.animation.enabled && self.animation.onion_skin_enabled)
+            && !prepared.filter_preview_valid;
+        if is_plain_committed {
+            if let Some(fast) = saier_scene::compositor::sample_flat_preview(
+                &prepared.snap,
+                &prepared.source,
+                gw,
+                gh,
+            ) {
+                return Some(fast);
+            }
+            let mut out = vec![0u8; (gw as usize) * (gh as usize) * 4];
+            let cw = self.canvas_w;
+            let ch = self.canvas_h;
+            let row_bytes = (gw as usize) * 4;
+            let threads = if (gw as usize) * (gh as usize) >= 1024 && gh >= 16 {
+                std::thread::available_parallelism()
+                    .map_or(1, |n| n.get())
+                    .min(8)
+                    .min((gh / 8) as usize)
+            } else {
+                1
+            };
+            let snap_ref = &prepared.snap;
+            let src_ref = &prepared.source;
+            let sample_band = |gy_start: u32, dst_band: &mut [u8]| {
+                for (dy, dst_row) in dst_band.chunks_exact_mut(row_bytes).enumerate() {
+                    let gy = gy_start + dy as u32;
+                    let py = ((((gy as f64) + 0.5) / f64::from(gh)) * f64::from(ch)).floor() as u32;
+                    let py = py.min(ch.saturating_sub(1));
+                    for gx in 0..gw {
+                        let px =
+                            ((((gx as f64) + 0.5) / f64::from(gw)) * f64::from(cw)).floor() as u32;
+                        let px = px.min(cw.saturating_sub(1));
+                        let sample = composite_roi(snap_ref, src_ref, RectU32::new(px, py, 1, 1));
+                        if sample.len() >= 4 {
+                            let dst_idx = (gx as usize) * 4;
+                            dst_row[dst_idx..dst_idx + 4].copy_from_slice(&sample[..4]);
+                        }
+                    }
+                }
+            };
+            if threads > 1 {
+                let band_rows = (gh as usize).div_ceil(threads);
+                std::thread::scope(|s| {
+                    for (band_idx, dst_band) in out.chunks_mut(band_rows * row_bytes).enumerate() {
+                        let gy_start = (band_idx * band_rows) as u32;
+                        s.spawn(move || sample_band(gy_start, dst_band));
+                    }
+                });
+            } else {
+                sample_band(0, &mut out);
+            }
+            return Some(out);
+        }
         let mut out = vec![0u8; (gw as usize) * (gh as usize) * 4];
         for gy in 0..gh {
             let py =
@@ -6355,15 +6440,23 @@ impl StudioController {
     /// is visible on canvas.
     #[must_use]
     pub fn has_selection_overlay(&self) -> bool {
-        !self.selection_loops_doc.is_empty() || self.active_selection_drag.is_some()
+        !self.selection.is_empty()
+            || !self.selection_loops_doc.is_empty()
+            || self.active_selection_drag.is_some()
     }
 
     /// Projects ONLY the selection contours and active drag preview into screen space without
     /// scanning layers, fonts, themes, or keymaps (designed for 120Hz native overlay updates).
     #[must_use]
     pub fn selection_overlay_view(&self) -> SelectionOverlayView {
-        let selection_loops_screen: Vec<Vec<[f32; 2]>> = self
-            .selection_loops_doc
+        let fresh_loops;
+        let loops_src: &[Vec<[f32; 2]>] = if self.selection_contours_dirty {
+            fresh_loops = self.selection.boundary_loops();
+            &fresh_loops
+        } else {
+            &self.selection_loops_doc
+        };
+        let selection_loops_screen: Vec<Vec<[f32; 2]>> = loops_src
             .iter()
             .map(|loop_pts| {
                 loop_pts
@@ -7394,6 +7487,12 @@ impl StudioController {
             self.update_job_rx = None;
             self.fail_update_download(info, format!("spawn update download thread failed: {err}"));
         }
+    }
+
+    /// Returns `true` while timelapse or stroke-trajectory replay mode is active.
+    #[must_use]
+    pub const fn is_replay_mode(&self) -> bool {
+        self.replay_mode
     }
 
     /// Advances timelapse / trajectory replay animation while playing.
@@ -11486,6 +11585,7 @@ impl StudioController {
             StudioAction::ClearTimelapseRecording => {
                 self.timelapse.clear();
                 self.trajectory.clear();
+                self.trajectory_player = None;
                 self.pending_hover_points.clear();
                 self.last_hover_doc_pos = None;
                 self.status_message = loc
@@ -11533,6 +11633,7 @@ impl StudioController {
                     };
                 } else {
                     self.replay_playing = false;
+                    self.trajectory_player = None;
                     self.status_message = loc
                         .pick(
                             "已退出回放，回到实时画布",
@@ -15958,7 +16059,12 @@ impl StudioController {
                 self.selection
                     .paint_disk(dab.x, dab.y, dab.radius, self.brush_hardness, erase);
             }
-            self.rebuild_selection_contours();
+            self.selection_revision = self.selection_revision.wrapping_add(1);
+            self.gpu_filter_preview_session = None;
+            if self.gpu_filter_preview_spec.is_some() {
+                self.gpu_filter_preview_dirty = true;
+            }
+            self.selection_contours_dirty = true;
             self.last_doc_pos = Some([sdx, sdy]);
             return;
         }
@@ -20783,9 +20889,18 @@ impl StudioController {
         deltas
     }
 
+    /// Rebuilds selection marching-ants contours if deferred during a `SelectionPen`/`SelectionEraser` stroke.
+    pub fn flush_selection_contours_if_dirty(&mut self) {
+        if self.selection_contours_dirty {
+            self.selection_loops_doc = self.selection.boundary_loops();
+            self.selection_contours_dirty = false;
+        }
+    }
+
     fn rebuild_selection_contours(&mut self) {
         self.selection_loops_doc = self.selection.boundary_loops();
         self.selection_revision = self.selection_revision.wrapping_add(1);
+        self.selection_contours_dirty = false;
         self.gpu_filter_preview_session = None;
         if self.gpu_filter_preview_spec.is_some() {
             self.gpu_filter_preview_dirty = true;
@@ -21957,8 +22072,18 @@ impl StudioController {
         let oy0 = ((y0 as f32 / sy).floor() as i32).clamp(0, oh as i32 - 1);
         let ox1 = ((x1 as f32 / sx).ceil() as i32).clamp(0, ow as i32 - 1);
         let oy1 = ((y1 as f32 / sy).ceil() as i32).clamp(0, oh as i32 - 1);
-        for py in oy0..=oy1 {
-            let row = (py as usize) * (ow as usize);
+        let span_w = (ox1 - ox0 + 1).max(0) as usize;
+        let span_h = (oy1 - oy0 + 1).max(0) as usize;
+        let row_bytes = (ow as usize) * 4;
+        let threads = if span_w * span_h >= 65_536 && span_h >= 32 {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(8)
+                .min(span_h / 16)
+        } else {
+            1
+        };
+        let render_row = |py: i32, dst_row: &mut [u8]| {
             let doc_y = (py as f32 + 0.5) * sy;
             for px in ox0..=ox1 {
                 let doc_x = (px as f32 + 0.5) * sx;
@@ -21972,11 +22097,31 @@ impl StudioController {
                 if a <= 1e-4 {
                     continue;
                 }
-                let idx = (row + px as usize) * 4;
-                self.overlay_rgba[idx] = linear_to_srgb_u8(lin[0] / a);
-                self.overlay_rgba[idx + 1] = linear_to_srgb_u8(lin[1] / a);
-                self.overlay_rgba[idx + 2] = linear_to_srgb_u8(lin[2] / a);
-                self.overlay_rgba[idx + 3] = (a * 255.0).round() as u8;
+                let idx = (px as usize) * 4;
+                dst_row[idx] = linear_to_srgb_u8(lin[0] / a);
+                dst_row[idx + 1] = linear_to_srgb_u8(lin[1] / a);
+                dst_row[idx + 2] = linear_to_srgb_u8(lin[2] / a);
+                dst_row[idx + 3] = (a * 255.0).round() as u8;
+            }
+        };
+        let byte_start = (oy0 as usize) * row_bytes;
+        let byte_end = ((oy1 as usize) + 1) * row_bytes;
+        let slice = &mut self.overlay_rgba[byte_start..byte_end];
+        if threads > 1 {
+            let band_rows = span_h.div_ceil(threads);
+            std::thread::scope(|s| {
+                for (band_idx, band) in slice.chunks_mut(band_rows * row_bytes).enumerate() {
+                    let py_start = oy0 + (band_idx * band_rows) as i32;
+                    s.spawn(move || {
+                        for (dy, dst_row) in band.chunks_exact_mut(row_bytes).enumerate() {
+                            render_row(py_start + dy as i32, dst_row);
+                        }
+                    });
+                }
+            });
+        } else {
+            for (dy, dst_row) in slice.chunks_exact_mut(row_bytes).enumerate() {
+                render_row(oy0 + dy as i32, dst_row);
             }
         }
         if x1 >= x0 && y1 >= y0 {
@@ -22028,58 +22173,121 @@ impl StudioController {
             let mut merged_tiles = ft.base_tiles_without_lifted.clone();
             let mut merged_media = ft.base_media_without_lifted.clone();
             let (x0, y0, x1, y1) = ft.transformed_bounds_doc();
-            for py in y0..=y1 {
-                for px in x0..=x1 {
-                    let [u, v] = ft.doc_to_source_uv(px as f32 + 0.5, py as f32 + 0.5);
-                    let lin = ft.sample_bilinear_linear(u, v);
-                    let sa = lin[3].clamp(0.0, 1.0);
-                    if sa <= 1e-4 {
-                        continue;
+            if x1 >= x0 && y1 >= y0 {
+                let tx0 = x0.div_euclid(TILE_SIZE as i32);
+                let tx1 = x1.div_euclid(TILE_SIZE as i32);
+                let ty0 = y0.div_euclid(TILE_SIZE as i32);
+                let ty1 = y1.div_euclid(TILE_SIZE as i32);
+                let mut tile_jobs: Vec<(TileCoord, Option<TileBuffer>, Option<TileBuffer>, bool)> =
+                    Vec::new();
+                for ty in ty0..=ty1 {
+                    for tx in tx0..=tx1 {
+                        let coord = TileCoord { x: tx, y: ty };
+                        let color_buf = merged_tiles.remove(&coord);
+                        let media_buf = merged_media.remove(&coord);
+                        tile_jobs.push((coord, color_buf, media_buf, false));
                     }
-                    let coord = TileCoord::from_pixel(px, py);
-                    let (ox, oy) = coord.pixel_origin();
-                    let lx = (px - ox) as u32;
-                    let ly = (py - oy) as u32;
-                    let buf = merged_tiles.entry(coord).or_default();
-                    let dst_raw = buf.get_pixel(lx, ly);
-                    let inv = 1.0 - sa;
-                    buf.set_pixel(
-                        lx,
-                        ly,
-                        [
-                            f32_to_u16(lin[0] + u16_to_f32(dst_raw[0]) * inv),
-                            f32_to_u16(lin[1] + u16_to_f32(dst_raw[1]) * inv),
-                            f32_to_u16(lin[2] + u16_to_f32(dst_raw[2]) * inv),
-                            f32_to_u16(sa + u16_to_f32(dst_raw[3]) * inv),
-                        ],
-                    );
-                    if let Some(src_m) = &ft.source_media {
-                        let m_lin = sample_rgba_bilinear_linear(
-                            src_m,
-                            ft.orig_bounds.width,
-                            ft.orig_bounds.height,
-                            u,
-                            v,
-                        );
-                        let m_buf = merged_media.entry(coord).or_default();
-                        let dst_m = m_buf.get_pixel(lx, ly);
-                        let mh = f32_to_u16(
-                            u16_to_f32(dst_m[MEDIA_CH_HEIGHT]) * inv + m_lin[MEDIA_CH_HEIGHT] * sa,
-                        );
-                        let mw = f32_to_u16(
-                            u16_to_f32(dst_m[MEDIA_CH_WETNESS]) * inv
-                                + m_lin[MEDIA_CH_WETNESS] * sa,
-                        );
-                        let mg = if mh == 0 {
-                            0
-                        } else {
-                            f32_to_u16(
-                                u16_to_f32(dst_m[MEDIA_CH_GLOSS]) * inv
-                                    + m_lin[MEDIA_CH_GLOSS] * sa,
-                            )
-                        };
-                        let mp = mh.max(mw);
-                        m_buf.set_pixel(lx, ly, [mh, mw, mg, mp]);
+                }
+                let has_media = ft.source_media.is_some();
+                let src_media_ref = ft.source_media.as_deref();
+                let ft_ref = &ft;
+                let process_job =
+                    |job: &mut (TileCoord, Option<TileBuffer>, Option<TileBuffer>, bool)| {
+                        let coord = job.0;
+                        let (ox, oy) = coord.pixel_origin();
+                        let ix0 = x0.max(ox);
+                        let ix1 = x1.min(ox + TILE_SIZE as i32 - 1);
+                        let iy0 = y0.max(oy);
+                        let iy1 = y1.min(oy + TILE_SIZE as i32 - 1);
+                        for py in iy0..=iy1 {
+                            let ly = (py - oy) as u32;
+                            for px in ix0..=ix1 {
+                                let [u, v] =
+                                    ft_ref.doc_to_source_uv(px as f32 + 0.5, py as f32 + 0.5);
+                                let lin = ft_ref.sample_bilinear_linear(u, v);
+                                let sa = lin[3].clamp(0.0, 1.0);
+                                if sa <= 1e-4 {
+                                    continue;
+                                }
+                                let lx = (px - ox) as u32;
+                                let buf = job.1.get_or_insert_with(TileBuffer::new_empty);
+                                let dst_raw = buf.get_pixel(lx, ly);
+                                let inv = 1.0 - sa;
+                                buf.set_pixel(
+                                    lx,
+                                    ly,
+                                    [
+                                        f32_to_u16(lin[0] + u16_to_f32(dst_raw[0]) * inv),
+                                        f32_to_u16(lin[1] + u16_to_f32(dst_raw[1]) * inv),
+                                        f32_to_u16(lin[2] + u16_to_f32(dst_raw[2]) * inv),
+                                        f32_to_u16(sa + u16_to_f32(dst_raw[3]) * inv),
+                                    ],
+                                );
+                                if has_media {
+                                    if let Some(src_m) = src_media_ref {
+                                        let m_lin = sample_rgba_bilinear_linear(
+                                            src_m,
+                                            ft_ref.orig_bounds.width,
+                                            ft_ref.orig_bounds.height,
+                                            u,
+                                            v,
+                                        );
+                                        let m_buf = job.2.get_or_insert_with(TileBuffer::new_empty);
+                                        let dst_m = m_buf.get_pixel(lx, ly);
+                                        let mh = f32_to_u16(
+                                            u16_to_f32(dst_m[MEDIA_CH_HEIGHT]) * inv
+                                                + m_lin[MEDIA_CH_HEIGHT] * sa,
+                                        );
+                                        let mw = f32_to_u16(
+                                            u16_to_f32(dst_m[MEDIA_CH_WETNESS]) * inv
+                                                + m_lin[MEDIA_CH_WETNESS] * sa,
+                                        );
+                                        let mg = if mh == 0 {
+                                            0
+                                        } else {
+                                            f32_to_u16(
+                                                u16_to_f32(dst_m[MEDIA_CH_GLOSS]) * inv
+                                                    + m_lin[MEDIA_CH_GLOSS] * sa,
+                                            )
+                                        };
+                                        let mp = mh.max(mw);
+                                        m_buf.set_pixel(lx, ly, [mh, mw, mg, mp]);
+                                    }
+                                }
+                                job.3 = true;
+                            }
+                        }
+                    };
+                let threads = if tile_jobs.len() >= 2 {
+                    std::thread::available_parallelism()
+                        .map_or(1, |n| n.get())
+                        .min(8)
+                        .min(tile_jobs.len())
+                } else {
+                    1
+                };
+                if threads > 1 {
+                    let chunk_len = tile_jobs.len().div_ceil(threads);
+                    std::thread::scope(|s| {
+                        for chunk in tile_jobs.chunks_mut(chunk_len) {
+                            s.spawn(move || {
+                                for job in chunk {
+                                    process_job(job);
+                                }
+                            });
+                        }
+                    });
+                } else {
+                    for job in &mut tile_jobs {
+                        process_job(job);
+                    }
+                }
+                for (coord, color_buf, media_buf, _) in tile_jobs {
+                    if let Some(b) = color_buf {
+                        merged_tiles.insert(coord, b);
+                    }
+                    if let Some(m) = media_buf {
+                        merged_media.insert(coord, m);
                     }
                 }
             }
@@ -25737,59 +25945,204 @@ impl StudioController {
                 if tiles.is_empty() || ow == 0 || oh == 0 {
                     return out;
                 }
-                let sample_src = |px: i32, py: i32| -> [f32; 4] {
-                    if px < 0 || py < 0 || px >= ow as i32 || py >= oh as i32 {
-                        return [0.0; 4];
+                let old_grid_w = ow.div_ceil(TILE_SIZE) as usize;
+                let old_grid_h = oh.div_ceil(TILE_SIZE) as usize;
+                let new_grid_w = nw.div_ceil(TILE_SIZE) as usize;
+                let new_grid_h = nh.div_ceil(TILE_SIZE) as usize;
+                let tile_stride = TILE_SIZE as usize;
+
+                // Process destination tiles in bounded tile-row bands so only the source tile rows
+                // needed for bilinear sampling of the active band stay decoded in memory.
+                const DEST_BAND_TILE_ROWS: usize = 2;
+                let mut band_ty0 = 0usize;
+                while band_ty0 < new_grid_h {
+                    let band_ty1 = (band_ty0 + DEST_BAND_TILE_ROWS).min(new_grid_h);
+                    let ny_start = (band_ty0 as u32) * TILE_SIZE;
+                    let ny_end = nh.min((band_ty1 as u32) * TILE_SIZE);
+                    if ny_start >= ny_end {
+                        break;
                     }
-                    let c = TileCoord::from_pixel(px, py);
-                    let Some(tid) = tiles.get(&c) else {
-                        return [0.0; 4];
+                    let src_y_min = (((ny_start as f32 + 0.5) / (nh as f32) * (oh as f32) - 0.5)
+                        .clamp(0.0, (oh - 1) as f32))
+                    .floor() as u32;
+                    let src_y_max =
+                        ((((ny_end - 1) as f32 + 0.5) / (nh as f32) * (oh as f32) - 0.5)
+                            .clamp(0.0, (oh - 1) as f32)
+                            .floor() as u32
+                            + 1)
+                        .min(oh - 1);
+                    let src_ty0 = (src_y_min / TILE_SIZE) as usize;
+                    let src_ty1 = ((src_y_max / TILE_SIZE) as usize).min(old_grid_h - 1);
+                    let src_band_h = src_ty1 - src_ty0 + 1;
+
+                    const MAX_PREDECODED_SRC_TILES: usize = 64;
+                    let predecode = old_grid_w * src_band_h <= MAX_PREDECODED_SRC_TILES;
+                    let mut src_band_grid: Vec<Option<Arc<TileBuffer>>> = if predecode {
+                        vec![None; old_grid_w * src_band_h]
+                    } else {
+                        Vec::new()
                     };
-                    let Some(buf) = pool.get(*tid) else {
-                        return [0.0; 4];
+                    let mut src_id_grid: Vec<Option<TileId>> = if predecode {
+                        Vec::new()
+                    } else {
+                        vec![None; old_grid_w * src_band_h]
                     };
-                    let (ox, oy) = c.pixel_origin();
-                    let raw = buf.get_pixel((px - ox) as u32, (py - oy) as u32);
-                    [
-                        u16_to_f32(raw[0]),
-                        u16_to_f32(raw[1]),
-                        u16_to_f32(raw[2]),
-                        u16_to_f32(raw[3]),
-                    ]
-                };
-                for ny in 0..nh {
-                    let src_y = ((ny as f32 + 0.5) / (nh as f32) * (oh as f32) - 0.5)
-                        .clamp(0.0, (oh - 1) as f32);
-                    let y0 = src_y.floor() as i32;
-                    let y1 = (y0 + 1).min(oh as i32 - 1);
-                    let ty = src_y - y0 as f32;
-                    for nx in 0..nw {
-                        let src_x = ((nx as f32 + 0.5) / (nw as f32) * (ow as f32) - 0.5)
-                            .clamp(0.0, (ow - 1) as f32);
-                        let x0 = src_x.floor() as i32;
-                        let x1 = (x0 + 1).min(ow as i32 - 1);
-                        let tx = src_x - x0 as f32;
-                        let p00 = sample_src(x0, y0);
-                        let p10 = sample_src(x1, y0);
-                        let p01 = sample_src(x0, y1);
-                        let p11 = sample_src(x1, y1);
-                        let a_top = p00[3] + (p10[3] - p00[3]) * tx;
-                        let a_bot = p01[3] + (p11[3] - p01[3]) * tx;
-                        let a = (a_top + (a_bot - a_top) * ty).clamp(0.0, 1.0);
-                        if a <= 1e-5 {
-                            continue;
+                    for (&coord, &tid) in tiles {
+                        if coord.x >= 0
+                            && (coord.x as usize) < old_grid_w
+                            && coord.y >= src_ty0 as i32
+                            && (coord.y as usize) <= src_ty1
+                        {
+                            let ry = (coord.y as usize) - src_ty0;
+                            let cell = ry * old_grid_w + (coord.x as usize);
+                            if predecode {
+                                if let Some(buf) = pool.get(tid) {
+                                    src_band_grid[cell] = Some(buf);
+                                }
+                            } else {
+                                src_id_grid[cell] = Some(tid);
+                            }
                         }
-                        let mut px = [0u16; 4];
-                        for ch in 0..4 {
-                            let top = p00[ch] + (p10[ch] - p00[ch]) * tx;
-                            let bot = p01[ch] + (p11[ch] - p01[ch]) * tx;
-                            px[ch] = f32_to_u16((top + (bot - top) * ty).clamp(0.0, 1.0));
-                        }
-                        let coord = TileCoord::from_pixel(nx as i32, ny as i32);
+                    }
+
+                    let band_coords: Vec<TileCoord> = (band_ty0..band_ty1)
+                        .flat_map(|ty| {
+                            (0..new_grid_w).map(move |tx| TileCoord {
+                                x: tx as i32,
+                                y: ty as i32,
+                            })
+                        })
+                        .collect();
+
+                    let src_grid_ref = &src_band_grid;
+                    let src_id_ref = &src_id_grid;
+                    let process_tile = |coord: TileCoord| -> Option<(TileCoord, TileBuffer)> {
                         let (ox, oy) = coord.pixel_origin();
-                        let buf = out.entry(coord).or_default();
-                        buf.set_pixel((nx as i32 - ox) as u32, (ny as i32 - oy) as u32, px);
+                        let w_end = nw.min(ox as u32 + TILE_SIZE);
+                        let h_end = nh.min(oy as u32 + TILE_SIZE);
+                        let mut buf: Option<TileBuffer> = None;
+                        // Bounded 4-slot tile cache when in lazy mode (sharp downscales such as 8K -> 512).
+                        let mut lazy_cache: [Option<(usize, Arc<TileBuffer>)>; 4] =
+                            [None, None, None, None];
+                        let mut lazy_next = 0usize;
+                        let mut sample_src = |px: i32, py: i32| -> [f32; 4] {
+                            let tx = (px as usize) / tile_stride;
+                            let ty = ((py as usize) / tile_stride) - src_ty0;
+                            let cell = ty * old_grid_w + tx;
+                            let lx = (px as usize) % tile_stride;
+                            let ly = (py as usize) % tile_stride;
+                            let raw = if predecode {
+                                let Some(tile) = src_grid_ref[cell].as_deref() else {
+                                    return [0.0; 4];
+                                };
+                                tile.as_pixels()[ly * tile_stride + lx]
+                            } else {
+                                if let Some((_, tile)) =
+                                    lazy_cache.iter().flatten().find(|(c, _)| *c == cell)
+                                {
+                                    tile.as_pixels()[ly * tile_stride + lx]
+                                } else {
+                                    let Some(tid) = src_id_ref[cell] else {
+                                        return [0.0; 4];
+                                    };
+                                    let Some(tile) = pool.get(tid) else {
+                                        return [0.0; 4];
+                                    };
+                                    let px_raw = tile.as_pixels()[ly * tile_stride + lx];
+                                    lazy_cache[lazy_next] = Some((cell, tile));
+                                    lazy_next = (lazy_next + 1) % lazy_cache.len();
+                                    px_raw
+                                }
+                            };
+                            [
+                                u16_to_f32(raw[0]),
+                                u16_to_f32(raw[1]),
+                                u16_to_f32(raw[2]),
+                                u16_to_f32(raw[3]),
+                            ]
+                        };
+                        for ny in (oy as u32)..h_end {
+                            let src_y = ((ny as f32 + 0.5) / (nh as f32) * (oh as f32) - 0.5)
+                                .clamp(0.0, (oh - 1) as f32);
+                            let y0 = src_y.floor() as i32;
+                            let y1 = (y0 + 1).min(oh as i32 - 1);
+                            let ty = src_y - y0 as f32;
+                            let ly = (ny as i32 - oy) as u32;
+                            for nx in (ox as u32)..w_end {
+                                let src_x = ((nx as f32 + 0.5) / (nw as f32) * (ow as f32) - 0.5)
+                                    .clamp(0.0, (ow - 1) as f32);
+                                let x0 = src_x.floor() as i32;
+                                let x1 = (x0 + 1).min(ow as i32 - 1);
+                                let tx = src_x - x0 as f32;
+                                let p00 = sample_src(x0, y0);
+                                let p10 = sample_src(x1, y0);
+                                let p01 = sample_src(x0, y1);
+                                let p11 = sample_src(x1, y1);
+                                let a_top = p00[3] + (p10[3] - p00[3]) * tx;
+                                let a_bot = p01[3] + (p11[3] - p01[3]) * tx;
+                                let a = (a_top + (a_bot - a_top) * ty).clamp(0.0, 1.0);
+                                if a <= 1e-5 {
+                                    continue;
+                                }
+                                let mut px = [0u16; 4];
+                                for ch in 0..4 {
+                                    let top = p00[ch] + (p10[ch] - p00[ch]) * tx;
+                                    let bot = p01[ch] + (p11[ch] - p01[ch]) * tx;
+                                    px[ch] = f32_to_u16((top + (bot - top) * ty).clamp(0.0, 1.0));
+                                }
+                                buf.get_or_insert_with(TileBuffer::new_empty).set_pixel(
+                                    (nx as i32 - ox) as u32,
+                                    ly,
+                                    px,
+                                );
+                            }
+                        }
+                        buf.map(|b| (coord, b))
+                    };
+
+                    let threads = if band_coords.len() >= 4 {
+                        std::thread::available_parallelism()
+                            .map_or(1, |n| n.get())
+                            .min(8)
+                            .min(band_coords.len())
+                    } else {
+                        1
+                    };
+                    if threads > 1 {
+                        let chunk_len = band_coords.len().div_ceil(threads);
+                        let mut partials = Vec::with_capacity(threads);
+                        std::thread::scope(|s| {
+                            let handles: Vec<_> = band_coords
+                                .chunks(chunk_len)
+                                .map(|chunk| {
+                                    s.spawn(move || {
+                                        chunk
+                                            .iter()
+                                            .copied()
+                                            .filter_map(process_tile)
+                                            .collect::<Vec<_>>()
+                                    })
+                                })
+                                .collect();
+                            for h in handles {
+                                partials.push(
+                                    h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+                                );
+                            }
+                        });
+                        for partial in partials {
+                            for (coord, buf) in partial {
+                                out.insert(coord, buf);
+                            }
+                        }
+                    } else {
+                        for coord in band_coords {
+                            if let Some((c, buf)) = process_tile(coord) {
+                                out.insert(c, buf);
+                            }
+                        }
                     }
+                    band_ty0 = band_ty1;
                 }
                 out
             },
@@ -35470,6 +35823,7 @@ impl StudioController {
         self.proposal_compare_mode = ProposalCompareMode::Overlay;
         self.proposal_split_mode = false;
         self.filter_preview = None;
+        self.selection_contours_dirty = false;
         self.clear_fill_spread();
         self.clear_live_cpu_stroke_buffers();
         self.active_layer_cache.invalidate();

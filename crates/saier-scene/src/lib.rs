@@ -22,7 +22,7 @@ pub use compositor::{
     blend_premul_pixel, build_curve_lut, composite_node_linear_unmasked_roi, composite_roi,
     composite_roi_split_around_layer, composite_roi_with_grid, composite_roi_with_layer_override,
     composite_roi_with_media_override, composite_roi_with_overrides, evaluate_gradient_map,
-    sample_curve_lut, sample_layer_paper_texture_factor, ActiveLayerCompositeCache,
+    sample_curve_lut, sample_layer_paper_texture_factor, ActiveLayerCompositeCache, LevelsLut,
 };
 pub use flood_fill::{
     compute_fill_spread_field, compute_flood_fill_mask_rgba,

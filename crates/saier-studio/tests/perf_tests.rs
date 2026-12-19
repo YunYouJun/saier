@@ -878,3 +878,238 @@ fn m6_03_8k_gpu_filter_liquify_and_mesh_warp_preview_benchmark() {
         assert!(mesh_avg_ms < 16.6);
     }
 }
+
+fn build_optimized_cpu_test_layer() -> (
+    saier_scene::TilePool,
+    std::collections::BTreeMap<TileCoord, saier_scene::TileId>,
+) {
+    let mut pool = saier_scene::TilePool::new();
+    let mut tiles = std::collections::BTreeMap::new();
+    for ty in 0..4 {
+        for tx in 0..4 {
+            let mut buf = TileBuffer::new_empty();
+            let (ox, oy) = (tx * TILE_SIZE as i32, ty * TILE_SIZE as i32);
+            let mut any = false;
+            for ly in 0..TILE_SIZE {
+                let y = oy + ly as i32;
+                for lx in 0..TILE_SIZE {
+                    let x = ox + lx as i32;
+                    let dx = x - 512;
+                    let dy = y - 512;
+                    if dx * dx + dy * dy < 220 * 220 {
+                        buf.set_pixel(
+                            lx,
+                            ly,
+                            [f32_to_u16(0.2), f32_to_u16(0.55), f32_to_u16(0.85), 65535],
+                        );
+                        any = true;
+                    } else if (200..360).contains(&x) && (200..360).contains(&y) {
+                        let a = 0.65_f32;
+                        buf.set_pixel(
+                            lx,
+                            ly,
+                            [
+                                f32_to_u16(0.9 * a),
+                                f32_to_u16(0.35 * a),
+                                f32_to_u16(0.2 * a),
+                                f32_to_u16(a),
+                            ],
+                        );
+                        any = true;
+                    }
+                }
+            }
+            if any {
+                if let Some(tid) = pool.insert(buf) {
+                    tiles.insert(TileCoord { x: tx, y: ty }, tid);
+                }
+            }
+        }
+    }
+    (pool, tiles)
+}
+
+#[test]
+fn optimized_cpu_hot_paths_produce_valid_results() {
+    use saier_brush::{
+        apply_blur_dab, apply_mixing_dab, BrushPreset, ColorMixSpace, SmudgeConfig, SmudgeState,
+    };
+    use saier_studio::filters::{apply_gaussian_blur, apply_outline_stroke};
+
+    let (mut pool, tiles) = build_optimized_cpu_test_layer();
+    let d_out = apply_outline_stroke(
+        &tiles,
+        &mut pool,
+        (1024, 1024),
+        None,
+        32.0,
+        [0.05, 0.1, 0.2, 0.9],
+    );
+    assert!(!d_out.is_empty());
+
+    let d_blur = apply_gaussian_blur(&tiles, &mut pool, (1024, 1024), None, 24.0);
+    assert!(!d_blur.is_empty());
+
+    let preset = BrushPreset::default_sai2_watercolor(64.0);
+    let cfg = SmudgeConfig {
+        persistence: preset.persistence,
+        strength: preset.opacity,
+        hardness: preset.hardness,
+        paint_load: [0.18, 0.45, 0.85, preset.color_amount],
+        blending: preset.blending,
+        dilution: preset.dilution,
+        keep_opacity: false,
+        pigment_mix: 0.0,
+        color_mix_space: ColorMixSpace::Srgb,
+        ..SmudgeConfig::default()
+    };
+    let mut mix_tiles = HashMap::new();
+    let mut state = SmudgeState::new();
+    for i in 0..8 {
+        let dab = BrushDab {
+            x: 180.0 + (i as f32) * 16.0,
+            y: 320.0 + (i as f32) * 10.0,
+            radius: 64.0,
+            opacity: 0.72,
+            hardness: 0.76,
+            color: [0.18, 0.45, 0.85, 1.0],
+            color_mix_space: ColorMixSpace::Srgb,
+            ..BrushDab::default()
+        };
+        apply_mixing_dab(
+            &mut mix_tiles,
+            None,
+            &mut state,
+            &cfg,
+            &dab,
+            false,
+            None,
+            None,
+            None,
+        );
+    }
+    assert!(!mix_tiles.is_empty());
+
+    apply_blur_dab(&mut mix_tiles, 200.0, 340.0, 64.0, 0.8, 0.5, false, None);
+    assert!(!mix_tiles.is_empty());
+}
+
+#[test]
+#[ignore = "isolated CPU latency benchmark"]
+fn optimized_cpu_hot_paths_meet_budgets() {
+    use saier_brush::{
+        apply_blur_dab, apply_mixing_dab, BrushPreset, ColorMixSpace, SmudgeConfig, SmudgeState,
+    };
+    use saier_studio::filters::{apply_gaussian_blur, apply_outline_stroke};
+
+    let (mut pool, tiles) = build_optimized_cpu_test_layer();
+
+    // Warm up once, then take the median of 3 runs.
+    let _ = apply_outline_stroke(
+        &tiles,
+        &mut pool,
+        (1024, 1024),
+        None,
+        32.0,
+        [0.05, 0.1, 0.2, 0.9],
+    );
+    let mut outline_samples = [0.0_f64; 3];
+    for sample in &mut outline_samples {
+        let t = Instant::now();
+        let d_out = apply_outline_stroke(
+            &tiles,
+            &mut pool,
+            (1024, 1024),
+            None,
+            32.0,
+            [0.05, 0.1, 0.2, 0.9],
+        );
+        *sample = t.elapsed().as_secs_f64() * 1000.0;
+        assert!(!d_out.is_empty());
+    }
+    outline_samples.sort_by(f64::total_cmp);
+    let outline_ms = outline_samples[1];
+
+    let _ = apply_gaussian_blur(&tiles, &mut pool, (1024, 1024), None, 24.0);
+    let mut blur_samples = [0.0_f64; 3];
+    for sample in &mut blur_samples {
+        let t = Instant::now();
+        let d_blur = apply_gaussian_blur(&tiles, &mut pool, (1024, 1024), None, 24.0);
+        *sample = t.elapsed().as_secs_f64() * 1000.0;
+        assert!(!d_blur.is_empty());
+    }
+    blur_samples.sort_by(f64::total_cmp);
+    let blur_ms = blur_samples[1];
+
+    // CPU sai2_watercolor (ColorMixSpace::Srgb) 40-dab r=64 stroke.
+    let preset = BrushPreset::default_sai2_watercolor(64.0);
+    let cfg = SmudgeConfig {
+        persistence: preset.persistence,
+        strength: preset.opacity,
+        hardness: preset.hardness,
+        paint_load: [0.18, 0.45, 0.85, preset.color_amount],
+        blending: preset.blending,
+        dilution: preset.dilution,
+        keep_opacity: false,
+        pigment_mix: 0.0,
+        color_mix_space: ColorMixSpace::Srgb,
+        ..SmudgeConfig::default()
+    };
+    let mut mix_tiles = HashMap::new();
+    let mut state = SmudgeState::new();
+    let t_wc = Instant::now();
+    for i in 0..40 {
+        let dab = BrushDab {
+            x: 180.0 + (i as f32) * 16.0,
+            y: 320.0 + (i as f32) * 10.0,
+            radius: 64.0,
+            opacity: 0.72,
+            hardness: 0.76,
+            color: [0.18, 0.45, 0.85, 1.0],
+            color_mix_space: ColorMixSpace::Srgb,
+            ..BrushDab::default()
+        };
+        apply_mixing_dab(
+            &mut mix_tiles,
+            None,
+            &mut state,
+            &cfg,
+            &dab,
+            false,
+            None,
+            None,
+            None,
+        );
+    }
+    let wc_ms = t_wc.elapsed().as_secs_f64() * 1000.0;
+
+    // apply_blur_dab 20-dab r=64 stroke.
+    let t_bdab = Instant::now();
+    for i in 0..20 {
+        apply_blur_dab(
+            &mut mix_tiles,
+            200.0 + (i as f32) * 20.0,
+            340.0 + (i as f32) * 10.0,
+            64.0,
+            0.8,
+            0.5,
+            false,
+            None,
+        );
+    }
+    let bdab_ms = t_bdab.elapsed().as_secs_f64() * 1000.0;
+
+    println!(
+        "[perf] optimized CPU: outline_1024_r32_med3={outline_ms:.2} ms | gauss_blur_1024_r24_med3={blur_ms:.2} ms | sai2_wc_srgb_40dab_r64_1x={wc_ms:.2} ms | blur_dab_20dab_r64_1x={bdab_ms:.2} ms"
+    );
+    if !cfg!(debug_assertions) {
+        assert!(
+            outline_ms < 50.0,
+            "outline_1024_r32 median took {outline_ms:.2} ms (budget < 50 ms)"
+        );
+        assert!(
+            blur_ms < 50.0,
+            "gauss_blur_1024_r24 median took {blur_ms:.2} ms (budget < 50 ms)"
+        );
+    }
+}

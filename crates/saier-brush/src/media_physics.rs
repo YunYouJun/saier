@@ -659,6 +659,14 @@ pub fn diffuse_watercolor_buffers(
 
     let steps = diffusion_step_count(params.water_diffusion);
     let wd = params.water_diffusion.clamp(0.0, 1.0);
+    let threads = if len >= 16_384 && height >= 32 {
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(8)
+            .min(height / 16)
+    } else {
+        1
+    };
 
     // 1. Anisotropic paper-guided Jacobi ping-pong diffusion.
     if steps > 0 {
@@ -666,165 +674,223 @@ pub fn diffuse_watercolor_buffers(
         let mut color_dst = vec![[0.0_f32; 4]; len];
         let mut wet_src = wetness[..len].to_vec();
         let mut wet_dst = vec![0.0_f32; len];
+        let use_km = params.pigment_mix > 1e-4;
 
-        for _ in 0..steps {
-            for y in 0..height {
-                for x in 0..width {
-                    let idx = y * width + x;
-                    let w_p = wet_src[idx];
-                    let ph_p = paper_height[idx].clamp(0.0, 1.0);
-                    let mut raw_out_sum = 0.0_f32;
-                    let mut in_wet_sum = 0.0_f32;
-                    let mut in_c = [0.0_f32; 4];
-                    let mut in_straight_km = [0.0_f32; 3];
-                    let use_km = params.pigment_mix > 1e-4;
-
-                    for &(dx, dy, w_dir) in &NEIGHBORS {
-                        let nx = x as isize + dx;
-                        let ny = y as isize + dy;
-                        if nx < 0 || ny < 0 || nx >= width as isize || ny >= height as isize {
-                            continue;
+        let diffuse_row = |y: usize,
+                           c_src: &[[f32; 4]],
+                           w_src: &[f32],
+                           c_dst_row: &mut [[f32; 4]],
+                           w_dst_row: &mut [f32]| {
+            for x in 0..width {
+                let idx = y * width + x;
+                let w_p = w_src[idx];
+                // Fast path: skip pixels where center and all 8 neighbors are completely dry.
+                if w_p == 0.0 {
+                    let y_min = y.saturating_sub(1);
+                    let y_max = (y + 1).min(height - 1);
+                    let x_min = x.saturating_sub(1);
+                    let x_max = (x + 1).min(width - 1);
+                    let mut any_wet = false;
+                    'wet_check: for ny in y_min..=y_max {
+                        let row_off = ny * width;
+                        for nx in x_min..=x_max {
+                            if w_src[row_off + nx] > 0.0 {
+                                any_wet = true;
+                                break 'wet_check;
+                            }
                         }
-                        let q_idx = (ny as usize) * width + (nx as usize);
-                        let ph_q = paper_height[q_idx].clamp(0.0, 1.0);
-                        let w_q = wet_src[q_idx];
+                    }
+                    if !any_wet {
+                        w_dst_row[x] = 0.0;
+                        c_dst_row[x] = c_src[idx];
+                        continue;
+                    }
+                }
 
-                        let out_rate = (1.0 - DIFFUSION_PAPER_RESISTANCE * ph_q).max(0.0)
+                let ph_p = paper_height[idx].clamp(0.0, 1.0);
+                let mut raw_out_sum = 0.0_f32;
+                let mut in_wet_sum = 0.0_f32;
+                let mut in_c = [0.0_f32; 4];
+                let mut in_straight_km = [0.0_f32; 3];
+
+                for &(dx, dy, w_dir) in &NEIGHBORS {
+                    let nx = x as isize + dx;
+                    let ny = y as isize + dy;
+                    if nx < 0 || ny < 0 || nx >= width as isize || ny >= height as isize {
+                        continue;
+                    }
+                    let q_idx = (ny as usize) * width + (nx as usize);
+                    let ph_q = paper_height[q_idx].clamp(0.0, 1.0);
+                    let w_q = w_src[q_idx];
+
+                    let out_rate = (1.0 - DIFFUSION_PAPER_RESISTANCE * ph_q).max(0.0)
+                        * w_dir
+                        * DIFFUSION_BASE_RATE
+                        * wd;
+                    raw_out_sum += out_rate;
+
+                    if w_q > 1e-5 {
+                        let in_rate = (1.0 - DIFFUSION_PAPER_RESISTANCE * ph_p).max(0.0)
                             * w_dir
                             * DIFFUSION_BASE_RATE
                             * wd;
-                        raw_out_sum += out_rate;
+                        let inflow = w_q * in_rate;
+                        in_wet_sum += inflow;
 
-                        if w_q > 1e-5 {
-                            let in_rate = (1.0 - DIFFUSION_PAPER_RESISTANCE * ph_p).max(0.0)
-                                * w_dir
-                                * DIFFUSION_BASE_RATE
-                                * wd;
-                            let inflow = w_q * in_rate;
-                            in_wet_sum += inflow;
-
-                            let c_q = color_src[q_idx];
-                            if c_q[3] > 1e-5 {
-                                if use_km {
-                                    let q_a = c_q[3];
-                                    let q_inv_a = 1.0 / q_a;
-                                    let q_straight = [
-                                        (c_q[0] * q_inv_a).clamp(0.0, 1.0),
-                                        (c_q[1] * q_inv_a).clamp(0.0, 1.0),
-                                        (c_q[2] * q_inv_a).clamp(0.0, 1.0),
-                                    ];
-                                    let w_c = q_a * inflow;
-                                    if in_c[3] <= 1e-6 {
-                                        in_straight_km = q_straight;
-                                        in_c[3] = w_c;
-                                    } else {
-                                        let new_a = in_c[3] + w_c;
-                                        let t = (w_c / new_a.max(1e-6)).clamp(0.0, 1.0);
-                                        in_straight_km = mix_linear_rgb_with_pigment(
-                                            in_straight_km,
-                                            q_straight,
-                                            t,
-                                            params.pigment_mix,
-                                            params.pigment_luminance_preserve,
-                                        );
-                                        in_c[3] = new_a;
-                                    }
+                        let c_q = c_src[q_idx];
+                        if c_q[3] > 1e-5 {
+                            if use_km {
+                                let q_a = c_q[3];
+                                let q_inv_a = 1.0 / q_a;
+                                let q_straight = [
+                                    (c_q[0] * q_inv_a).clamp(0.0, 1.0),
+                                    (c_q[1] * q_inv_a).clamp(0.0, 1.0),
+                                    (c_q[2] * q_inv_a).clamp(0.0, 1.0),
+                                ];
+                                let w_c = q_a * inflow;
+                                if in_c[3] <= 1e-6 {
+                                    in_straight_km = q_straight;
+                                    in_c[3] = w_c;
                                 } else {
-                                    in_c[0] += c_q[0] * inflow;
-                                    in_c[1] += c_q[1] * inflow;
-                                    in_c[2] += c_q[2] * inflow;
-                                    in_c[3] += c_q[3] * inflow;
+                                    let new_a = in_c[3] + w_c;
+                                    let t = (w_c / new_a.max(1e-6)).clamp(0.0, 1.0);
+                                    in_straight_km = mix_linear_rgb_with_pigment(
+                                        in_straight_km,
+                                        q_straight,
+                                        t,
+                                        params.pigment_mix,
+                                        params.pigment_luminance_preserve,
+                                    );
+                                    in_c[3] = new_a;
                                 }
+                            } else {
+                                in_c[0] += c_q[0] * inflow;
+                                in_c[1] += c_q[1] * inflow;
+                                in_c[2] += c_q[2] * inflow;
+                                in_c[3] += c_q[3] * inflow;
                             }
                         }
                     }
+                }
 
-                    let out_sum = raw_out_sum.min(0.45);
-                    wet_dst[idx] = (w_p * (1.0 - out_sum) + in_wet_sum).clamp(0.0, 1.0);
+                let out_sum = raw_out_sum.min(0.45);
+                w_dst_row[x] = (w_p * (1.0 - out_sum) + in_wet_sum).clamp(0.0, 1.0);
 
-                    let cur = color_src[idx];
-                    let out_c = (w_p * out_sum).min(0.45);
-                    if in_c[3] > 1e-5 {
-                        let in_straight = if use_km {
-                            in_straight_km
+                let cur = c_src[idx];
+                let out_c = (w_p * out_sum).min(0.45);
+                if in_c[3] > 1e-5 {
+                    let in_straight = if use_km {
+                        in_straight_km
+                    } else {
+                        let in_inv_a = 1.0 / in_c[3];
+                        [
+                            (in_c[0] * in_inv_a).clamp(0.0, 1.0),
+                            (in_c[1] * in_inv_a).clamp(0.0, 1.0),
+                            (in_c[2] * in_inv_a).clamp(0.0, 1.0),
+                        ]
+                    };
+                    if use_km {
+                        let stay_a = cur[3] * (1.0 - out_c);
+                        let mixed = if cur[3] > 1e-5 {
+                            let cur_inv_a = 1.0 / cur[3];
+                            let cur_straight = [
+                                (cur[0] * cur_inv_a).clamp(0.0, 1.0),
+                                (cur[1] * cur_inv_a).clamp(0.0, 1.0),
+                                (cur[2] * cur_inv_a).clamp(0.0, 1.0),
+                            ];
+                            let mix_t = (in_c[3] / (stay_a + in_c[3]).max(1e-5)).clamp(0.0, 1.0);
+                            mix_linear_rgb_with_pigment(
+                                cur_straight,
+                                in_straight,
+                                mix_t,
+                                params.pigment_mix,
+                                params.pigment_luminance_preserve,
+                            )
                         } else {
-                            let in_inv_a = 1.0 / in_c[3];
-                            [
-                                (in_c[0] * in_inv_a).clamp(0.0, 1.0),
-                                (in_c[1] * in_inv_a).clamp(0.0, 1.0),
-                                (in_c[2] * in_inv_a).clamp(0.0, 1.0),
-                            ]
+                            in_straight
                         };
-                        if use_km {
-                            let stay_a = cur[3] * (1.0 - out_c);
-                            let mixed = if cur[3] > 1e-5 {
-                                let cur_inv_a = 1.0 / cur[3];
-                                let cur_straight = [
-                                    (cur[0] * cur_inv_a).clamp(0.0, 1.0),
-                                    (cur[1] * cur_inv_a).clamp(0.0, 1.0),
-                                    (cur[2] * cur_inv_a).clamp(0.0, 1.0),
-                                ];
-                                let mix_t =
-                                    (in_c[3] / (stay_a + in_c[3]).max(1e-5)).clamp(0.0, 1.0);
-                                mix_linear_rgb_with_pigment(
-                                    cur_straight,
-                                    in_straight,
-                                    mix_t,
-                                    params.pigment_mix,
-                                    params.pigment_luminance_preserve,
-                                )
-                            } else {
-                                in_straight
-                            };
-                            let next_a = if lock_alpha {
-                                cur[3]
-                            } else {
-                                (stay_a + in_c[3]).clamp(0.0, 1.0)
-                            };
-                            color_dst[idx] = [
-                                (mixed[0] * next_a).clamp(0.0, next_a),
-                                (mixed[1] * next_a).clamp(0.0, next_a),
-                                (mixed[2] * next_a).clamp(0.0, next_a),
-                                next_a,
-                            ];
-                        } else if lock_alpha {
-                            if cur[3] <= 1e-5 {
-                                color_dst[idx] = cur;
-                            } else {
-                                let keep = 1.0 - out_c;
-                                let denom = (cur[3] * keep + in_c[3]).max(1e-5);
-                                let scale = cur[3] / denom;
-                                color_dst[idx] = [
-                                    ((cur[0] * keep + in_c[0]) * scale).clamp(0.0, cur[3]),
-                                    ((cur[1] * keep + in_c[1]) * scale).clamp(0.0, cur[3]),
-                                    ((cur[2] * keep + in_c[2]) * scale).clamp(0.0, cur[3]),
-                                    cur[3],
-                                ];
-                            }
+                        let next_a = if lock_alpha {
+                            cur[3]
                         } else {
-                            let keep = 1.0 - out_c;
-                            let raw_a = cur[3] * keep + in_c[3];
-                            let next_a = raw_a.clamp(0.0, 1.0);
-                            let norm = if raw_a > 1.0 { next_a / raw_a } else { 1.0 };
-                            color_dst[idx] = [
-                                ((cur[0] * keep + in_c[0]) * norm).clamp(0.0, next_a),
-                                ((cur[1] * keep + in_c[1]) * norm).clamp(0.0, next_a),
-                                ((cur[2] * keep + in_c[2]) * norm).clamp(0.0, next_a),
-                                next_a,
-                            ];
-                        }
-                    } else if !lock_alpha && cur[3] > 1e-5 {
-                        let keep = 1.0 - out_c;
-                        let next_a = (cur[3] * keep).clamp(0.0, 1.0);
-                        color_dst[idx] = [
-                            (cur[0] * keep).clamp(0.0, next_a),
-                            (cur[1] * keep).clamp(0.0, next_a),
-                            (cur[2] * keep).clamp(0.0, next_a),
+                            (stay_a + in_c[3]).clamp(0.0, 1.0)
+                        };
+                        c_dst_row[x] = [
+                            (mixed[0] * next_a).clamp(0.0, next_a),
+                            (mixed[1] * next_a).clamp(0.0, next_a),
+                            (mixed[2] * next_a).clamp(0.0, next_a),
                             next_a,
                         ];
+                    } else if lock_alpha {
+                        if cur[3] <= 1e-5 {
+                            c_dst_row[x] = cur;
+                        } else {
+                            let keep = 1.0 - out_c;
+                            let denom = (cur[3] * keep + in_c[3]).max(1e-5);
+                            let scale = cur[3] / denom;
+                            c_dst_row[x] = [
+                                ((cur[0] * keep + in_c[0]) * scale).clamp(0.0, cur[3]),
+                                ((cur[1] * keep + in_c[1]) * scale).clamp(0.0, cur[3]),
+                                ((cur[2] * keep + in_c[2]) * scale).clamp(0.0, cur[3]),
+                                cur[3],
+                            ];
+                        }
                     } else {
-                        color_dst[idx] = cur;
+                        let keep = 1.0 - out_c;
+                        let raw_a = cur[3] * keep + in_c[3];
+                        let next_a = raw_a.clamp(0.0, 1.0);
+                        let norm = if raw_a > 1.0 { next_a / raw_a } else { 1.0 };
+                        c_dst_row[x] = [
+                            ((cur[0] * keep + in_c[0]) * norm).clamp(0.0, next_a),
+                            ((cur[1] * keep + in_c[1]) * norm).clamp(0.0, next_a),
+                            ((cur[2] * keep + in_c[2]) * norm).clamp(0.0, next_a),
+                            next_a,
+                        ];
                     }
+                } else if !lock_alpha && cur[3] > 1e-5 {
+                    let keep = 1.0 - out_c;
+                    let next_a = (cur[3] * keep).clamp(0.0, 1.0);
+                    c_dst_row[x] = [
+                        (cur[0] * keep).clamp(0.0, next_a),
+                        (cur[1] * keep).clamp(0.0, next_a),
+                        (cur[2] * keep).clamp(0.0, next_a),
+                        next_a,
+                    ];
+                } else {
+                    c_dst_row[x] = cur;
+                }
+            }
+        };
+
+        for _ in 0..steps {
+            if threads > 1 {
+                let band_rows = height.div_ceil(threads);
+                let c_src_ref = &color_src;
+                let w_src_ref = &wet_src;
+                std::thread::scope(|s| {
+                    for (band_idx, (c_band, w_band)) in color_dst
+                        .chunks_mut(band_rows * width)
+                        .zip(wet_dst.chunks_mut(band_rows * width))
+                        .enumerate()
+                    {
+                        let y_start = band_idx * band_rows;
+                        s.spawn(move || {
+                            for (dy, (c_row, w_row)) in c_band
+                                .chunks_exact_mut(width)
+                                .zip(w_band.chunks_exact_mut(width))
+                                .enumerate()
+                            {
+                                diffuse_row(y_start + dy, c_src_ref, w_src_ref, c_row, w_row);
+                            }
+                        });
+                    }
+                });
+            } else {
+                for (y, (c_row, w_row)) in color_dst
+                    .chunks_exact_mut(width)
+                    .zip(wet_dst.chunks_exact_mut(width))
+                    .enumerate()
+                {
+                    diffuse_row(y, &color_src, &wet_src, c_row, w_row);
                 }
             }
             std::mem::swap(&mut color_src, &mut color_dst);
@@ -838,32 +904,48 @@ pub fn diffuse_watercolor_buffers(
     // 2. Paper-valley granulation pass.
     let gran = params.granulation.clamp(0.0, 1.0);
     if gran > 1e-4 {
-        for idx in 0..len {
-            let w = wetness[idx];
-            let cur = color[idx];
-            if w <= 0.02 || cur[3] <= 1e-4 {
-                continue;
+        let gran_chunk = |c_band: &mut [[f32; 4]], w_band: &[f32], p_band: &[f32]| {
+            for ((cur, &w), &ph) in c_band.iter_mut().zip(w_band.iter()).zip(p_band.iter()) {
+                if w <= 0.02 || cur[3] <= 1e-4 {
+                    continue;
+                }
+                let valley = 1.0 - ph.clamp(0.0, 1.0);
+                let mod_g =
+                    (1.0 + gran * GRANULATION_MOD_STRENGTH * (valley - 0.5)).clamp(0.65, 1.32);
+                let shade = (1.0 - gran * 0.16 * (valley - 0.5)).clamp(0.75, 1.15);
+                let inv_a = 1.0 / cur[3];
+                let straight = [
+                    (cur[0] * inv_a * shade).clamp(0.0, 1.0),
+                    (cur[1] * inv_a * shade).clamp(0.0, 1.0),
+                    (cur[2] * inv_a * shade).clamp(0.0, 1.0),
+                ];
+                let next_a = if lock_alpha {
+                    cur[3]
+                } else {
+                    (cur[3] * mod_g).clamp(0.0, 1.0)
+                };
+                *cur = [
+                    (straight[0] * next_a).clamp(0.0, next_a),
+                    (straight[1] * next_a).clamp(0.0, next_a),
+                    (straight[2] * next_a).clamp(0.0, next_a),
+                    next_a,
+                ];
             }
-            let valley = 1.0 - paper_height[idx].clamp(0.0, 1.0);
-            let mod_g = (1.0 + gran * GRANULATION_MOD_STRENGTH * (valley - 0.5)).clamp(0.65, 1.32);
-            let shade = (1.0 - gran * 0.16 * (valley - 0.5)).clamp(0.75, 1.15);
-            let inv_a = 1.0 / cur[3];
-            let straight = [
-                (cur[0] * inv_a * shade).clamp(0.0, 1.0),
-                (cur[1] * inv_a * shade).clamp(0.0, 1.0),
-                (cur[2] * inv_a * shade).clamp(0.0, 1.0),
-            ];
-            let next_a = if lock_alpha {
-                cur[3]
-            } else {
-                (cur[3] * mod_g).clamp(0.0, 1.0)
-            };
-            color[idx] = [
-                (straight[0] * next_a).clamp(0.0, next_a),
-                (straight[1] * next_a).clamp(0.0, next_a),
-                (straight[2] * next_a).clamp(0.0, next_a),
-                next_a,
-            ];
+        };
+        if threads > 1 {
+            let band_rows = height.div_ceil(threads);
+            let band_len = band_rows * width;
+            std::thread::scope(|s| {
+                for (band_idx, c_band) in color[..len].chunks_mut(band_len).enumerate() {
+                    let start = band_idx * band_len;
+                    let end = start + c_band.len();
+                    let w_band = &wetness[start..end];
+                    let p_band = &paper_height[start..end];
+                    s.spawn(move || gran_chunk(c_band, w_band, p_band));
+                }
+            });
+        } else {
+            gran_chunk(&mut color[..len], &wetness[..len], &paper_height[..len]);
         }
     }
 
@@ -871,54 +953,69 @@ pub fn diffuse_watercolor_buffers(
     let backrun = params.backrun_strength.clamp(0.0, 1.0);
     if backrun > 1e-4 {
         let wet_snap = wetness[..len].to_vec();
-        for y in 0..height {
-            for x in 0..width {
-                let idx = y * width + x;
-                let w = wet_snap[idx];
-                let cur = color[idx];
-                let a = cur[3];
-                if a <= 1e-4 {
-                    continue;
-                }
+        let backrun_band = |y_start: usize, c_band: &mut [[f32; 4]], wet_ref: &[f32]| {
+            for (dy, c_row) in c_band.chunks_exact_mut(width).enumerate() {
+                let y = y_start + dy;
+                let row_off = y * width;
+                let up_off = y.saturating_sub(1) * width;
+                let dn_off = (y + 1).min(height - 1) * width;
+                for (x, cur) in c_row.iter_mut().enumerate() {
+                    let a = cur[3];
+                    if a <= 1e-4 {
+                        continue;
+                    }
+                    let w = wet_ref[row_off + x];
+                    let left = wet_ref[row_off + x.saturating_sub(1)];
+                    let right = wet_ref[row_off + (x + 1).min(width - 1)];
+                    let up = wet_ref[up_off + x];
+                    let down = wet_ref[dn_off + x];
+                    let min_neighbor_wet = left.min(right).min(up).min(down);
+                    let dry_edge = (w - min_neighbor_wet).clamp(0.0, 1.0);
 
-                let left = wet_snap[y * width + x.saturating_sub(1)];
-                let right = wet_snap[y * width + (x + 1).min(width - 1)];
-                let up = wet_snap[y.saturating_sub(1) * width + x];
-                let down = wet_snap[(y + 1).min(height - 1) * width + x];
-                let min_neighbor_wet = left.min(right).min(up).min(down);
-                let dry_edge = (w - min_neighbor_wet).clamp(0.0, 1.0);
-
-                if w > 0.04 && dry_edge > 0.05 {
-                    let edge_f = (dry_edge * backrun * BACKRUN_EDGE_STRENGTH).clamp(0.0, 0.72);
-                    let inv_a = 1.0 / a;
-                    let dark_mul = 1.0 - edge_f * 0.42;
-                    let straight = [
-                        (cur[0] * inv_a * dark_mul).clamp(0.0, 1.0),
-                        (cur[1] * inv_a * dark_mul).clamp(0.0, 1.0),
-                        (cur[2] * inv_a * dark_mul).clamp(0.0, 1.0),
-                    ];
-                    let next_a = if lock_alpha {
-                        a
-                    } else {
-                        (a + (1.0 - a) * edge_f * 0.28).clamp(0.0, 1.0)
-                    };
-                    color[idx] = [
-                        (straight[0] * next_a).clamp(0.0, next_a),
-                        (straight[1] * next_a).clamp(0.0, next_a),
-                        (straight[2] * next_a).clamp(0.0, next_a),
-                        next_a,
-                    ];
-                } else if w > 0.25 && dry_edge < 0.02 && !lock_alpha {
-                    let center_f = (1.0 - BACKRUN_CENTER_DILUTE * backrun * w).clamp(0.85, 1.0);
-                    let next_a = (a * center_f).clamp(0.0, 1.0);
-                    color[idx] = [
-                        (cur[0] * center_f).clamp(0.0, next_a),
-                        (cur[1] * center_f).clamp(0.0, next_a),
-                        (cur[2] * center_f).clamp(0.0, next_a),
-                        next_a,
-                    ];
+                    if w > 0.04 && dry_edge > 0.05 {
+                        let edge_f = (dry_edge * backrun * BACKRUN_EDGE_STRENGTH).clamp(0.0, 0.72);
+                        let inv_a = 1.0 / a;
+                        let dark_mul = 1.0 - edge_f * 0.42;
+                        let straight = [
+                            (cur[0] * inv_a * dark_mul).clamp(0.0, 1.0),
+                            (cur[1] * inv_a * dark_mul).clamp(0.0, 1.0),
+                            (cur[2] * inv_a * dark_mul).clamp(0.0, 1.0),
+                        ];
+                        let next_a = if lock_alpha {
+                            a
+                        } else {
+                            (a + (1.0 - a) * edge_f * 0.28).clamp(0.0, 1.0)
+                        };
+                        *cur = [
+                            (straight[0] * next_a).clamp(0.0, next_a),
+                            (straight[1] * next_a).clamp(0.0, next_a),
+                            (straight[2] * next_a).clamp(0.0, next_a),
+                            next_a,
+                        ];
+                    } else if w > 0.25 && dry_edge < 0.02 && !lock_alpha {
+                        let center_f = (1.0 - BACKRUN_CENTER_DILUTE * backrun * w).clamp(0.85, 1.0);
+                        let next_a = (a * center_f).clamp(0.0, 1.0);
+                        *cur = [
+                            (cur[0] * center_f).clamp(0.0, next_a),
+                            (cur[1] * center_f).clamp(0.0, next_a),
+                            (cur[2] * center_f).clamp(0.0, next_a),
+                            next_a,
+                        ];
+                    }
                 }
             }
+        };
+        if threads > 1 {
+            let band_rows = height.div_ceil(threads);
+            let wet_ref = &wet_snap;
+            std::thread::scope(|s| {
+                for (band_idx, c_band) in color[..len].chunks_mut(band_rows * width).enumerate() {
+                    let y_start = band_idx * band_rows;
+                    s.spawn(move || backrun_band(y_start, c_band, wet_ref));
+                }
+            });
+        } else {
+            backrun_band(0, &mut color[..len], &wet_snap);
         }
     }
 }

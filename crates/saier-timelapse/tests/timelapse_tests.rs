@@ -5884,3 +5884,250 @@ fn m12_05_codex_round37_stamp_v2_replay_preserves_authored_05px_radius() {
     assert!(legacy_built.legacy_dab_radius);
     assert!((legacy_built.base_radius - 1.0).abs() < 1e-6);
 }
+
+#[test]
+fn incremental_replay_player_matches_stateless_render_bit_for_bit() {
+    use saier_brush::SmudgeConfig;
+    use saier_timelapse::{
+        encode_fill_alpha_rle, RecordedFillOp, RecordedMixKind, RecordedMixOp,
+        TrajectoryReplayOptions, TrajectoryReplayPlayer,
+    };
+
+    let mut traj = TrajectoryRecorder::new();
+    let w = 256u32;
+    let h = 256u32;
+
+    // Hover travel path.
+    traj.record_hover_path(&[
+        StrokePoint {
+            x: 10.0,
+            y: 12.0,
+            pressure: 0.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 0.0,
+        },
+        StrokePoint {
+            x: 40.0,
+            y: 44.0,
+            pressure: 0.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 16.0,
+        },
+        StrokePoint {
+            x: 64.0,
+            y: 64.0,
+            pressure: 0.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: 32.0,
+        },
+    ]);
+
+    // Layer 1: sai2_watercolor mixing stroke.
+    let wc_pts: Vec<StrokePoint> = (0..18)
+        .map(|i| StrokePoint {
+            x: 40.0 + (i as f32) * 8.0,
+            y: 80.0 + ((i as f32) * 0.4).sin() * 20.0,
+            pressure: 0.75,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: (i as f64) * 10.0,
+        })
+        .collect();
+    traj.record_stroke_complete(
+        1,
+        Some(0),
+        Some(1),
+        "sai2_watercolor",
+        [0.15, 0.45, 0.85, 1.0],
+        18.0,
+        0.75,
+        0.7,
+        false,
+        &wc_pts,
+        None,
+        None,
+    );
+    traj.set_last_mix_op(RecordedMixOp::from_config(
+        RecordedMixKind::Watercolor,
+        &SmudgeConfig {
+            persistence: 180.0 / 255.0,
+            blending: 160.0 / 255.0,
+            dilution: 90.0 / 255.0,
+            hardness: 180.0 / 255.0,
+            ..SmudgeConfig::default()
+        },
+        190.0 / 255.0,
+        170.0 / 255.0,
+    ));
+
+    // Layer 2: watercolor stroke with diffusion physics.
+    let diff_pts: Vec<StrokePoint> = (0..14)
+        .map(|i| StrokePoint {
+            x: 60.0 + (i as f32) * 9.0,
+            y: 130.0 + ((i as f32) * 0.3).cos() * 16.0,
+            pressure: 0.8,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            time_ms: (i as f64) * 12.0,
+        })
+        .collect();
+    traj.record_stroke_complete(
+        2,
+        Some(1),
+        Some(2),
+        "watercolor",
+        [0.85, 0.25, 0.3, 1.0],
+        16.0,
+        0.7,
+        0.6,
+        false,
+        &diff_pts,
+        None,
+        None,
+    );
+
+    // Flood fill on layer 1.
+    let mut mask = vec![0u8; 40 * 40];
+    for y in 0..40 {
+        for x in 0..40 {
+            if (x + y) % 5 != 0 {
+                mask[y * 40 + x] = 255;
+            }
+        }
+    }
+    traj.record_flood_fill(
+        1,
+        Some(0),
+        Some(3),
+        [0.2, 0.7, 0.4, 1.0],
+        RecordedFillOp {
+            seeds: vec![[170, 170]],
+            reference_layers: vec![1],
+            tolerance_u8: 12,
+            close_gap_px: 0,
+            expand_px: 0,
+            expand_px_signed: None,
+            clip_roi: None,
+            mask_bounds: Some([150, 150, 40, 40]),
+            mask_rle: None,
+            mask_alpha_rle: Some(encode_fill_alpha_rle(&mask)),
+            instant: false,
+        },
+    );
+
+    let mut player = TrajectoryReplayPlayer::new();
+    let paper = [251, 250, 247, 255];
+    let seq = [
+        (0.0_f32, true, true),
+        (0.05, true, true),
+        (0.12, true, true),
+        (0.25, true, true),
+        (0.25, false, true),
+        (0.25, false, true), // repeated cache hit
+        (0.4, true, true),
+        (0.55, true, true),
+        (0.7, true, true),
+        (0.85, true, true),
+        (1.0, true, true),
+        (0.3, true, true),  // backward seek
+        (0.65, true, true), // forward after backward
+        (1.0, false, false),
+    ];
+    for (p, show_cursor, include_hover) in seq {
+        let opts = TrajectoryReplayOptions {
+            paper_rgba: paper,
+            show_cursor,
+            include_hover,
+            animate_fills: true,
+        };
+        let inc = player.render_progress(&traj, w, h, p, opts).to_vec();
+        let ref_img = traj.render_replay_rgba_with_options(w, h, p, opts);
+        assert_eq!(
+            inc, ref_img,
+            "mismatch at p={p} show_cursor={show_cursor} include_hover={include_hover}"
+        );
+    }
+}
+
+#[test]
+fn watercolor_trajectory_replay_incremental_speed_smoke() {
+    use saier_brush::SmudgeConfig;
+    use saier_timelapse::{
+        RecordedMixKind, RecordedMixOp, TrajectoryReplayOptions, TrajectoryReplayPlayer,
+    };
+    use std::time::Instant;
+
+    let mut traj = TrajectoryRecorder::new();
+    for s in 0..24u32 {
+        let pts: Vec<StrokePoint> = (0..20)
+            .map(|i| StrokePoint {
+                x: 80.0 + (i as f32) * 40.0,
+                y: 80.0 + ((s % 8) as f32) * 110.0 + ((i as f32) * 0.35).sin() * 24.0,
+                pressure: 0.78,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                time_ms: (i as f64) * 8.0,
+            })
+            .collect();
+        traj.record_stroke_complete(
+            1,
+            Some(0),
+            Some(u64::from(s) + 1),
+            "sai2_watercolor",
+            [
+                0.15 + ((s % 5) as f32) * 0.16,
+                0.42,
+                0.85 - ((s % 4) as f32) * 0.12,
+                1.0,
+            ],
+            28.0,
+            0.78,
+            0.72,
+            false,
+            &pts,
+            None,
+            None,
+        );
+        traj.set_last_mix_op(RecordedMixOp::from_config(
+            RecordedMixKind::Watercolor,
+            &SmudgeConfig {
+                persistence: 190.0 / 255.0,
+                blending: 165.0 / 255.0,
+                dilution: 80.0 / 255.0,
+                hardness: 180.0 / 255.0,
+                ..SmudgeConfig::default()
+            },
+            185.0 / 255.0,
+            175.0 / 255.0,
+        ));
+    }
+
+    let mut player = TrajectoryReplayPlayer::new();
+    let opts = TrajectoryReplayOptions {
+        paper_rgba: [251, 250, 247, 255],
+        show_cursor: true,
+        include_hover: true,
+        animate_fills: true,
+    };
+    let frames = 60usize;
+    let t0 = Instant::now();
+    let mut max_ms = 0.0_f64;
+    for f in 0..frames {
+        let p = (f as f32) / ((frames - 1) as f32);
+        let tf = Instant::now();
+        let img = player.render_progress(&traj, 1024, 1024, p, opts);
+        let ms = tf.elapsed().as_secs_f64() * 1000.0;
+        if ms > max_ms {
+            max_ms = ms;
+        }
+        assert_eq!(img.len(), 1024 * 1024 * 4);
+    }
+    let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let avg_ms = total_ms / (frames as f64);
+    println!(
+        "[perf] watercolor trajectory replay (24 strokes, 1024x1024, {frames} frames): total={total_ms:.2} ms | avg={avg_ms:.2} ms/frame | max={max_ms:.2} ms"
+    );
+}

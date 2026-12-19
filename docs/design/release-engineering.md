@@ -36,8 +36,6 @@ saier/
   studio-v0.1.0/                      # Immutable per-tag directory (Cache-Control: public, max-age=31536000, immutable, no-transform)
     Saier-Native-macos-arm64.dmg      # Flagship macOS SwiftUI + Metal shell (packaged as Saier.app; local stage: SaierNative.app)
     Saier-Native-macos-arm64.zip
-    Saier-Studio-macos-arm64.dmg      # Cross-platform macOS SDL3 + egui shell (Saier.app)
-    Saier-Studio-macos-arm64.zip
     Saier-Studio-windows-x86_64-setup.exe
     Saier-Studio-windows-x86_64.zip
     saier-studio-cli-linux-x86_64.tar.gz
@@ -184,7 +182,7 @@ Both `scripts/bundle-macos-native.sh` (`SaierNative.app`) and `scripts/bundle-ma
 
 ### Native YunLeFun sign-in {#native-login}
 
-Only the SwiftUI app needs this optional [account integration](./yunlefun-account#rollout). Enable Associated Domains for the explicit App ID `fun.yunle.saier` and create a [Developer ID distribution profile](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles) for the signing certificate. Check that the signed application identifier matches the `webcredentials.apps` entry in `site/public/.well-known/apple-app-site-association`. The configured team is `QT792GAY4C`. The legacy macOS SDL3 shell uses `fun.yunle.saier.sdl` and does not receive the Associated Domains entitlement. Verify the [domain association](https://developer.apple.com/documentation/xcode/supporting-associated-domains) before enabling sign-in.
+macOS releases ship exclusively the flagship SwiftUI app (`fun.yunle.saier`) with optional [account integration](./yunlefun-account#rollout). Enable Associated Domains for the explicit App ID `fun.yunle.saier` and create a [Developer ID distribution profile](https://developer.apple.com/documentation/technotes/tn3125-inside-code-signing-provisioning-profiles) for the signing certificate. Check that the signed application identifier matches the `webcredentials.apps` entry in `site/public/.well-known/apple-app-site-association`. The configured team is `QT792GAY4C`. The local SDL3 development script (`scripts/bundle-macos-studio.sh`) uses `fun.yunle.saier.sdl` and is no longer published or granted Associated Domains. Verify the [domain association](https://developer.apple.com/documentation/xcode/supporting-associated-domains) before enabling sign-in.
 
 For a local Developer ID build, set `SAIER_MACOS_PROFILE` to the absolute path of the `.provisionprofile` outside the checkout. CI passes `SAIER_MACOS_PROFILE_BASE64` only to the native packaging step. The script checks the profile, adds `webcredentials:saier.yunle.fun` and the app and team identifiers to a temporary copy of the base entitlements, embeds the profile, then verifies the signing team. Invalid profiles fail packaging. Omitting the profile keeps the standard guest build.
 

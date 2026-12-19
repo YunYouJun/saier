@@ -1370,13 +1370,18 @@ fn timelapse_is_isolated_per_document_tab_and_replays_full_canvas() {
     let tab1_init = ctrl.flush_timelapse_count();
     assert_eq!(tab1_init, 1);
 
-    // Switch back to tab 0 -> restored frames >= 2 -> ToggleReplayMode selects TimelapseFrames
+    // Switch back to tab 0 -> has both trajectory strokes and timelapse frames -> ToggleReplayMode prefers StrokeTrajectory
     ctrl.apply_action(StudioAction::SwitchDocumentTab(0), 1440.0, 900.0);
     assert_eq!(ctrl.flush_timelapse_count(), tab0_after_stroke);
     ctrl.apply_action(StudioAction::ToggleReplayMode, 1440.0, 900.0);
     let vm_replay = ctrl.view_model();
     assert!(vm_replay.replay_mode);
-    assert_eq!(vm_replay.replay_source, ReplaySource::TimelapseFrames);
+    assert_eq!(vm_replay.replay_source, ReplaySource::StrokeTrajectory);
+    ctrl.apply_action(
+        StudioAction::SetReplaySource(ReplaySource::TimelapseFrames),
+        1440.0,
+        900.0,
+    );
     ctrl.apply_action(StudioAction::SetReplayProgress(1.0), 1440.0, 900.0);
     let rgba = ctrl.composite_committed_rgba().unwrap();
     assert_eq!(rgba.len(), 1024 * 1024 * 4);
@@ -1387,6 +1392,47 @@ fn timelapse_is_isolated_per_document_tab_and_replays_full_canvas() {
             .any(|px| px[0] > 180 && px[2] < 80),
         "expected red brush stroke visible in full-canvas timelapse replay"
     );
+}
+
+#[test]
+fn replay_mode_defaults_to_stroke_trajectory_and_falls_back_to_timelapse() {
+    let mut ctrl = StudioController::new();
+    assert_eq!(
+        ctrl.view_model().replay_source,
+        ReplaySource::StrokeTrajectory
+    );
+
+    // Non-stroke commit creates timelapse frames (>= 2) without any trajectory strokes -> falls back to TimelapseFrames.
+    ctrl.apply_action(StudioAction::SelectAll, 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::SetColor([1.0, 0.0, 0.0, 1.0]), 1440.0, 900.0);
+    ctrl.apply_action(StudioAction::FillSelection, 1440.0, 900.0);
+    let tl_count = ctrl.flush_timelapse_count();
+    assert!(
+        tl_count >= 2,
+        "expected FillSelection to record a second timelapse frame, got {tl_count}"
+    );
+    assert_eq!(ctrl.view_model().trajectory_strokes, 0);
+
+    ctrl.apply_action(StudioAction::ToggleReplayMode, 1440.0, 900.0);
+    let vm_fallback = ctrl.view_model();
+    assert!(vm_fallback.replay_mode);
+    assert!(vm_fallback.replay_playing);
+    assert_eq!(vm_fallback.replay_source, ReplaySource::TimelapseFrames);
+
+    // Exit replay, draw a stroke so both trajectory and timelapse exist -> prefers StrokeTrajectory.
+    ctrl.apply_action(StudioAction::ToggleReplayMode, 1440.0, 900.0);
+    ctrl.begin_pointer(720.0, 450.0, 1.0, 0.0);
+    ctrl.move_pointer(780.0, 480.0, 1.0, 20.0);
+    ctrl.end_pointer();
+    assert!(ctrl.flush_timelapse_count() >= 2);
+    assert!(ctrl.view_model().trajectory_strokes > 0);
+
+    ctrl.apply_action(StudioAction::ToggleReplayMode, 1440.0, 900.0);
+    let vm_traj = ctrl.view_model();
+    assert!(vm_traj.replay_mode);
+    assert!(vm_traj.replay_playing);
+    assert_eq!(vm_traj.replay_source, ReplaySource::StrokeTrajectory);
+    assert!(vm_traj.replay_show_cursor);
 }
 
 #[test]
@@ -1957,6 +2003,103 @@ fn recent_artworks_save_preview_pin_prune_and_clear() {
         900.0,
     );
     assert!(ctrl.view_model().recent_artworks.is_empty());
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn relocate_missing_recent_artwork_merges_pinned_duplicate() {
+    use saier_studio::controller::{StudioAction, StudioController};
+    use saier_studio::prefs::StudioPreferences;
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("saier_recent_relocate_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+
+    let path_a = temp_dir.join("alpha.saier");
+    let path_b = temp_dir.join("beta.saier");
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_loaded_preferences(
+        StudioPreferences {
+            onboarding_completed: true,
+            show_welcome_on_startup: false,
+            ..Default::default()
+        },
+        false,
+        false,
+    );
+    ctrl.begin_pointer(120.0, 120.0, 0.9, 1.0);
+    ctrl.move_pointer(240.0, 220.0, 0.9, 2.0);
+    ctrl.end_pointer();
+    ctrl.apply_action(StudioAction::SaveProjectAs(path_a.clone()), 1440.0, 900.0);
+    ctrl.apply_action(
+        StudioAction::NewDocumentTab {
+            width: 512,
+            height: 512,
+        },
+        1440.0,
+        900.0,
+    );
+    ctrl.apply_action(StudioAction::SaveProjectAs(path_b.clone()), 1440.0, 900.0);
+    ctrl.apply_action(
+        StudioAction::TogglePinRecentArtwork(path_b.display().to_string()),
+        1440.0,
+        900.0,
+    );
+
+    // A goes missing; its stale thumbnail key is still cached.
+    std::fs::remove_file(&path_a).unwrap();
+    let vm = ctrl.view_model();
+    assert_eq!(vm.recent_artworks.len(), 2);
+    let alpha = vm
+        .recent_artworks
+        .iter()
+        .find(|e| e.title == "alpha")
+        .unwrap()
+        .clone();
+    assert!(!alpha.exists);
+    assert!(alpha.parent_exists, "temp dir still exists");
+    assert!(ctrl.recent_thumbnails().contains_key(&alpha.thumbnail_key));
+
+    ctrl.apply_action(
+        StudioAction::RelocateRecentArtwork {
+            old_path: alpha.path.clone(),
+            new_path: path_b.clone(),
+        },
+        1440.0,
+        900.0,
+    );
+
+    let vm = ctrl.view_model();
+    assert_eq!(vm.recent_artworks.len(), 1, "duplicate entry is merged");
+    let merged = &vm.recent_artworks[0];
+    assert_eq!(merged.path, path_b.display().to_string());
+    assert_eq!(merged.title, "beta");
+    assert!(merged.pinned, "pinned state of the duplicate survives");
+    assert!(merged.exists);
+    assert_eq!(vm.recent_files, vec![path_b.display().to_string()]);
+    assert_ne!(alpha.thumbnail_key, merged.thumbnail_key);
+    assert!(
+        !ctrl.recent_thumbnails().contains_key(&alpha.thumbnail_key),
+        "stale thumbnail key of the relocated entry is cleaned up"
+    );
+
+    // Relocating onto a missing file is rejected and keeps the list intact.
+    ctrl.apply_action(
+        StudioAction::RelocateRecentArtwork {
+            old_path: merged.path.clone(),
+            new_path: temp_dir.join("nowhere.saier"),
+        },
+        1440.0,
+        900.0,
+    );
+    assert_eq!(ctrl.view_model().recent_artworks.len(), 1);
+    assert_eq!(
+        ctrl.view_model().recent_artworks[0].path,
+        path_b.display().to_string()
+    );
 
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
@@ -13237,6 +13380,67 @@ fn m12_05_brush_organization_reset_and_compact_panel_prefs() {
     assert!(roundtrip.sai2_compact_brush_panel);
     ctrl.apply_loaded_preferences(roundtrip, true, false);
     assert!(ctrl.view_model().sai2_compact_brush_panel);
+}
+
+#[test]
+fn color_wheel_style_defaults_to_sai2_square_and_persists() {
+    use saier_studio::prefs::ColorWheelStyle;
+
+    let mut ctrl = StudioController::new();
+    assert_eq!(
+        ctrl.view_model().color_wheel_style,
+        ColorWheelStyle::Sai2Square
+    );
+
+    // Legacy preferences JSON without color_wheel_style defaults to Sai2Square.
+    let legacy_prefs: StudioPreferences = serde_json::from_str("{}").unwrap();
+    assert_eq!(legacy_prefs.color_wheel_style, ColorWheelStyle::Sai2Square);
+
+    // Switching styles updates view model and serializes/deserializes cleanly.
+    ctrl.apply_action(
+        StudioAction::SetColorWheelStyle(ColorWheelStyle::ProcreateDisc),
+        800.0,
+        600.0,
+    );
+    assert_eq!(
+        ctrl.view_model().color_wheel_style,
+        ColorWheelStyle::ProcreateDisc
+    );
+    ctrl.apply_action(
+        StudioAction::SetColorWheelStyle(ColorWheelStyle::Triangle),
+        800.0,
+        600.0,
+    );
+    assert_eq!(
+        ctrl.view_model().color_wheel_style,
+        ColorWheelStyle::Triangle
+    );
+
+    let prefs = StudioPreferences {
+        color_wheel_style: ColorWheelStyle::Triangle,
+        ..StudioPreferences::default()
+    };
+    let json = serde_json::to_string(&prefs).unwrap();
+    let roundtrip: StudioPreferences = serde_json::from_str(&json).unwrap();
+    assert_eq!(roundtrip.color_wheel_style, ColorWheelStyle::Triangle);
+    ctrl.apply_loaded_preferences(roundtrip, true, false);
+    assert_eq!(
+        ctrl.view_model().color_wheel_style,
+        ColorWheelStyle::Triangle
+    );
+
+    assert_eq!(
+        ColorWheelStyle::from_str("sai2"),
+        Some(ColorWheelStyle::Sai2Square)
+    );
+    assert_eq!(
+        ColorWheelStyle::from_str("disc"),
+        Some(ColorWheelStyle::ProcreateDisc)
+    );
+    assert_eq!(
+        ColorWheelStyle::from_str("triangle"),
+        Some(ColorWheelStyle::Triangle)
+    );
 }
 
 #[test]

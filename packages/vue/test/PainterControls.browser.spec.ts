@@ -140,17 +140,28 @@ describe('painter controls', () => {
     expect(painter.clearCanvas).toHaveBeenCalledTimes(1)
   })
 
-  it('uses the compact picker layout for the inline palette', async () => {
+  it('uses the compact SAI2 square picker layout by default and switches to classic', async () => {
+    window.localStorage.removeItem('saier:color-wheel-style')
     const { el } = mountControls({ colorPanelMode: 'inline', mode: 'palette' })
     await nextTick()
 
     const picker = el.querySelector<HTMLElement>('.color-wheel-picker--compact')
     const swatch = el.querySelector<HTMLElement>('.color-wheel-picker__swatch')
-    const wheel = el.querySelector<HTMLElement>('.color-wheel-picker__wheel')
+    const unified = el.querySelector<HTMLElement>('.color-wheel-picker__unified')
 
     expect(picker).not.toBeNull()
-    expect(wheel?.style.width).toBe('84px')
+    expect(picker?.dataset.wheelStyle).toBe('sai2')
+    expect(unified?.style.width).toBe('184px')
     expect(getComputedStyle(swatch!).width).toBe('24px')
     expect(el.querySelectorAll('.painter-slider--compact')).toHaveLength(3)
+
+    const classicBtn = el.querySelector<HTMLButtonElement>('[data-style="classic"]')
+    expect(classicBtn).not.toBeNull()
+    classicBtn!.click()
+    await nextTick()
+
+    const wheel = el.querySelector<HTMLElement>('.color-wheel-picker__wheel')
+    expect(picker?.dataset.wheelStyle).toBe('classic')
+    expect(wheel?.style.width).toBe('84px')
   })
 })

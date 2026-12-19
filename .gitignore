@@ -40,6 +40,10 @@ logs
 /apps/macos/.swiftpm/
 *.provisionprofile
 
+# Windows Native Shell (WinUI 3)
+/apps/windows/bin/
+/apps/windows/obj/
+
 # Python cache
 __pycache__/
 *.py[cod]

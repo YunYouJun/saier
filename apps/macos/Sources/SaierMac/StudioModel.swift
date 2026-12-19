@@ -818,6 +818,7 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var customPresets: [MacCustomBrushPreset] = []
     var activeCustomPresetId: String? = nil
     var sai2CompactBrushPanel: Bool? = nil
+    var colorWheelStyle: String? = nil
     var pressureCurvePoints: [[Float]] = [[0, 0], [0.33, 0.33], [0.67, 0.67], [1, 1]]
     var keymapPreset: String = "saier"
     var stabilizerLevel: UInt8 = 3
@@ -900,7 +901,7 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var replayMode: Bool = false
     var replayPlaying: Bool = false
     var replayProgress: Float = 0.0
-    var replaySource: String = "timelapse"
+    var replaySource: String = "trajectory"
     var replayShowCursor: Bool = true
     var backgroundJobLabel: String? = nil
     var refImage: MacReferenceImageView = MacReferenceImageView()
@@ -965,6 +966,7 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var transformMeshCols: Int = 4
 
     var isSpringLoadedActive: Bool { springLoadedActive ?? false }
+    var resolvedColorWheelStyle: String { colorWheelStyle ?? "sai2_square" }
     var isPendingExportPsdPanel: Bool { pendingExportPsdPanel ?? false }
     var isVectorCurveActive: Bool { hasActiveVectorCurve ?? false }
     var vectorEraseMode: String { vectorEraseModeRaw ?? "up_to_intersection" }
@@ -1091,6 +1093,7 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
         case customPresets = "custom_presets"
         case activeCustomPresetId = "active_custom_preset_id"
         case sai2CompactBrushPanel = "sai2_compact_brush_panel"
+        case colorWheelStyle = "color_wheel_style"
         case pressureCurvePoints = "pressure_curve_points"
         case keymapPreset = "keymap_preset"
         case stabilizerLevel = "stabilizer_level"
@@ -4291,6 +4294,9 @@ final class StudioModel {
     }
     func setSai2CompactBrushPanel(_ enabled: Bool) {
         dispatch(["type": "set_sai2_compact_brush_panel", "enabled": enabled])
+    }
+    func setColorWheelStyle(_ style: String) {
+        dispatch(["type": "set_color_wheel_style", "style": style])
     }
     func exportBrushPackage() { dispatch(["type": "export_brush_package"]) }
     func importBrushPackage() { dispatch(["type": "import_brush_package"]) }

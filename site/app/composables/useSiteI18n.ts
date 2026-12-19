@@ -362,7 +362,11 @@ interface SiteMessages {
     red: string
     selection: string
     saturation: string
+    styleClassic: string
+    styleDisc: string
+    styleSquare: string
     value: string
+    wheelStyle: string
     clear: string
     zoomIn: string
     zoomOut: string
@@ -924,7 +928,11 @@ const messages: Record<SiteLocale, SiteMessages> = {
       red: 'Red',
       selection: 'Selection',
       saturation: 'Saturation',
+      styleClassic: 'Classic',
+      styleDisc: 'Disc',
+      styleSquare: 'Square',
       value: 'Value',
+      wheelStyle: 'Color wheel style',
       clear: 'Clear',
       zoomIn: 'Zoom in',
       zoomOut: 'Zoom out',
@@ -1609,7 +1617,11 @@ const messages: Record<SiteLocale, SiteMessages> = {
       red: '红',
       selection: '选择',
       saturation: '饱和度',
+      styleClassic: '分离',
+      styleDisc: '圆盘',
+      styleSquare: '方块',
       value: '明度',
+      wheelStyle: '色轮样式',
       clear: '清空',
       zoomIn: '放大',
       zoomOut: '缩小',

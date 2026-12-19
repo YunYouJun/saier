@@ -7,7 +7,7 @@ use std::slice;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use saier_gpu::{GpuConfig, SwapchainLatencyMode};
 use saier_gpu::{GpuEngine, PresentRenderer};
 use saier_scene::NodeId;
@@ -79,7 +79,7 @@ impl SaierStudioHandle {
             UNTITLED_NUMBERS.clone(),
         );
         ctrl.set_external_chrome_host(true);
-        ctrl.set_prefer_macos_native_update_asset(true);
+        ctrl.set_prefer_macos_native_update_asset(cfg!(target_os = "macos"));
         ctrl.init_desktop_session_with_options(true);
         ctrl.refresh_layer_thumbnails();
         ctrl.refresh_navigator_thumbnail();
@@ -187,6 +187,86 @@ impl SaierStudioHandle {
     fn attach_metal_layer(
         &mut self,
         _ca_metal_layer: *mut c_void,
+        _pixel_w: u32,
+        _pixel_h: u32,
+        _logical_w: f32,
+        _logical_h: f32,
+    ) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "windows")]
+    fn attach_swapchain_panel(
+        &mut self,
+        swapchain_panel: *mut c_void,
+        pixel_w: u32,
+        pixel_h: u32,
+        logical_w: f32,
+        logical_h: f32,
+    ) -> bool {
+        if swapchain_panel.is_null() || pixel_w == 0 || pixel_h == 0 {
+            return false;
+        }
+        self.gpu_state = None;
+        self.logical_w = logical_w.max(1.0);
+        self.logical_h = logical_h.max(1.0);
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::DX12,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let surface_res = unsafe {
+            instance
+                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::SwapChainPanel(swapchain_panel))
+        };
+        let Ok(surface) = surface_res else {
+            return false;
+        };
+
+        let gpu_cfg = GpuConfig {
+            latency_mode: SwapchainLatencyMode::MailboxLowLatency,
+            ..GpuConfig::default()
+        };
+        let Ok((gpu, surface_config)) =
+            GpuEngine::new_for_surface(&instance, &surface, pixel_w, pixel_h, gpu_cfg)
+        else {
+            return false;
+        };
+        let gpu = Arc::new(gpu);
+        let (cw, ch) = self.ctrl.canvas_size();
+        let Ok(present) = gpu.create_present_renderer(surface_config.format, cw, ch) else {
+            return false;
+        };
+
+        self.ctrl
+            .set_output_color_space(saier_gpu::surface_output_color_space(&surface_config));
+        self.ctrl.set_gpu_engine(gpu.clone());
+        self.ctrl.set_gpu_live_stroke_enabled(true);
+        self.ctrl.committed_dirty = true;
+        if !self.has_centered {
+            self.ctrl.center_canvas(self.logical_w, self.logical_h);
+            self.has_centered = true;
+        }
+        Self::record_display(&gpu, pixel_w, pixel_h, self.logical_w, self.logical_h);
+        self.gpu_state = Some(GpuSurfaceState {
+            _instance: instance,
+            surface,
+            gpu,
+            surface_config,
+            present,
+            pixel_w,
+            pixel_h,
+            needs_reconfigure: false,
+        });
+        self.viewport_dirty = true;
+        self.bump_revision();
+        true
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn attach_swapchain_panel(
+        &mut self,
+        _swapchain_panel: *mut c_void,
         _pixel_w: u32,
         _pixel_h: u32,
         _logical_w: f32,
@@ -519,6 +599,40 @@ pub unsafe extern "C" fn saier_studio_attach_metal_layer(
 /// `handle` must either be null or a valid pointer from [`saier_studio_create`].
 #[no_mangle]
 pub unsafe extern "C" fn saier_studio_detach_metal_layer(handle: *mut SaierStudioHandle) {
+    if let Some(studio) = unsafe { handle.as_mut() } {
+        studio.detach_metal_layer();
+    }
+}
+
+/// Attaches a WinUI 3 `ISwapChainPanelNative` COM pointer (`DX12`) to the studio engine.
+///
+/// # Safety
+///
+/// `handle` must be a valid pointer from [`saier_studio_create`], and `swapchain_panel` must
+/// be a valid `ISwapChainPanelNative` COM pointer that remains alive until
+/// [`saier_studio_detach_surface`] or [`saier_studio_destroy`] returns.
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_attach_swapchain_panel(
+    handle: *mut SaierStudioHandle,
+    swapchain_panel: *mut c_void,
+    pixel_w: u32,
+    pixel_h: u32,
+    logical_w: f32,
+    logical_h: f32,
+) -> bool {
+    let Some(studio) = (unsafe { handle.as_mut() }) else {
+        return false;
+    };
+    studio.attach_swapchain_panel(swapchain_panel, pixel_w, pixel_h, logical_w, logical_h)
+}
+
+/// Detaches any active native surface (`CAMetalLayer` or DX12 `SwapChainPanel`).
+///
+/// # Safety
+///
+/// `handle` must either be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_detach_surface(handle: *mut SaierStudioHandle) {
     if let Some(studio) = unsafe { handle.as_mut() } {
         studio.detach_metal_layer();
     }
@@ -3404,6 +3518,19 @@ mod tests {
             let s4 = read_snapshot(handle);
             assert_eq!(s4["sai2_compact_brush_panel"], true);
             assert!((s4["brush_radius"].as_f64().unwrap() - 2.0).abs() < 1e-4);
+            assert_eq!(s4["color_wheel_style"], "sai2_square");
+
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_color_wheel_style","style":"procreate_disc"}"#
+            ));
+            assert_eq!(read_snapshot(handle)["color_wheel_style"], "procreate_disc");
+
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_color_wheel_style","style":"triangle"}"#
+            ));
+            assert_eq!(read_snapshot(handle)["color_wheel_style"], "triangle");
 
             assert!(run_cmd(
                 handle,

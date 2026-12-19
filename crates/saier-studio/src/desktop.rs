@@ -4169,7 +4169,7 @@ const fn sdl_keycode_to_egui_key(kc: Keycode) -> Option<egui::Key> {
         Keycode::Escape => Some(egui::Key::Escape),
         Keycode::Tab => Some(egui::Key::Tab),
         Keycode::Backspace => Some(egui::Key::Backspace),
-        Keycode::Return => Some(egui::Key::Enter),
+        Keycode::Return | Keycode::KpEnter => Some(egui::Key::Enter),
         Keycode::Space => Some(egui::Key::Space),
         Keycode::Delete => Some(egui::Key::Delete),
         Keycode::Home => Some(egui::Key::Home),

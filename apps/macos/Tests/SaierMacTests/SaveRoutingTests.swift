@@ -614,11 +614,14 @@ final class SaveRoutingTests: XCTestCase {
         rawObj.removeValue(forKey: "custom_textures")
         rawObj.removeValue(forKey: "active_custom_texture_id")
         rawObj.removeValue(forKey: "sai2_compact_brush_panel")
+        rawObj.removeValue(forKey: "color_wheel_style")
         let legacySnapData = try JSONSerialization.data(withJSONObject: rawObj)
         let decodedSnap = try JSONDecoder().decode(MacStudioSnapshot.self, from: legacySnapData)
         XCTAssertNil(decodedSnap.customTextures)
         XCTAssertNil(decodedSnap.activeCustomTextureId)
         XCTAssertNil(decodedSnap.sai2CompactBrushPanel)
+        XCTAssertNil(decodedSnap.colorWheelStyle)
+        XCTAssertEqual(decodedSnap.resolvedColorWheelStyle, "sai2_square")
         XCTAssertEqual(decodedSnap.customPresets.first?.id, "legacy-1")
 
         // 2. Verify full FFI roundtrip for SAI2 compact panel, duplicate, group, reorder & reset.

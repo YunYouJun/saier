@@ -17,7 +17,13 @@ use saier_studio::prefs::{PenButtonAction, WorkspacePreset};
 use saier_studio::theme::ThemeSpec;
 
 use crate::ui_egui::{pen_button_action_label, UiRuntimeState, BRAND_SIX_COLORS};
-use crate::ui_kit::{floating_pill_frame, pill_button, stroke_subtle, ThemePalette};
+use crate::ui_icons::IconKind;
+use crate::ui_kit::{
+    action_row_button, dialog_button, modal_card_frame_padded, paint_glyph, pill_button,
+    preset_tile_button, snap_stroke_width, stroke_subtle, studio_button, studio_combo,
+    studio_icon_button, studio_search_field, title_text, toggle_switch, ButtonSize, ButtonVariant,
+    DialogButtonKind, GlyphKind, StudioButton, ThemePalette, DIALOG_BUTTON_HEIGHT,
+};
 
 const CANVAS_PRESETS: &[(u32, u32, &str, &str)] = &[
     (1024, 1024, "正方形草图", "Square Sketch"),
@@ -75,17 +81,12 @@ fn render_modal_scrim(
     actions: &mut Vec<StudioAction>,
 ) {
     let screen = ctx.content_rect();
-    let scrim_alpha = if p.panel_bg.r() < 128 { 135 } else { 95 };
     Area::new(Id::unique(id))
         .order(Order::Foreground)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter().rect_filled(
-                rect,
-                CornerRadius::ZERO,
-                Color32::from_black_alpha(scrim_alpha),
-            );
+            ui.painter().rect_filled(rect, CornerRadius::ZERO, p.scrim);
             if resp.clicked() {
                 actions.push(StudioAction::ClosePopovers);
             }
@@ -158,7 +159,7 @@ pub(crate) fn render_onboarding_modal(
         .constrain_to(screen)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
-            floating_pill_frame(p, (20, 16), 14).show(ui, |ui| {
+            modal_card_frame_padded(p, (20, 16)).show(ui, |ui| {
                 ui.set_width(modal_w);
 
                 // Header
@@ -169,12 +170,14 @@ pub(crate) fn render_onboarding_modal(
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.label(
-                            RichText::new(loc.pick(
-                                "欢迎使用云绘 · 快速配置工作台",
-                                "Welcome to Saier Studio · Quick Setup",
-                            ))
-                            .strong()
-                            .size(15.5)
+                            title_text(
+                                ui.ctx(),
+                                loc.pick(
+                                    "欢迎使用云绘 · 快速配置工作台",
+                                    "Welcome to Saier Studio · Quick Setup",
+                                ),
+                                15.5,
+                            )
                             .color(p.text_primary),
                         );
                         ui.label(
@@ -589,12 +592,15 @@ fn render_onboarding_step_tablet(
             ] {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(label).size(11.0).color(p.text_muted));
-                    egui::ComboBox::from_id_salt(format!("onboard_pen_btn_{btn_idx}"))
-                        .width((ui.available_width() - 4.0).max(96.0))
-                        .selected_text(
-                            RichText::new(pen_button_action_label(loc, current)).size(11.0),
-                        )
-                        .show_ui(ui, |ui| {
+                    studio_combo(
+                        ui,
+                        p,
+                        egui::ComboBox::from_id_salt(format!("onboard_pen_btn_{btn_idx}"))
+                            .width((ui.available_width() - 4.0).max(96.0))
+                            .selected_text(
+                                RichText::new(pen_button_action_label(loc, current)).size(11.0),
+                            ),
+                        |ui| {
                             for &opt in &PenButtonAction::ALL {
                                 if ui
                                     .selectable_label(
@@ -609,7 +615,8 @@ fn render_onboarding_step_tablet(
                                     });
                                 }
                             }
-                        });
+                        },
+                    );
                 });
             }
         });
@@ -801,16 +808,17 @@ fn render_onboarding_step_start(
 
     ui.add_space(8.0);
     let mut show_welcome = vm.show_welcome_on_startup;
-    if ui
-        .checkbox(
-            &mut show_welcome,
-            RichText::new(loc.pick(
-                "下次启动时显示「欢迎与最近画稿」窗口",
-                "Show Welcome & Recent Artworks on next launch",
-            ))
-            .size(11.5),
-        )
-        .changed()
+    if toggle_switch(
+        ui,
+        p,
+        &mut show_welcome,
+        RichText::new(loc.pick(
+            "下次启动时显示「欢迎与最近画稿」窗口",
+            "Show Welcome & Recent Artworks on next launch",
+        ))
+        .size(11.5),
+    )
+    .changed()
     {
         actions.push(StudioAction::SetShowWelcomeOnStartup(show_welcome));
     }
@@ -836,7 +844,7 @@ pub(crate) fn render_welcome_modal(
         .constrain_to(screen)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
-            floating_pill_frame(p, (18, 14), 14).show(ui, |ui| {
+            modal_card_frame_padded(p, (18, 14)).show(ui, |ui| {
                 ui.set_width(modal_w);
                 ui.set_max_height(modal_max_h);
 
@@ -849,10 +857,12 @@ pub(crate) fn render_welcome_modal(
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(format!("{} · Saier Studio", loc.app_name()))
-                                    .strong()
-                                    .size(15.5)
-                                    .color(p.text_primary),
+                                title_text(
+                                    ui.ctx(),
+                                    format!("{} · Saier Studio", loc.app_name()),
+                                    15.5,
+                                )
+                                .color(p.text_primary),
                             );
                             ui.label(
                                 RichText::new(format!("v{}", saier_studio::app_version()))
@@ -865,15 +875,38 @@ pub(crate) fn render_welcome_modal(
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("✕").clicked() {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if studio_icon_button(
+                            ui,
+                            p,
+                            ButtonVariant::Ghost,
+                            ButtonSize::Standard,
+                            GlyphKind::Close,
+                            loc.pick("关闭", "Close"),
+                        )
+                        .clicked()
+                        {
                             actions.push(StudioAction::ClosePopovers);
                         }
-                        if ui.small_button(loc.pick("快捷键", "Shortcuts")).clicked() {
+                        if studio_button(
+                            ui,
+                            p,
+                            ButtonVariant::Secondary,
+                            ButtonSize::Standard,
+                            loc.pick("快捷键", "Shortcuts"),
+                        )
+                        .clicked()
+                        {
                             actions.push(StudioAction::TogglePopover(ActivePopover::Shortcuts));
                         }
-                        if ui
-                            .small_button(loc.pick("新手引导", "Onboarding"))
-                            .clicked()
+                        if studio_button(
+                            ui,
+                            p,
+                            ButtonVariant::Secondary,
+                            ButtonSize::Standard,
+                            loc.pick("新手引导", "Onboarding"),
+                        )
+                        .clicked()
                         {
                             actions.push(StudioAction::ReopenOnboarding);
                         }
@@ -881,7 +914,7 @@ pub(crate) fn render_welcome_modal(
                 });
 
                 // Keep the header and footer outside the scrollable content.
-                let content_h = (ui.available_height() - 52.0).max(0.0);
+                let content_h = (ui.available_height() - (DIALOG_BUTTON_HEIGHT + 20.0)).max(0.0);
                 ScrollArea::vertical()
                     .id_salt("welcome_content")
                     .min_scrolled_height(0.0)
@@ -897,7 +930,7 @@ pub(crate) fn render_welcome_modal(
                                 .inner_margin(Margin::symmetric(10, 6))
                                 .show(ui, |ui| {
                                     ui.set_min_width(modal_w - 20.0);
-                                    crate::ui_egui::render_recovery_items(ui, vm, actions);
+                                    crate::ui_egui::render_recovery_items(ui, p, vm, actions);
                                 });
                         }
                         let recovery_height = ui.cursor().top() - recovery_top;
@@ -953,23 +986,25 @@ pub(crate) fn render_welcome_modal(
                 // Footer
                 ui.horizontal(|ui| {
                     let mut show_on_startup = vm.show_welcome_on_startup;
-                    if ui
-                        .checkbox(
-                            &mut show_on_startup,
-                            RichText::new(loc.pick("启动时显示此窗口", "Show on startup"))
-                                .size(11.5),
-                        )
-                        .changed()
+                    if toggle_switch(
+                        ui,
+                        p,
+                        &mut show_on_startup,
+                        RichText::new(loc.pick("启动时显示此窗口", "Show on startup")).size(11.5),
+                    )
+                    .changed()
                     {
                         actions.push(StudioAction::SetShowWelcomeOnStartup(show_on_startup));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .button(
-                                RichText::new(loc.pick("继续当前画布", "Continue Current Canvas"))
-                                    .size(12.0),
-                            )
-                            .clicked()
+                        if dialog_button(
+                            ui,
+                            p,
+                            DialogButtonKind::Secondary,
+                            loc.pick("继续当前画布", "Continue Current Canvas"),
+                            120.0,
+                        )
+                        .clicked()
                         {
                             actions.push(StudioAction::ClosePopovers);
                         }
@@ -987,22 +1022,26 @@ fn render_welcome_quick_start(
     width: f32,
 ) {
     let loc = vm.locale;
-    ui.label(
-        RichText::new(loc.pick("快速开始", "Quick Start"))
-            .strong()
-            .size(12.5),
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, 28.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.label(
+                title_text(ui.ctx(), loc.pick("快速开始", "Quick Start"), 13.0)
+                    .color(p.text_primary),
+            );
+        },
     );
-    ui.add_space(4.0);
+    ui.add_space(6.0);
 
-    let new_btn = egui::Button::new(
-        RichText::new(loc.pick("＋ 新建默认画布 (1024×1024)", "+ New Canvas (1024×1024)"))
-            .strong()
-            .size(12.0)
-            .color(Color32::WHITE),
+    let new_btn = StudioButton::new(
+        p,
+        ButtonVariant::Primary,
+        ButtonSize::Dialog,
+        loc.pick("新建默认画布 (1024×1024)", "New Canvas (1024×1024)"),
     )
-    .fill(p.accent)
-    .corner_radius(CornerRadius::same(7))
-    .min_size(Vec2::new(width, 32.0));
+    .glyph(GlyphKind::Icon(IconKind::Plus))
+    .min_width(width);
     if ui.add(new_btn).clicked() {
         actions.push(StudioAction::StartNewArtworkFromWelcome {
             width: 1024,
@@ -1010,25 +1049,31 @@ fn render_welcome_quick_start(
         });
     }
 
-    ui.add_space(6.0);
+    ui.add_space(12.0);
     ui.label(
         RichText::new(loc.pick("常用画布尺寸", "Canvas Presets"))
             .size(11.0)
             .color(p.text_muted),
     );
-    ui.add_space(2.0);
+    ui.add_space(6.0);
     let cell_w = ((width - 6.0) * 0.5).max(80.0);
     egui::Grid::new("welcome_canvas_presets_grid")
-        .spacing(Vec2::new(6.0, 5.0))
+        .num_columns(2)
+        .min_col_width(cell_w)
+        .max_col_width(cell_w)
+        .spacing(Vec2::new(6.0, 6.0))
         .show(ui, |ui| {
             for (idx, &(w, h, zh, en)) in CANVAS_PRESETS.iter().enumerate() {
-                let btn = pill_button(
-                    RichText::new(format!("{}\n{w}×{h}", loc.pick(zh, en))).size(10.5),
+                if preset_tile_button(
+                    ui,
                     p,
-                    false,
+                    loc.pick(zh, en),
+                    &format!("{w}×{h}"),
+                    (w as f32, h as f32),
+                    cell_w,
                 )
-                .min_size(Vec2::new(cell_w, 40.0));
-                if ui.add(btn).clicked() {
+                .clicked()
+                {
                     actions.push(StudioAction::StartNewArtworkFromWelcome {
                         width: w,
                         height: h,
@@ -1040,34 +1085,41 @@ fn render_welcome_quick_start(
             }
         });
 
-    ui.add_space(8.0);
+    ui.add_space(12.0);
     ui.label(
         RichText::new(loc.pick("打开与导入", "Open & Import"))
             .size(11.0)
             .color(p.text_muted),
     );
-    ui.add_space(2.0);
+    ui.add_space(6.0);
 
-    for (label, exts, is_image) in [
+    for (idx, (label, hint, exts, is_image)) in [
         (
-            loc.pick("打开工程 (.saier)...", "Open Project (.saier)..."),
+            loc.pick("打开工程…", "Open Project…"),
+            ".saier",
             &["saier"][..],
             false,
         ),
         (
-            loc.pick("导入 Adobe PSD...", "Import Adobe PSD..."),
+            loc.pick("导入 Adobe PSD…", "Import PSD…"),
+            ".psd",
             &["psd"][..],
             false,
         ),
         (
-            loc.pick("导入图片为图层...", "Import Image as Layer..."),
+            loc.pick("导入图片为图层…", "Import Image as Layer…"),
+            "PNG · JPG · WebP",
             &["png", "jpg", "jpeg", "webp", "bmp"][..],
             true,
         ),
-    ] {
-        let btn =
-            pill_button(RichText::new(label).size(11.5), p, false).min_size(Vec2::new(width, 26.0));
-        if ui.add(btn).clicked() {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if idx > 0 {
+            ui.add_space(4.0);
+        }
+        if action_row_button(ui, p, label, Some(hint), width).clicked() {
             if let Some(path) = pick_open_file(label, exts) {
                 if is_image {
                     actions.push(StudioAction::ImportImageAsLayer(path));
@@ -1079,15 +1131,15 @@ fn render_welcome_quick_start(
         }
     }
 
-    ui.add_space(8.0);
+    ui.add_space(12.0);
     let (ws_title, _) = workspace_preset_label(loc, vm.workspace_layout.preset);
     Frame::new()
-        .fill(p.toolbar_bg)
+        .fill(p.subtle_bg)
         .stroke(Stroke::new(1.0, p.border_subtle))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::same(8))
         .show(ui, |ui| {
-            ui.set_min_width(width - 16.0);
+            ui.set_min_width((width - 18.0).max(80.0));
             ui.label(
                 RichText::new(format!(
                     "{}: {}",
@@ -1118,54 +1170,66 @@ fn render_welcome_recent_gallery(
     let total = vm.recent_artworks.len();
     let has_missing = vm.recent_artworks.iter().any(|e| !e.exists);
     let has_unpinned = vm.recent_artworks.iter().any(|e| !e.pinned);
+    // Reserve the scrollbar width consistently across header, search box, and card grid.
+    let content_w = (width - 8.0).max(200.0);
 
-    // Header row
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(format!(
-                "{} ({total})",
-                loc.pick("最近画稿", "Recent Artworks")
-            ))
-            .strong()
-            .size(12.5),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if has_unpinned
-                && ui
-                    .small_button(loc.pick("清空未置顶", "Clear Unpinned"))
+    // Header row (fixed 28px height to align with the left column heading)
+    ui.allocate_ui_with_layout(
+        Vec2::new(content_w, 28.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.label(
+                title_text(ui.ctx(), loc.pick("最近画稿", "Recent Artworks"), 13.0)
+                    .color(p.text_primary),
+            );
+            ui.label(
+                RichText::new(format!("({total})"))
+                    .size(11.0)
+                    .color(p.text_muted),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if has_unpinned
+                    && studio_button(
+                        ui,
+                        p,
+                        ButtonVariant::Danger,
+                        ButtonSize::Standard,
+                        loc.pick("清空未置顶", "Clear Unpinned"),
+                    )
                     .clicked()
-            {
-                actions.push(StudioAction::ClearRecentArtworks);
-            }
-            if has_missing
-                && ui
-                    .small_button(loc.pick("清理失效", "Prune Missing"))
+                {
+                    actions.push(StudioAction::ClearRecentArtworks);
+                }
+                if has_missing
+                    && studio_button(
+                        ui,
+                        p,
+                        ButtonVariant::Secondary,
+                        ButtonSize::Standard,
+                        loc.pick("清理失效", "Prune Missing"),
+                    )
                     .clicked()
-            {
-                actions.push(StudioAction::PruneMissingRecentArtworks);
-            }
-        });
-    });
+                {
+                    actions.push(StudioAction::PruneMissingRecentArtworks);
+                }
+            });
+        },
+    );
 
     if !vm.recent_artworks.is_empty() {
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut state.welcome_search)
-                    .desired_width((width - 64.0).max(120.0))
-                    .hint_text(
-                        loc.pick("搜索画稿标题或路径…", "Filter artworks by title or path…"),
-                    ),
-            );
-            if !state.welcome_search.is_empty()
-                && ui.small_button(loc.pick("清空", "Clear")).clicked()
-            {
-                state.welcome_search.clear();
-            }
-        });
+        ui.add_space(6.0);
+        studio_search_field(
+            ui,
+            p,
+            &mut state.welcome_search,
+            loc.pick("搜索画稿标题或路径…", "Filter artworks by title or path…"),
+            content_w,
+            "welcome_search",
+        );
     }
 
-    ui.add_space(6.0);
+    ui.add_space(8.0);
 
     let q = state.welcome_search.trim().to_ascii_lowercase();
     let filtered: Vec<&RecentArtworkView> = vm
@@ -1180,12 +1244,12 @@ fn render_welcome_recent_gallery(
 
     if filtered.is_empty() {
         Frame::new()
-            .fill(p.toolbar_bg)
+            .fill(p.subtle_bg)
             .stroke(Stroke::new(1.0, p.border_subtle))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(18))
             .show(ui, |ui| {
-                ui.set_min_width(width - 12.0);
+                ui.set_min_width((content_w - 38.0).max(120.0));
                 ui.vertical_centered(|ui| {
                     ui.add_space(16.0);
                     let empty_title = if total == 0 {
@@ -1204,7 +1268,7 @@ fn render_welcome_recent_gallery(
                             "Try clearing or changing your filter query.",
                         )
                     };
-                    ui.label(RichText::new(empty_title).strong().size(13.0));
+                    ui.label(title_text(ui.ctx(), empty_title, 13.0).color(p.text_primary));
                     ui.add_space(4.0);
                     ui.label(RichText::new(empty_sub).size(11.0).color(p.text_muted));
                     ui.add_space(16.0);
@@ -1214,9 +1278,9 @@ fn render_welcome_recent_gallery(
     }
 
     let now_secs = current_unix_secs();
-    let scroll_h = (height - 56.0).max(160.0);
-    let cols = if width >= 430.0 { 2 } else { 1 };
-    let card_w = ((width - 16.0 - ((cols - 1) as f32 * 8.0)) / (cols as f32)).max(180.0);
+    let scroll_h = (height - 72.0).max(160.0);
+    let cols = if content_w >= 2.0 * 240.0 + 8.0 { 2 } else { 1 };
+    let card_w = ((content_w - ((cols - 1) as f32 * 8.0)) / (cols as f32)).max(180.0);
 
     ScrollArea::vertical()
         .id_salt("welcome_recent_gallery_scroll")
@@ -1224,11 +1288,22 @@ fn render_welcome_recent_gallery(
         .scroll_bar_visibility(ScrollBarVisibility::VisibleWhenNeeded)
         .show(ui, |ui| {
             egui::Grid::new("welcome_recent_grid")
+                .num_columns(cols)
+                .min_col_width(card_w)
+                .max_col_width(card_w)
                 .spacing(Vec2::new(8.0, 8.0))
                 .show(ui, |ui| {
                     for (idx, entry) in filtered.iter().enumerate() {
                         render_recent_artwork_card(
-                            ui, p, loc, entry, state, now_secs, card_w, actions,
+                            ui,
+                            p,
+                            loc,
+                            entry,
+                            state,
+                            now_secs,
+                            card_w,
+                            cols == 1,
+                            actions,
                         );
                         if cols == 1 || (idx + 1) % cols == 0 {
                             ui.end_row();
@@ -1236,6 +1311,272 @@ fn render_welcome_recent_gallery(
                     }
                 });
         });
+}
+
+fn pick_relocate_artwork_path(entry: &RecentArtworkView, loc: Locale) -> Option<PathBuf> {
+    let ext = std::path::Path::new(&entry.path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let prompt = loc.pick("重新定位画稿", "Relocate Artwork");
+    match ext.as_deref() {
+        Some(e) => pick_open_file(prompt, &[e]),
+        None => pick_open_file(prompt, &["saier", "psd", "sai2"]),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_recent_thumbnail(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    loc: Locale,
+    entry: &RecentArtworkView,
+    state: &UiRuntimeState,
+    size: Vec2,
+    hover_tip: &str,
+    actions: &mut Vec<StudioAction>,
+) -> egui::Response {
+    let (thumb_rect, thumb_resp) = ui.allocate_exact_size(size, Sense::click());
+    let painter = ui.painter_at(thumb_rect);
+    painter.rect_filled(thumb_rect, CornerRadius::same(6), p.well_bg);
+
+    if let Some(tex) = state.recent_artwork_thumbs.get(&entry.thumbnail_key) {
+        let tex_size = tex.resolution_vec2();
+        let aspect = if tex_size.y > 0.0 {
+            tex_size.x / tex_size.y
+        } else {
+            1.0
+        };
+        let inner = thumb_rect.shrink(4.0);
+        let (dw, dh) = if inner.width() / inner.height().max(1.0) > aspect {
+            (inner.height() * aspect, inner.height())
+        } else {
+            (inner.width(), inner.width() / aspect.max(0.01))
+        };
+        let draw_rect = Rect::from_center_size(inner.center(), Vec2::new(dw, dh));
+        painter.image(
+            tex.id(),
+            draw_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            if entry.exists {
+                Color32::WHITE
+            } else {
+                Color32::from_white_alpha(115)
+            },
+        );
+    } else if !entry.exists {
+        let glyph_rect = Rect::from_center_size(thumb_rect.center(), Vec2::splat(20.0));
+        paint_glyph(&painter, glyph_rect, GlyphKind::Warning, p.text_muted);
+    } else {
+        painter.text(
+            thumb_rect.center(),
+            Align2::CENTER_CENTER,
+            &entry.format_badge,
+            egui::FontId::monospace(14.0),
+            p.text_muted,
+        );
+    }
+
+    if thumb_resp.hovered() {
+        painter.rect_stroke(
+            thumb_rect,
+            CornerRadius::same(6),
+            Stroke::new(
+                snap_stroke_width(1.5, ui.pixels_per_point()),
+                if entry.exists { p.accent } else { p.danger },
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if !entry.exists {
+        let badge_text = loc.pick("文件缺失", "Missing");
+        let galley = painter.layout_no_wrap(
+            badge_text.to_owned(),
+            egui::FontId::proportional(10.5),
+            p.on_accent,
+        );
+        let badge_size = galley.size() + Vec2::new(12.0, 4.0);
+        let badge_rect = Rect::from_min_size(
+            Pos2::new(thumb_rect.min.x + 6.0, thumb_rect.min.y + 6.0),
+            badge_size,
+        );
+        painter.rect_filled(badge_rect, CornerRadius::same(4), p.danger);
+        painter.galley(
+            Pos2::new(badge_rect.min.x + 6.0, badge_rect.min.y + 2.0),
+            galley,
+            p.on_accent,
+        );
+    }
+    if thumb_resp.clicked() {
+        if entry.exists {
+            actions.push(StudioAction::OpenRecentArtwork(PathBuf::from(&entry.path)));
+        } else if let Some(new_path) = pick_relocate_artwork_path(entry, loc) {
+            actions.push(StudioAction::RelocateRecentArtwork {
+                old_path: entry.path.clone(),
+                new_path,
+            });
+        }
+    }
+    thumb_resp.on_hover_text(hover_tip)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_recent_card_details(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    loc: Locale,
+    entry: &RecentArtworkView,
+    now_secs: u64,
+    hover_tip: &str,
+    actions: &mut Vec<StudioAction>,
+) {
+    let title_resp = ui.add(
+        egui::Label::new(
+            title_text(ui.ctx(), &entry.title, 12.0).color(if entry.exists {
+                p.text_primary
+            } else {
+                p.text_muted
+            }),
+        )
+        .truncate(),
+    );
+    let _ = title_resp.on_hover_text(hover_tip);
+
+    let mut meta_parts = Vec::new();
+    if entry.width > 0 && entry.height > 0 {
+        meta_parts.push(format!("{}×{}", entry.width, entry.height));
+    }
+    let rel = format_relative_time(now_secs, entry.last_opened_unix_secs, loc);
+    if !rel.is_empty() {
+        meta_parts.push(rel);
+    }
+    meta_parts.push(entry.format_badge.clone());
+    ui.add(
+        egui::Label::new(
+            RichText::new(meta_parts.join(" · "))
+                .size(10.5)
+                .color(p.text_muted),
+        )
+        .truncate(),
+    );
+
+    if !entry.exists && !entry.parent_dir.is_empty() {
+        let dir_resp = ui.add(
+            egui::Label::new(
+                RichText::new(&entry.parent_dir)
+                    .size(10.0)
+                    .color(p.text_muted),
+            )
+            .truncate(),
+        );
+        let _ = dir_resp.on_hover_text(&entry.path);
+    }
+
+    ui.add_space(4.0);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let pin_tip = if entry.pinned {
+            loc.pick("取消置顶", "Unpin artwork")
+        } else {
+            loc.pick("置顶画稿", "Pin artwork")
+        };
+        let pin_btn = StudioButton::icon(
+            p,
+            ButtonVariant::Ghost,
+            ButtonSize::Compact,
+            GlyphKind::Star {
+                filled: entry.pinned,
+            },
+        )
+        .selected(entry.pinned);
+        if entry.exists {
+            if studio_button(
+                ui,
+                p,
+                ButtonVariant::Secondary,
+                ButtonSize::Compact,
+                loc.pick("打开", "Open"),
+            )
+            .clicked()
+            {
+                actions.push(StudioAction::OpenRecentArtwork(PathBuf::from(&entry.path)));
+            }
+            if ui.add(pin_btn).on_hover_text(pin_tip).clicked() {
+                actions.push(StudioAction::TogglePinRecentArtwork(entry.path.clone()));
+            }
+            if studio_button(
+                ui,
+                p,
+                ButtonVariant::Ghost,
+                ButtonSize::Compact,
+                loc.pick("定位", "Reveal"),
+            )
+            .on_hover_text(loc.pick("在文件夹中显示", "Reveal in File Manager"))
+            .clicked()
+            {
+                actions.push(StudioAction::RevealRecentArtwork(PathBuf::from(
+                    &entry.path,
+                )));
+            }
+        } else {
+            if studio_button(
+                ui,
+                p,
+                ButtonVariant::Primary,
+                ButtonSize::Compact,
+                loc.pick("重新定位…", "Relocate…"),
+            )
+            .on_hover_text(loc.pick(
+                "选择已移动的新文件路径以修复此记录",
+                "Select the moved file to repair this entry",
+            ))
+            .clicked()
+            {
+                if let Some(new_path) = pick_relocate_artwork_path(entry, loc) {
+                    actions.push(StudioAction::RelocateRecentArtwork {
+                        old_path: entry.path.clone(),
+                        new_path,
+                    });
+                }
+            }
+            if ui
+                .add_enabled(
+                    entry.parent_exists,
+                    StudioButton::new(
+                        p,
+                        ButtonVariant::Subtle,
+                        ButtonSize::Compact,
+                        loc.pick("打开目录", "Open Folder"),
+                    ),
+                )
+                .on_hover_text(&entry.parent_dir)
+                .clicked()
+            {
+                actions.push(StudioAction::RevealRecentArtwork(PathBuf::from(
+                    &entry.path,
+                )));
+            }
+            if ui.add(pin_btn).on_hover_text(pin_tip).clicked() {
+                actions.push(StudioAction::TogglePinRecentArtwork(entry.path.clone()));
+            }
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if studio_icon_button(
+                ui,
+                p,
+                ButtonVariant::Ghost,
+                ButtonSize::Compact,
+                GlyphKind::Close,
+                loc.pick("从最近列表移除", "Remove from recent"),
+            )
+            .clicked()
+            {
+                actions.push(StudioAction::RemoveRecentArtwork(entry.path.clone()));
+            }
+        });
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1247,206 +1588,156 @@ fn render_recent_artwork_card(
     state: &UiRuntimeState,
     now_secs: u64,
     card_w: f32,
+    single_column: bool,
     actions: &mut Vec<StudioAction>,
 ) {
+    let hover_tip = if entry.exists {
+        entry.path.clone()
+    } else {
+        format!(
+            "{}\n{}",
+            loc.pick("文件未找到或已移动", "File not found or moved"),
+            entry.path
+        )
+    };
+    let ppp = ui.pixels_per_point();
+    let card_id = ui.make_persistent_id(("recent_card", &entry.path));
+    let prev_hovered = ui.data(|d| d.get_temp::<bool>(card_id)).unwrap_or(false);
     let border_color = if entry.pinned {
         p.accent
+    } else if prev_hovered {
+        p.border_control_hover
     } else {
-        p.border_control
-    };
-    let card_fill = if entry.exists {
-        p.control_bg
-    } else {
-        p.toolbar_bg
+        p.border_subtle
     };
 
-    Frame::new()
-        .fill(card_fill)
-        .stroke(Stroke::new(
-            if entry.pinned { 1.25 } else { 1.0 },
-            border_color,
-        ))
-        .shadow(p.control_shadow)
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(8))
-        .show(ui, |ui| {
-            ui.set_width(card_w - 16.0);
-
-            // Thumbnail box
-            let thumb_w = (card_w - 18.0).max(120.0);
-            let thumb_h = 112.0_f32;
-            let (thumb_rect, thumb_resp) = ui.allocate_exact_size(
-                Vec2::new(thumb_w, thumb_h),
-                if entry.exists {
-                    Sense::click()
+    // Wrap the Frame inside `ui.vertical` because `egui::Grid` cells lay out left-to-right.
+    let inner_resp = ui.vertical(|ui| {
+        ui.set_width(card_w);
+        Frame::new()
+            .fill(p.control_bg)
+            .stroke(Stroke::new(snap_stroke_width(1.0, ppp), border_color))
+            .shadow(p.control_shadow)
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                let inner_w = (card_w - 18.0).max(120.0);
+                ui.set_width(inner_w);
+                if single_column {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let thumb_size = Vec2::new(96.0, 72.0);
+                        let _ = paint_recent_thumbnail(
+                            ui, p, loc, entry, state, thumb_size, &hover_tip, actions,
+                        );
+                        let right_w = (inner_w - thumb_size.x - 10.0).max(120.0);
+                        ui.vertical(|ui| {
+                            ui.set_width(right_w);
+                            render_recent_card_details(
+                                ui, p, loc, entry, now_secs, &hover_tip, actions,
+                            );
+                        });
+                    });
                 } else {
-                    Sense::hover()
+                    ui.vertical(|ui| {
+                        ui.set_width(inner_w);
+                        let _ = paint_recent_thumbnail(
+                            ui,
+                            p,
+                            loc,
+                            entry,
+                            state,
+                            Vec2::new(inner_w, 112.0),
+                            &hover_tip,
+                            actions,
+                        );
+                        ui.add_space(6.0);
+                        render_recent_card_details(
+                            ui, p, loc, entry, now_secs, &hover_tip, actions,
+                        );
+                    });
+                }
+            })
+            .response
+    });
+    let hovered = ui.rect_contains_pointer(inner_resp.response.rect);
+    ui.data_mut(|d| d.insert_temp(card_id, hovered));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_entry(exists: bool, pinned: bool) -> RecentArtworkView {
+        RecentArtworkView {
+            path: r"C:\Users\me\Pictures\my_very_long_artwork_filename.saier".to_owned(),
+            title: "my_very_long_artwork_filename".to_owned(),
+            parent_dir: r"C:\Users\me\Pictures".to_owned(),
+            parent_exists: true,
+            format_badge: "SAIER".to_owned(),
+            width: 1024,
+            height: 1024,
+            last_opened_unix_secs: current_unix_secs().saturating_sub(3600),
+            pinned,
+            exists,
+            thumbnail_key: "sample_key".to_owned(),
+        }
+    }
+
+    #[test]
+    fn recent_artwork_card_stays_within_grid_column_width() {
+        let ctx = egui::Context::default();
+        let spec = ThemeSpec::saier_light();
+        crate::ui_kit::apply_theme(&ctx, &spec);
+        let p = ThemePalette::from_spec(&spec);
+        let state = UiRuntimeState::default();
+
+        for (card_w, single_col, exists, pinned) in [
+            (280.0, false, true, false),
+            (280.0, false, false, true),
+            (520.0, true, true, false),
+            (520.0, true, false, false),
+        ] {
+            let entry = sample_entry(exists, pinned);
+            let mut actions = Vec::new();
+            let mut card_w_measured = 0.0_f32;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::Grid::new(("test_recent_grid", single_col, exists))
+                            .num_columns(if single_col { 1 } else { 2 })
+                            .min_col_width(card_w)
+                            .max_col_width(card_w)
+                            .spacing(Vec2::new(8.0, 8.0))
+                            .show(ui, |ui| {
+                                let inner = ui.scope(|ui| {
+                                    render_recent_artwork_card(
+                                        ui,
+                                        &p,
+                                        Locale::ZhCn,
+                                        &entry,
+                                        &state,
+                                        current_unix_secs(),
+                                        card_w,
+                                        single_col,
+                                        &mut actions,
+                                    );
+                                });
+                                card_w_measured = inner.response.rect.width();
+                                ui.end_row();
+                            });
+                    });
                 },
             );
-            let painter = ui.painter_at(thumb_rect);
-            painter.rect_filled(thumb_rect, CornerRadius::same(6), p.well_bg);
-
-            if let Some(tex) = state.recent_artwork_thumbs.get(&entry.thumbnail_key) {
-                let tex_size = tex.resolution_vec2();
-                let aspect = if tex_size.y > 0.0 {
-                    tex_size.x / tex_size.y
-                } else {
-                    1.0
-                };
-                let inner = thumb_rect.shrink(4.0);
-                let (dw, dh) = if inner.width() / inner.height().max(1.0) > aspect {
-                    (inner.height() * aspect, inner.height())
-                } else {
-                    (inner.width(), inner.width() / aspect.max(0.01))
-                };
-                let draw_rect = Rect::from_center_size(inner.center(), Vec2::new(dw, dh));
-                painter.image(
-                    tex.id(),
-                    draw_rect,
-                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    if entry.exists {
-                        Color32::WHITE
-                    } else {
-                        Color32::from_white_alpha(120)
-                    },
-                );
-            } else {
-                painter.text(
-                    thumb_rect.center(),
-                    Align2::CENTER_CENTER,
-                    &entry.format_badge,
-                    egui::FontId::monospace(14.0),
-                    p.text_muted,
-                );
-            }
-
-            if thumb_resp.hovered() && entry.exists {
-                painter.rect_stroke(
-                    thumb_rect,
-                    CornerRadius::same(6),
-                    Stroke::new(1.5, p.accent),
-                    egui::StrokeKind::Inside,
-                );
-            }
-            if !entry.exists {
-                let badge_rect = Rect::from_min_size(
-                    Pos2::new(thumb_rect.min.x + 6.0, thumb_rect.min.y + 6.0),
-                    Vec2::new(56.0, 18.0),
-                );
-                painter.rect_filled(
-                    badge_rect,
-                    CornerRadius::same(4),
-                    p.danger.gamma_multiply(0.85),
-                );
-                painter.text(
-                    badge_rect.center(),
-                    Align2::CENTER_CENTER,
-                    loc.pick("文件缺失", "Missing"),
-                    egui::FontId::proportional(10.0),
-                    p.on_accent,
-                );
-            }
-            if thumb_resp.clicked() && entry.exists {
-                actions.push(StudioAction::OpenRecentArtwork(PathBuf::from(&entry.path)));
-            }
-            let hover_tip = if entry.exists {
-                entry.path.clone()
-            } else {
-                format!(
-                    "{}\n{}",
-                    loc.pick("文件未找到或已移动", "File not found or moved"),
-                    entry.path
-                )
-            };
-            let _ = thumb_resp.on_hover_text(&hover_tip);
-
-            ui.add_space(4.0);
-
-            // Title row
-            ui.horizontal(|ui| {
-                let title_resp = ui.add(
-                    egui::Label::new(RichText::new(&entry.title).strong().size(12.0).color(
-                        if entry.exists {
-                            p.text_primary
-                        } else {
-                            p.text_muted
-                        },
-                    ))
-                    .truncate(),
-                );
-                let _ = title_resp.on_hover_text(&hover_tip);
-            });
-
-            // Metadata row
-            let mut meta_parts = Vec::new();
-            if entry.width > 0 && entry.height > 0 {
-                meta_parts.push(format!("{}×{}", entry.width, entry.height));
-            }
-            let rel = format_relative_time(now_secs, entry.last_opened_unix_secs, loc);
-            if !rel.is_empty() {
-                meta_parts.push(rel);
-            }
-            meta_parts.push(entry.format_badge.clone());
-            ui.label(
-                RichText::new(meta_parts.join(" · "))
-                    .size(10.0)
-                    .color(p.text_muted),
+            out.textures_delta.clear();
+            assert!(
+                card_w_measured <= card_w + 1.0,
+                "card overflowed column width: got {card_w_measured} > {card_w} (single_col={single_col}, exists={exists})"
             );
-
-            ui.add_space(3.0);
-
-            // Compact action strip
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                if ui
-                    .add_enabled(
-                        entry.exists,
-                        egui::Button::new(RichText::new(loc.pick("打开", "Open")).size(10.5))
-                            .small(),
-                    )
-                    .clicked()
-                {
-                    actions.push(StudioAction::OpenRecentArtwork(PathBuf::from(&entry.path)));
-                }
-                let pin_glyph = if entry.pinned { "★" } else { "☆" };
-                let pin_tip = if entry.pinned {
-                    loc.pick("取消置顶", "Unpin artwork")
-                } else {
-                    loc.pick("置顶画稿", "Pin artwork")
-                };
-                if ui
-                    .small_button(RichText::new(pin_glyph).color(if entry.pinned {
-                        p.accent
-                    } else {
-                        p.text_muted
-                    }))
-                    .on_hover_text(pin_tip)
-                    .clicked()
-                {
-                    actions.push(StudioAction::TogglePinRecentArtwork(entry.path.clone()));
-                }
-                if ui
-                    .add_enabled(
-                        entry.exists,
-                        egui::Button::new(RichText::new(loc.pick("定位", "Reveal")).size(10.5))
-                            .small(),
-                    )
-                    .on_hover_text(loc.pick("在文件管理器中显示", "Reveal in File Manager"))
-                    .clicked()
-                {
-                    actions.push(StudioAction::RevealRecentArtwork(PathBuf::from(
-                        &entry.path,
-                    )));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button(RichText::new("✕").size(10.5).color(p.text_muted))
-                        .on_hover_text(loc.pick("从最近列表移除", "Remove from recent"))
-                        .clicked()
-                    {
-                        actions.push(StudioAction::RemoveRecentArtwork(entry.path.clone()));
-                    }
-                });
-            });
-        });
+        }
+    }
 }

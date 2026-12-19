@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Application
+    x:Class="SaierWin.App"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
+            </ResourceDictionary.MergedDictionaries>
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="StudioChromeBg" Color="#FFE8E9EC" />
+                    <SolidColorBrush x:Key="StudioPanelBg" Color="#FFF2F3F5" />
+                    <SolidColorBrush x:Key="StudioCardBg" Color="#FFFFFFFF" />
+                    <SolidColorBrush x:Key="StudioCanvasBackdrop" Color="#FFD4D5D9" />
+                    <SolidColorBrush x:Key="StudioBorderBrush" Color="#1F181A20" />
+                    <SolidColorBrush x:Key="StudioPillBg" Color="#E6FFFFFF" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Dark">
+                    <SolidColorBrush x:Key="StudioChromeBg" Color="#FF212328" />
+                    <SolidColorBrush x:Key="StudioPanelBg" Color="#FF1C1E22" />
+                    <SolidColorBrush x:Key="StudioCardBg" Color="#FF292C33" />
+                    <SolidColorBrush x:Key="StudioCanvasBackdrop" Color="#FF141518" />
+                    <SolidColorBrush x:Key="StudioBorderBrush" Color="#1AFFFFFF" />
+                    <SolidColorBrush x:Key="StudioPillBg" Color="#E6262930" />
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+        </ResourceDictionary>
+    </Application.Resources>
+</Application>

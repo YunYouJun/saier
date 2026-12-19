@@ -330,6 +330,7 @@ pub enum IconKind {
     Perspective,
     RoundBrush,
     FlatBrush,
+    PaletteKnife,
     Calligraphy,
     Charcoal,
     Crayon,
@@ -408,6 +409,12 @@ pub const BRUSH_ICON_PRESETS: &[BrushIconPreset] = &[
         kind: IconKind::FlatBrush,
     },
     BrushIconPreset {
+        id: "palette-knife",
+        label_zh: "油画刮刀",
+        label_en: "Palette Knife",
+        kind: IconKind::PaletteKnife,
+    },
+    BrushIconPreset {
         id: "calligraphy",
         label_zh: "书法毛笔",
         label_en: "Calligraphy",
@@ -482,6 +489,7 @@ pub fn icon_kind_from_id(id: &str) -> Option<IconKind> {
         "selection-eraser" => Some(IconKind::SelectionEraser),
         "round-brush" => Some(IconKind::RoundBrush),
         "flat-brush" => Some(IconKind::FlatBrush),
+        "palette-knife" => Some(IconKind::PaletteKnife),
         "calligraphy" => Some(IconKind::Calligraphy),
         "charcoal" => Some(IconKind::Charcoal),
         "crayon" => Some(IconKind::Crayon),
@@ -1220,6 +1228,23 @@ pub fn paint_icon(painter: &Painter, rect: Rect, kind: IconKind, color: Color32,
             ));
             painter.line_segment([pt(-0.04, 0.04), pt(0.72, -0.72)], stroke);
             painter.line_segment([pt(-0.55, 0.55), pt(-0.42, 0.68)], stroke);
+        }
+        IconKind::PaletteKnife => {
+            // Cranked offset palette knife trowel blade + handle
+            painter.add(Shape::closed_line(
+                vec![
+                    pt(-0.78, 0.72),
+                    pt(-0.46, 0.08),
+                    pt(0.06, -0.06),
+                    pt(-0.08, 0.46),
+                ],
+                stroke,
+            ));
+            painter.line_segment([pt(-0.02, 0.02), pt(0.24, -0.24)], stroke);
+            painter.line_segment(
+                [pt(0.24, -0.24), pt(0.76, -0.76)],
+                Stroke::new(stroke_w * 1.45, color),
+            );
         }
         IconKind::Calligraphy => {
             // Vertical sumi brush silhouette

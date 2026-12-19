@@ -782,6 +782,7 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var brushPressureMix: MacBrushPressureMix?
     var brushKeepOpacity: Bool = false
     var brushPigmentMix: Float = 0
+    var brushColorMixSpace: String = "linear"
     var brushPigmentLuminancePreserve: Float = 0.85
     var brushWaterAmount: Float = 0
     var brushWaterDiffusion: Float = 0
@@ -1054,6 +1055,7 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
         case brushPressureMix = "brush_pressure_mix"
         case brushKeepOpacity = "brush_keep_opacity"
         case brushPigmentMix = "brush_pigment_mix"
+        case brushColorMixSpace = "brush_color_mix_space"
         case brushPigmentLuminancePreserve = "brush_pigment_luminance_preserve"
         case brushWaterAmount = "brush_water_amount"
         case brushWaterDiffusion = "brush_water_diffusion"
@@ -4206,6 +4208,7 @@ final class StudioModel {
     }
     func setBrushKeepOpacity(_ enabled: Bool) { dispatch(["type": "set_brush_keep_opacity", "enabled": enabled]) }
     func setBrushPigmentMix(_ value: Float) { dispatch(["type": "set_brush_pigment_mix", "value": value]) }
+    func setBrushColorMixSpace(_ value: String) { dispatch(["type": "set_brush_color_mix_space", "value": value]) }
     func setBrushPigmentLuminancePreserve(_ value: Float) { dispatch(["type": "set_brush_pigment_luminance_preserve", "value": value]) }
     func setBrushWaterAmount(_ value: Float) { dispatch(["type": "set_brush_water_amount", "value": value]) }
     func setBrushWaterDiffusion(_ value: Float) { dispatch(["type": "set_brush_water_diffusion", "value": value]) }

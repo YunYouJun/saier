@@ -41,8 +41,8 @@ pub use package::{
     SAIER_BRUSH_PACKAGE_FORMAT,
 };
 pub use pigment::{
-    composite_pigment_over_premul, mix_linear_rgb_with_pigment, mix_pigment_linear_rgb,
-    DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+    composite_pigment_over_premul, composite_srgb_over_premul, mix_linear_rgb_with_pigment,
+    mix_pigment_linear_rgb, mix_srgb_linear_rgb, ColorMixSpace, DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
 };
 pub use predictor::StrokePredictor;
 pub use ring_buffer::{RingConsumer, RingProducer, SpscRingBuffer};

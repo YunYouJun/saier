@@ -452,6 +452,7 @@ pub struct MacStudioSnapshot {
     pub brush_pressure_mix: Option<MacBrushPressureMix>,
     pub brush_keep_opacity: bool,
     pub brush_pigment_mix: f32,
+    pub brush_color_mix_space: String,
     pub brush_pigment_luminance_preserve: f32,
     pub brush_water_amount: f32,
     pub brush_water_diffusion: f32,
@@ -724,6 +725,9 @@ pub enum MacStudioCommand {
     },
     SetBrushPigmentMix {
         value: f32,
+    },
+    SetBrushColorMixSpace {
+        value: String,
     },
     SetBrushPigmentLuminancePreserve {
         value: f32,
@@ -2023,6 +2027,11 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         }),
         brush_keep_opacity: vm.brush_keep_opacity,
         brush_pigment_mix: vm.brush_pigment_mix,
+        brush_color_mix_space: match vm.brush_color_mix_space {
+            saier_brush::ColorMixSpace::Srgb => "srgb",
+            saier_brush::ColorMixSpace::Linear => "linear",
+        }
+        .to_owned(),
         brush_pigment_luminance_preserve: vm.brush_pigment_luminance_preserve,
         brush_water_amount: vm.brush_water_amount,
         brush_water_diffusion: vm.brush_water_diffusion,
@@ -2482,6 +2491,13 @@ pub fn apply_mac_command(
             StudioAction::SetBrushKeepOpacity(enabled)
         }
         MacStudioCommand::SetBrushPigmentMix { value } => StudioAction::SetBrushPigmentMix(value),
+        MacStudioCommand::SetBrushColorMixSpace { value } => {
+            let space = match value.trim().to_ascii_lowercase().as_str() {
+                "srgb" | "sai2" => saier_brush::ColorMixSpace::Srgb,
+                _ => saier_brush::ColorMixSpace::Linear,
+            };
+            StudioAction::SetBrushColorMixSpace(space)
+        }
         MacStudioCommand::SetBrushPigmentLuminancePreserve { value } => {
             StudioAction::SetBrushPigmentLuminancePreserve(value)
         }
@@ -4612,6 +4628,7 @@ mod tests {
         let ctrl = test_controller();
         let snap = build_snapshot(&ctrl, 1);
         assert_eq!(snap.brush_pigment_mix, 0.0);
+        assert_eq!(snap.brush_color_mix_space, "linear");
         assert!(
             (snap.brush_pigment_luminance_preserve
                 - saier_brush::DEFAULT_PIGMENT_LUMINANCE_PRESERVE)
@@ -4626,6 +4643,7 @@ mod tests {
 
         let json = serde_json::to_value(&snap).unwrap();
         assert_eq!(json["brush_pigment_mix"], 0.0);
+        assert_eq!(json["brush_color_mix_space"], "linear");
         assert_eq!(json["document_gamut"], "srgb");
         assert_eq!(json["soft_proof_profile"], "off");
         assert_eq!(json["soft_proof_gamut_warning"], false);
@@ -4685,6 +4703,17 @@ mod tests {
             serde_json::from_str(r#"{"type":"set_brush_pigment_mix","value":2.5}"#).unwrap();
         assert!(apply_mac_command(&mut ctrl, clamp_cmd, 800.0, 600.0));
         assert!((build_snapshot(&ctrl, 3).brush_pigment_mix - 1.0).abs() < 1e-5);
+
+        let space_cmd: MacStudioCommand =
+            serde_json::from_str(r#"{"type":"set_brush_color_mix_space","value":"srgb"}"#).unwrap();
+        assert!(apply_mac_command(&mut ctrl, space_cmd, 800.0, 600.0));
+        assert_eq!(build_snapshot(&ctrl, 4).brush_color_mix_space, "srgb");
+
+        let lin_cmd: MacStudioCommand =
+            serde_json::from_str(r#"{"type":"set_brush_color_mix_space","value":"linear"}"#)
+                .unwrap();
+        assert!(apply_mac_command(&mut ctrl, lin_cmd, 800.0, 600.0));
+        assert_eq!(build_snapshot(&ctrl, 5).brush_color_mix_space, "linear");
     }
 
     #[test]

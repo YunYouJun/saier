@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use saier_brush::{
     apply_blur_dab, apply_mixing_dab_with_dual_tip_and_version, combine_dual_brush_alpha,
     diffuse_watercolor_tiles, dry_media_tile_buffer, touched_tile_range_for_disk, BrushDab,
-    BrushPreset, BrushTextureKind, CustomBrushTexture, CustomBrushTip, DabGenerator,
+    BrushPreset, BrushTextureKind, ColorMixSpace, CustomBrushTexture, CustomBrushTip, DabGenerator,
     DualBrushBlendMode, MediaPhysicsParams, PressureCurve, SmudgeConfig, SmudgeState, StrokePoint,
     MAX_BRUSH_ASSET_DIM,
 };
@@ -634,6 +634,8 @@ pub struct RecordedBrushOverrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pigment_mix: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_mix_space: Option<ColorMixSpace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pigment_luminance_preserve: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub water_amount: Option<f32>,
@@ -728,6 +730,7 @@ impl RecordedBrushOverrides {
             && self.tilt_scatter_u8.is_none()
             && self.tilt_texture_density_u8.is_none()
             && self.pigment_mix.is_none()
+            && self.color_mix_space.is_none()
             && self.pigment_luminance_preserve.is_none()
             && self.water_amount.is_none()
             && self.water_diffusion.is_none()
@@ -1449,6 +1452,9 @@ impl RecordedStroke {
             }
             if let Some(v) = ov.pigment_mix.filter(|v| v.is_finite()) {
                 preset.pigment_mix = v.clamp(0.0, 1.0);
+            }
+            if let Some(space) = ov.color_mix_space {
+                preset.color_mix_space = space;
             }
             if let Some(v) = ov.pigment_luminance_preserve.filter(|v| v.is_finite()) {
                 preset.pigment_luminance_preserve = v.clamp(0.0, 1.0);
@@ -4289,8 +4295,10 @@ impl ReplayCanvas {
             return;
         }
         let lock_alpha = layer_meta.is_some_and(|m| m.lock_alpha);
-        let use_linear_pigment =
-            dab.pigment_mix > 1e-4 || color_is_linear || mix_op.uses_pressure_mix();
+        let use_linear_pigment = dab.pigment_mix > 1e-4
+            || dab.color_mix_space == ColorMixSpace::Srgb
+            || color_is_linear
+            || mix_op.uses_pressure_mix();
         let layer = self.ensure_layer_mut(layer_id, layer_z, layer_meta);
         let (min_tx, max_tx, min_ty, max_ty) =
             touched_tile_range_for_disk(dab.x, dab.y, dab.radius);
@@ -4403,6 +4411,7 @@ impl ReplayCanvas {
                     dilution: f32::from(mix_op.dilution_u8) / 255.0,
                     keep_opacity: mix_op.keep_opacity,
                     pigment_mix: dab.pigment_mix,
+                    color_mix_space: dab.color_mix_space,
                     pigment_luminance_preserve: dab.pigment_luminance_preserve,
                     paint_load: if mix_op.kind == RecordedMixKind::Smudge
                         || mix_op.color_amount_u8 == 0

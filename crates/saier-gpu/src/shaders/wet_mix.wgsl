@@ -22,7 +22,7 @@ struct WetMixParams {
     pressure_color_load: f32,
     pressure_blending: f32,
     pressure_dilution: f32,
-    _pad5: u32,
+    color_mix_space: u32,
 };
 
 struct WetMixStepUniform {
@@ -273,10 +273,20 @@ fn sample_and_mix_bucket(@builtin(local_invocation_index) tid: u32) {
             let pickup_w = (1.0 - load_alpha) * blending;
             let total_w = max(load_alpha + pickup_w * sampled.a, 1e-6);
             if (params.pigment_mix <= 1e-4) {
-                bucket = vec4<f32>(
-                    clamp((load_rgb * load_alpha + sampled.rgb * sampled.a * pickup_w) / total_w, vec3<f32>(0.0), vec3<f32>(1.0)),
-                    clamp(load_alpha + sampled.a * pickup_w, 0.0, 1.0),
-                );
+                if (params.color_mix_space == 1u) {
+                    let w_b = pickup_w * sampled.a;
+                    let t = clamp(w_b / total_w, 0.0, 1.0);
+                    let rgb = mix_srgb_linear_rgb(load_rgb, sampled.rgb, t);
+                    bucket = vec4<f32>(
+                        rgb,
+                        clamp(load_alpha + sampled.a * pickup_w, 0.0, 1.0),
+                    );
+                } else {
+                    bucket = vec4<f32>(
+                        clamp((load_rgb * load_alpha + sampled.rgb * sampled.a * pickup_w) / total_w, vec3<f32>(0.0), vec3<f32>(1.0)),
+                        clamp(load_alpha + sampled.a * pickup_w, 0.0, 1.0),
+                    );
+                }
             } else {
                 let w_b = pickup_w * sampled.a;
                 let t = clamp(w_b / total_w, 0.0, 1.0);
@@ -300,14 +310,20 @@ fn sample_and_mix_bucket(@builtin(local_invocation_index) tid: u32) {
         let pickup_ratio = (1.0 - p) * blending;
         let keep_ratio = 1.0 - pickup_ratio;
         if (params.pigment_mix <= 1e-4) {
-            let prev_p = vec4<f32>(bucket.rgb * bucket.a, bucket.a);
-            let samp_p = vec4<f32>(sampled.rgb * sampled.a, sampled.a);
-            let mix_a = prev_p.a * keep_ratio + samp_p.a * pickup_ratio;
+            let w_a = bucket.a * keep_ratio;
+            let w_b = sampled.a * pickup_ratio;
+            let mix_a = w_a + w_b;
             if (mix_a > 1e-6) {
-                bucket = vec4<f32>(
-                    clamp((prev_p.rgb * keep_ratio + samp_p.rgb * pickup_ratio) / mix_a, vec3<f32>(0.0), vec3<f32>(1.0)),
-                    clamp(mix_a, 0.0, 1.0),
-                );
+                if (params.color_mix_space == 1u) {
+                    let t = clamp(w_b / mix_a, 0.0, 1.0);
+                    let rgb = mix_srgb_linear_rgb(bucket.rgb, sampled.rgb, t);
+                    bucket = vec4<f32>(rgb, clamp(mix_a, 0.0, 1.0));
+                } else {
+                    bucket = vec4<f32>(
+                        clamp((bucket.rgb * w_a + sampled.rgb * w_b) / mix_a, vec3<f32>(0.0), vec3<f32>(1.0)),
+                        clamp(mix_a, 0.0, 1.0),
+                    );
+                }
             } else {
                 bucket = vec4<f32>(0.0);
             }
@@ -339,10 +355,17 @@ fn sample_and_mix_bucket(@builtin(local_invocation_index) tid: u32) {
             let out_a = clamp(max(cur_a * (1.0 - inject_w) + load_alpha * inject_w, load_alpha * (1.0 - dilution * 0.5)), 0.0, 1.0);
             let denom = max(cur_a * (1.0 - inject_w) + load_alpha * inject_w, 1e-6);
             if (params.pigment_mix <= 1e-4) {
-                bucket = vec4<f32>(
-                    clamp((bucket.rgb * cur_a * (1.0 - inject_w) + load_rgb * load_alpha * inject_w) / denom, vec3<f32>(0.0), vec3<f32>(1.0)),
-                    out_a,
-                );
+                if (params.color_mix_space == 1u) {
+                    let w_b_inj = load_alpha * inject_w;
+                    let t = clamp(w_b_inj / denom, 0.0, 1.0);
+                    let rgb = mix_srgb_linear_rgb(bucket.rgb, load_rgb, t);
+                    bucket = vec4<f32>(rgb, out_a);
+                } else {
+                    bucket = vec4<f32>(
+                        clamp((bucket.rgb * cur_a * (1.0 - inject_w) + load_rgb * load_alpha * inject_w) / denom, vec3<f32>(0.0), vec3<f32>(1.0)),
+                        out_a,
+                    );
+                }
             } else {
                 let w_b_inj = load_alpha * inject_w;
                 let t = clamp(w_b_inj / denom, 0.0, 1.0);
@@ -529,6 +552,11 @@ fn stamp_mixed_dab(@builtin(global_invocation_id) gid: vec3<u32>) {
             params.pigment_mix,
             params.pigment_luminance_preserve,
         );
+    } else if (params.color_mix_space == 1u) {
+        if (eff_lock && dst.a <= 0.0) {
+            return;
+        }
+        out_px = composite_srgb_over_premul(dst, mixed.rgb, alpha, eff_lock);
     } else {
         let src_rgb = clamp(mixed.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * alpha;
         let inv_a = 1.0 - alpha;

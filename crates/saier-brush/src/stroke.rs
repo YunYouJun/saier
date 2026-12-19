@@ -4,7 +4,8 @@ use saier_scene::{f32_to_u16, u16_to_f32, SelectionMask, TileBuffer, TileCoord, 
 
 use crate::input::{PressureCurve, StrokePoint};
 use crate::pigment::{
-    composite_pigment_over_premul, mix_linear_rgb_with_pigment, DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
+    composite_pigment_over_premul, composite_srgb_over_premul, mix_linear_rgb_with_pigment,
+    ColorMixSpace, DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
 };
 use crate::rng::SplitMix64;
 use crate::texture::{sample_brush_texture, BrushTextureKind, CustomBrushTexture, CustomBrushTip};
@@ -330,6 +331,8 @@ pub struct BrushPreset {
     pub binary_mode: bool,
     #[serde(default)]
     pub pigment_mix: f32,
+    #[serde(default)]
+    pub color_mix_space: ColorMixSpace,
     #[serde(default = "default_pigment_luminance_preserve")]
     pub pigment_luminance_preserve: f32,
     #[serde(default)]
@@ -445,6 +448,7 @@ impl BrushPreset {
             keep_opacity: false,
             binary_mode: false,
             pigment_mix: 0.0,
+            color_mix_space: ColorMixSpace::Linear,
             pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
             water_amount: 0.0,
             water_diffusion: 0.0,
@@ -990,8 +994,9 @@ impl BrushPreset {
             color_amount: 0.65,
             dilution: 0.42,
             persistence: 0.58,
-            wet_edge: 0.08,
-            pigment_mix: 0.35,
+            wet_edge: 0.0,
+            pigment_mix: 0.0,
+            color_mix_space: ColorMixSpace::Srgb,
             tool_hint: Some("watercolor".to_owned()),
             ..Self::default_pen(radius)
         }
@@ -1003,15 +1008,21 @@ impl BrushPreset {
         Self {
             id: "sai2_watercolor".to_owned(),
             name: "Pressure Watercolor".to_owned(),
+            spacing: 0.065,
+            hardness: 0.76,
+            opacity: 0.62,
+            tip_id: "round-hard".to_owned(),
             pressure_size: PressureCurve::with_gamma(0.9, 0.30, 1.0),
             pressure_opacity: PressureCurve::with_gamma(1.1, 0.16, 1.0),
             mix_pressure_floor: 0.10,
             pressure_color_load: 1.0,
             pressure_blending: 0.75,
             pressure_dilution: 0.45,
-            blending: 0.55,
+            blending: 0.62,
+            dilution: 0.40,
             color_amount: 0.8,
-            persistence: 0.72,
+            persistence: 0.74,
+            wet_edge: 0.0,
             ..Self::default_sai_watercolor_blend(radius)
         }
     }
@@ -1182,6 +1193,8 @@ pub struct BrushDab {
     pub binary_mode: bool,
     #[serde(default)]
     pub pigment_mix: f32,
+    #[serde(default)]
+    pub color_mix_space: ColorMixSpace,
     #[serde(default = "default_pigment_luminance_preserve")]
     pub pigment_luminance_preserve: f32,
     #[serde(default)]
@@ -1228,6 +1241,7 @@ impl Default for BrushDab {
             dilution: 0.0,
             binary_mode: false,
             pigment_mix: 0.0,
+            color_mix_space: ColorMixSpace::Linear,
             pigment_luminance_preserve: DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
             water_amount: 0.0,
             water_diffusion: 0.0,
@@ -2032,6 +2046,7 @@ fn make_dab(
         dilution: preset.dilution.clamp(0.0, 1.0),
         binary_mode: preset.binary_mode,
         pigment_mix: preset.pigment_mix.clamp(0.0, 1.0),
+        color_mix_space: preset.color_mix_space,
         pigment_luminance_preserve: preset.pigment_luminance_preserve.clamp(0.0, 1.0),
         water_amount: preset.water_amount.clamp(0.0, 1.0),
         water_diffusion: preset.water_diffusion.clamp(0.0, 1.0),
@@ -2275,6 +2290,7 @@ pub fn rasterize_dab_into_tile_with_version(
         && !has_dual_tip
         && !dab.binary_mode
         && dab.pigment_mix <= 1e-4
+        && dab.color_mix_space == ColorMixSpace::Linear
     {
         let solid_fill = eff_opacity >= 1.0 - 1e-6 && !erase && !lock_alpha;
         let solid_px = [
@@ -2515,6 +2531,33 @@ pub fn rasterize_dab_into_tile_with_version(
                     lock_alpha,
                     dab.pigment_mix,
                     dab.pigment_luminance_preserve,
+                );
+                row[lx] = [
+                    f32_to_u16(out[0]),
+                    f32_to_u16(out[1]),
+                    f32_to_u16(out[2]),
+                    if lock_alpha {
+                        dst[3]
+                    } else {
+                        f32_to_u16(out[3])
+                    },
+                ];
+            } else if dab.color_mix_space == ColorMixSpace::Srgb {
+                let dst_a = u16_to_f32(dst[3]);
+                if lock_alpha && dst_a <= 0.0 {
+                    continue;
+                }
+                let dst_premul = [
+                    u16_to_f32(dst[0]),
+                    u16_to_f32(dst[1]),
+                    u16_to_f32(dst[2]),
+                    dst_a,
+                ];
+                let out = composite_srgb_over_premul(
+                    dst_premul,
+                    [col_r, col_g, col_b],
+                    alpha,
+                    lock_alpha,
                 );
                 row[lx] = [
                     f32_to_u16(out[0]),

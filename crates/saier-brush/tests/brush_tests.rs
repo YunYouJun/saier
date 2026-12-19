@@ -6849,3 +6849,98 @@ fn m12_05_codex_round37_vector_stamp_v2_preserves_05px_width_over_preset_floor()
     assert!(p_legacy.legacy_dab_radius);
     assert!((p_legacy.base_radius - 1.0).abs() < 1e-6);
 }
+
+#[test]
+fn sai2_watercolor_defaults_to_rgb_mixing_without_green_shift() {
+    use saier_brush::{apply_mixing_dab, SmudgeConfig, SmudgeState};
+    use saier_scene::{f32_to_u16, u16_to_f32};
+    use std::collections::HashMap;
+
+    let sai2_wc = BrushPreset::default_sai2_watercolor(18.0);
+    let sai_blend = BrushPreset::default_sai_watercolor_blend(18.0);
+    let plain_wc = BrushPreset::default_watercolor(18.0);
+    let imported_wc = saier_brush::parse_sai2_brush_ini("type=watercolor\nsize=20", "wc", None)
+        .unwrap()
+        .preset;
+
+    assert_eq!(sai2_wc.pigment_mix, 0.0);
+    assert_eq!(sai_blend.pigment_mix, 0.0);
+    assert_eq!(plain_wc.pigment_mix, 0.0);
+    assert_eq!(imported_wc.pigment_mix, 0.0);
+    assert_eq!(sai2_wc.color_mix_space, saier_brush::ColorMixSpace::Srgb);
+    assert_eq!(sai_blend.color_mix_space, saier_brush::ColorMixSpace::Srgb);
+    assert_eq!(
+        imported_wc.color_mix_space,
+        saier_brush::ColorMixSpace::Srgb
+    );
+    assert_eq!(plain_wc.color_mix_space, saier_brush::ColorMixSpace::Linear);
+
+    let pkg_json = saier_brush::export_single_preset_package(&sai2_wc, None).unwrap();
+    let decoded = saier_brush::parse_brush_package_json(&pkg_json).unwrap();
+    assert_eq!(
+        decoded.presets[0].color_mix_space,
+        saier_brush::ColorMixSpace::Srgb
+    );
+
+    let pigment_wc = BrushPreset::default_pigment_watercolor(18.0);
+    let wet_wc = BrushPreset::default_wet_watercolor(18.0);
+    assert_eq!(pigment_wc.pigment_mix, 1.0);
+    assert_eq!(wet_wc.pigment_mix, 1.0);
+
+    let paint_blue_over_yellow = |pigment_mix: f32| -> [f32; 3] {
+        let mut tiles: HashMap<TileCoord, TileBuffer> = HashMap::new();
+        let mut base = TileBuffer::new_empty();
+        for y in 0..64 {
+            for x in 0..64 {
+                base.set_pixel(
+                    x,
+                    y,
+                    [f32_to_u16(1.0), f32_to_u16(0.85), 0, f32_to_u16(1.0)],
+                );
+            }
+        }
+        tiles.insert(TileCoord { x: 0, y: 0 }, base);
+
+        let cfg = SmudgeConfig {
+            persistence: sai2_wc.persistence,
+            strength: 0.5,
+            hardness: sai2_wc.hardness,
+            blending: sai2_wc.blending,
+            dilution: sai2_wc.dilution,
+            pigment_mix,
+            pigment_luminance_preserve: sai2_wc.pigment_luminance_preserve,
+            paint_load: [0.0, 0.15, 0.95, sai2_wc.color_amount],
+            ..SmudgeConfig::default()
+        };
+        let mut state = SmudgeState::new();
+        let dab = BrushDab {
+            x: 32.0,
+            y: 32.0,
+            radius: 14.0,
+            opacity: 0.5,
+            hardness: sai2_wc.hardness,
+            color: [0.0, 0.15, 0.95, 1.0],
+            ..BrushDab::default()
+        };
+        apply_mixing_dab(
+            &mut tiles, None, &mut state, &cfg, &dab, false, None, None, None,
+        );
+        let px = tiles
+            .get(&TileCoord { x: 0, y: 0 })
+            .unwrap()
+            .get_pixel(32, 32);
+        [u16_to_f32(px[0]), u16_to_f32(px[1]), u16_to_f32(px[2])]
+    };
+
+    let rgb_mix = paint_blue_over_yellow(sai2_wc.pigment_mix);
+    let km_mix = paint_blue_over_yellow(pigment_wc.pigment_mix);
+
+    assert!(
+        !(rgb_mix[1] > rgb_mix[0] && rgb_mix[1] > rgb_mix[2]),
+        "default SAI2 watercolor RGB mix should not be green-dominant, got {rgb_mix:?}"
+    );
+    assert!(
+        km_mix[1] > km_mix[0] && km_mix[1] > km_mix[2],
+        "pigment_watercolor KM mix should be green-dominant, got {km_mix:?}"
+    );
+}

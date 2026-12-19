@@ -257,6 +257,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         let pm_u8 = (dab.flags >> 8u) & 0xffu;
+        let srgb_mix = (dab.flags & 0x80u) != 0u;
         if (is_erase) {
             let keep = 1.0 - alpha;
             dst = dst * keep;
@@ -273,6 +274,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 lock_alpha,
                 pigment_mix,
                 lum_preserve,
+            );
+        } else if (srgb_mix) {
+            if (lock_alpha && dst.a <= 0.0) {
+                continue;
+            }
+            dst = composite_srgb_over_premul(
+                dst,
+                vec3<f32>(dab.r, dab.g, dab.b),
+                alpha,
+                lock_alpha,
             );
         } else {
             let src_rgb = clamp(vec3<f32>(dab.r, dab.g, dab.b), vec3<f32>(0.0), vec3<f32>(1.0)) * alpha;

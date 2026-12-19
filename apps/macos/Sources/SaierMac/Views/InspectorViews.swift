@@ -154,6 +154,7 @@ private struct BrushInspectorView: View {
     var model: StudioModel
     @State private var builtinPresetsExpanded = true
     @State private var wetMixPro = false
+    @State private var lastOpticalPigmentMix: Float = 1.0
     @State private var renamePresetText = ""
     @State private var renamePresetTargetId: String? = nil
     @State private var groupEditPresetId: String? = nil
@@ -539,6 +540,48 @@ private struct BrushInspectorView: View {
             }
             percent("色延伸", "Persistence", snap.watercolorPersistence, model.setWatercolorPersistence)
 
+            let currentMixMode: String = snap.brushPigmentMix > 0.0001
+                ? "optical"
+                : (snap.brushColorMixSpace == "srgb" ? "srgb" : "linear")
+            HStack(spacing: MacSpacing.xs) {
+                Text(L10n.pick(isZh, "混色模式", "Mix Mode"))
+                    .font(MacTypography.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: MacSpacing.xxs)
+                Picker(
+                    L10n.pick(isZh, "混色模式", "Mix Mode"),
+                    selection: Binding(
+                        get: { currentMixMode },
+                        set: { mode in
+                            switch mode {
+                            case "srgb":
+                                model.setBrushPigmentMix(0)
+                                model.setBrushColorMixSpace("srgb")
+                            case "optical":
+                                model.setBrushPigmentMix(max(0.15, min(1.0, lastOpticalPigmentMix)))
+                            default:
+                                model.setBrushPigmentMix(0)
+                                model.setBrushColorMixSpace("linear")
+                            }
+                        }
+                    )
+                ) {
+                    Text(L10n.pick(isZh, "SAI2 经典", "SAI2")).tag("srgb")
+                    Text(L10n.pick(isZh, "线性", "Linear")).tag("linear")
+                    Text(L10n.pick(isZh, "光学", "Optical")).tag("optical")
+                }
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .labelsHidden()
+                .fixedSize()
+            }
+            if snap.brushPigmentMix > 0.0001 {
+                percent("光学强度", "Optical Mix", snap.brushPigmentMix) { v in
+                    if v > 0.0001 { lastOpticalPigmentMix = max(0.15, min(1.0, v)) }
+                    model.setBrushPigmentMix(v)
+                }
+            }
+
             if compactOnly {
                 Toggle(
                     L10n.pick(isZh, "保持不透明度", "Keep Opacity"),
@@ -586,7 +629,6 @@ private struct BrushInspectorView: View {
                             set: { model.setSmudgeSampleAllLayers($0) }
                         )
                     )
-                    percent("光学颜料混色 (KM)", "Pigment Mix (KM)", snap.brushPigmentMix, model.setBrushPigmentMix)
                     if snap.brushPigmentMix > 0.0001 {
                         percent("光学亮度保持", "Pigment Luminance", snap.brushPigmentLuminancePreserve, model.setBrushPigmentLuminancePreserve)
                     }

@@ -127,6 +127,8 @@ impl GpuMediaPhysicsPipelines {
             label: Some("saier-media-physics-wgsl"),
             source: wgpu::ShaderSource::Wgsl(
                 concat!(
+                    include_str!("shaders/color_common.wgsl"),
+                    "\n",
                     include_str!("shaders/pigment_common.wgsl"),
                     "\n",
                     include_str!("shaders/media_physics.wgsl"),

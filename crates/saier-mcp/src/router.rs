@@ -2326,6 +2326,7 @@ impl McpToolRouter {
                 dilution: preset.dilution,
                 keep_opacity: preset.keep_opacity,
                 pigment_mix: preset.pigment_mix,
+                color_mix_space: preset.color_mix_space,
                 pigment_luminance_preserve: preset.pigment_luminance_preserve,
                 paint_load,
             }

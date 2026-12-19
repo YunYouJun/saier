@@ -5,8 +5,8 @@ use thiserror::Error;
 use wgpu::util::DeviceExt;
 
 use saier_brush::{
-    touched_tile_range_for_dab, BrushDab, BrushTextureKind, CustomBrushTexture, CustomBrushTip,
-    SmudgeConfig,
+    touched_tile_range_for_dab, BrushDab, BrushTextureKind, ColorMixSpace, CustomBrushTexture,
+    CustomBrushTip, SmudgeConfig,
 };
 use saier_scene::{
     downsample_rgba8_area, f32_to_u16, gamut_to_gamut_matrix, linear_to_srgb_u8,
@@ -186,6 +186,7 @@ impl GpuLiveDab {
         let flags = texture_kind_code(dab.texture_kind)
             | ((dab.binary_mode as u32) << 4)
             | dual_blend_bits
+            | ((matches!(dab.color_mix_space, ColorMixSpace::Srgb) as u32) << 7)
             | (pm_q << 8)
             | (lp_q << 16)
             | dual_str_q;
@@ -482,6 +483,8 @@ impl GpuEngine {
             label: Some("saier-brush-stamp-wgsl"),
             source: wgpu::ShaderSource::Wgsl(
                 concat!(
+                    include_str!("shaders/color_common.wgsl"),
+                    "\n",
                     include_str!("shaders/pigment_common.wgsl"),
                     "\n",
                     include_str!("shaders/brush_tex_common.wgsl"),
@@ -1771,6 +1774,7 @@ impl PhysicalAtlasGpu {
 
 /// Interactive canvas viewport renderer compositing committed canvas + GPU live stroke + Active Overlay + AI Proposal.
 pub struct PresentRenderer {
+    device: wgpu::Device,
     pipeline: wgpu::RenderPipeline,
     mipmap_tex_bgl_srgb: wgpu::BindGroupLayout,
     mipmap_tex_bgl_f16: wgpu::BindGroupLayout,
@@ -1853,24 +1857,24 @@ impl PresentRenderer {
             "saier-overlay-tex",
             true,
             mipmap_tex_bgl_srgb,
-            w,
-            h,
+            1,
+            1,
         );
         let proposal_tex = MipmappedLayerTexture::new(
             device,
             "saier-proposal-tex",
             true,
             mipmap_tex_bgl_srgb,
-            w,
-            h,
+            1,
+            1,
         );
         let live_stroke = MipmappedLayerTexture::new(
             device,
             "saier-live-stroke-tex",
             false,
             mipmap_tex_bgl_f16,
-            w,
-            h,
+            1,
+            1,
         );
         PresentLayerTextures {
             committed_tex,
@@ -2431,6 +2435,7 @@ impl PresentRenderer {
         });
 
         Self {
+            device: device.clone(),
             pipeline,
             mipmap_tex_bgl_srgb,
             mipmap_tex_bgl_f16,
@@ -2887,6 +2892,136 @@ impl PresentRenderer {
         self.live_stroke_has_content
     }
 
+    #[doc(hidden)]
+    #[must_use]
+    pub fn allocated_layer_dimensions_for_test(&self) -> [(u32, u32); 4] {
+        [
+            (
+                self.committed_tex.texture.width(),
+                self.committed_tex.texture.height(),
+            ),
+            (
+                self.overlay_tex.texture.width(),
+                self.overlay_tex.texture.height(),
+            ),
+            (
+                self.proposal_tex.texture.width(),
+                self.proposal_tex.texture.height(),
+            ),
+            (
+                self.live_stroke.texture.width(),
+                self.live_stroke.texture.height(),
+            ),
+        ]
+    }
+
+    fn rebuild_present_bind_group(&mut self) {
+        self.bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("saier-present-bg"),
+            layout: &self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&self.committed_tex.full_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&self.overlay_tex.full_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&self.proposal_tex.full_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&self.live_stroke.full_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&self.physical_atlas.array_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: self.physical_atlas.page_table_buf.as_entire_binding(),
+                },
+            ],
+        });
+    }
+
+    fn ensure_overlay_allocated(&mut self) {
+        if self.overlay_tex.texture.width() != self.layer_width
+            || self.overlay_tex.texture.height() != self.layer_height
+        {
+            self.overlay_tex = MipmappedLayerTexture::new(
+                &self.device,
+                "saier-overlay-tex",
+                true,
+                &self.mipmap_tex_bgl_srgb,
+                self.layer_width,
+                self.layer_height,
+            );
+            self.rebuild_present_bind_group();
+        }
+    }
+
+    fn ensure_proposal_allocated(&mut self) {
+        if self.proposal_tex.texture.width() != self.layer_width
+            || self.proposal_tex.texture.height() != self.layer_height
+        {
+            self.proposal_tex = MipmappedLayerTexture::new(
+                &self.device,
+                "saier-proposal-tex",
+                true,
+                &self.mipmap_tex_bgl_srgb,
+                self.layer_width,
+                self.layer_height,
+            );
+            self.rebuild_present_bind_group();
+        }
+    }
+
+    fn shrink_proposal_placeholder(&mut self) {
+        if (self.layer_width > 1 || self.layer_height > 1)
+            && (self.proposal_tex.texture.width() > 1 || self.proposal_tex.texture.height() > 1)
+        {
+            self.proposal_tex = MipmappedLayerTexture::new(
+                &self.device,
+                "saier-proposal-tex",
+                true,
+                &self.mipmap_tex_bgl_srgb,
+                1,
+                1,
+            );
+            self.rebuild_present_bind_group();
+        }
+    }
+
+    fn ensure_live_stroke_allocated(&mut self) {
+        if self.live_stroke.texture.width() != self.layer_width
+            || self.live_stroke.texture.height() != self.layer_height
+        {
+            self.live_stroke = MipmappedLayerTexture::new(
+                &self.device,
+                "saier-live-stroke-tex",
+                false,
+                &self.mipmap_tex_bgl_f16,
+                self.layer_width,
+                self.layer_height,
+            );
+            self.live_stroke_bounds = None;
+            self.live_stroke_has_content = false;
+            self.rebuild_present_bind_group();
+        }
+    }
+
     /// Recreates internal canvas textures and bind group when the document dimensions change.
     /// Returns `Ok(true)` if textures were recreated, `Ok(false)` if unchanged, or `Err` if bounds exceed device limits.
     fn resize_canvas_inner(
@@ -3169,6 +3304,7 @@ impl PresentRenderer {
             label: Some("saier-live-stroke-test"),
         });
         if !dabs.is_empty() {
+            self.ensure_live_stroke_allocated();
             if dabs.len() > self.live_dab_instance_cap {
                 let next_cap = dabs.len().next_power_of_two().max(1024);
                 self.live_dab_instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -3593,6 +3729,7 @@ impl PresentRenderer {
         session: &mut GpuTransformPreviewSession,
         uniforms: GpuTransformUniformData,
     ) {
+        self.ensure_overlay_allocated();
         if let Some(rect) =
             session.record_preview(encoder, uniforms, &self.overlay_tex.mip_write_views[0])
         {
@@ -3612,6 +3749,11 @@ impl PresentRenderer {
         encoder: &mut wgpu::CommandEncoder,
         session: &mut GpuTransformPreviewSession,
     ) {
+        if self.overlay_tex.texture.width() != self.layer_width
+            || self.overlay_tex.texture.height() != self.layer_height
+        {
+            return;
+        }
         if let Some(rect) = session.record_clear(
             encoder,
             (self.layer_width, self.layer_height),
@@ -3791,6 +3933,7 @@ impl PresentRenderer {
             .mark_full_dirty(self.canvas_width, self.canvas_height);
 
         if !dabs.is_empty() {
+            self.ensure_live_stroke_allocated();
             if dabs.len() > self.live_dab_instance_cap {
                 let next_cap = dabs.len().next_power_of_two().max(1024);
                 self.live_dab_instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -4099,6 +4242,13 @@ enum LayerSlot {
     Proposal,
 }
 
+fn is_all_zero_rgba(bytes: &[u8]) -> bool {
+    let (prefix, aligned, suffix) = bytemuck::pod_align_to::<u8, u64>(bytes);
+    prefix.iter().all(|&b| b == 0)
+        && aligned.iter().all(|&w| w == 0)
+        && suffix.iter().all(|&b| b == 0)
+}
+
 impl PresentRenderer {
     fn upload_layer_full(&mut self, queue: &wgpu::Queue, slot: LayerSlot, rgba: &[u8]) {
         let lw = self.layer_width;
@@ -4107,14 +4257,34 @@ impl PresentRenderer {
         let ch = self.canvas_height;
         let layer_bytes = (lw as usize) * (lh as usize) * 4;
         let canvas_bytes = (cw as usize) * (ch as usize) * 4;
+        if rgba.len() != layer_bytes && rgba.len() != canvas_bytes {
+            return;
+        }
+        match slot {
+            LayerSlot::Committed => {}
+            LayerSlot::Overlay => {
+                if is_all_zero_rgba(rgba)
+                    && (self.overlay_tex.texture.width() != lw
+                        || self.overlay_tex.texture.height() != lh)
+                {
+                    return;
+                }
+                self.ensure_overlay_allocated();
+            }
+            LayerSlot::Proposal => {
+                if is_all_zero_rgba(rgba) {
+                    self.shrink_proposal_placeholder();
+                    return;
+                }
+                self.ensure_proposal_allocated();
+            }
+        }
         let downsampled;
         let src: &[u8] = if rgba.len() == layer_bytes {
             rgba
-        } else if rgba.len() == canvas_bytes {
+        } else {
             downsampled = downsample_rgba8_area(rgba, cw, ch, lw, lh);
             &downsampled
-        } else {
-            return;
         };
         premultiply_srgb_rgba8(src, &mut self.upload_scratch);
         let tex = match slot {
@@ -4141,6 +4311,27 @@ impl PresentRenderer {
         let lh = self.layer_height;
         let cw = self.canvas_width;
         let ch = self.canvas_height;
+        match slot {
+            LayerSlot::Committed => {}
+            LayerSlot::Overlay => {
+                if is_all_zero_rgba(rgba)
+                    && (self.overlay_tex.texture.width() != lw
+                        || self.overlay_tex.texture.height() != lh)
+                {
+                    return;
+                }
+                self.ensure_overlay_allocated();
+            }
+            LayerSlot::Proposal => {
+                if is_all_zero_rgba(rgba)
+                    && (self.proposal_tex.texture.width() != lw
+                        || self.proposal_tex.texture.height() != lh)
+                {
+                    return;
+                }
+                self.ensure_proposal_allocated();
+            }
+        }
         if lw == cw && lh == ch {
             premultiply_srgb_rgba8(rgba, &mut self.upload_scratch);
             let tex = match slot {
@@ -4434,6 +4625,7 @@ impl PresentFrame<'_> {
             }
             return;
         }
+        self.renderer.ensure_live_stroke_allocated();
         if dabs.len() > self.renderer.live_dab_instance_cap {
             let next_cap = dabs.len().next_power_of_two().max(1024);
             self.renderer.live_dab_instance_buf = device.create_buffer(&wgpu::BufferDescriptor {

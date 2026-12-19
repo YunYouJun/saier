@@ -9753,7 +9753,7 @@ fn pressure_mix_freezes_at_pen_down_and_replays_variable_pressure() {
             );
             ctrl.apply_action(StudioAction::SetBrushColorAmount(0.0), w, h);
             ctrl.apply_action(StudioAction::SetWatercolorDilution(1.0), w, h);
-            ctrl.apply_action(StudioAction::SetBrushPigmentMix(0.0), w, h);
+            ctrl.apply_action(StudioAction::SetBrushPigmentMix(1.0), w, h);
             ctrl.apply_action(StudioAction::SetBrushBlending(0.0), w, h);
         }
         for (i, pressure) in [0.4, 0.8, 1.0, 0.6, 0.2].into_iter().enumerate() {
@@ -18002,4 +18002,359 @@ fn m12_05_codex_round37_vector_strokes_share_custom_tip_and_texture_arcs() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn color_mix_space_persists_per_tool_differs_from_linear_and_replays() {
+    use saier_brush::ColorMixSpace;
+    use saier_timelapse::{TrajectoryRecorder, TrajectoryReplayOptions};
+
+    let run = |space: ColorMixSpace| -> ([u8; 4], [u8; 4]) {
+        let mut ctrl = StudioController::new();
+        let (w, h) = (800.0, 600.0);
+        ctrl.apply_action(
+            StudioAction::NewCanvas {
+                width: 128,
+                height: 128,
+            },
+            w,
+            h,
+        );
+        ctrl.set_gpu_live_stroke_enabled(false);
+        ctrl.apply_action(StudioAction::SetRadius(80.0), w, h);
+        ctrl.apply_action(StudioAction::SetHardness(1.0), w, h);
+        ctrl.apply_action(StudioAction::SetOpacity(1.0), w, h);
+        ctrl.apply_action(StudioAction::SetColor([1.0, 1.0, 0.0, 1.0]), w, h);
+        let [cx, cy] = ctrl.doc_to_screen(64.0, 64.0);
+        ctrl.begin_pointer(cx, cy, 1.0, 0.0);
+        ctrl.end_pointer();
+
+        ctrl.apply_action(
+            StudioAction::SelectBuiltinBrushPreset("sai2_watercolor".into()),
+            w,
+            h,
+        );
+        assert_eq!(ctrl.view_model().brush_color_mix_space, ColorMixSpace::Srgb);
+        ctrl.apply_action(StudioAction::SetBrushColorMixSpace(space), w, h);
+        ctrl.apply_action(StudioAction::SetBrushPigmentMix(0.0), w, h);
+        ctrl.apply_action(StudioAction::SetBrushBlending(0.0), w, h);
+        ctrl.apply_action(StudioAction::SetBrushColorAmount(1.0), w, h);
+        ctrl.apply_action(StudioAction::SetWatercolorDilution(0.0), w, h);
+        ctrl.apply_action(StudioAction::SetOpacity(0.5), w, h);
+        ctrl.apply_action(StudioAction::SetHardness(1.0), w, h);
+        ctrl.apply_action(StudioAction::SetRadius(24.0), w, h);
+        ctrl.apply_action(StudioAction::SetColor([0.0, 0.0, 1.0, 1.0]), w, h);
+
+        // Verify per-tool profile persistence across tool switch.
+        ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Pen), w, h);
+        assert_eq!(
+            ctrl.view_model().brush_color_mix_space,
+            ColorMixSpace::Linear
+        );
+        ctrl.apply_action(StudioAction::SelectTool(ActiveTool::Watercolor), w, h);
+        assert_eq!(ctrl.view_model().brush_color_mix_space, space);
+
+        ctrl.begin_pointer(cx, cy, 1.0, 10.0);
+        ctrl.end_pointer();
+
+        let live = ctrl.composite_committed_rgba().unwrap();
+        let mut rec = TrajectoryRecorder::new();
+        rec.replace_strokes(ctrl.trajectory_strokes_for_test().to_vec());
+        let replay = rec.render_replay_rgba_with_options(
+            128,
+            128,
+            1.0,
+            TrajectoryReplayOptions {
+                paper_rgba: [255, 255, 255, 255],
+                show_cursor: false,
+                include_hover: false,
+                animate_fills: false,
+            },
+        );
+        (
+            rgba_pixel_at(&live, 128, 64, 64),
+            rgba_pixel_at(&replay, 128, 64, 64),
+        )
+    };
+
+    let (srgb_live, srgb_replay) = run(ColorMixSpace::Srgb);
+    let (lin_live, lin_replay) = run(ColorMixSpace::Linear);
+
+    // Neither mode should shift blue+yellow toward green.
+    assert!(!(srgb_live[1] > srgb_live[0] + 4 && srgb_live[1] > srgb_live[2] + 4));
+    assert!(!(lin_live[1] > lin_live[0] + 4 && lin_live[1] > lin_live[2] + 4));
+
+    // sRGB (SAI2) mixing differs noticeably from linear light mixing.
+    let diff = srgb_live[0].abs_diff(lin_live[0]);
+    assert!(
+        diff >= 15,
+        "expected visible difference between sRGB and linear mix: srgb={srgb_live:?}, lin={lin_live:?}"
+    );
+
+    // Timelapse replay matches live canvas within quantization tolerance.
+    for ch in 0..3 {
+        assert!(
+            srgb_live[ch].abs_diff(srgb_replay[ch]) <= 4,
+            "sRGB replay mismatch: live={srgb_live:?}, replay={srgb_replay:?}"
+        );
+        assert!(
+            lin_live[ch].abs_diff(lin_replay[ch]) <= 4,
+            "linear replay mismatch: live={lin_live:?}, replay={lin_replay:?}"
+        );
+    }
+}
+
+#[test]
+fn watercolor_mix_modes_visual_comparison() {
+    use saier_brush::ColorMixSpace;
+    use saier_scene::srgb_to_linear_f32;
+
+    let srgb_to_lin = |r: u8, g: u8, b: u8| -> [f32; 4] {
+        [
+            srgb_to_linear_f32(f32::from(r) / 255.0),
+            srgb_to_linear_f32(f32::from(g) / 255.0),
+            srgb_to_linear_f32(f32::from(b) / 255.0),
+            1.0,
+        ]
+    };
+
+    #[derive(Clone, Copy)]
+    struct PanelCfg {
+        name: &'static str,
+        preset_id: &'static str,
+        space: ColorMixSpace,
+        pigment_mix: f32,
+    }
+
+    let panels = [
+        PanelCfg {
+            name: "sai2_srgb_calibrated",
+            preset_id: "sai2_watercolor",
+            space: ColorMixSpace::Srgb,
+            pigment_mix: 0.0,
+        },
+        PanelCfg {
+            name: "linear_default",
+            preset_id: "sai2_watercolor",
+            space: ColorMixSpace::Linear,
+            pigment_mix: 0.0,
+        },
+        PanelCfg {
+            name: "optical_km_1.0",
+            preset_id: "sai2_watercolor",
+            space: ColorMixSpace::Linear,
+            pigment_mix: 1.0,
+        },
+        PanelCfg {
+            name: "sai_watercolor_blend",
+            preset_id: "sai_watercolor_blend",
+            space: ColorMixSpace::Srgb,
+            pigment_mix: 0.0,
+        },
+    ];
+
+    let stroke = |ctrl: &mut StudioController, pts: &[(f32, f32, f32)], t_base: f64| {
+        for (i, &(dx, dy, p)) in pts.iter().enumerate() {
+            let [sx, sy] = ctrl.doc_to_screen(dx, dy);
+            let t = t_base + (i as f64) * 16.0;
+            if i == 0 {
+                ctrl.begin_pointer(sx, sy, p, t);
+            } else {
+                ctrl.move_pointer(sx, sy, p, t);
+            }
+        }
+        ctrl.end_pointer();
+    };
+
+    let setup_wc = |ctrl: &mut StudioController, cfg: PanelCfg, radius: f32| {
+        let (vw, vh) = (800.0, 600.0);
+        ctrl.apply_action(
+            StudioAction::SelectBuiltinBrushPreset(cfg.preset_id.into()),
+            vw,
+            vh,
+        );
+        ctrl.apply_action(StudioAction::SetBrushColorMixSpace(cfg.space), vw, vh);
+        ctrl.apply_action(StudioAction::SetBrushPigmentMix(cfg.pigment_mix), vw, vh);
+        ctrl.apply_action(StudioAction::SetRadius(radius), vw, vh);
+        ctrl.apply_action(StudioAction::SetStabilizerLevel(0), vw, vh);
+    };
+
+    let pw = 320u32;
+    let ph_top = 320u32;
+    let ph_bot = 160u32;
+    let total_w = pw * panels.len() as u32;
+    let total_h = ph_top + ph_bot;
+    let mut sheet = vec![255u8; (total_w * total_h * 4) as usize];
+
+    let mut sat_overlaps = Vec::new();
+
+    for (pi, &cfg) in panels.iter().enumerate() {
+        // Row 1: pastel blue + cream yellow overlapping composition matching reference image.
+        let mut c1 = StudioController::new();
+        c1.apply_action(
+            StudioAction::NewCanvas {
+                width: pw,
+                height: ph_top,
+            },
+            800.0,
+            600.0,
+        );
+        c1.set_gpu_live_stroke_enabled(false);
+        setup_wc(&mut c1, cfg, 48.0);
+        c1.apply_action(
+            StudioAction::SetColor(srgb_to_lin(120, 190, 255)),
+            800.0,
+            600.0,
+        );
+        stroke(
+            &mut c1,
+            &[
+                (105.0, 58.0, 0.55),
+                (96.0, 132.0, 0.62),
+                (112.0, 200.0, 0.52),
+            ],
+            0.0,
+        );
+        stroke(
+            &mut c1,
+            &[
+                (132.0, 96.0, 0.48),
+                (156.0, 152.0, 0.56),
+                (144.0, 212.0, 0.50),
+            ],
+            120.0,
+        );
+        c1.apply_action(
+            StudioAction::SetColor(srgb_to_lin(255, 232, 175)),
+            800.0,
+            600.0,
+        );
+        stroke(
+            &mut c1,
+            &[
+                (228.0, 256.0, 0.55),
+                (212.0, 180.0, 0.60),
+                (192.0, 138.0, 0.50),
+            ],
+            260.0,
+        );
+        stroke(
+            &mut c1,
+            &[
+                (198.0, 224.0, 0.46),
+                (168.0, 174.0, 0.50),
+                (148.0, 132.0, 0.45),
+            ],
+            380.0,
+        );
+        let top_rgba = c1.composite_committed_rgba().unwrap();
+        let px_blue = rgba_pixel_at(&top_rgba, pw, 96, 132);
+        let px_mix = rgba_pixel_at(&top_rgba, pw, 156, 168);
+        let px_yellow = rgba_pixel_at(&top_rgba, pw, 220, 220);
+
+        for y in 0..ph_top {
+            for x in 0..pw {
+                let src_i = ((y * pw + x) * 4) as usize;
+                let dst_i = ((y * total_w + (pi as u32 * pw + x)) * 4) as usize;
+                sheet[dst_i..dst_i + 4].copy_from_slice(&top_rgba[src_i..src_i + 4]);
+            }
+        }
+
+        // Row 2: saturated yellow base + saturated blue sweep diagnostic strip.
+        let mut c2 = StudioController::new();
+        c2.apply_action(
+            StudioAction::NewCanvas {
+                width: pw,
+                height: ph_bot,
+            },
+            800.0,
+            600.0,
+        );
+        c2.set_gpu_live_stroke_enabled(false);
+        c2.apply_action(StudioAction::SetRadius(52.0), 800.0, 600.0);
+        c2.apply_action(StudioAction::SetHardness(0.95), 800.0, 600.0);
+        c2.apply_action(StudioAction::SetOpacity(1.0), 800.0, 600.0);
+        c2.apply_action(
+            StudioAction::SetColor(srgb_to_lin(255, 230, 0)),
+            800.0,
+            600.0,
+        );
+        stroke(&mut c2, &[(88.0, 80.0, 1.0), (168.0, 80.0, 1.0)], 0.0);
+
+        setup_wc(&mut c2, cfg, 36.0);
+        c2.apply_action(
+            StudioAction::SetColor(srgb_to_lin(0, 32, 255)),
+            800.0,
+            600.0,
+        );
+        stroke(
+            &mut c2,
+            &[
+                (236.0, 80.0, 0.85),
+                (186.0, 80.0, 0.70),
+                (144.0, 80.0, 0.60),
+            ],
+            120.0,
+        );
+        let bot_rgba = c2.composite_committed_rgba().unwrap();
+        let px_sat_mix = rgba_pixel_at(&bot_rgba, pw, 152, 80);
+        sat_overlaps.push(px_sat_mix);
+
+        for y in 0..ph_bot {
+            for x in 0..pw {
+                let src_i = ((y * pw + x) * 4) as usize;
+                let dst_i = (((ph_top + y) * total_w + (pi as u32 * pw + x)) * 4) as usize;
+                sheet[dst_i..dst_i + 4].copy_from_slice(&bot_rgba[src_i..src_i + 4]);
+            }
+        }
+
+        eprintln!(
+            "[wc_compare] {:22} | pastel blue={:?} mix={:?} yellow={:?} | sat_mix={:?}",
+            cfg.name, px_blue, px_mix, px_yellow, px_sat_mix
+        );
+    }
+
+    // Draw subtle vertical dividers between panels and horizontal divider between rows.
+    for x in (pw..total_w).step_by(pw as usize) {
+        for y in 0..total_h {
+            let i = ((y * total_w + x) * 4) as usize;
+            sheet[i..i + 4].copy_from_slice(&[225, 225, 230, 255]);
+        }
+    }
+    for x in 0..total_w {
+        let i = ((ph_top * total_w + x) * 4) as usize;
+        sheet[i..i + 4].copy_from_slice(&[225, 225, 230, 255]);
+    }
+
+    if let Some(out_path) = std::env::var_os("SAIER_WC_COMPARE_OUT") {
+        let png = saier_mcp::encode_rgba_to_png(&sheet, total_w, total_h).unwrap();
+        if let Some(parent) = std::path::Path::new(&out_path).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(&out_path, png).unwrap();
+    }
+
+    // Numerical invariants:
+    let (srgb_sat, lin_sat, km_sat) = (sat_overlaps[0], sat_overlaps[1], sat_overlaps[2]);
+    assert!(
+        !(srgb_sat[1] > srgb_sat[0].saturating_add(12)
+            && srgb_sat[1] > srgb_sat[2].saturating_add(12)),
+        "SAI2 sRGB saturated overlap must not be green-dominant: {srgb_sat:?}"
+    );
+    assert!(
+        !(lin_sat[1] > lin_sat[0].saturating_add(12) && lin_sat[1] > lin_sat[2].saturating_add(12)),
+        "Linear saturated overlap must not be green-dominant: {lin_sat:?}"
+    );
+    assert!(
+        km_sat[1] > km_sat[0].saturating_add(40)
+            && km_sat[1] > km_sat[2].saturating_add(40)
+            && km_sat[1] > srgb_sat[1].saturating_add(15),
+        "Optical KM saturated overlap must be strongly green-dominant: km={km_sat:?} vs srgb={srgb_sat:?}"
+    );
+    let luma =
+        |px: [u8; 4]| u32::from(px[0]) * 213 + u32::from(px[1]) * 715 + u32::from(px[2]) * 72;
+    assert!(
+        luma(srgb_sat) < luma(lin_sat),
+        "SAI2 sRGB saturated mix ({srgb_sat:?}) should be darker/softer than Linear ({lin_sat:?})"
+    );
 }

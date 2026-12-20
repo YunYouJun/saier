@@ -23,13 +23,13 @@ title: 客户端下载 (Saier Studio)
 
 在目标 `studio-v*` 版本的资产列表中，按系统选择下列安装包。macOS 仅发布旗舰原生版 `Saier.app`（Apple Silicon · macOS 15+）。
 
-| 平台 / 组件                       | 产物文件名                                                                  | 说明                                                                                                                                   |
-| --------------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| **macOS 原生版（Apple Silicon）** | `Saier-Native-macos-arm64.dmg` / `.zip`                                     | macOS 15 或更新版本，SwiftUI + AppKit + Metal。源码构建的 App 名为 `SaierNative.app`。                                                 |
-| **Windows (`x86_64`)**            | `Saier-Studio-windows-x86_64-setup.exe` / `Saier-Studio-windows-x86_64.zip` | NSIS 安装包注册 `.saier` / `.saierbrush` / `.psd` / `.sai2` 文件关联。便携版解压后将 `saier-studio.exe` 与 `SDL3.dll` 保留在同一目录。 |
-| **Linux 无头 CLI / MCP**          | `saier-studio-cli-linux-x86_64.tar.gz`                                      | 命令行引擎，运行 `saier-studio mcp-stdio` 可使用 22 个原生 MCP 工具。                                                                  |
-| **Windows 无头 CLI / MCP**        | `saier-studio-cli-windows-x86_64.zip`                                       | Windows 命令行引擎与无头 MCP 服务。                                                                                                    |
-| **Blender Bridge**                | `saier-studio-blender-bridge.zip`                                           | Blender 5.2 LTS 桥接扩展，可实时同步相机透视与深度、遮罩通道。                                                                         |
+| 平台 / 组件                       | 产物文件名                                                                  | 说明                                                                                                                                                                                          |
+| --------------------------------- | --------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **macOS 原生版（Apple Silicon）** | `Saier-Native-macos-arm64.dmg` / `.zip`                                     | macOS 15 或更新版本，SwiftUI + AppKit + Metal。源码构建的 App 名为 `SaierNative.app`。                                                                                                        |
+| **Windows (`x86_64`)**            | `Saier-Studio-windows-x86_64-setup.exe` / `Saier-Studio-windows-x86_64.zip` | 原生自包含 WinUI 3 + DX12（`SaierWin.exe` + `saier_studio_ffi.dll`）。NSIS 安装包注册 `.saier` / `.saierbrush` / `.psd` / `.sai2` 文件关联。便携版请完整解压到同一目录后运行 `SaierWin.exe`。 |
+| **Linux 无头 CLI / MCP**          | `saier-studio-cli-linux-x86_64.tar.gz`                                      | 命令行引擎，运行 `saier-studio mcp-stdio` 可使用 22 个原生 MCP 工具。                                                                                                                         |
+| **Windows 无头 CLI / MCP**        | `saier-studio-cli-windows-x86_64.zip`                                       | Windows 命令行引擎与无头 MCP 服务。                                                                                                                                                           |
+| **Blender Bridge**                | `saier-studio-blender-bridge.zip`                                           | Blender 5.2 LTS 桥接扩展，可实时同步相机透视与深度、遮罩通道。                                                                                                                                |
 
 桌面安装包均使用 Rust 绘画引擎，不打包 Electron 或静态 FFmpeg。各版本的大小和校验值以下载页与发行清单为准。
 
@@ -55,9 +55,9 @@ Get-FileHash .\Saier-Studio-windows-x86_64.zip -Algorithm SHA256
 ## 从源码构建与运行
 
 ```bash
-# 1. 运行跨平台桌面版（Rust + SDL3 + wgpu + egui）
+# 1. 运行跨平台源码壳（Rust + SDL3 + wgpu + egui）
 pnpm studio:desktop
-# Windows 源码运行或打包便携 .zip + NSIS setup.exe：
+# Windows 原生 WinUI 3 源码运行或打包自包含便携 .zip + NSIS setup.exe：
 pnpm studio:win:desktop
 pnpm studio:win:bundle
 

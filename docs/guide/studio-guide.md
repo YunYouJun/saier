@@ -6,12 +6,13 @@ title: Saier Studio 桌面端使用指南
 
 **Saier Studio** 是云绘的高性能原生桌面端（Rust + `wgpu`），专为高帧率数位板手绘、大画布创作、离线工程与 AI 原生协同打造。
 
-## 两种桌面形态
+## 桌面端架构与形态
 
-| 形态                                                | 适用平台与分发方式                                                  | 技术栈与特点                                                                            |
-| --------------------------------------------------- | ------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| **跨平台桌面端 (`Saier.app` / `saier-studio.exe`)** | GitHub Releases 预构建 macOS (`arm64`) 与 Windows (`x86_64`) 安装包 | Rust + `SDL3` 原生数位板采集 + `wgpu`（Metal / Vulkan / DX12）+ `egui` 工作台           |
-| **macOS 原生壳 (`SaierNative.app`)**                | 源码运行或打包（`apps/macos` + `saier-studio-ffi`）                 | SwiftUI + AppKit 原生 `NSApp.mainMenu`、悬浮 `NSPanel` 工具窗与 `CAMetalLayer` / `wgpu` |
+| 形态                                      | 适用平台与分发方式                                                 | 技术栈与特点                                                                            |
+| ----------------------------------------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------- |
+| **macOS 旗舰 (`Saier.app`)**              | GitHub Releases 预构建 macOS (`arm64`) 安装包（`apps/macos`）      | SwiftUI + AppKit 原生 `NSApp.mainMenu`、悬浮 `NSPanel` 工具窗与 `CAMetalLayer` / `wgpu` |
+| **Windows 旗舰 (`SaierWin.exe`)**         | GitHub Releases 自包含 Windows (`x86_64`) 安装包（`apps/windows`） | WinUI 3 + Fluent 2 + DX12 `SwapChainPanel`、240Hz+ 独立输入线程与 Wintab 回退           |
+| **Linux / 跨平台源码壳 (`saier-studio`)** | 源码构建及无头 CLI / MCP 发布（`crates/saier-studio`）             | Rust + `SDL3` 原生数位板采集 + `wgpu`（Metal / Vulkan / DX12）+ `egui` 工作台           |
 
 安装方式见 [客户端下载 (Saier Studio)](/guide/download)。
 

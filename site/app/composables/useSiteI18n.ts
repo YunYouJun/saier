@@ -585,8 +585,8 @@ const messages: Record<SiteLocale, SiteMessages> = {
       webColumn: 'Web Preview (Iterating)',
       windowsCliLabel: 'Windows x64 CLI / MCP',
       windowsLabel: 'Windows (x86_64)',
-      windowsSmartScreenTip: 'Windows 0.4.0 has no embedded publisher signature. Follow the code signing policy to verify downloads. Extract the entire portable ZIP and keep SDL3.dll beside the app.',
-      windowsSubtitle: 'Portable desktop archive (saier-studio.exe + SDL3.dll)',
+      windowsSmartScreenTip: 'Windows 0.4.0 has no embedded publisher signature. Follow the code signing policy to verify downloads. Extract the entire portable ZIP into one folder before running SaierWin.exe.',
+      windowsSubtitle: 'Native WinUI 3 + DX12 installer / self-contained portable ZIP',
     },
     downloadPage: {
       allPlatformsTitle: 'Desktop Clients',
@@ -1274,8 +1274,8 @@ const messages: Record<SiteLocale, SiteMessages> = {
       webColumn: 'Web 迭代预览版（未正式公开）',
       windowsCliLabel: 'Windows x64 CLI / MCP',
       windowsLabel: 'Windows (x86_64)',
-      windowsSmartScreenTip: 'Windows 0.4.0 暂未嵌入发布者签名。安装前请按签名政策核验下载文件。使用便携版时请完整解压，保留同目录下的 SDL3.dll。',
-      windowsSubtitle: '便携桌面压缩包（含 saier-studio.exe 与 SDL3.dll）',
+      windowsSmartScreenTip: 'Windows 0.4.0 暂未嵌入发布者签名。安装前请按签名政策核验下载文件。使用便携版时请将整个 ZIP 解压至同一目录后运行 SaierWin.exe。',
+      windowsSubtitle: '原生 WinUI 3 + DX12 安装包 / 自包含便携压缩包',
     },
     downloadPage: {
       allPlatformsTitle: '桌面客户端下载',

@@ -4,9 +4,9 @@
 //! with SHA-256 verification, atomic `current/` ↔ `previous/` activation, rollback, clean
 //! uninstall, and graceful fallback to system binaries / OS hardware encoders.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -18,11 +18,193 @@ use saier_storage::sha256_hex;
 
 use crate::blender_runtime::{detect_blender_fast, BlenderInstallSource};
 use crate::plugin::validate_extension_id;
-use crate::prefs::components_dir;
-use crate::updater::download_url_to_path_with_timeout;
+use crate::prefs::{blender_install_dir, components_dir};
+use crate::updater::{download_url_to_path_with_timeout, is_safe_http_url, TargetPlatform};
 
 pub const COMPONENT_ID_FFMPEG: &str = "ffmpeg";
 pub const COMPONENT_ID_BLENDER: &str = "blender";
+pub const COMPONENT_CATALOG_FORMAT: &str = "saier.component-catalog.v1";
+
+const SUPPORTED_CATALOG_PLATFORMS: &[&str] = &[
+    "macos-arm64",
+    "macos-x86_64",
+    "windows-x86_64",
+    "windows-arm64",
+    "linux-x86_64",
+    "linux-arm64",
+];
+
+/// Downloadable platform asset inside a [`ComponentCatalogItem`] (`schemas/component-catalog.v1.json`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComponentCatalogAsset {
+    pub platform: String,
+    pub url: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub entry_path: String,
+    #[serde(default)]
+    pub signature: Option<String>,
+}
+
+/// One first-party component entry in a [`ComponentCatalog`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComponentCatalogItem {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub version: String,
+    #[serde(default)]
+    pub license: Option<String>,
+    #[serde(default)]
+    pub assets: Vec<ComponentCatalogAsset>,
+}
+
+/// Parsed and validated `saier.component-catalog.v1` manifest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComponentCatalog {
+    pub format: String,
+    pub schema_version: u32,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    pub components: Vec<ComponentCatalogItem>,
+}
+
+/// Returns `true` when `rel` is a safe relative entrypoint path with only normal segments.
+#[must_use]
+pub fn is_safe_catalog_entry_path(rel: &str) -> bool {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains('\\')
+        || rel.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let bytes = rel.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    let mut saw_component = false;
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(seg) if !seg.is_empty() => saw_component = true,
+            _ => return false,
+        }
+    }
+    saw_component
+}
+
+fn is_lowercase_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Parses and validates a `saier.component-catalog.v1` JSON document.
+pub fn parse_component_catalog(raw_json: &str) -> Result<ComponentCatalog, String> {
+    let catalog: ComponentCatalog =
+        serde_json::from_str(raw_json).map_err(|e| format!("解析组件目录失败: {e}"))?;
+    if catalog.format != COMPONENT_CATALOG_FORMAT {
+        return Err(format!(
+            "不支持的组件目录格式: {} (期望 {COMPONENT_CATALOG_FORMAT})",
+            catalog.format
+        ));
+    }
+    if catalog.schema_version != 1 {
+        return Err(format!(
+            "不支持的组件目录 schemaVersion: {}",
+            catalog.schema_version
+        ));
+    }
+
+    let mut seen_ids = BTreeSet::new();
+    for item in &catalog.components {
+        validate_extension_id(&item.id)?;
+        if !seen_ids.insert(item.id.as_str()) {
+            return Err(format!("组件目录包含重复 ID: {}", item.id));
+        }
+        if item.name.trim().is_empty() {
+            return Err(format!("组件「{}」名称不能为空", item.id));
+        }
+        if item.version.trim().is_empty() {
+            return Err(format!("组件「{}」版本号不能为空", item.id));
+        }
+        for asset in &item.assets {
+            if !SUPPORTED_CATALOG_PLATFORMS.contains(&asset.platform.as_str()) {
+                return Err(format!(
+                    "组件「{}」包含不支持的平台标识: {}",
+                    item.id, asset.platform
+                ));
+            }
+            if !is_safe_http_url(&asset.url) {
+                return Err(format!("组件「{}」下载地址不安全: {}", item.id, asset.url));
+            }
+            if !is_lowercase_sha256_hex(&asset.sha256) {
+                return Err(format!(
+                    "组件「{}」({}): SHA-256 必须为 64 位小写十六进制",
+                    item.id, asset.platform
+                ));
+            }
+            if asset.size_bytes == 0 {
+                return Err(format!(
+                    "组件「{}」({}): sizeBytes 必须 >= 1",
+                    item.id, asset.platform
+                ));
+            }
+            if !is_safe_catalog_entry_path(&asset.entry_path) {
+                return Err(format!(
+                    "组件「{}」({}): entryPath 不安全: {}",
+                    item.id, asset.platform, asset.entry_path
+                ));
+            }
+        }
+    }
+    Ok(catalog)
+}
+
+/// Returns the catalog platform identifier corresponding to the current build target.
+#[must_use]
+pub const fn current_catalog_platform() -> Option<&'static str> {
+    match TargetPlatform::current() {
+        TargetPlatform::MacosArm64 => Some("macos-arm64"),
+        TargetPlatform::MacosX64 => Some("macos-x86_64"),
+        TargetPlatform::WindowsX64 => Some("windows-x86_64"),
+        TargetPlatform::LinuxX64 => Some("linux-x86_64"),
+        TargetPlatform::Other => {
+            #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+            {
+                Some("windows-arm64")
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                Some("linux-arm64")
+            }
+            #[cfg(not(any(
+                all(target_os = "windows", target_arch = "aarch64"),
+                all(target_os = "linux", target_arch = "aarch64")
+            )))]
+            {
+                None
+            }
+        }
+    }
+}
+
+/// Selects the matching catalog item and platform asset for `component_id`.
+#[must_use]
+pub fn select_catalog_asset<'a>(
+    catalog: &'a ComponentCatalog,
+    component_id: &str,
+    platform: &str,
+) -> Option<(&'a ComponentCatalogItem, &'a ComponentCatalogAsset)> {
+    let item = catalog.components.iter().find(|c| c.id == component_id)?;
+    let asset = item.assets.iter().find(|a| a.platform == platform)?;
+    Some((item, asset))
+}
 
 static COMPONENT_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -475,6 +657,25 @@ impl ComponentManager {
         msg
     }
 
+    /// Starts installing `component_id` from a validated [`ComponentCatalog`] for the current platform.
+    pub fn start_catalog_install(
+        &mut self,
+        catalog: &ComponentCatalog,
+        component_id: &str,
+    ) -> Result<(), String> {
+        let platform =
+            current_catalog_platform().ok_or_else(|| "当前平台暂无对应组件目录标识".to_owned())?;
+        let (item, asset) = select_catalog_asset(catalog, component_id, platform)
+            .ok_or_else(|| format!("组件目录中未找到「{component_id}」({platform}) 的可用包"))?;
+        self.start_url_install(
+            item.id.clone(),
+            asset.url.clone(),
+            item.version.clone(),
+            asset.sha256.clone(),
+            Some(asset.size_bytes),
+        )
+    }
+
     /// Starts an asynchronous HTTP(S) component download + SHA-256 verification + atomic activation.
     pub fn start_url_install(
         &mut self,
@@ -488,6 +689,11 @@ impl ComponentManager {
             return Err("已有组件安装任务正在进行".to_owned());
         }
         validate_extension_id(&component_id)?;
+        if !is_safe_http_url(&url) {
+            return Err(format!(
+                "组件下载地址不安全（仅允许 HTTPS 或本机回环）: {url}"
+            ));
+        }
         let expected = expected_sha256.trim().to_ascii_lowercase();
         if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("组件 SHA-256 校验值格式无效（必须为 64 位十六进制）".to_owned());
@@ -637,6 +843,13 @@ impl ComponentManager {
         let comp_dir = self.root_dir.join(component_id);
         if comp_dir.is_dir() {
             fs::remove_dir_all(&comp_dir).map_err(|e| format!("删除组件目录失败: {e}"))?;
+        }
+        if component_id == COMPONENT_ID_BLENDER && self.root_dir == components_dir() {
+            let legacy_blender = blender_install_dir();
+            if legacy_blender.is_dir() {
+                fs::remove_dir_all(&legacy_blender)
+                    .map_err(|e| format!("删除旧版托管 Blender 目录失败: {e}"))?;
+            }
         }
         let mut reg = load_registry(&self.root_dir);
         reg.entries.remove(component_id);
@@ -975,6 +1188,78 @@ mod tests {
 
         mgr.uninstall(COMPONENT_ID_BLENDER).unwrap();
         assert!(managed_component_entry_path_at(&comp_root, COMPONENT_ID_BLENDER).is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn component_catalog_parses_selects_platform_and_rejects_malformed_entries() {
+        let valid_sha = "a".repeat(64);
+        let raw = serde_json::json!({
+            "format": COMPONENT_CATALOG_FORMAT,
+            "schemaVersion": 1,
+            "publishedAt": "2026-12-21T00:00:00Z",
+            "components": [{
+                "id": "ffmpeg",
+                "name": "FFmpeg",
+                "description": "Encoder",
+                "version": "7.1.1",
+                "license": "GPL-3.0-or-later",
+                "assets": [{
+                    "platform": "macos-arm64",
+                    "url": "https://dl.yunle.fun/saier/components/ffmpeg-7.1.1-macos-arm64",
+                    "sha256": valid_sha,
+                    "sizeBytes": 1024,
+                    "entryPath": "bin/ffmpeg"
+                }]
+            }]
+        })
+        .to_string();
+        let catalog = parse_component_catalog(&raw).expect("valid catalog should parse");
+        let (item, asset) = select_catalog_asset(&catalog, "ffmpeg", "macos-arm64")
+            .expect("should match macos-arm64 asset");
+        assert_eq!(item.version, "7.1.1");
+        assert_eq!(asset.entry_path, "bin/ffmpeg");
+        assert!(select_catalog_asset(&catalog, "ffmpeg", "windows-x86_64").is_none());
+
+        assert!(parse_component_catalog(&raw.replace(COMPONENT_CATALOG_FORMAT, "bad")).is_err());
+        assert!(parse_component_catalog(
+            &raw.replace("\"schemaVersion\":1", "\"schemaVersion\":2")
+        )
+        .is_err());
+        assert!(parse_component_catalog(
+            &raw.replace("https://dl.yunle.fun", "http://example.com")
+        )
+        .is_err());
+        assert!(parse_component_catalog(&raw.replace(&valid_sha, "deadbeef")).is_err());
+        assert!(parse_component_catalog(&raw.replace("bin/ffmpeg", "../evil")).is_err());
+        assert!(parse_component_catalog(&raw.replace("bin/ffmpeg", "/abs/ffmpeg")).is_err());
+    }
+
+    #[test]
+    fn start_url_install_rejects_unsafe_url_synchronously() {
+        let root = temp_dir("unsafe-url");
+        let mut mgr = ComponentManager::new_at(root.join("components"));
+        let sha = "b".repeat(64);
+        assert!(mgr
+            .start_url_install(
+                COMPONENT_ID_FFMPEG.to_owned(),
+                "http://example.com/ffmpeg".to_owned(),
+                "7.1.1".to_owned(),
+                sha.clone(),
+                Some(12),
+            )
+            .is_err());
+        assert!(!mgr.is_busy());
+        assert!(mgr
+            .start_url_install(
+                COMPONENT_ID_FFMPEG.to_owned(),
+                "file:///etc/passwd".to_owned(),
+                "7.1.1".to_owned(),
+                sha,
+                Some(12),
+            )
+            .is_err());
+        assert!(!mgr.is_busy());
         let _ = fs::remove_dir_all(&root);
     }
 }

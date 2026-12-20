@@ -4,7 +4,7 @@
 
 Saier 采用 **桌面主力旗舰 + 独立 Web 引擎** 清晰分工的双路线架构：
 
-1. **Saier Studio 原生桌面旗舰（`crates/*` + `apps/macos`）**：面向专业插画、低延迟数位板手绘与 AI 原生协同的纯 Rust + `wgpu` 引擎。提供约 **9 MB 级** 预构建跨平台桌面端（`Saier.app` / `saier-studio.exe`）与源码可构建的 macOS 原生 SwiftUI + Metal 壳（`apps/macos`），内置 60 秒 `.saier` 自动保存、`0.25px` 增量轨迹录制与纯画布视频导出、21 工具无头 MCP stdio Server，以及 ~10 KB Blender 5.2 LTS 实时桥接。
+1. **Saier Studio 原生桌面旗舰（`crates/*` + `apps/macos` + `apps/windows`）**：面向专业插画、低延迟数位板手绘与 AI 原生协同的纯 Rust + `wgpu` 引擎，搭载 macOS 原生 SwiftUI + Metal（`Saier.app`）与 Windows 自包含原生 WinUI 3 + DX12（`SaierWin.exe`）双旗舰壳，内置 60 秒 `.saier` 自动保存、`0.25px` 增量轨迹录制与纯画布视频导出、22 工具无头 MCP stdio Server，以及 ~10 KB Blender 5.2 LTS 实时桥接。
 2. **Saier Web 独立引擎与开源 SDK（`saier` / `@saier/*` + `site/`）**：基于 [PixiJS v8](https://pixijs.com/) 与渲染器解耦瓦片引擎（`@saier/core`）的独立浏览器运行时。定位为零安装在线试画、快速水印工作台（`/watermark-lab`）、OAuth 2.1 云同步、多人共享画布房间，以及可嵌入任意前端应用的开源 npm SDK，并非桌面版 Rust 引擎的简单网页复刻。
 
 ## 架构定位

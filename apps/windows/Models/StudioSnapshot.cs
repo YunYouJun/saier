@@ -210,6 +210,7 @@ internal sealed class MemoryStatsDto
 internal sealed class LayerItemDto
 {
     [JsonPropertyName("id")] public ulong Id { get; set; }
+    [JsonPropertyName("parent_id")] public ulong? ParentId { get; set; }
     [JsonPropertyName("name")] public string Name { get; set; } = "";
     [JsonPropertyName("kind_id")] public string KindId { get; set; } = "raster";
     [JsonPropertyName("kind")] public string Kind { get; set; } = "";
@@ -221,12 +222,14 @@ internal sealed class LayerItemDto
     [JsonPropertyName("locked")] public bool Locked { get; set; }
     [JsonPropertyName("selection_source")] public bool SelectionSource { get; set; }
     [JsonPropertyName("is_active")] public bool IsActive { get; set; }
+    [JsonPropertyName("is_selected")] public bool IsSelected { get; set; }
     [JsonPropertyName("is_group")] public bool IsGroup { get; set; }
     [JsonPropertyName("is_adjustment")] public bool IsAdjustment { get; set; }
     [JsonPropertyName("depth")] public int Depth { get; set; }
     [JsonPropertyName("has_mask")] public bool HasMask { get; set; }
     [JsonPropertyName("mask_enabled")] public bool MaskEnabled { get; set; }
     [JsonPropertyName("editing_mask")] public bool EditingMask { get; set; }
+    [JsonPropertyName("collapsed")] public bool Collapsed { get; set; }
     [JsonPropertyName("thumbnail_rev")] public ulong ThumbnailRev { get; set; }
 }
 

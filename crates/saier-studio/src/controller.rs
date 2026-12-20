@@ -12687,10 +12687,10 @@ impl StudioController {
                 );
             }
             StudioAction::MoveLayerIntoGroup { layer_id, group_id } => {
-                self.move_layer_into_group(layer_id, group_id);
+                let _ = self.move_layer_into_group(layer_id, group_id);
             }
             StudioAction::MoveLayerOutOfGroup(id) => {
-                self.move_layer_out_of_group(id);
+                let _ = self.move_layer_out_of_group(id);
             }
             StudioAction::ToggleGroupCollapsed(id) => {
                 if !self.collapsed_groups.remove(&id) {
@@ -14545,18 +14545,25 @@ impl StudioController {
         }
     }
 
-    fn move_layer_into_group(&mut self, layer_id: NodeId, group_id: NodeId) {
+    /// Moves `layer_id` into `group_id` as its topmost child, auto-expanding the target group.
+    pub fn move_layer_into_group(&mut self, layer_id: NodeId, group_id: NodeId) -> bool {
         if layer_id == group_id {
-            return;
+            return false;
         }
         let Ok(snap) = self.router.store().snapshot("main") else {
-            return;
+            return false;
+        };
+        if layer_id == snap.root_id {
+            return false;
+        }
+        let Some(layer_node) = snap.node(layer_id) else {
+            return false;
         };
         let Some(group) = snap.node(group_id) else {
-            return;
+            return false;
         };
         if !matches!(group.content, NodeContent::Group) {
-            return;
+            return false;
         }
         if is_node_ancestor(&snap, layer_id, group_id) {
             self.status_message = self
@@ -14566,7 +14573,14 @@ impl StudioController {
                     "Cannot move a group into its descendant",
                 )
                 .to_owned();
-            return;
+            return false;
+        }
+        if layer_node.parent == Some(group_id) && group.children.last() == Some(&layer_id) {
+            if self.collapsed_groups.remove(&group_id) {
+                self.committed_dirty = true;
+                return true;
+            }
+            return false;
         }
         let target_idx = group.children.len();
         if self
@@ -14586,29 +14600,37 @@ impl StudioController {
         {
             self.collapsed_groups.remove(&group_id);
             self.committed_dirty = true;
+            self.status_message = self
+                .locale
+                .pick("已移入图层组", "Moved layer into group")
+                .to_owned();
             self.refresh_layer_thumbnails();
+            true
+        } else {
+            false
         }
     }
 
-    fn move_layer_out_of_group(&mut self, layer_id: NodeId) {
+    /// Moves `layer_id` out of its parent group directly above that group.
+    pub fn move_layer_out_of_group(&mut self, layer_id: NodeId) -> bool {
         let Ok(snap) = self.router.store().snapshot("main") else {
-            return;
+            return false;
         };
         let Some(node) = snap.node(layer_id) else {
-            return;
+            return false;
         };
         let Some(parent_id) = node.parent else {
-            return;
+            return false;
         };
         if parent_id == snap.root_id {
-            return;
+            return false;
         }
         let Some(parent) = snap.node(parent_id) else {
-            return;
+            return false;
         };
         let grandparent_id = parent.parent.unwrap_or(snap.root_id);
         let Some(grandparent) = snap.node(grandparent_id) else {
-            return;
+            return false;
         };
         let parent_pos = grandparent
             .children
@@ -14631,7 +14653,14 @@ impl StudioController {
             .is_ok()
         {
             self.committed_dirty = true;
+            self.status_message = self
+                .locale
+                .pick("已移出图层组", "Moved layer out of group")
+                .to_owned();
             self.refresh_layer_thumbnails();
+            true
+        } else {
+            false
         }
     }
 

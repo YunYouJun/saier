@@ -2841,6 +2841,19 @@ final class StudioModel {
             "place_above": placeAbove,
         ])
     }
+    func moveLayerIntoGroup(layerId: UInt64, groupId: UInt64) -> Bool {
+        dispatch([
+            "type": "move_layer_into_group",
+            "layer_id": layerId,
+            "group_id": groupId,
+        ])
+    }
+    func moveLayerOutOfGroup(_ id: UInt64) -> Bool {
+        dispatch([
+            "type": "move_layer_out_of_group",
+            "id": id,
+        ])
+    }
     func toggleGroupCollapsed(_ id: UInt64) { dispatch(["type": "toggle_group_collapsed", "id": id]) }
     func setLayerVisible(_ id: UInt64, visible: Bool) { dispatch(["type": "set_layer_visible", "id": id, "visible": visible]) }
     func setLayerWatercolorFringe(_ id: UInt64, fringe: Float) {

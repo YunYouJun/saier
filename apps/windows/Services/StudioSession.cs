@@ -222,8 +222,10 @@ internal sealed class StudioSession : IDisposable
     public void OpenProject(string path) => Send(new { type = "load_project_from", path });
     public void OpenExternalFile(string path) => Send(new { type = "open_external_file", path });
     public void DropFile(string path) => Send(new { type = "drop_file", path });
-    public void SaveProject() => Send(new { type = "save_project" });
-    public void SaveProjectAs(string path) => Send(new { type = "save_project_as", path });
+    public bool SaveProject(ulong? tabId = null, ulong? expectedGeneration = null) =>
+        Send(new { type = "save_project", tab_id = tabId, expected_generation = expectedGeneration });
+    public bool SaveProjectAs(string path, ulong? tabId = null, ulong? expectedGeneration = null) =>
+        Send(new { type = "save_project_as", path, tab_id = tabId, expected_generation = expectedGeneration });
     public void ImportImageAsLayer(string path) => Send(new { type = "import_image_as_layer", path });
     public void ExportPng(string path) => Send(new { type = "export_png_to", path });
     public void ExportPsd(string path) => Send(new { type = "export_psd_to", path });
@@ -588,16 +590,28 @@ internal sealed class StudioSession : IDisposable
     public void RevealComponentsDir() => Send(new { type = "reveal_components_dir" });
     public void MaybeStartStartupUpdateCheck() => Send(new { type = "maybe_start_startup_update_check" });
     public void SetAutoCheckUpdates(bool enabled) => Send(new { type = "set_auto_check_updates", enabled, persist = true });
+    public bool TriggerKeyChord(string code, bool cmd = false, bool shift = false, bool alt = false, ulong? timestampMs = null) =>
+        Send(new { type = "trigger_key_chord", code, cmd, shift, alt, timestamp_ms = timestampMs });
+    public bool KeyUpCode(string code, ulong timestampMs) =>
+        Send(new { type = "key_up_code", code, timestamp_ms = timestampMs });
     public void CheckForUpdates() => Send(new { type = "check_for_updates" });
     public void DownloadUpdate() => Send(new { type = "download_update" });
     public void LaunchDownloadedUpdate() => Send(new { type = "launch_downloaded_update" });
     public void DismissUpdateBanner() => Send(new { type = "dismiss_update_banner" });
 
-    private void Send(object command)
+    private bool Send(object command)
     {
-        if (_handle == 0) return;
-        StudioFfi.DispatchCommandJson(_handle, JsonSerializer.Serialize(command));
+        if (_handle == 0) return false;
+        string json = JsonSerializer.Serialize(command);
+        bool ok = StudioFfi.DispatchCommandJson(_handle, json);
+#if DEBUG
+        if (!ok)
+        {
+            System.Diagnostics.Debug.WriteLine($"[SaierWin] Rejected command: {json}");
+        }
+#endif
         SyncState(force: false);
+        return ok;
     }
 
     public void Dispose()

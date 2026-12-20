@@ -46,7 +46,18 @@ internal static class WelcomeHubDialog
                 var restoreBtn = new Button { Content = "恢复" };
                 restoreBtn.Click += (_, _) => { session.RestoreRecoveryItem(item.Id); dialog?.Hide(); };
                 var dropBtn = new Button { Content = "丢弃" };
-                dropBtn.Click += (_, _) => { session.DiscardRecoveryItem(item.Id); dialog?.Hide(); };
+                bool dropArmed = false;
+                dropBtn.Click += (_, _) =>
+                {
+                    if (!dropArmed)
+                    {
+                        dropArmed = true;
+                        dropBtn.Content = "确认丢弃?";
+                        return;
+                    }
+                    session.DiscardRecoveryItem(item.Id);
+                    dialog?.Hide();
+                };
                 Grid.SetColumn(restoreBtn, 1);
                 Grid.SetColumn(dropBtn, 2);
                 row.Children.Add(title);
@@ -128,7 +139,7 @@ internal static class WelcomeHubDialog
                 if (r.Exists)
                 {
                     var openBtn = new Button { Content = "打开", FontSize = 12 };
-                    openBtn.Click += (_, _) => { session.OpenProject(r.Path); dialog?.Hide(); };
+                    openBtn.Click += (_, _) => { session.OpenExternalFile(r.Path); dialog?.Hide(); };
                     btns.Children.Add(openBtn);
                 }
                 else
@@ -181,8 +192,8 @@ internal static class WelcomeHubDialog
         var result = await dialog.ShowAsync();
         if (result == ContentDialogResult.Primary)
         {
-            string? path = await FileDialogService.PickOpenFileAsync(owner, ".saier", ".psd", ".sai2", ".png");
-            if (path is not null) session.OpenProject(path);
+            string? path = await FileDialogService.PickOpenFileAsync(owner, ".saier", ".psd", ".sai2", ".png", ".jpg", ".jpeg", ".webp", ".bmp");
+            if (path is not null) session.OpenExternalFile(path);
         }
         else if (result == ContentDialogResult.Secondary && isSystemLight is not null)
         {

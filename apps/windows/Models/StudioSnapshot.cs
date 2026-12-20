@@ -87,6 +87,7 @@ internal sealed class StudioSnapshot
     [JsonPropertyName("recent_colors")] public List<float[]> RecentColors { get; set; } = [];
     [JsonPropertyName("user_swatches")] public List<float[]> UserSwatches { get; set; } = [];
     [JsonPropertyName("color_wheel_style")] public string ColorWheelStyle { get; set; } = "sai2_square";
+    [JsonPropertyName("pressure_curve_points")] public List<float[]> PressureCurvePoints { get; set; } = [];
     [JsonPropertyName("document_gamut")] public string DocumentGamut { get; set; } = "srgb";
     [JsonPropertyName("soft_proof_profile")] public string SoftProofProfile { get; set; } = "none";
     [JsonPropertyName("soft_proof_gamut_warning")] public bool SoftProofGamutWarning { get; set; }
@@ -221,6 +222,7 @@ internal sealed class DocumentTabDto
     [JsonPropertyName("title")] public string Title { get; set; } = "";
     [JsonPropertyName("dirty")] public bool Dirty { get; set; }
     [JsonPropertyName("active")] public bool Active { get; set; }
+    [JsonPropertyName("document_generation")] public ulong DocumentGeneration { get; set; }
 }
 
 internal sealed class RecentArtworkDto

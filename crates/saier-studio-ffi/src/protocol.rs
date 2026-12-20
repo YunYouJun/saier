@@ -5633,6 +5633,9 @@ mod tests {
 
     #[test]
     fn plugin_lifecycle_parameterized_run_theme_and_component_roundtrip() {
+        let _env_lock = crate::tests::FFI_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!(
             "saier-ffi-ext-comp-{}-{}",
             std::process::id(),
@@ -5757,5 +5760,354 @@ mod tests {
             std::env::remove_var("SAIER_APP_DATA_DIR");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_shell_protocol_enum_and_command_contract() {
+        use std::collections::BTreeSet;
+        use std::path::Path;
+
+        fn camel_to_snake(name: &str) -> String {
+            let mut out = String::with_capacity(name.len() + 8);
+            for (i, ch) in name.chars().enumerate() {
+                if ch.is_ascii_uppercase() {
+                    if i > 0 {
+                        out.push('_');
+                    }
+                    out.push(ch.to_ascii_lowercase());
+                } else {
+                    out.push(ch);
+                }
+            }
+            out
+        }
+
+        fn extract_between<'a>(src: &'a str, start_marker: &str, end_marker: &str) -> &'a str {
+            let start = src
+                .find(start_marker)
+                .unwrap_or_else(|| panic!("missing marker: {start_marker}"));
+            let rest = &src[start..];
+            let end = rest
+                .find(end_marker)
+                .unwrap_or_else(|| panic!("missing end marker after {start_marker}: {end_marker}"));
+            &rest[..end]
+        }
+
+        fn extract_attr_values(slice: &str, attr: &str) -> Vec<String> {
+            let needle = format!("{attr}=\"");
+            let mut values = Vec::new();
+            let mut rest = slice;
+            while let Some(pos) = rest.find(&needle) {
+                let after = &rest[pos + needle.len()..];
+                if let Some(end) = after.find('"') {
+                    values.push(after[..end].to_string());
+                    rest = &after[end + 1..];
+                } else {
+                    break;
+                }
+            }
+            values
+        }
+
+        fn extract_string_array_after(src: &str, label: &str) -> Vec<String> {
+            let idx = src
+                .find(label)
+                .unwrap_or_else(|| panic!("missing settings label: {label}"));
+            let rest = &src[idx + label.len()..];
+            let open = rest
+                .find('[')
+                .unwrap_or_else(|| panic!("missing '[' after {label}"));
+            let after_open = &rest[open + 1..];
+            let close = after_open
+                .find(']')
+                .unwrap_or_else(|| panic!("missing ']' after {label}"));
+            let body = &after_open[..close];
+            let mut values = Vec::new();
+            let mut cursor = body;
+            while let Some(q1) = cursor.find('"') {
+                let after_q1 = &cursor[q1 + 1..];
+                if let Some(q2) = after_q1.find('"') {
+                    values.push(after_q1[..q2].to_string());
+                    cursor = &after_q1[q2 + 1..];
+                } else {
+                    break;
+                }
+            }
+            values
+        }
+
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let protocol_src =
+            std::fs::read_to_string(manifest.join("src/protocol.rs")).expect("read protocol.rs");
+        let session_src =
+            std::fs::read_to_string(manifest.join("../../apps/windows/Services/StudioSession.cs"))
+                .expect("read StudioSession.cs");
+        let xaml_src = std::fs::read_to_string(manifest.join("../../apps/windows/MainWindow.xaml"))
+            .expect("read MainWindow.xaml");
+        let main_cs_src =
+            std::fs::read_to_string(manifest.join("../../apps/windows/MainWindow.xaml.cs"))
+                .expect("read MainWindow.xaml.cs");
+        let settings_src = std::fs::read_to_string(
+            manifest.join("../../apps/windows/Dialogs/StudioSettingsDialog.cs"),
+        )
+        .expect("read StudioSettingsDialog.cs");
+
+        // 1. Every `type = "..."` literal in StudioSession.cs must match a MacStudioCommand variant.
+        let enum_start = protocol_src
+            .find("pub enum MacStudioCommand {")
+            .expect("find MacStudioCommand");
+        let mut valid_cmds = BTreeSet::new();
+        let mut depth = 0i32;
+        let mut started = false;
+        let mut pending_rename: Option<String> = None;
+        for line in protocol_src[enum_start..].lines() {
+            let trimmed = line.trim();
+            if started && depth == 1 {
+                if let Some(pos) = trimmed.find("rename = \"") {
+                    let after = &trimmed[pos + "rename = \"".len()..];
+                    if let Some(end) = after.find('"') {
+                        pending_rename = Some(after[..end].to_string());
+                    }
+                } else if trimmed
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_uppercase())
+                {
+                    let ident: String = trimmed
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    if !ident.is_empty() {
+                        let wire = pending_rename
+                            .take()
+                            .unwrap_or_else(|| camel_to_snake(&ident));
+                        valid_cmds.insert(wire);
+                    }
+                }
+            }
+            for ch in line.chars() {
+                if ch == '{' {
+                    depth += 1;
+                    started = true;
+                } else if ch == '}' {
+                    depth -= 1;
+                }
+            }
+            if started && depth == 0 {
+                break;
+            }
+        }
+        assert!(
+            valid_cmds.len() > 200,
+            "expected >200 MacStudioCommand variants, got {}",
+            valid_cmds.len()
+        );
+
+        let mut checked_cmds = 0usize;
+        let mut cursor = session_src.as_str();
+        while let Some(pos) = cursor.find("type = \"") {
+            let after = &cursor[pos + "type = \"".len()..];
+            let end = after.find('"').expect("closing quote for type literal");
+            let cmd_name = &after[..end];
+            assert!(
+                valid_cmds.contains(cmd_name),
+                "StudioSession.cs emits unknown command type: {cmd_name}"
+            );
+            checked_cmds += 1;
+            cursor = &after[end + 1..];
+        }
+        assert!(
+            checked_cmds > 150,
+            "expected >150 command literals in StudioSession.cs, got {checked_cmds}"
+        );
+
+        // 2. MainWindow.xaml enum tags.
+        let adj_tags = extract_attr_values(
+            extract_between(&xaml_src, "Text=\"新建调整图层\"", "</MenuFlyoutSubItem>"),
+            "Tag",
+        );
+        assert!(!adj_tags.is_empty());
+        for tag in adj_tags {
+            assert!(
+                str_to_adjustment_spec(&tag).is_some(),
+                "invalid adjustment layer tag in MainWindow.xaml: {tag}"
+            );
+        }
+
+        let grad_tags = extract_attr_values(
+            extract_between(&xaml_src, "Text=\"渐变映射预设\"", "</MenuFlyoutSubItem>"),
+            "Tag",
+        );
+        assert!(!grad_tags.is_empty());
+        for tag in grad_tags {
+            assert!(
+                matches!(tag.as_str(), "sunset_glow" | "cyber_blue" | "mono_print")
+                    && str_to_adjustment_spec(&tag).is_some(),
+                "invalid gradient preset tag in MainWindow.xaml: {tag}"
+            );
+        }
+
+        let symmetry_tags = extract_attr_values(
+            extract_between(&xaml_src, "Text=\"对称辅助\"", "</MenuFlyoutSubItem>"),
+            "Tag",
+        );
+        assert!(!symmetry_tags.is_empty());
+        for tag in symmetry_tags {
+            assert!(
+                str_to_symmetry_mode(&tag).is_some(),
+                "invalid symmetry mode tag in MainWindow.xaml: {tag}"
+            );
+        }
+
+        let split_tags = extract_attr_values(
+            extract_between(&xaml_src, "Text=\"分屏明度预览\"", "</MenuFlyoutSubItem>"),
+            "Tag",
+        );
+        assert!(!split_tags.is_empty());
+        for tag in split_tags {
+            assert!(
+                str_to_split_view_mode(&tag).is_some(),
+                "invalid split view tag in MainWindow.xaml: {tag}"
+            );
+        }
+
+        let tex_tags = extract_attr_values(
+            extract_between(&xaml_src, "BrushTextureCombo", "</ComboBox>"),
+            "Tag",
+        );
+        assert!(!tex_tags.is_empty());
+        for tag in tex_tags {
+            assert!(
+                str_to_brush_texture(&tag).is_some(),
+                "invalid brush texture tag in MainWindow.xaml: {tag}"
+            );
+        }
+
+        let dual_blend_tags = extract_attr_values(
+            extract_between(&xaml_src, "DualTipBlendCombo", "</ComboBox>"),
+            "Tag",
+        );
+        assert!(!dual_blend_tags.is_empty());
+        for tag in dual_blend_tags {
+            assert!(
+                parse_dual_brush_blend(&tag).is_some(),
+                "invalid dual brush blend tag in MainWindow.xaml: {tag}"
+            );
+        }
+
+        let transform_tags = extract_attr_values(
+            extract_between(&xaml_src, "TransformModeCombo", "</ComboBox>"),
+            "Tag",
+        );
+        assert!(!transform_tags.is_empty());
+        for tag in transform_tags {
+            assert!(
+                str_to_transform_mode(&tag).is_some(),
+                "invalid transform mode tag in MainWindow.xaml: {tag}"
+            );
+        }
+
+        let blend_tags = extract_attr_values(
+            extract_between(&xaml_src, "LayerBlendCombo", "</ComboBox>"),
+            "Tag",
+        );
+        assert!(!blend_tags.is_empty());
+        for tag in blend_tags {
+            assert!(
+                str_to_blend_mode(&tag).is_some(),
+                "invalid blend mode tag in MainWindow.xaml: {tag}"
+            );
+        }
+
+        for combo in ["FillSampleModeCombo", "WandSampleModeCombo"] {
+            let sample_tags =
+                extract_attr_values(extract_between(&xaml_src, combo, "</ComboBox>"), "Tag");
+            assert!(!sample_tags.is_empty());
+            for tag in sample_tags {
+                assert!(
+                    str_to_sample_source_mode(&tag).is_some(),
+                    "invalid sample source mode tag in {combo}: {tag}"
+                );
+            }
+        }
+
+        let liquify_tags = extract_attr_values(
+            extract_between(&xaml_src, "LiquifyModeCombo", "</ComboBox>"),
+            "Tag",
+        );
+        assert!(!liquify_tags.is_empty());
+        for tag in liquify_tags {
+            assert!(
+                str_to_liquify_mode(&tag).is_some(),
+                "invalid liquify mode tag in MainWindow.xaml: {tag}"
+            );
+        }
+
+        // 3. Built-in dual tip IDs in MainWindow.xaml.cs.
+        let dual_tip_block = extract_between(
+            &main_cs_src,
+            "DualTipCombo.Items.Clear();",
+            "foreach (var tip",
+        );
+        let mut tip_cursor = dual_tip_block;
+        let mut checked_tips = 0usize;
+        while let Some(pos) = tip_cursor.find("Tag = \"") {
+            let after = &tip_cursor[pos + "Tag = \"".len()..];
+            let end = after.find('"').expect("closing quote for dual tip Tag");
+            let tip_id = &after[..end];
+            if !tip_id.is_empty() {
+                assert!(
+                    saier_brush::CustomBrushTip::builtin_by_id_cached(tip_id).is_some(),
+                    "invalid built-in dual tip ID in MainWindow.xaml.cs: {tip_id}"
+                );
+                checked_tips += 1;
+            }
+            tip_cursor = &after[end + 1..];
+        }
+        assert!(checked_tips >= 4, "expected >=4 built-in dual tips");
+
+        // 4. StudioSettingsDialog.cs enum option arrays.
+        for tag in extract_string_array_after(&settings_src, "\"压感曲线预设\"") {
+            assert!(
+                str_to_pressure_curve_preset(&tag).is_some(),
+                "invalid pressure curve preset in StudioSettingsDialog.cs: {tag}"
+            );
+        }
+        for tag in extract_string_array_after(&settings_src, "\"快捷键预设\"") {
+            assert!(
+                str_to_keymap_preset(&tag).is_some(),
+                "invalid keymap preset in StudioSettingsDialog.cs: {tag}"
+            );
+        }
+        for tag in extract_string_array_after(&settings_src, "\"文档色域\"") {
+            assert!(
+                str_to_color_gamut(&tag).is_some(),
+                "invalid document color gamut in StudioSettingsDialog.cs: {tag}"
+            );
+        }
+        for tag in extract_string_array_after(&settings_src, "\"软打样配置\"") {
+            assert!(
+                str_to_soft_proof_profile(&tag).is_some(),
+                "invalid soft proof profile in StudioSettingsDialog.cs: {tag}"
+            );
+        }
+        for tag in extract_string_array_after(&settings_src, "\"渲染意图\"") {
+            assert!(
+                str_to_rendering_intent(&tag).is_some(),
+                "invalid rendering intent in StudioSettingsDialog.cs: {tag}"
+            );
+        }
+        for tag in extract_string_array_after(&settings_src, "\"AI 提供方\"") {
+            assert!(
+                str_to_ai_provider(&tag).is_some(),
+                "invalid AI provider in StudioSettingsDialog.cs: {tag}"
+            );
+        }
+        for tag in extract_string_array_after(&settings_src, "\"线稿风格\"") {
+            assert!(
+                str_to_cleanup_line_style(&tag).is_some(),
+                "invalid AI line style in StudioSettingsDialog.cs: {tag}"
+            );
+        }
     }
 }

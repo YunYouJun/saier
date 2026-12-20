@@ -202,7 +202,7 @@ title: Studio Pro Roadmap (M5–M10)
 - **已落地范围**：
   - **Win32 COM 原生文件对话框**：在 `crates/saier-studio/src/native_dialog.rs` 用零依赖 COM `IFileOpenDialog` / `IFileSaveDialog`（`FOS_PICKFOLDERS`、扩展名过滤器、`HWND` 模态挂靠）彻底替换 `powershell.exe` 子进程，消除打开/保存/选目录的冷启动与终端闪烁；
   - **Win32 系统透明剪贴板**：新增 `crates/saier-studio/src/os_clipboard.rs` 并接入 `StudioController`，支持 `"PNG"` 注册格式与 `CF_DIBV5`（32-bit BGRA Alpha）无损透明双向互贴，并兼容第三方 32-bit `BI_RGB` / `BI_BITFIELDS` / 24-bit DIB 导入；
-  - **单实例与发版闭环**：新增 `crates/saier-studio/src/single_instance.rs`，通过会话隔离的 Named Pipe + 互斥锁将资源管理器双击 `.saier` / `.saierbrush` / `.psd` / 图片路由至已有窗口新开标签页；统一 `.github/workflows/studio-release.yml` 复用 `scripts/bundle-windows-studio.ps1` 与 `windows-installer.nsi` 同时产出便携 `.zip` 与 NSIS `setup.exe`（补齐 `.saier` / `.saierbrush` / `.psd` / `.sai2` 关联、`windowsX64Installer` 清单字段及 `package.json` `studio:win*` 脚本）。
+  - **单实例与发版闭环**：新增 `crates/saier-studio/src/single_instance.rs`，通过会话隔离的 Named Pipe + 互斥锁将资源管理器双击 `.saier` / `.saierbrush` / `.psd` / 图片路由至已有窗口新开标签页；统一 `.github/workflows/studio-release.yml` 复用 WinUI 3 打包链路 `scripts/bundle-windows-native.ps1` 与 `scripts/windows-winui-installer.nsi` 同时产出便携 `.zip` 与自包含 NSIS `setup.exe`（补齐 `.saier` / `.saierbrush` / `.psd` / `.sai2` 关联、`windowsX64Installer` 清单字段及 `package.json` `studio:win*` 脚本）。
   - **Windows 自动化验证矩阵与实机边界**：Windows 原生验证矩阵（clippy、MediaFoundation H.264 MP4、COM 文件对话框、PNG/`CF_DIBV5` 透明剪贴板、Named Pipe 单实例、Wintab ABI、DX12 GPU parity 与性能基准）现已通过 `pnpm studio:win:test`（`-IncludeGpu` 含 GPU/性能回归）与 `.github/workflows/rust.yml` 自动化覆盖；物理数位板硬件回归（Wacom/XP-Pen/Huion + 混合 DPI）与 CJK IME 候选框定位仍作为实机手工清单保留。
 
 ---

@@ -243,6 +243,8 @@ jobs:
       - name: Check Windows engine and FFI before packaging
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo test -p saier-storage --test storage_tests
           cargo test -p saier-timelapse --tests
           cargo test -p saier-studio-ffi
@@ -288,7 +290,9 @@ jobs:
           import json
           import os
           import subprocess
+          import sys
           import tempfile
+          import textwrap
           import winreg
           import zipfile
           from pathlib import Path
@@ -336,7 +340,12 @@ jobs:
                       if not filecmp.cmp(dist / "signing" / "desktop" / name, installed / name, shallow=False):
                           raise RuntimeError(f"Installer changed the prepared {name}")
 
-                  for folder in (portable, installed):
+                  probe_code = textwrap.dedent("""
+                      import ctypes, json, sys
+                      from pathlib import Path
+
+                      folder = Path(sys.argv[1])
+                      expected_version = sys.argv[2]
                       ffi = ctypes.CDLL(str(folder / "saier_studio_ffi.dll"))
                       ffi.saier_studio_create.restype = ctypes.c_void_p
                       ffi.saier_studio_copy_state_json.argtypes = [ctypes.c_void_p]
@@ -357,9 +366,16 @@ jobs:
                       finally:
                           ffi.saier_studio_destroy(handle)
                       actual = json.loads(raw)["update"]["current_version"]
-                      if actual != version:
-                          raise RuntimeError(f"Expected {version}, got {actual}")
+                      if actual != expected_version:
+                          raise RuntimeError(f"Expected {expected_version}, got {actual}")
                       print(f"{folder.name}: Saier Studio WinUI FFI {actual} initialized")
+                  """)
+                  for folder in (portable, installed):
+                      subprocess.run(
+                          [sys.executable, "-c", probe_code, str(folder), version],
+                          check=True,
+                          timeout=30,
+                      )
 
                   sentinel = installed / "user-preserve-test.saier"
                   sentinel.write_bytes(b"saier-user-data")

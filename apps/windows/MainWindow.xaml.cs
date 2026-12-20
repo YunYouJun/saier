@@ -100,8 +100,10 @@ public sealed partial class MainWindow : Window
     private ulong _lastSplitRev;
     private int _lastUserSwatchesCount = -1;
     private string _lastRecentColorsSignature = "";
-    private string _lastDualTipsSignature = "";
+    private string? _lastDualTipsSignature;
     private string _lastSystemFontsSignature = "";
+    private string _activeInfoBarKind = "";
+    private bool _isDraggingLayer;
     private string _activeBrushShelfTab = "classic";
     private string? _lastSyncedBuiltinPreset;
     private string? _lastSyncedCustomPreset;
@@ -198,7 +200,7 @@ public sealed partial class MainWindow : Window
         {
             GetBrushRadius = () => _currentBrushRadius,
             GetActiveTool = () => _currentTool,
-            IsExternalTabletInContact = () => _wintabService.IsInContact,
+            IsWintabActive = () => _wintabService.IsWintabActive,
             OnLiveBrushRadiusDrag = r =>
             {
                 _currentBrushRadius = r;
@@ -243,7 +245,7 @@ public sealed partial class MainWindow : Window
         _session.SyncState(force: true);
         foreach (string path in _startupPaths)
         {
-            _session.DropFile(path);
+            _session.OpenExternalFile(path);
         }
         RootGrid.Loaded += OnRootGridLoaded;
         _initialized = true;
@@ -289,15 +291,28 @@ public sealed partial class MainWindow : Window
             _startupUpdateCheckSent = true;
             _session.MaybeStartStartupUpdateCheck();
         }
-        if (_onboardingDialogShown || _snapshot is null || _snapshot.OnboardingCompleted)
+        if (_onboardingDialogShown || _snapshot is null)
         {
             return;
         }
         _onboardingDialogShown = true;
         await Task.Delay(120);
-        if (_snapshot is not null && !_snapshot.OnboardingCompleted && RootGrid.XamlRoot is not null)
+        if (_snapshot is null || RootGrid.XamlRoot is null)
+        {
+            return;
+        }
+        // Always surface recoverable drafts regardless of onboarding state.
+        if (_snapshot.RecoveryItems.Count > 0)
+        {
+            await WelcomeHubDialog.ShowAsync(this, RootGrid.XamlRoot, _snapshot, _session, IsSystemLightTheme);
+        }
+        else if (!_snapshot.OnboardingCompleted)
         {
             await WorkspaceOnboardingDialog.ShowAsync(this, RootGrid.XamlRoot, _snapshot, _session, IsSystemLightTheme);
+        }
+        else if (_snapshot.ShowWelcomeOnStartup)
+        {
+            await WelcomeHubDialog.ShowAsync(this, RootGrid.XamlRoot, _snapshot, _session, IsSystemLightTheme);
         }
     }
 
@@ -559,7 +574,7 @@ public sealed partial class MainWindow : Window
         if (_independentInput is null)
         {
             _independentInput = new IndependentCanvasInputService(CanvasPanel, DispatcherQueue, DrainIndependentInput);
-            _independentInput.Start();
+            _ = _independentInput.StartAsync();
         }
         if (!_renderingHooked)
         {
@@ -617,16 +632,8 @@ public sealed partial class MainWindow : Window
         if (_wintabService.IsWintabActive)
         {
             _wintabService.PollAndDispatch(
-                _session,
                 ClientPxToCanvasDip,
-                _canvasInput.ApplyStylusEraserState,
-                (x, y, _) =>
-                {
-                    _cursorInsideCanvas = true;
-                    _lastCanvasX = x;
-                    _lastCanvasY = y;
-                    RefreshBrushCursorRing();
-                });
+                pkt => _canvasInput.ProcessWintabPacket(pkt));
         }
         _session.RenderTick();
         long now = Environment.TickCount64;
@@ -667,6 +674,7 @@ public sealed partial class MainWindow : Window
         _wintabService.OnWindowActivated(active);
         if (!active)
         {
+            _canvasInput.CancelActiveInteraction();
             _session.RequestAutosaveIfDirty();
         }
     }
@@ -788,7 +796,7 @@ public sealed partial class MainWindow : Window
                 "rec2020" => "Rec.2020",
                 _ => "sRGB",
             };
-            bool proofing = snap.SoftProofProfile != "none";
+            bool proofing = snap.SoftProofProfile != "off";
             ColorGamutButton.Content = proofing
                 ? (snap.SoftProofGamutWarning ? $"{gamutTag} · CMYK⚠" : $"{gamutTag} · CMYK")
                 : (snap.SoftProofGamutWarning ? $"{gamutTag} · ⚠" : gamutTag);
@@ -1195,6 +1203,24 @@ public sealed partial class MainWindow : Window
         UpdateDropHints(workspacePos);
     }
 
+    private string ResolveDockDropTarget(double x, double width)
+    {
+        bool outerVisible = LeftOuterDock.Visibility == Visibility.Visible;
+        if (outerVisible)
+        {
+            double outerEdge = LeftOuterDock.ActualWidth + 46.0;
+            if (x <= 46) return "left_outer";
+            if (x <= outerEdge) return "left";
+        }
+        else
+        {
+            if (x <= 32) return "left_outer";
+            if (x <= 76) return "left";
+        }
+        if (x >= width - 52) return "right";
+        return "";
+    }
+
     private void OnPanelDragCompleted(StudioDockPanel panel, Point workspacePos)
     {
         if (_draggingPanel != panel) return;
@@ -1204,23 +1230,17 @@ public sealed partial class MainWindow : Window
         RightDropHint.Visibility = Visibility.Collapsed;
 
         double w = Math.Max(1.0, WorkspaceGrid.ActualWidth);
-        double outerEdge = LeftOuterDock.Visibility == Visibility.Visible ? LeftOuterDock.ActualWidth + 46.0 : 46.0;
-        if (workspacePos.X <= 46)
+        string target = ResolveDockDropTarget(workspacePos.X, w);
+        if (target == "left_outer")
         {
             _lastLayoutSignature = "";
             _session.DockPanelToLeftOuter(panel.PanelId);
             return;
         }
-        if (LeftOuterDock.Visibility == Visibility.Visible && workspacePos.X <= outerEdge)
+        if (target is "left" or "right")
         {
             _lastLayoutSignature = "";
-            _session.DockPanelToSide(panel.PanelId, "left");
-            return;
-        }
-        if (workspacePos.X >= w - 52)
-        {
-            _lastLayoutSignature = "";
-            _session.DockPanelToSide(panel.PanelId, "right");
+            _session.DockPanelToSide(panel.PanelId, target);
             return;
         }
 
@@ -1248,10 +1268,11 @@ public sealed partial class MainWindow : Window
         double h = Math.Max(80, WorkspaceGrid.ActualHeight - 16);
         bool outerVisible = LeftOuterDock.Visibility == Visibility.Visible;
         double outerX = outerVisible ? LeftOuterDock.ActualWidth : 0.0;
+        string target = ResolveDockDropTarget(workspacePos.X, w);
 
-        bool nearLeftOuter = workspacePos.X <= 46;
-        bool nearLeft = outerVisible && workspacePos.X > 46 && workspacePos.X <= outerX + 46;
-        bool nearRight = workspacePos.X >= w - 52;
+        bool nearLeftOuter = target == "left_outer";
+        bool nearLeft = target == "left";
+        bool nearRight = target == "right";
 
         LeftOuterDropHint.Visibility = nearLeftOuter ? Visibility.Visible : Visibility.Collapsed;
         if (nearLeftOuter)
@@ -1265,7 +1286,7 @@ public sealed partial class MainWindow : Window
         if (nearLeft)
         {
             LeftDropHint.Height = h;
-            Canvas.SetLeft(LeftDropHint, outerX + 6);
+            Canvas.SetLeft(LeftDropHint, outerVisible ? outerX + 6 : 36);
             Canvas.SetTop(LeftDropHint, 8);
         }
 
@@ -1306,10 +1327,10 @@ public sealed partial class MainWindow : Window
 
     private void OnLeftOuterSplitterPressed(object sender, PointerRoutedEventArgs e)
     {
+        if (!LeftOuterDockSplitter.CapturePointer(e.Pointer)) return;
         _draggingLeftOuterSplitter = true;
         _splitterStartX = e.GetCurrentPoint(WorkspaceGrid).Position.X;
         _splitterStartWidth = LeftOuterDock.ActualWidth;
-        LeftOuterDockSplitter.CapturePointer(e.Pointer);
         e.Handled = true;
     }
 
@@ -1334,10 +1355,10 @@ public sealed partial class MainWindow : Window
 
     private void OnLeftOuterVSplitterPressed(object sender, PointerRoutedEventArgs e)
     {
+        if (!LeftOuterVerticalSplitter.CapturePointer(e.Pointer)) return;
         _draggingLeftOuterVSplitter = true;
         _vSplitterStartY = e.GetCurrentPoint(LeftOuterDockGrid).Position.Y;
         _vSplitterStartHeight = LeftOuterDockScroll.ActualHeight;
-        LeftOuterVerticalSplitter.CapturePointer(e.Pointer);
         e.Handled = true;
     }
 
@@ -1364,10 +1385,10 @@ public sealed partial class MainWindow : Window
 
     private void OnLeftSplitterPressed(object sender, PointerRoutedEventArgs e)
     {
+        if (!LeftDockSplitter.CapturePointer(e.Pointer)) return;
         _draggingLeftSplitter = true;
         _splitterStartX = e.GetCurrentPoint(WorkspaceGrid).Position.X;
         _splitterStartWidth = LeftDock.ActualWidth;
-        LeftDockSplitter.CapturePointer(e.Pointer);
         e.Handled = true;
     }
 
@@ -1392,10 +1413,10 @@ public sealed partial class MainWindow : Window
 
     private void OnRightSplitterPressed(object sender, PointerRoutedEventArgs e)
     {
+        if (!RightDockSplitter.CapturePointer(e.Pointer)) return;
         _draggingRightSplitter = true;
         _splitterStartX = e.GetCurrentPoint(WorkspaceGrid).Position.X;
         _splitterStartWidth = RightDock.ActualWidth;
-        RightDockSplitter.CapturePointer(e.Pointer);
         e.Handled = true;
     }
 
@@ -1421,10 +1442,10 @@ public sealed partial class MainWindow : Window
     // Vertical dock splitters (upper panels vs layers)
     private void OnLeftVSplitterPressed(object sender, PointerRoutedEventArgs e)
     {
+        if (!LeftVerticalSplitter.CapturePointer(e.Pointer)) return;
         _draggingLeftVSplitter = true;
         _vSplitterStartY = e.GetCurrentPoint(LeftDockGrid).Position.Y;
         _vSplitterStartHeight = LeftDockScroll.ActualHeight;
-        LeftVerticalSplitter.CapturePointer(e.Pointer);
         e.Handled = true;
     }
 
@@ -1451,10 +1472,10 @@ public sealed partial class MainWindow : Window
 
     private void OnRightVSplitterPressed(object sender, PointerRoutedEventArgs e)
     {
+        if (!RightVerticalSplitter.CapturePointer(e.Pointer)) return;
         _draggingRightVSplitter = true;
         _vSplitterStartY = e.GetCurrentPoint(RightDockGrid).Position.Y;
         _vSplitterStartHeight = RightDockScroll.ActualHeight;
-        RightVerticalSplitter.CapturePointer(e.Pointer);
         e.Handled = true;
     }
 
@@ -1482,8 +1503,8 @@ public sealed partial class MainWindow : Window
     // Interactive SAI2 Navigator pan & quick controls
     private void OnNavigatorPointerPressed(object sender, PointerRoutedEventArgs e)
     {
+        if (!NavigatorPreviewBorder.CapturePointer(e.Pointer)) return;
         _draggingNavigator = true;
-        NavigatorPreviewBorder.CapturePointer(e.Pointer);
         PanNavigatorFromPoint(e.GetCurrentPoint(NavigatorImage).Position);
         e.Handled = true;
     }
@@ -1536,10 +1557,10 @@ public sealed partial class MainWindow : Window
     private void OnRefHeaderPressed(object sender, PointerRoutedEventArgs e)
     {
         if (e.OriginalSource is DependencyObject d && IsInsideButton(d)) return;
+        if (!((UIElement)sender).CapturePointer(e.Pointer)) return;
         _draggingRefCard = true;
         _refDragStart = e.GetCurrentPoint(WorkspaceGrid).Position;
         _refStartTranslate = new Point(ReferenceCardTransform.X, ReferenceCardTransform.Y);
-        ((UIElement)sender).CapturePointer(e.Pointer);
         e.Handled = true;
     }
 
@@ -1563,10 +1584,10 @@ public sealed partial class MainWindow : Window
     private void OnSplitHeaderPressed(object sender, PointerRoutedEventArgs e)
     {
         if (e.OriginalSource is DependencyObject d && IsInsideButton(d)) return;
+        if (!((UIElement)sender).CapturePointer(e.Pointer)) return;
         _draggingSplitCard = true;
         _splitDragStart = e.GetCurrentPoint(WorkspaceGrid).Position;
         _splitStartTranslate = new Point(SplitPreviewCardTransform.X, SplitPreviewCardTransform.Y);
-        ((UIElement)sender).CapturePointer(e.Pointer);
         e.Handled = true;
     }
 
@@ -1652,13 +1673,13 @@ public sealed partial class MainWindow : Window
         LassoFillFeatherSlider.Value = Math.Clamp(snap.LassoFillFeatherPx, 0f, 32f);
 
         FloodFillParamsPanel.Visibility = snap.Tool == "flood_fill" ? Visibility.Visible : Visibility.Collapsed;
-        FillToleranceSlider.Value = Math.Clamp(snap.FillTolerance * 100f, 0f, 100f);
+        FillToleranceSlider.Value = Math.Clamp(snap.FillTolerance * 100f, 1f, 95f);
         FillCloseGapSlider.Value = Math.Clamp(snap.FillCloseGapPx, 0u, 16u);
-        FillExpandSlider.Value = Math.Clamp(snap.FillExpandPx, -4, 8);
+        FillExpandSlider.Value = Math.Clamp(snap.FillExpandPx, -16, 16);
         SelectComboTag(FillSampleModeCombo, snap.FillSampleMode);
 
         MagicWandParamsPanel.Visibility = snap.Tool == "magic_wand" ? Visibility.Visible : Visibility.Collapsed;
-        WandToleranceSlider.Value = Math.Clamp(snap.WandTolerance * 100f, 0f, 100f);
+        WandToleranceSlider.Value = Math.Clamp(snap.WandTolerance * 100f, 1f, 95f);
         WandCloseGapSlider.Value = Math.Clamp(snap.WandCloseGapPx, 0u, 16u);
         WandContiguousToggle.IsChecked = snap.WandContiguous;
         SelectComboTag(WandSampleModeCombo, snap.WandSampleMode);
@@ -1694,11 +1715,11 @@ public sealed partial class MainWindow : Window
         ImpastoStrengthSlider.Value = Math.Clamp(snap.ImpastoLightingStrength * 100f, 0f, 100f);
         ImpastoSpecularSlider.Value = Math.Clamp(snap.ImpastoLightingSpecular * 100f, 0f, 100f);
 
-        BrushRoundnessSlider.Value = Math.Clamp(snap.BrushRoundness * 100f, 10f, 100f);
+        BrushRoundnessSlider.Value = Math.Clamp(snap.BrushRoundness * 100f, 5f, 100f);
         float rotDeg = ((snap.BrushRotation * (180f / MathF.PI)) % 360f + 360f) % 360f;
         BrushRotationSlider.Value = rotDeg;
         BrushAngleFollowToggle.IsChecked = snap.BrushAngleFollow;
-        BrushScatterSlider.Value = Math.Clamp(snap.BrushScatter * 100f, 0f, 100f);
+        BrushScatterSlider.Value = Math.Clamp(snap.BrushScatter * 100f, 0f, 400f);
         BrushSizeJitterSlider.Value = Math.Clamp(snap.BrushSizeJitter * 100f, 0f, 100f);
         BrushAngleJitterSlider.Value = Math.Clamp(snap.BrushAngleJitter * 100f, 0f, 100f);
         BrushTextureStrengthSlider.Value = Math.Clamp(snap.BrushTextureStrength * 100f, 0f, 100f);
@@ -1711,21 +1732,22 @@ public sealed partial class MainWindow : Window
         BrushColorPressureShiftSlider.Value = Math.Clamp(snap.BrushColorPressureShift * 100f, 0f, 100f);
         BrushColorVelocityShiftSlider.Value = Math.Clamp(snap.BrushColorVelocityShift * 100f, 0f, 100f);
 
-        BrushTiltSizeSlider.Value = Math.Clamp(snap.BrushTiltSize * 100f, 0f, 100f);
+        BrushTiltSizeSlider.Value = Math.Clamp(snap.BrushTiltSize * 100f, 0f, 200f);
         BrushTiltRoundnessSlider.Value = Math.Clamp(snap.BrushTiltRoundness * 100f, 0f, 100f);
         BrushTiltAngleSlider.Value = Math.Clamp(snap.BrushTiltAngleFollow * 100f, 0f, 100f);
-        BrushTiltScatterSlider.Value = Math.Clamp(snap.BrushTiltScatter * 100f, 0f, 100f);
+        BrushTiltScatterSlider.Value = Math.Clamp(snap.BrushTiltScatter * 100f, 0f, 200f);
         BrushTiltTexDensitySlider.Value = Math.Clamp(snap.BrushTiltTextureDensity * 100f, 0f, 100f);
 
         string tipSig = string.Join(";", snap.CustomTips.Select(t => $"{t.Id}:{t.Name}"));
-        if (tipSig != _lastDualTipsSignature)
+        if (_lastDualTipsSignature is null || tipSig != _lastDualTipsSignature || DualTipCombo.Items.Count == 0)
         {
             _lastDualTipsSignature = tipSig;
             DualTipCombo.Items.Clear();
             DualTipCombo.Items.Add(new ComboBoxItem { Content = "关闭", Tag = "" });
-            DualTipCombo.Items.Add(new ComboBoxItem { Content = "软圆", Tag = "round_soft" });
-            DualTipCombo.Items.Add(new ComboBoxItem { Content = "炭笔", Tag = "charcoal" });
-            DualTipCombo.Items.Add(new ComboBoxItem { Content = "毛刷", Tag = "bristle" });
+            DualTipCombo.Items.Add(new ComboBoxItem { Content = "猪鬃毛刷", Tag = "bristle" });
+            DualTipCombo.Items.Add(new ComboBoxItem { Content = "平头毛刷", Tag = "flat_bristle" });
+            DualTipCombo.Items.Add(new ComboBoxItem { Content = "飞溅颗粒", Tag = "speckle" });
+            DualTipCombo.Items.Add(new ComboBoxItem { Content = "粗炭笔", Tag = "charcoal_rough" });
             foreach (var tip in snap.CustomTips)
             {
                 DualTipCombo.Items.Add(new ComboBoxItem { Content = tip.Name, Tag = tip.Id });
@@ -1733,8 +1755,8 @@ public sealed partial class MainWindow : Window
         }
         SelectComboTag(DualTipCombo, snap.BrushDualTipId ?? "");
         SelectComboTag(DualTipBlendCombo, snap.BrushDualTipBlend);
-        DualTipScaleSlider.Value = Math.Clamp(snap.BrushDualTipScale * 100f, 20f, 300f);
-        DualTipScatterSlider.Value = Math.Clamp(snap.BrushDualTipScatter * 100f, 0f, 100f);
+        DualTipScaleSlider.Value = Math.Clamp(snap.BrushDualTipScale * 100f, 10f, 400f);
+        DualTipScatterSlider.Value = Math.Clamp(snap.BrushDualTipScatter * 100f, 0f, 200f);
         DualTipRotationSlider.Value = ((snap.BrushDualTipRotation * (180f / MathF.PI)) % 360f + 360f) % 360f;
         DualTipStrengthSlider.Value = Math.Clamp(snap.BrushDualTipStrength * 100f, 0f, 100f);
 
@@ -2039,6 +2061,10 @@ public sealed partial class MainWindow : Window
 
     private void SyncLayers(StudioSnapshot snap)
     {
+        if (_isDraggingLayer)
+        {
+            return;
+        }
         bool refreshThumbs = snap.ThumbnailsRev != _lastThumbnailsRev;
         if (refreshThumbs) _lastThumbnailsRev = snap.ThumbnailsRev;
 
@@ -2154,13 +2180,24 @@ public sealed partial class MainWindow : Window
         }
 
         ReferenceCard.Visibility = snap.RefImage.Visible ? Visibility.Visible : Visibility.Collapsed;
-        if (snap.RefImage.Visible && snap.RefImage.Loaded && snap.RefImage.Rev != _lastRefRev)
+        if (!snap.RefImage.Loaded)
         {
-            _lastRefRev = snap.RefImage.Rev;
+            ReferenceImage.Source = null;
+            _referenceBitmap = null;
+            _lastRefRev = 0;
+        }
+        else if (snap.RefImage.Visible && snap.RefImage.Rev != _lastRefRev)
+        {
             if (_session.CopyReferenceImageBgra() is { } img)
             {
                 _referenceBitmap = img.ToWriteableBitmap(_referenceBitmap);
                 ReferenceImage.Source = _referenceBitmap;
+                _lastRefRev = snap.RefImage.Rev;
+            }
+            else
+            {
+                ReferenceImage.Source = null;
+                StatusText.Text = "参考图预览加载失败（图片过大或格式不受支持）";
             }
         }
 
@@ -2200,6 +2237,7 @@ public sealed partial class MainWindow : Window
 
         if (!string.IsNullOrEmpty(snap.ExternalConflictPath))
         {
+            _activeInfoBarKind = "conflict";
             ContextInfoBar.Severity = InfoBarSeverity.Warning;
             ContextInfoBar.Title = "检测到外部文件修改";
             ContextInfoBar.Message = Path.GetFileName(snap.ExternalConflictPath);
@@ -2207,6 +2245,7 @@ public sealed partial class MainWindow : Window
         }
         else if (snap.AiCleanupRunning)
         {
+            _activeInfoBarKind = "ai_running";
             ContextInfoBar.Severity = InfoBarSeverity.Informational;
             ContextInfoBar.Title = "AI 线稿清理运行中";
             ContextInfoBar.Message = snap.AiCleanupStatusText ?? "";
@@ -2214,6 +2253,7 @@ public sealed partial class MainWindow : Window
         }
         else if (snap.Update.ShowBanner && snap.Update.LatestVersion is not null)
         {
+            _activeInfoBarKind = "update";
             ContextInfoBar.Severity = InfoBarSeverity.Informational;
             ContextInfoBar.Title = $"发现新版本 v{snap.Update.LatestVersion}";
             ContextInfoBar.Message = "可在「窗口 → 工作室设置 → 插件与更新」中下载安装。";
@@ -2221,6 +2261,7 @@ public sealed partial class MainWindow : Window
         }
         else if (!string.IsNullOrEmpty(snap.AiCleanupError))
         {
+            _activeInfoBarKind = "ai_error";
             ContextInfoBar.Severity = InfoBarSeverity.Error;
             ContextInfoBar.Title = "AI 任务失败";
             ContextInfoBar.Message = snap.AiCleanupError;
@@ -2228,6 +2269,7 @@ public sealed partial class MainWindow : Window
         }
         else
         {
+            _activeInfoBarKind = "";
             ContextInfoBar.IsOpen = false;
         }
     }
@@ -2297,12 +2339,24 @@ public sealed partial class MainWindow : Window
     private void OnCanvasPointerExited(object sender, PointerRoutedEventArgs e) => _canvasInput.HandlePointerExited();
     private void OnCanvasPointerWheelChanged(object sender, PointerRoutedEventArgs e) => _canvasInput.HandlePointerWheelChanged(e);
 
-    // Keyboard shortcuts
+    // Keyboard shortcuts (shell bindings + active keymap preset forwarding)
     private void OnRootKeyDown(object sender, KeyRoutedEventArgs e)
     {
         if (FocusManager.GetFocusedElement(RootGrid.XamlRoot) is TextBox) return;
+        // Modal on-canvas text edit: never allow Delete/Backspace or single-letter shortcuts to hit layers/tools.
+        if (_activeTextEditLayerId is not null)
+        {
+            if (e.Key == VirtualKey.Escape)
+            {
+                _session.CancelTextEdit();
+                e.Handled = true;
+            }
+            return;
+        }
+
         bool ctrl = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
         bool shift = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+        bool alt = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
         if (e.Key == VirtualKey.Space) { _canvasInput.SpaceHeld = true; return; }
         if (e.Key == VirtualKey.Tab) { ToggleFocusMode(); e.Handled = true; return; }
         if (e.Key == VirtualKey.Enter)
@@ -2312,9 +2366,26 @@ public sealed partial class MainWindow : Window
         }
         if (e.Key == VirtualKey.Escape)
         {
-            if (_snapshot?.TextEditOverlay is not null) { _session.CancelTextEdit(); e.Handled = true; return; }
             if (_snapshot?.FreeTransformActive == true) { _session.CancelFreeTransform(); e.Handled = true; return; }
             if (_snapshot?.HasActiveVectorCurve == true) { _session.CancelActiveVectorCurve(); e.Handled = true; return; }
+        }
+
+        // Shell-owned save dialog binding
+        if (ctrl && e.Key == VirtualKey.S)
+        {
+            _ = SaveProjectAsync(forceSaveAs: shift);
+            e.Handled = true;
+            return;
+        }
+        if (!ctrl && e.Key == VirtualKey.F5) { _session.ToggleLeftDock(); e.Handled = true; return; }
+        if (!ctrl && e.Key == VirtualKey.F6) { _session.ToggleRightDock(); e.Handled = true; return; }
+
+        // Forward to Rust keymap engine so SAI2 / Saier / CSP / Photoshop presets take effect.
+        string? code = MapVirtualKeyToCode(e.Key);
+        if (code is not null && _session.TriggerKeyChord(code, ctrl, shift, alt, (ulong)Environment.TickCount64))
+        {
+            e.Handled = true;
+            return;
         }
 
         if (ctrl)
@@ -2323,7 +2394,6 @@ public sealed partial class MainWindow : Window
             {
                 case VirtualKey.Z: if (shift) _session.Redo(); else _session.Undo(); e.Handled = true; break;
                 case VirtualKey.Y: _session.Redo(); e.Handled = true; break;
-                case VirtualKey.S: _ = SaveProjectAsync(forceSaveAs: shift); e.Handled = true; break;
                 case VirtualKey.T: _session.BeginFreeTransform(); e.Handled = true; break;
                 case VirtualKey.A: _session.SelectAll(); e.Handled = true; break;
                 case VirtualKey.D: _session.Deselect(); e.Handled = true; break;
@@ -2335,24 +2405,9 @@ public sealed partial class MainWindow : Window
 
         switch (e.Key)
         {
-            case VirtualKey.B: _session.SelectTool("pen"); break;
-            case VirtualKey.P: _session.SelectTool("pencil"); break;
-            case VirtualKey.E: _session.SelectTool("eraser"); break;
-            case VirtualKey.I: _session.SelectTool("eyedropper"); break;
-            case VirtualKey.G: _session.SelectTool("flood_fill"); break;
-            case VirtualKey.T: _session.SelectTool("text"); break;
-            case VirtualKey.M: _session.SelectTool("select_rect"); break;
-            case VirtualKey.L: _session.SelectTool("select_lasso"); break;
-            case VirtualKey.W: _session.SelectTool("magic_wand"); break;
-            case VirtualKey.X: _session.SwapColors(); break;
-            case VirtualKey.C: _session.ToggleTransparentColor(); break;
-            case VirtualKey.H: _session.ToggleFlipHorizontal(); break;
-            case VirtualKey.R: _session.ResetRotation(); break;
             case VirtualKey.Home: _session.CenterCanvas(); break;
             case VirtualKey.Delete:
             case VirtualKey.Back: _session.ClearActiveLayerOrSelection(); break;
-            case VirtualKey.F5: _session.ToggleLeftDock(); break;
-            case VirtualKey.F6: _session.ToggleRightDock(); break;
             case (VirtualKey)219: _session.SetBrushRadius(Math.Max(0.5f, _currentBrushRadius - 1.5f)); break;
             case (VirtualKey)221: _session.SetBrushRadius(Math.Min(256f, _currentBrushRadius + 1.5f)); break;
         }
@@ -2361,7 +2416,28 @@ public sealed partial class MainWindow : Window
     private void OnRootKeyUp(object sender, KeyRoutedEventArgs e)
     {
         if (e.Key == VirtualKey.Space) _canvasInput.SpaceHeld = false;
+        string? code = MapVirtualKeyToCode(e.Key);
+        if (code is not null)
+        {
+            _session.KeyUpCode(code, (ulong)Environment.TickCount64);
+        }
     }
+
+    private static string? MapVirtualKeyToCode(VirtualKey key) => key switch
+    {
+        >= VirtualKey.A and <= VirtualKey.Z => ((char)('a' + (key - VirtualKey.A))).ToString(),
+        >= VirtualKey.Number0 and <= VirtualKey.Number9 => ((char)('0' + (key - VirtualKey.Number0))).ToString(),
+        (VirtualKey)219 => "bracket_left",
+        (VirtualKey)221 => "bracket_right",
+        VirtualKey.Delete => "delete",
+        VirtualKey.Back => "backspace",
+        VirtualKey.Home => "home",
+        VirtualKey.Left => "left",
+        VirtualKey.Right => "right",
+        VirtualKey.Up => "up",
+        VirtualKey.Down => "down",
+        _ => null,
+    };
 
     private void ToggleFocusMode()
     {
@@ -2674,6 +2750,8 @@ public sealed partial class MainWindow : Window
         bool ctrl = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
         if (ctrl && e.Key == VirtualKey.Enter) { _session.CommitTextEdit(); e.Handled = true; return; }
         if (ctrl && e.Key == VirtualKey.A) { _session.TextEditKey("select_all"); e.Handled = true; return; }
+        if (ctrl && e.Key == VirtualKey.Z) { if (shift) _session.Redo(); else _session.Undo(); e.Handled = true; return; }
+        if (ctrl && e.Key == VirtualKey.Y) { _session.Redo(); e.Handled = true; return; }
         string? keyName = e.Key switch
         {
             VirtualKey.Back => "backspace",
@@ -2698,15 +2776,30 @@ public sealed partial class MainWindow : Window
             e.Handled = true;
         }
     }
+    private void RestoreImeFocusIfEditing()
+    {
+        if (_activeTextEditLayerId is not null)
+        {
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_activeTextEditLayerId is not null)
+                {
+                    CanvasImeInputBox.Focus(FocusState.Programmatic);
+                }
+            });
+        }
+    }
     private void OnTextEditFontChanged(object sender, SelectionChangedEventArgs e)
     {
         if (!_initialized || _suppressUiEvents || _activeTextEditLayerId is null) return;
         if (TextFontFamilyCombo.SelectedItem is string f) _session.UpdateActiveTextEditSpec(fontFamily: f);
+        RestoreImeFocusIfEditing();
     }
     private void OnTextEditFontSizeChanged(double value)
     {
         if (!_initialized || _suppressUiEvents || _activeTextEditLayerId is null) return;
         _session.UpdateActiveTextEditSpec(fontSize: (float)value);
+        RestoreImeFocusIfEditing();
     }
     private void OnTextEditStyleToggled(object sender, RoutedEventArgs e)
     {
@@ -2715,11 +2808,13 @@ public sealed partial class MainWindow : Window
             fontWeight: TextBoldToggle.IsChecked == true ? (ushort)700 : (ushort)400,
             italic: TextItalicToggle.IsChecked == true,
             vertical: TextVerticalToggle.IsChecked == true);
+        RestoreImeFocusIfEditing();
     }
     private void OnTextEditOutlineChanged(double value)
     {
         if (!_initialized || _suppressUiEvents || _activeTextEditLayerId is null) return;
         _session.UpdateActiveTextEditSpec(outlineWidth: (float)value);
+        RestoreImeFocusIfEditing();
     }
     private void OnTextEditCommitClick(object sender, RoutedEventArgs e) => _session.CommitTextEdit();
     private void OnTextEditCancelClick(object sender, RoutedEventArgs e) => _session.CancelTextEdit();
@@ -2814,6 +2909,7 @@ public sealed partial class MainWindow : Window
     {
         if (e.Items.FirstOrDefault() is LayerRowViewModel row)
         {
+            _isDraggingLayer = true;
             _draggedLayerId = row.Id;
             _draggedLayerStartIndex = _layerRows.IndexOf(row);
         }
@@ -2821,10 +2917,12 @@ public sealed partial class MainWindow : Window
 
     private void OnLayerDragItemsCompleted(ListViewBase sender, DragItemsCompletedEventArgs args)
     {
+        _isDraggingLayer = false;
         if (_draggedLayerId is not ulong draggedId || _draggedLayerStartIndex < 0)
         {
             _draggedLayerId = null;
             _draggedLayerStartIndex = -1;
+            if (_snapshot is not null) SyncLayers(_snapshot);
             return;
         }
         int newIdx = -1;
@@ -2837,6 +2935,7 @@ public sealed partial class MainWindow : Window
         _draggedLayerStartIndex = -1;
         if (newIdx < 0 || newIdx == oldIdx || _layerRows.Count < 2)
         {
+            if (_snapshot is not null) SyncLayers(_snapshot);
             return;
         }
         if (newIdx < _layerRows.Count - 1)
@@ -2847,6 +2946,7 @@ public sealed partial class MainWindow : Window
         {
             _session.ReorderLayer(draggedId, _layerRows[newIdx - 1].Id, placeAbove: false);
         }
+        if (_snapshot is not null) SyncLayers(_snapshot);
     }
 
     private void OnLayerListDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
@@ -3006,8 +3106,10 @@ public sealed partial class MainWindow : Window
     private void OnCheckUpdatesClick(object sender, RoutedEventArgs e) => _session.CheckForUpdates();
     private void OnContextInfoBarClosed(InfoBar sender, InfoBarClosedEventArgs args)
     {
-        if (_snapshot?.Update.ShowBanner == true) _session.DismissUpdateBanner();
-        else if (!string.IsNullOrEmpty(_snapshot?.ExternalConflictPath)) _session.DismissExternalConflict();
+        string kind = _activeInfoBarKind;
+        _activeInfoBarKind = "";
+        if (kind == "update") _session.DismissUpdateBanner();
+        else if (kind == "conflict") _session.DismissExternalConflict();
     }
 
     // Dialog hubs
@@ -3035,18 +3137,26 @@ public sealed partial class MainWindow : Window
     private void OnNewTabClick(object sender, RoutedEventArgs e) => _session.NewDocumentTab(1024, 1024);
     private async Task CloseTabWithPromptAsync(DocumentTabDto tab)
     {
-        if (tab.Dirty)
+        var liveTab = _snapshot?.Tabs.FirstOrDefault(t => t.Id == tab.Id) ?? tab;
+        if (liveTab.Dirty)
         {
-            var choice = await UnsavedChangesDialog.ShowAsync(RootGrid.XamlRoot, $"关闭前是否保存「{tab.Title}」？", "如果不保存，此标签页的更改将会丢失。");
+            var choice = await UnsavedChangesDialog.ShowAsync(RootGrid.XamlRoot, $"关闭前是否保存「{liveTab.Title}」？", "如果不保存，此标签页的更改将会丢失。");
             if (choice == UnsavedChangesChoice.Cancel) return;
-            if (choice == UnsavedChangesChoice.Save && !await SaveProjectAsync(forceSaveAs: false)) return;
+            if (choice == UnsavedChangesChoice.Save && !await SaveProjectAsync(forceSaveAs: false, targetTabId: liveTab.Id, expectedGeneration: liveTab.DocumentGeneration))
+            {
+                return;
+            }
         }
-        _session.CloseDocumentTab(tab.Index);
+        var current = _snapshot?.Tabs.FirstOrDefault(t => t.Id == tab.Id);
+        if (current is not null)
+        {
+            _session.CloseDocumentTab(current.Index);
+        }
     }
     private async void OnOpenProjectClick(object sender, RoutedEventArgs e)
     {
-        string? path = await FileDialogService.PickOpenFileAsync(this, ".saier", ".psd", ".sai2", ".png", ".jpg", ".webp");
-        if (path is not null) _session.OpenProject(path);
+        string? path = await FileDialogService.PickOpenFileAsync(this, ".saier", ".psd", ".sai2", ".png", ".jpg", ".jpeg", ".webp", ".bmp");
+        if (path is not null) _session.OpenExternalFile(path);
     }
     private async void OnImportImageLayerClick(object sender, RoutedEventArgs e)
     {
@@ -3055,16 +3165,43 @@ public sealed partial class MainWindow : Window
     }
     private async void OnSaveProjectClick(object sender, RoutedEventArgs e) => await SaveProjectAsync(forceSaveAs: false);
     private async void OnSaveProjectAsClick(object sender, RoutedEventArgs e) => await SaveProjectAsync(forceSaveAs: true);
-    private async Task<bool> SaveProjectAsync(bool forceSaveAs)
+    private async Task<bool> SaveProjectAsync(bool forceSaveAs, ulong? targetTabId = null, ulong? expectedGeneration = null)
     {
-        if (!forceSaveAs && !string.IsNullOrWhiteSpace(_snapshot?.CurrentProjectPath))
+        var activeTab = _snapshot?.Tabs.FirstOrDefault(t => t.Active);
+        ulong? tabId = targetTabId ?? activeTab?.Id;
+        ulong? gen = expectedGeneration ?? _snapshot?.Tabs.FirstOrDefault(t => t.Id == tabId)?.DocumentGeneration;
+        bool isTargetActive = activeTab is not null && tabId == activeTab.Id;
+
+        bool ok;
+        if (!forceSaveAs && isTargetActive && !string.IsNullOrWhiteSpace(_snapshot?.CurrentProjectPath))
         {
-            _session.SaveProject();
-            return _snapshot?.HasUnsavedChanges != true;
+            ok = _session.SaveProject(tabId, gen);
         }
-        string? path = await FileDialogService.PickSaveFileAsync(this, "untitled", "Saier Project", ".saier");
-        if (path is null) return false;
-        _session.SaveProjectAs(path);
+        else
+        {
+            string suggestedName = _snapshot?.Tabs.FirstOrDefault(t => t.Id == tabId)?.Title ?? "untitled";
+            if (suggestedName.EndsWith(".saier", StringComparison.OrdinalIgnoreCase))
+            {
+                suggestedName = suggestedName[..^6];
+            }
+            string? path = await FileDialogService.PickSaveFileAsync(this, suggestedName, "Saier Project", ".saier");
+            if (path is null) return false;
+            ok = _session.SaveProjectAs(path, tabId, gen);
+        }
+
+        var postTab = tabId is ulong id ? _snapshot?.Tabs.FirstOrDefault(t => t.Id == id) : null;
+        bool isClean = postTab is not null ? !postTab.Dirty : _snapshot?.HasUnsavedChanges != true;
+        if (!ok || !isClean)
+        {
+            _activeInfoBarKind = "save_error";
+            ContextInfoBar.Severity = InfoBarSeverity.Error;
+            ContextInfoBar.Title = "保存失败";
+            ContextInfoBar.Message = string.IsNullOrWhiteSpace(_snapshot?.StatusMessage)
+                ? "无法写入目标文件，请检查路径权限或磁盘空间。"
+                : _snapshot!.StatusMessage;
+            ContextInfoBar.IsOpen = true;
+            return false;
+        }
         return true;
     }
     private async void OnExportPngClick(object sender, RoutedEventArgs e)
@@ -3086,16 +3223,38 @@ public sealed partial class MainWindow : Window
     // Window lifecycle
     private async void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
-        if (_allowClose || _snapshot?.HasUnsavedChanges != true) return;
+        bool anyDirty = _snapshot is not null && (_snapshot.HasUnsavedChanges || _snapshot.Tabs.Any(t => t.Dirty));
+        if (_allowClose || !anyDirty) return;
         args.Cancel = true;
         if (_closingPromptOpen) return;
         _closingPromptOpen = true;
         try
         {
-            var choice = await UnsavedChangesDialog.ShowAsync(RootGrid.XamlRoot);
+            var dirtyTabs = _snapshot!.Tabs.Where(t => t.Dirty).ToList();
+            string msg = dirtyTabs.Count > 1
+                ? $"有 {dirtyTabs.Count} 个未保存的标签页，关闭前是否全部保存？"
+                : "如果不保存，当前画布的更改将会丢失。";
+            var choice = await UnsavedChangesDialog.ShowAsync(RootGrid.XamlRoot, "退出前是否保存更改？", msg);
             if (choice == UnsavedChangesChoice.Save)
             {
-                if (await SaveProjectAsync(forceSaveAs: false)) { _allowClose = true; Close(); }
+                if (dirtyTabs.Count == 0)
+                {
+                    if (!await SaveProjectAsync(forceSaveAs: false)) return;
+                }
+                else
+                {
+                    foreach (var tab in dirtyTabs)
+                    {
+                        var liveTab = _snapshot?.Tabs.FirstOrDefault(t => t.Id == tab.Id);
+                        if (liveTab is null || !liveTab.Dirty) continue;
+                        if (!await SaveProjectAsync(forceSaveAs: false, targetTabId: liveTab.Id, expectedGeneration: liveTab.DocumentGeneration))
+                        {
+                            return;
+                        }
+                    }
+                }
+                _allowClose = true;
+                Close();
             }
             else if (choice == UnsavedChangesChoice.DontSave)
             {
@@ -3123,7 +3282,7 @@ public sealed partial class MainWindow : Window
             {
                 if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
                 {
-                    _session.DropFile(path);
+                    _session.OpenExternalFile(path);
                 }
             }
             nint hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
@@ -3145,10 +3304,11 @@ public sealed partial class MainWindow : Window
             CompositionTarget.Rendering -= OnCompositionRendering;
             _renderingHooked = false;
         }
-        if (_snapshot?.HasUnsavedChanges == true)
+        if (_snapshot is not null && (_snapshot.HasUnsavedChanges || _snapshot.Tabs.Any(t => t.Dirty)))
         {
             _session.AutosaveIfDirty();
         }
+        _canvasInput.CancelActiveInteraction();
         _independentInput?.Dispose();
         _independentInput = null;
         _wintabService.Dispose();

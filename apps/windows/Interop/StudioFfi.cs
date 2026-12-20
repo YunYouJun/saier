@@ -410,12 +410,41 @@ internal static partial class StudioFfi
             return null;
         }
         ulong bytes = (ulong)w * h * 4UL;
-        if (bytes > 32UL * 1024UL * 1024UL)
+        // Accept up to 8192x8192 RGBA (~256 MiB) and downsample to max 1024px long edge for the floating card.
+        if (bytes > 256UL * 1024UL * 1024UL)
         {
             return null;
         }
-        return CopyRgbaAsBgra((int)bytes, (nint b, nuint l, out uint ow, out uint oh) =>
+        var raw = CopyRgbaAsBgra((int)bytes, (nint b, nuint l, out uint ow, out uint oh) =>
             saier_studio_copy_reference_image_rgba(handle, b, l, out ow, out oh));
+        if (raw is not { } img)
+        {
+            return null;
+        }
+        const int maxEdge = 1024;
+        if (img.Width <= maxEdge && img.Height <= maxEdge)
+        {
+            return img;
+        }
+        double scale = Math.Min((double)maxEdge / img.Width, (double)maxEdge / img.Height);
+        int dstW = Math.Max(1, (int)Math.Round(img.Width * scale));
+        int dstH = Math.Max(1, (int)Math.Round(img.Height * scale));
+        byte[] dst = new byte[dstW * dstH * 4];
+        for (int y = 0; y < dstH; y++)
+        {
+            int sy = Math.Min(img.Height - 1, (int)((y + 0.5) * img.Height / dstH));
+            for (int x = 0; x < dstW; x++)
+            {
+                int sx = Math.Min(img.Width - 1, (int)((x + 0.5) * img.Width / dstW));
+                int srcIdx = (sy * img.Width + sx) * 4;
+                int dstIdx = (y * dstW + x) * 4;
+                dst[dstIdx] = img.Pixels[srcIdx];
+                dst[dstIdx + 1] = img.Pixels[srcIdx + 1];
+                dst[dstIdx + 2] = img.Pixels[srcIdx + 2];
+                dst[dstIdx + 3] = img.Pixels[srcIdx + 3];
+            }
+        }
+        return new BgraImageBuffer(dst, dstW, dstH);
     }
 
     internal static BgraImageBuffer? CopySplitPreviewBgra(nint handle)

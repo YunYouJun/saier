@@ -88,7 +88,6 @@
                         <MenuFlyoutItem Text="色相 / 饱和度" Tag="hue_saturation" Click="OnAddAdjustmentLayerClick" />
                         <MenuFlyoutItem Text="亮度 / 对比度" Tag="brightness_contrast" Click="OnAddAdjustmentLayerClick" />
                         <MenuFlyoutItem Text="色阶" Tag="levels" Click="OnAddAdjustmentLayerClick" />
-                        <MenuFlyoutItem Text="反相" Tag="invert" Click="OnAddAdjustmentLayerClick" />
                     </MenuFlyoutSubItem>
                     <MenuFlyoutSeparator />
                     <MenuFlyoutItem Text="复制图层" Click="OnDuplicateLayerClick" />
@@ -124,9 +123,9 @@
                     <MenuFlyoutItem Text="色差偏移..." Click="OnFilterChromaticClick" />
                     <MenuFlyoutItem Text="网点半色调..." Click="OnFilterHalftoneClick" />
                     <MenuFlyoutSubItem Text="渐变映射预设">
-                        <MenuFlyoutItem Text="暮色" Tag="sunset" Click="OnGradientPresetClick" />
-                        <MenuFlyoutItem Text="赛博" Tag="cyber" Click="OnGradientPresetClick" />
-                        <MenuFlyoutItem Text="墨韵" Tag="ink" Click="OnGradientPresetClick" />
+                        <MenuFlyoutItem Text="落日余晖" Tag="sunset_glow" Click="OnGradientPresetClick" />
+                        <MenuFlyoutItem Text="赛博蓝紫" Tag="cyber_blue" Click="OnGradientPresetClick" />
+                        <MenuFlyoutItem Text="单色版画" Tag="mono_print" Click="OnGradientPresetClick" />
                     </MenuFlyoutSubItem>
                 </MenuBarItem>
                 <MenuBarItem Title="视图">
@@ -137,7 +136,7 @@
                     <MenuFlyoutItem Text="切换网格" Click="OnToggleGridClick" />
                     <MenuFlyoutSeparator />
                     <MenuFlyoutSubItem Text="对称辅助">
-                        <MenuFlyoutItem Text="关闭" Tag="off" Click="OnSymmetryModeClick" />
+                        <MenuFlyoutItem Text="关闭" Tag="none" Click="OnSymmetryModeClick" />
                         <MenuFlyoutItem Text="水平对称" Tag="vertical" Click="OnSymmetryModeClick" />
                         <MenuFlyoutItem Text="垂直对称" Tag="horizontal" Click="OnSymmetryModeClick" />
                         <MenuFlyoutItem Text="四象限对称" Tag="quad" Click="OnSymmetryModeClick" />
@@ -145,7 +144,8 @@
                     </MenuFlyoutSubItem>
                     <MenuFlyoutSubItem Text="分屏明度预览">
                         <MenuFlyoutItem Text="关闭" Tag="off" Click="OnSplitViewModeClick" />
-                        <MenuFlyoutItem Text="并排预览" Tag="side_by_side" Click="OnSplitViewModeClick" />
+                        <MenuFlyoutItem Text="画布预览" Tag="canvas_preview" Click="OnSplitViewModeClick" />
+                        <MenuFlyoutItem Text="镜像对照" Tag="canvas_mirror" Click="OnSplitViewModeClick" />
                     </MenuFlyoutSubItem>
                     <MenuFlyoutItem Text="切换灰度检查" Click="OnToggleSplitGrayscaleClick" />
                     <MenuFlyoutSeparator />
@@ -459,7 +459,8 @@
                         PointerPressed="OnLeftOuterVSplitterPressed"
                         PointerMoved="OnLeftOuterVSplitterMoved"
                         PointerReleased="OnLeftOuterVSplitterReleased"
-                        PointerCanceled="OnLeftOuterVSplitterReleased" />
+                        PointerCanceled="OnLeftOuterVSplitterReleased"
+                        PointerCaptureLost="OnLeftOuterVSplitterReleased" />
                     <Grid x:Name="LeftOuterLayersSlot" Grid.Row="2" Visibility="Collapsed" />
                 </Grid>
             </Border>
@@ -476,7 +477,8 @@
                 PointerPressed="OnLeftOuterSplitterPressed"
                 PointerMoved="OnLeftOuterSplitterMoved"
                 PointerReleased="OnLeftOuterSplitterReleased"
-                PointerCanceled="OnLeftOuterSplitterReleased" />
+                PointerCanceled="OnLeftOuterSplitterReleased"
+                PointerCaptureLost="OnLeftOuterSplitterReleased" />
 
             <!-- Inner-Left Dock Host -->
             <Border x:Name="LeftDock" Grid.Column="3" Width="236" Background="{ThemeResource StudioPanelBg}" BorderBrush="{ThemeResource StudioBorderBrush}" BorderThickness="0,0,1,0">
@@ -724,9 +726,9 @@
                                         <!-- Contextual Tool Params: Flood Fill / Magic Wand / Liquify / Gradient -->
                                         <StackPanel x:Name="FloodFillParamsPanel" Visibility="Collapsed" Spacing="3" Padding="0,2">
                                             <TextBlock Text="油漆桶参数" FontSize="10.5" FontWeight="SemiBold" Opacity="0.78" />
-                                            <controls:CompactValueSlider x:Name="FillToleranceSlider" Label="容差" Minimum="0" Maximum="100" Value="20" Step="1" Suffix="%" ValueChanged="OnFillToleranceSliderChanged" />
+                                            <controls:CompactValueSlider x:Name="FillToleranceSlider" Label="容差" Minimum="1" Maximum="95" Value="20" Step="1" Suffix="%" ValueChanged="OnFillToleranceSliderChanged" />
                                             <controls:CompactValueSlider x:Name="FillCloseGapSlider" Label="闭合间隙" Minimum="0" Maximum="16" Value="0" Step="1" Suffix=" px" ValueChanged="OnFillCloseGapSliderChanged" />
-                                            <controls:CompactValueSlider x:Name="FillExpandSlider" Label="选区扩展" Minimum="-4" Maximum="8" Value="0" Step="1" Suffix=" px" ValueChanged="OnFillExpandSliderChanged" />
+                                            <controls:CompactValueSlider x:Name="FillExpandSlider" Label="选区扩展" Minimum="-16" Maximum="16" Value="0" Step="1" Suffix=" px" ValueChanged="OnFillExpandSliderChanged" />
                                             <ComboBox x:Name="FillSampleModeCombo" Header="采样来源" HorizontalAlignment="Stretch" FontSize="11" SelectionChanged="OnFillSampleModeChanged">
                                                 <ComboBoxItem Content="所有可见层" Tag="all_visible" />
                                                 <ComboBoxItem Content="线稿参考层" Tag="line_art" />
@@ -736,7 +738,7 @@
 
                                         <StackPanel x:Name="MagicWandParamsPanel" Visibility="Collapsed" Spacing="3" Padding="0,2">
                                             <TextBlock Text="魔棒参数" FontSize="10.5" FontWeight="SemiBold" Opacity="0.78" />
-                                            <controls:CompactValueSlider x:Name="WandToleranceSlider" Label="容差" Minimum="0" Maximum="100" Value="20" Step="1" Suffix="%" ValueChanged="OnWandToleranceSliderChanged" />
+                                            <controls:CompactValueSlider x:Name="WandToleranceSlider" Label="容差" Minimum="1" Maximum="95" Value="20" Step="1" Suffix="%" ValueChanged="OnWandToleranceSliderChanged" />
                                             <controls:CompactValueSlider x:Name="WandCloseGapSlider" Label="闭合间隙" Minimum="0" Maximum="16" Value="0" Step="1" Suffix=" px" ValueChanged="OnWandCloseGapSliderChanged" />
                                             <ToggleButton x:Name="WandContiguousToggle" Content="仅连续区域" FontSize="10.5" Padding="6,2" Click="OnWandContiguousClick" />
                                             <ComboBox x:Name="WandSampleModeCombo" Header="采样来源" HorizontalAlignment="Stretch" FontSize="11" SelectionChanged="OnWandSampleModeChanged">
@@ -803,18 +805,19 @@
                                             <StackPanel Spacing="4" Padding="0,2">
                                                 <controls:CompactValueSlider x:Name="BrushMinSizeSlider" Label="最小直径" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushMinSizeSliderChanged" />
                                                 <controls:CompactValueSlider x:Name="BrushMinDensitySlider" Label="最小浓度" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushMinDensitySliderChanged" />
-                                                <controls:CompactValueSlider x:Name="BrushRoundnessSlider" Label="圆度" Minimum="10" Maximum="100" Value="100" Step="1" Suffix="%" ValueChanged="OnBrushRoundnessSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="BrushRoundnessSlider" Label="圆度" Minimum="5" Maximum="100" Value="100" Step="1" Suffix="%" ValueChanged="OnBrushRoundnessSliderChanged" />
                                                 <controls:CompactValueSlider x:Name="BrushRotationSlider" Label="笔尖角度" Minimum="0" Maximum="360" Value="0" Step="1" Suffix="°" ValueChanged="OnBrushRotationSliderChanged" />
                                                 <ToggleButton x:Name="BrushAngleFollowToggle" Content="角度跟随笔锋方向" FontSize="10.5" Click="OnBrushAngleFollowClick" />
-                                                <controls:CompactValueSlider x:Name="BrushScatterSlider" Label="散布" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushScatterSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="BrushScatterSlider" Label="散布" Minimum="0" Maximum="400" Step="1" Suffix="%" ValueChanged="OnBrushScatterSliderChanged" />
                                                 <controls:CompactValueSlider x:Name="BrushSizeJitterSlider" Label="大小抖动" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushSizeJitterSliderChanged" />
                                                 <controls:CompactValueSlider x:Name="BrushAngleJitterSlider" Label="角度抖动" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushAngleJitterSliderChanged" />
                                                 <controls:CompactValueSlider x:Name="BrushTextureStrengthSlider" Label="纸纹强度" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushTextureStrengthSliderChanged" />
                                                 <ComboBox x:Name="BrushTextureCombo" Header="纸纹类型" HorizontalAlignment="Stretch" SelectionChanged="OnBrushTextureChanged">
                                                     <ComboBoxItem Content="无" Tag="none" />
-                                                    <ComboBoxItem Content="水彩纸" Tag="watercolor" />
-                                                    <ComboBoxItem Content="素描纸" Tag="paper" />
-                                                    <ComboBoxItem Content="画布" Tag="canvas" />
+                                                    <ComboBoxItem Content="冷压水彩纸" Tag="watercolor_cold_press" />
+                                                    <ComboBoxItem Content="素描纸纹" Tag="paper_grain" />
+                                                    <ComboBoxItem Content="油画布纹" Tag="canvas_weave" />
+                                                    <ComboBoxItem Content="炭笔粗纹" Tag="charcoal_grain" />
                                                 </ComboBox>
                                                 <StackPanel x:Name="CustomTexturesSection" Visibility="Collapsed" Spacing="4" Margin="0,2,0,0">
                                                     <Grid>
@@ -835,10 +838,10 @@
 
                                                 <Border Height="1" Background="{ThemeResource StudioBorderBrush}" Opacity="0.5" Margin="0,3" />
                                                 <TextBlock Text="倾斜动态" FontSize="10.5" FontWeight="SemiBold" Opacity="0.76" />
-                                                <controls:CompactValueSlider x:Name="BrushTiltSizeSlider" Label="倾斜→大小" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushTiltSizeSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="BrushTiltSizeSlider" Label="倾斜→大小" Minimum="0" Maximum="200" Step="1" Suffix="%" ValueChanged="OnBrushTiltSizeSliderChanged" />
                                                 <controls:CompactValueSlider x:Name="BrushTiltRoundnessSlider" Label="倾斜→扁度" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushTiltRoundnessSliderChanged" />
                                                 <controls:CompactValueSlider x:Name="BrushTiltAngleSlider" Label="倾斜→角度" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushTiltAngleSliderChanged" />
-                                                <controls:CompactValueSlider x:Name="BrushTiltScatterSlider" Label="倾斜→散布" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushTiltScatterSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="BrushTiltScatterSlider" Label="倾斜→散布" Minimum="0" Maximum="200" Step="1" Suffix="%" ValueChanged="OnBrushTiltScatterSliderChanged" />
                                                 <controls:CompactValueSlider x:Name="BrushTiltTexDensitySlider" Label="倾斜→纹理" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushTiltTexDensitySliderChanged" />
 
                                                 <Border Height="1" Background="{ThemeResource StudioBorderBrush}" Opacity="0.5" Margin="0,3" />
@@ -850,8 +853,8 @@
                                                     <ComboBoxItem Content="最小值" Tag="min" />
                                                     <ComboBoxItem Content="叠加" Tag="overlay" />
                                                 </ComboBox>
-                                                <controls:CompactValueSlider x:Name="DualTipScaleSlider" Label="副笔尖缩放" Minimum="20" Maximum="300" Value="100" Step="1" Suffix="%" ValueChanged="OnDualTipScaleSliderChanged" />
-                                                <controls:CompactValueSlider x:Name="DualTipScatterSlider" Label="副笔尖散布" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnDualTipScatterSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="DualTipScaleSlider" Label="副笔尖缩放" Minimum="10" Maximum="400" Value="100" Step="1" Suffix="%" ValueChanged="OnDualTipScaleSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="DualTipScatterSlider" Label="副笔尖散布" Minimum="0" Maximum="200" Step="1" Suffix="%" ValueChanged="OnDualTipScatterSliderChanged" />
                                                 <controls:CompactValueSlider x:Name="DualTipRotationSlider" Label="副笔尖角度" Minimum="0" Maximum="360" Step="1" Suffix="°" ValueChanged="OnDualTipRotationSliderChanged" />
                                                 <controls:CompactValueSlider x:Name="DualTipStrengthSlider" Label="副笔尖强度" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnDualTipStrengthSliderChanged" />
                                             </StackPanel>
@@ -872,7 +875,8 @@
                         PointerPressed="OnLeftVSplitterPressed"
                         PointerMoved="OnLeftVSplitterMoved"
                         PointerReleased="OnLeftVSplitterReleased"
-                        PointerCanceled="OnLeftVSplitterReleased" />
+                        PointerCanceled="OnLeftVSplitterReleased"
+                        PointerCaptureLost="OnLeftVSplitterReleased" />
                     <Grid x:Name="LeftLayersSlot" Grid.Row="2" Visibility="Collapsed" />
                 </Grid>
             </Border>
@@ -888,7 +892,8 @@
                 PointerPressed="OnLeftSplitterPressed"
                 PointerMoved="OnLeftSplitterMoved"
                 PointerReleased="OnLeftSplitterReleased"
-                PointerCanceled="OnLeftSplitterReleased" />
+                PointerCanceled="OnLeftSplitterReleased"
+                PointerCaptureLost="OnLeftSplitterReleased" />
 
             <!-- Center Pure DX12 SwapChainPanel Canvas + Live Brush/Selection Overlay + Contextual Overlays -->
             <controls:CanvasCursorHost x:Name="CanvasHost" Grid.Column="5" Background="{ThemeResource StudioCanvasBackdrop}" AllowDrop="True" DragOver="OnCanvasDragOver" Drop="OnCanvasDrop">
@@ -1038,7 +1043,8 @@
                             PointerPressed="OnRefHeaderPressed"
                             PointerMoved="OnRefHeaderMoved"
                             PointerReleased="OnRefHeaderReleased"
-                            PointerCanceled="OnRefHeaderReleased">
+                            PointerCanceled="OnRefHeaderReleased"
+                            PointerCaptureLost="OnRefHeaderReleased">
                             <TextBlock Text="参考图" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center" />
                             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="2">
                                 <Button Content="加载" FontSize="10.5" Padding="6,2" Click="OnLoadReferenceClick" />
@@ -1073,7 +1079,8 @@
                             PointerPressed="OnSplitHeaderPressed"
                             PointerMoved="OnSplitHeaderMoved"
                             PointerReleased="OnSplitHeaderReleased"
-                            PointerCanceled="OnSplitHeaderReleased">
+                            PointerCanceled="OnSplitHeaderReleased"
+                            PointerCaptureLost="OnSplitHeaderReleased">
                             <TextBlock Text="明度预览" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center" />
                             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="2">
                                 <Button Content="灰度" FontSize="10.5" Padding="6,2" Click="OnToggleSplitGrayscaleClick" />
@@ -1137,7 +1144,8 @@
                 PointerPressed="OnRightSplitterPressed"
                 PointerMoved="OnRightSplitterMoved"
                 PointerReleased="OnRightSplitterReleased"
-                PointerCanceled="OnRightSplitterReleased" />
+                PointerCanceled="OnRightSplitterReleased"
+                PointerCaptureLost="OnRightSplitterReleased" />
 
             <!-- Right Dock Host -->
             <Border x:Name="RightDock" Grid.Column="7" Width="264" Background="{ThemeResource StudioPanelBg}" BorderBrush="{ThemeResource StudioBorderBrush}" BorderThickness="1,0,0,0">
@@ -1166,7 +1174,8 @@
                                             PointerPressed="OnNavigatorPointerPressed"
                                             PointerMoved="OnNavigatorPointerMoved"
                                             PointerReleased="OnNavigatorPointerReleased"
-                                            PointerCanceled="OnNavigatorPointerReleased">
+                                            PointerCanceled="OnNavigatorPointerReleased"
+                                            PointerCaptureLost="OnNavigatorPointerReleased">
                                             <Image x:Name="NavigatorImage" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center" IsHitTestVisible="False" />
                                         </Border>
                                         <Grid ColumnSpacing="3">
@@ -1210,7 +1219,8 @@
                         PointerPressed="OnRightVSplitterPressed"
                         PointerMoved="OnRightVSplitterMoved"
                         PointerReleased="OnRightVSplitterReleased"
-                        PointerCanceled="OnRightVSplitterReleased" />
+                        PointerCanceled="OnRightVSplitterReleased"
+                        PointerCaptureLost="OnRightVSplitterReleased" />
                     <Grid x:Name="RightLayersSlot" Grid.Row="2">
                         <!-- Panel: Layers -->
                         <controls:StudioDockPanel x:Name="LayersDockPanel" PanelId="layers" Title="图层" BodyFillsHeight="True">

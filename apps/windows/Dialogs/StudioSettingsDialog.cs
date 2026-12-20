@@ -19,9 +19,10 @@ internal static class StudioSettingsDialog
 
         // Tab 1: Brush, Pressure & Keymap
         var inputPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 8, 0, 0) };
-        inputPanel.Children.Add(MakeComboRow("压感曲线预设", ["linear", "soft", "firm", "s_curve"], "linear",
+        string activeCurvePreset = DetectPressureCurvePreset(snap.PressureCurvePoints);
+        inputPanel.Children.Add(MakeComboRow("压感曲线预设", ["linear", "soft", "firm", "fine_ink"], activeCurvePreset,
             v => session.ApplyPressureCurvePreset(v)));
-        inputPanel.Children.Add(MakeComboRow("快捷键预设", ["sai2", "photoshop", "csp", "procreate"], snap.KeymapPreset,
+        inputPanel.Children.Add(MakeComboRow("快捷键预设", ["sai2", "saier", "csp", "photoshop"], snap.KeymapPreset,
             v => session.SetKeymapPreset(v)));
         inputPanel.Children.Add(MakeComboRow("数位板后端", ["auto", "windows_ink", "wintab"], snap.StylusBackend,
             v => session.SetStylusBackend(v)));
@@ -67,11 +68,11 @@ internal static class StudioSettingsDialog
         var colorPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 8, 0, 0) };
         colorPanel.Children.Add(MakeComboRow("文档色域", ["srgb", "display_p3", "adobe_rgb"], snap.DocumentGamut,
             v => session.SetDocumentColorGamut(v, convertPixels: false)));
-        colorPanel.Children.Add(MakeComboRow("软打样配置", ["none", "srgb", "display_p3", "cmyk_coated", "cmyk_uncoated"], snap.SoftProofProfile,
+        colorPanel.Children.Add(MakeComboRow("软打样配置", ["off", "japan_color_2001", "fogra39", "swop_v2", "uncoated_newsprint"], snap.SoftProofProfile,
             v => session.SetSoftProofProfile(v)));
-        colorPanel.Children.Add(MakeComboRow("渲染意图", ["perceptual", "relative_colorimetric", "saturation"], snap.SoftProofRenderingIntent,
+        colorPanel.Children.Add(MakeComboRow("渲染意图", ["perceptual", "relative_colorimetric"], snap.SoftProofRenderingIntent,
             v => session.SetProofRenderingIntent(v)));
-        var proofSw = new ToggleSwitch { Header = "启用软打样", IsOn = snap.SoftProofProfile != "none" };
+        var proofSw = new ToggleSwitch { Header = "启用软打样", IsOn = snap.SoftProofProfile != "off" };
         proofSw.Toggled += (_, _) => session.ToggleSoftProof();
         var gamutSw = new ToggleSwitch { Header = "溢色警告", IsOn = snap.SoftProofGamutWarning };
         gamutSw.Toggled += (_, _) => session.ToggleGamutWarning();
@@ -88,7 +89,7 @@ internal static class StudioSettingsDialog
         aiSw.Toggled += (_, _) => session.SetAiAssistEnabled(aiSw.IsOn);
         aiPanel.Children.Add(aiSw);
         aiPanel.Children.Add(MakeComboRow("AI 提供方", ["gemini", "codex"], snap.AiProvider, v => session.SetAiCleanupProvider(v)));
-        aiPanel.Children.Add(MakeComboRow("线稿风格", ["clean_ink", "soft_pencil", "bold_manga"], snap.AiLineStyle, v => session.SetAiLineStyle(v)));
+        aiPanel.Children.Add(MakeComboRow("线稿风格", ["cel_closed", "sketch_pencil", "manga_dynamic", "keep_hand_drawn"], snap.AiLineStyle, v => session.SetAiLineStyle(v)));
         var keyBox = new PasswordBox { Header = $"Gemini API Key（当前来源：{snap.AiGeminiKeySource}）", PlaceholderText = "输入新密钥后点击保存" };
         aiPanel.Children.Add(keyBox);
         var keyBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
@@ -228,6 +229,22 @@ internal static class StudioSettingsDialog
         }
     }
 
+    private static string DetectPressureCurvePreset(List<float[]> pts)
+    {
+        if (pts.Count != 4 || pts.Any(p => p.Length < 2)) return "custom";
+        static bool Near(List<float[]> actual, float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3) =>
+            MathF.Abs(actual[0][0] - x0) < 0.02f && MathF.Abs(actual[0][1] - y0) < 0.02f &&
+            MathF.Abs(actual[1][0] - x1) < 0.02f && MathF.Abs(actual[1][1] - y1) < 0.02f &&
+            MathF.Abs(actual[2][0] - x2) < 0.02f && MathF.Abs(actual[2][1] - y2) < 0.02f &&
+            MathF.Abs(actual[3][0] - x3) < 0.02f && MathF.Abs(actual[3][1] - y3) < 0.02f;
+
+        if (Near(pts, 0f, 0f, 0.33f, 0.33f, 0.67f, 0.67f, 1f, 1f)) return "linear";
+        if (Near(pts, 0f, 0f, 0.25f, 0.55f, 0.55f, 0.85f, 1f, 1f)) return "soft";
+        if (Near(pts, 0f, 0f, 0.45f, 0.15f, 0.78f, 0.45f, 1f, 1f)) return "firm";
+        if (Near(pts, 0f, 0f, 0.42f, 0.12f, 0.62f, 0.88f, 1f, 1f)) return "fine_ink";
+        return "custom";
+    }
+
     private static Grid MakeComboRow(string label, string[] options, string current, Action<string> onSelect)
     {
         var grid = new Grid { ColumnSpacing = 12 };
@@ -236,7 +253,19 @@ internal static class StudioSettingsDialog
         grid.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center, FontSize = 12 });
         var combo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
         foreach (string opt in options) combo.Items.Add(opt);
-        combo.SelectedItem = options.Contains(current) ? current : options.FirstOrDefault();
+        if (options.Contains(current))
+        {
+            combo.SelectedItem = current;
+        }
+        else if (current == "custom")
+        {
+            combo.PlaceholderText = "自定义曲线";
+            combo.SelectedIndex = -1;
+        }
+        else
+        {
+            combo.SelectedItem = options.FirstOrDefault();
+        }
         bool armed = true;
         combo.SelectionChanged += (_, _) =>
         {

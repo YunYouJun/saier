@@ -16,6 +16,7 @@ internal sealed class StudioSession : IDisposable
     private bool _surfaceAttached;
     private ulong _lastStateRevision;
     private ulong _lastViewportRevision;
+    private ulong _lastOverlayRevision;
     private long _lastBackgroundPollTick;
 
     public bool IsSurfaceAttached => _surfaceAttached;
@@ -23,6 +24,7 @@ internal sealed class StudioSession : IDisposable
 
     public event Action<StudioSnapshot>? StateChanged;
     public event Action<SaierViewportState>? ViewportChanged;
+    public event Action<SelectionOverlayDto>? SelectionOverlayChanged;
 
     public StudioSession() => _handle = StudioFfi.saier_studio_create();
 
@@ -81,8 +83,70 @@ internal sealed class StudioSession : IDisposable
         {
             _lastViewportRevision = vp.ViewportRevision;
             ViewportChanged?.Invoke(vp);
+            if (vp.HasViewportOverlays)
+            {
+                SyncState(force: true);
+            }
+        }
+
+        ulong ovRev = StudioFfi.saier_studio_get_selection_overlay_revision(_handle);
+        if (ovRev != _lastOverlayRevision)
+        {
+            _lastOverlayRevision = ovRev;
+            string? ovJson = StudioFfi.CopySelectionOverlayJson(_handle);
+            if (!string.IsNullOrEmpty(ovJson))
+            {
+                var overlay = JsonSerializer.Deserialize<SelectionOverlayDto>(ovJson);
+                if (overlay is not null)
+                {
+                    SelectionOverlayChanged?.Invoke(overlay);
+                }
+            }
         }
     }
+
+    public float GetBrushCursorRadiusPx() =>
+        _handle != 0 ? StudioFfi.saier_studio_get_brush_cursor_radius_px(_handle) : 6f;
+
+    public void DrawStraightLineTo(float sx, float sy, float pressure, double timestampMs)
+    {
+        if (_handle == 0) return;
+        StudioFfi.saier_studio_draw_straight_line_to(_handle, sx, sy, pressure, timestampMs);
+        SyncState(force: false);
+    }
+
+    public bool RequestAutosaveIfDirty() =>
+        _handle != 0 && StudioFfi.saier_studio_request_autosave_if_dirty(_handle);
+
+    public void AutosaveIfDirty()
+    {
+        if (_handle != 0) StudioFfi.saier_studio_autosave_if_dirty(_handle);
+    }
+
+    public unsafe bool SampleColorAt(float sx, float sy, out float[] rgba)
+    {
+        rgba = new float[4];
+        if (_handle == 0) return false;
+        fixed (float* ptr = rgba)
+        {
+            if (!StudioFfi.saier_studio_sample_color_at(_handle, sx, sy, ptr))
+            {
+                return false;
+            }
+        }
+        SyncState(force: false);
+        return true;
+    }
+
+    public void SetEyedropperLoupe(bool active, float sx, float sy, float r, float g, float b, float a)
+    {
+        if (_handle == 0) return;
+        StudioFfi.saier_studio_set_eyedropper_loupe(_handle, active, sx, sy, r, g, b, a);
+        SyncState(force: false);
+    }
+
+    public bool HitTestRulerHandle(float sx, float sy) =>
+        _handle != 0 && StudioFfi.saier_studio_hit_test_ruler_handle(_handle, sx, sy);
 
     public void SyncState(bool force)
     {
@@ -227,19 +291,67 @@ internal sealed class StudioSession : IDisposable
     public void SetBrushOpacity(float value) => Send(new { type = "set_brush_opacity", value });
     public void SetBrushHardness(float value) => Send(new { type = "set_brush_hardness", value });
     public void SetBrushRoundness(float value) => Send(new { type = "set_brush_roundness", value });
+    public void SetBrushRotation(float value) => Send(new { type = "set_brush_rotation", value });
+    public void SetBrushAngleFollow(bool enabled) => Send(new { type = "set_brush_angle_follow", enabled });
     public void SetBrushScatter(float value) => Send(new { type = "set_brush_scatter", value });
     public void SetBrushSizeJitter(float value) => Send(new { type = "set_brush_size_jitter", value });
+    public void SetBrushAngleJitter(float value) => Send(new { type = "set_brush_angle_jitter", value });
     public void SetBrushMinSize(float value) => Send(new { type = "set_brush_min_size", value });
+    public void SetBrushMinDensity(float value) => Send(new { type = "set_brush_min_density", value });
     public void SetBrushTexture(string texture) => Send(new { type = "set_brush_texture", texture });
     public void SetBrushTextureStrength(float value) => Send(new { type = "set_brush_texture_strength", value });
     public void SetBrushBlending(float value) => Send(new { type = "set_brush_blending", value });
     public void SetBrushKeepOpacity(bool enabled) => Send(new { type = "set_brush_keep_opacity", enabled });
     public void SetBrushPigmentMix(float value) => Send(new { type = "set_brush_pigment_mix", value });
+    public void SetBrushColorMixSpace(string value) => Send(new { type = "set_brush_color_mix_space", value });
     public void SetBrushWaterAmount(float value) => Send(new { type = "set_brush_water_amount", value });
     public void SetBrushWaterDiffusion(float value) => Send(new { type = "set_brush_water_diffusion", value });
     public void SetBrushGranulation(float value) => Send(new { type = "set_brush_granulation", value });
     public void SetBrushBackrunStrength(float value) => Send(new { type = "set_brush_backrun_strength", value });
     public void SetBrushImpastoDepth(float value) => Send(new { type = "set_brush_impasto_depth", value });
+    public void SetBrushImpastoGloss(float value) => Send(new { type = "set_brush_impasto_gloss", value });
+    public void SetBrushHueJitter(float value) => Send(new { type = "set_brush_hue_jitter", value });
+    public void SetBrushSaturationJitter(float value) => Send(new { type = "set_brush_saturation_jitter", value });
+    public void SetBrushLightnessJitter(float value) => Send(new { type = "set_brush_lightness_jitter", value });
+    public void SetBrushFgBgJitter(float value) => Send(new { type = "set_brush_fg_bg_jitter", value });
+    public void SetBrushColorPressureShift(float value) => Send(new { type = "set_brush_color_pressure_shift", value });
+    public void SetBrushColorVelocityShift(float value) => Send(new { type = "set_brush_color_velocity_shift", value });
+    public void SetBrushDualTipId(string? id) => Send(new { type = "set_brush_dual_tip_id", id });
+    public void SetBrushDualTipScale(float value) => Send(new { type = "set_brush_dual_tip_scale", value });
+    public void SetBrushDualTipScatter(float value) => Send(new { type = "set_brush_dual_tip_scatter", value });
+    public void SetBrushDualTipRotation(float value) => Send(new { type = "set_brush_dual_tip_rotation", value });
+    public void SetBrushDualTipStrength(float value) => Send(new { type = "set_brush_dual_tip_strength", value });
+    public void SetBrushDualTipBlend(string blend) => Send(new { type = "set_brush_dual_tip_blend", blend });
+    public void SetBrushTiltSize(float value) => Send(new { type = "set_brush_tilt_size", value });
+    public void SetBrushTiltRoundness(float value) => Send(new { type = "set_brush_tilt_roundness", value });
+    public void SetBrushTiltAngleFollow(float value) => Send(new { type = "set_brush_tilt_angle_follow", value });
+    public void SetBrushTiltScatter(float value) => Send(new { type = "set_brush_tilt_scatter", value });
+    public void SetBrushTiltTextureDensity(float value) => Send(new { type = "set_brush_tilt_texture_density", value });
+    public void SetImpastoLighting(bool enabled, float azimuthDeg, float elevationDeg, float strength, float specular) =>
+        Send(new
+        {
+            type = "set_impasto_lighting",
+            enabled,
+            azimuth_deg = azimuthDeg,
+            elevation_deg = elevationDeg,
+            strength,
+            specular,
+        });
+    public void SetFillTolerance(float tolerance) => Send(new { type = "set_fill_tolerance", tolerance });
+    public void SetFillCloseGap(uint px) => Send(new { type = "set_fill_close_gap", px });
+    public void SetFillExpand(int px) => Send(new { type = "set_fill_expand", px });
+    public void SetFillSampleMode(string mode) => Send(new { type = "set_fill_sample_mode", mode });
+    public void SetWandTolerance(float tolerance) => Send(new { type = "set_wand_tolerance", tolerance });
+    public void SetWandCloseGap(uint px) => Send(new { type = "set_wand_close_gap", px });
+    public void SetWandContiguous(bool contiguous) => Send(new { type = "set_wand_contiguous", contiguous });
+    public void SetWandSampleMode(string mode) => Send(new { type = "set_wand_sample_mode", mode });
+    public void SetLiquifyMode(string mode) => Send(new { type = "set_liquify_mode", mode });
+    public void SetLiquifyStrength(float strength) => Send(new { type = "set_liquify_strength", strength });
+    public void SetGradientRadial(bool radial) => Send(new { type = "set_gradient_radial", radial });
+    public void SetGradientToTransparent(bool toTransparent) => Send(new { type = "set_gradient_to_transparent", to_transparent = toTransparent });
+    public void SetTransformMeshGrid(int cols, int rows) => Send(new { type = "set_transform_mesh_grid", cols, rows });
+    public void CommitActiveVectorCurve() => Send(new { type = "commit_active_vector_curve" });
+    public void CancelActiveVectorCurve() => Send(new { type = "cancel_active_vector_curve" });
     public void SetWatercolorDilution(float value) => Send(new { type = "set_watercolor_dilution", value });
     public void SetWatercolorWetEdge(float value) => Send(new { type = "set_watercolor_wet_edge", value });
     public void DryActiveLayer() => Send(new { type = "dry_active_layer" });
@@ -287,6 +399,48 @@ internal sealed class StudioSession : IDisposable
     public void SetLayerLockAlpha(ulong id, bool locked) => Send(new { type = "set_layer_lock_alpha", id, locked });
     public void SetLayerClipping(ulong id, bool clipping) => Send(new { type = "set_layer_clipping", id, clipping });
     public void SetLayerLocked(ulong id, bool locked) => Send(new { type = "set_layer_locked", id, locked });
+    public void SetLayerSelectionSource(ulong id, bool selectionSource) =>
+        Send(new { type = "set_layer_selection_source", id, selection_source = selectionSource });
+    public void ReorderLayer(ulong draggedId, ulong targetId, bool placeAbove) =>
+        Send(new { type = "reorder_layer", dragged_id = draggedId, target_id = targetId, place_above = placeAbove });
+    public void FocusRulerLayer(ulong id) => Send(new { type = "focus_ruler_layer", id });
+    public void BeginTextEdit(ulong id) => Send(new { type = "begin_text_edit", id });
+    public void CommitTextEdit() => Send(new { type = "commit_text_edit" });
+    public void CancelTextEdit() => Send(new { type = "cancel_text_edit" });
+    public void TextEditInsert(string text) => Send(new { type = "text_edit_insert", text });
+    public void TextEditPreedit(string text, int start = 0, int length = 0) =>
+        Send(new { type = "text_edit_preedit", text, start, length });
+    public void TextEditKey(string key, bool extend = false) =>
+        Send(new { type = "text_edit_key", key, extend });
+    public void UpdateActiveTextEditSpec(
+        string? fontFamily = null,
+        float? fontSize = null,
+        ushort? fontWeight = null,
+        bool? italic = null,
+        string? align = null,
+        bool? vertical = null,
+        float? letterSpacing = null,
+        float? lineHeight = null,
+        float? outlineWidth = null,
+        float? rotationDeg = null,
+        bool? flipX = null,
+        bool? flipY = null) =>
+        Send(new
+        {
+            type = "update_active_text_edit_spec",
+            font_family = fontFamily,
+            font_size = fontSize,
+            font_weight = fontWeight,
+            italic,
+            align,
+            vertical,
+            letter_spacing = letterSpacing,
+            line_height = lineHeight,
+            outline_width = outlineWidth,
+            rotation_deg = rotationDeg,
+            flip_x = flipX,
+            flip_y = flipY,
+        });
     public void AddLayerMask(ulong id) => Send(new { type = "add_layer_mask", id });
     public void DeleteLayerMask(ulong id) => Send(new { type = "delete_layer_mask", id });
     public void ToggleLayerMaskEnabled(ulong id) => Send(new { type = "toggle_layer_mask_enabled", id });
@@ -396,6 +550,13 @@ internal sealed class StudioSession : IDisposable
     public void SetDockVisibility(bool? left, bool? right) => Send(new { type = "set_dock_visibility", left, right });
     public void TogglePanelSide(string panel) => Send(new { type = "toggle_panel_side", panel });
     public void DockPanelToSide(string panel, string side) => Send(new { type = "dock_panel_to_side", panel, side });
+    public void DockPanelToLeftOuter(string panel) => Send(new { type = "dock_panel_to_left_outer", panel });
+    public void SetLeftOuterDockWidth(float width) => Send(new { type = "set_left_outer_dock_width", width });
+    public void SetSystemAppearance(bool prefersLight) => Send(new { type = "set_system_appearance", prefers_light = prefersLight });
+    public void SetThemeMode(string mode, bool prefersLight) => Send(new { type = "set_theme_mode", mode, prefers_light = prefersLight });
+    public void CompleteOnboarding() => Send(new { type = "complete_onboarding" });
+    public void ReopenOnboarding() => Send(new { type = "reopen_onboarding" });
+    public void SetShowWelcomeOnStartup(bool enabled) => Send(new { type = "set_show_welcome_on_startup", enabled });
     public void TogglePanelCollapsed(string panel) => Send(new { type = "toggle_panel_collapsed", panel });
     public void SetPanelFloating(string panel, bool floating) => Send(new { type = "set_panel_floating", panel, floating });
     public void TogglePanelFloating(string panel) => Send(new { type = "toggle_panel_floating", panel });
@@ -425,6 +586,8 @@ internal sealed class StudioSession : IDisposable
     public void UninstallComponent(string componentId) => Send(new { type = "uninstall_component", component_id = componentId });
     public void CancelComponentJob() => Send(new { type = "cancel_component_job" });
     public void RevealComponentsDir() => Send(new { type = "reveal_components_dir" });
+    public void MaybeStartStartupUpdateCheck() => Send(new { type = "maybe_start_startup_update_check" });
+    public void SetAutoCheckUpdates(bool enabled) => Send(new { type = "set_auto_check_updates", enabled, persist = true });
     public void CheckForUpdates() => Send(new { type = "check_for_updates" });
     public void DownloadUpdate() => Send(new { type = "download_update" });
     public void LaunchDownloadedUpdate() => Send(new { type = "launch_downloaded_update" });

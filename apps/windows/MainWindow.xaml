@@ -9,6 +9,7 @@
         <Grid.RowDefinitions>
             <RowDefinition Height="40" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
@@ -74,6 +75,15 @@
                     <MenuFlyoutItem Text="新建矢量图层" Click="OnAddVectorLayerClick" />
                     <MenuFlyoutItem Text="新建图层组" Click="OnAddGroupLayerClick" />
                     <MenuFlyoutItem Text="新建文字图层..." Click="OnAddTextLayerClick" />
+                    <MenuFlyoutSubItem Text="新建尺子图层">
+                        <MenuFlyoutItem Text="两点透视" Tag="perspective_2p" Click="OnAddRulerLayerClick" />
+                        <MenuFlyoutItem Text="一点透视" Tag="perspective_1p" Click="OnAddRulerLayerClick" />
+                        <MenuFlyoutItem Text="三点透视" Tag="perspective_3p" Click="OnAddRulerLayerClick" />
+                        <MenuFlyoutItem Text="平行线尺子" Tag="parallel" Click="OnAddRulerLayerClick" />
+                        <MenuFlyoutItem Text="椭圆尺子" Tag="ellipse" Click="OnAddRulerLayerClick" />
+                        <MenuFlyoutItem Text="同心圆尺子" Tag="concentric" Click="OnAddRulerLayerClick" />
+                        <MenuFlyoutItem Text="辐射线尺子" Tag="radial" Click="OnAddRulerLayerClick" />
+                    </MenuFlyoutSubItem>
                     <MenuFlyoutSubItem Text="新建调整图层">
                         <MenuFlyoutItem Text="色相 / 饱和度" Tag="hue_saturation" Click="OnAddAdjustmentLayerClick" />
                         <MenuFlyoutItem Text="亮度 / 对比度" Tag="brightness_contrast" Click="OnAddAdjustmentLayerClick" />
@@ -150,14 +160,17 @@
                         <MenuFlyoutSeparator />
                         <ToggleMenuFlyoutItem x:Name="DockMenuLeft" Text="显示左侧栏 (F5)" Click="OnToggleLeftDockClick" />
                         <ToggleMenuFlyoutItem x:Name="DockMenuRight" Text="显示右侧栏 (F6)" Click="OnToggleRightDockClick" />
+                        <ToggleMenuFlyoutItem x:Name="ShowStandaloneToolRailMenuItem" Text="显示独立工具条" IsChecked="True" Click="OnToggleStandaloneToolRailClick" />
                         <ToggleMenuFlyoutItem x:Name="ToolRailSideMenuItem" Text="工具条靠右" Click="OnToggleToolRailSideClick" />
                     </MenuFlyoutSubItem>
                     <MenuFlyoutSubItem Text="工作区预设">
-                        <MenuFlyoutItem Text="经典 SAI2" Tag="sai2_classic" Click="OnWorkspacePresetClick" />
-                        <MenuFlyoutItem Text="CSP 双左栏" Tag="csp_dual_left" Click="OnWorkspacePresetClick" />
-                        <MenuFlyoutItem Text="左手画师" Tag="left_handed" Click="OnWorkspacePresetClick" />
-                        <MenuFlyoutItem Text="极简专注" Tag="minimal_focus" Click="OnWorkspacePresetClick" />
+                        <MenuFlyoutItem Text="SAI2 现代双左列 (推荐)" Tag="sai2_dual_left" Click="OnWorkspacePresetClick" />
+                        <MenuFlyoutItem Text="经典三栏工作台" Tag="sai2_classic" Click="OnWorkspacePresetClick" />
+                        <MenuFlyoutItem Text="CSP 左双栏" Tag="csp_dual_left" Click="OnWorkspacePresetClick" />
+                        <MenuFlyoutItem Text="左手画师镜像" Tag="left_handed" Click="OnWorkspacePresetClick" />
+                        <MenuFlyoutItem Text="极简专注画布" Tag="minimal_focus" Click="OnWorkspacePresetClick" />
                     </MenuFlyoutSubItem>
+                    <MenuFlyoutItem Text="初始布局与外观引导…" Click="OnOpenOnboardingClick" />
                     <MenuFlyoutSubItem x:Name="CustomWorkspacesMenu" Text="自定义布局">
                         <MenuFlyoutItem Text="保存当前布局..." Click="OnSaveCustomWorkspaceClick" />
                         <MenuFlyoutItem x:Name="DeleteCustomWorkspaceItem" Text="删除当前自定义布局" Click="OnDeleteCustomWorkspaceClick" IsEnabled="False" />
@@ -200,14 +213,21 @@
                 <Button x:Name="ToggleRightDockBtn" Width="28" Height="28" Padding="0" Click="OnToggleRightDockClick" ToolTipService.ToolTip="显示 / 隐藏右侧栏 (F6)" Background="Transparent" BorderThickness="0">
                     <FontIcon Glyph="&#xF147;" FontSize="11.5" />
                 </Button>
-                <Button x:Name="ThemeButton" Width="28" Height="28" Padding="0" Click="OnToggleThemeClick" ToolTipService.ToolTip="切换明暗主题" Background="Transparent" BorderThickness="0">
-                    <FontIcon x:Name="ThemeIcon" Glyph="&#xE708;" FontSize="12" />
+                <Button x:Name="ThemeButton" Width="28" Height="28" Padding="0" ToolTipService.ToolTip="外观主题 (默认跟随系统)" Background="Transparent" BorderThickness="0">
+                    <FontIcon x:Name="ThemeIcon" Glyph="&#xE770;" FontSize="12" />
+                    <Button.Flyout>
+                        <MenuFlyout>
+                            <ToggleMenuFlyoutItem x:Name="ThemeModeSystemItem" Text="跟随系统 (默认)" Tag="system" Click="OnSelectThemeModeClick" />
+                            <ToggleMenuFlyoutItem x:Name="ThemeModeLightItem" Text="浅色中性灰" Tag="light" Click="OnSelectThemeModeClick" />
+                            <ToggleMenuFlyoutItem x:Name="ThemeModeDarkItem" Text="深色石墨灰" Tag="dark" Click="OnSelectThemeModeClick" />
+                        </MenuFlyout>
+                    </Button.Flyout>
                 </Button>
             </StackPanel>
         </Grid>
 
         <!-- Row 1: Multi-Document Tab Strip -->
-        <Border x:Name="TabsBar" Grid.Row="1" Height="30" Background="{ThemeResource StudioPanelBg}" BorderBrush="{ThemeResource StudioBorderBrush}" BorderThickness="0,0,0,1">
+        <Border x:Name="TabsBar" Grid.Row="1" Height="28" Background="{ThemeResource StudioPanelBg}" BorderBrush="{ThemeResource StudioBorderBrush}" BorderThickness="0,0,0,1">
             <Grid>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
@@ -216,15 +236,59 @@
                 <ScrollViewer Grid.Column="0" HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled">
                     <StackPanel x:Name="TabsPanel" Orientation="Horizontal" Spacing="2" Padding="6,2" />
                 </ScrollViewer>
-                <Button Grid.Column="1" Width="28" Height="24" Padding="0" Margin="4,0,8,0" Click="OnNewTabClick" ToolTipService.ToolTip="新建画布标签" Background="Transparent" BorderThickness="0">
+                <Button Grid.Column="1" Width="28" Height="22" Padding="0" Margin="4,0,8,0" Click="OnNewTabClick" ToolTipService.ToolTip="新建画布标签" Background="Transparent" BorderThickness="0">
                     <FontIcon Glyph="&#xE710;" FontSize="11" />
                 </Button>
             </Grid>
         </Border>
 
-        <!-- Row 2: Dockable & Floating SAI2 Minimalist Studio Workspace -->
-        <Grid x:Name="WorkspaceGrid" Grid.Row="2">
+        <!-- Row 2: SAI2-inspired Modern Fluent 2 Quick View & Stabilizer Bar -->
+        <Border x:Name="CanvasQuickBar" Grid.Row="2" Height="32" Background="{ThemeResource StudioChromeBg}" BorderBrush="{ThemeResource StudioBorderBrush}" BorderThickness="0,0,0,1" Padding="8,0">
+            <ScrollViewer HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Disabled">
+                <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                    <!-- Quick Selection & Transform -->
+                    <Button Height="24" Padding="7,0" FontSize="11" Background="Transparent" BorderThickness="0" Click="OnSelectAllClick" ToolTipService.ToolTip="全选 (Ctrl+A)">全选</Button>
+                    <Button Height="24" Padding="7,0" FontSize="11" Background="Transparent" BorderThickness="0" Click="OnDeselectClick" ToolTipService.ToolTip="取消选区 (Ctrl+D)">取消选区</Button>
+                    <Button Height="24" Padding="7,0" FontSize="11" Background="Transparent" BorderThickness="0" Click="OnInvertSelectionClick" ToolTipService.ToolTip="反选">反选</Button>
+                    <Button Height="24" Padding="7,0" FontSize="11" Background="Transparent" BorderThickness="0" Click="OnBeginTransformClick" ToolTipService.ToolTip="自由变换 (Ctrl+T)">变换</Button>
+
+                    <Border Width="1" Height="16" Margin="4,0" Background="{ThemeResource StudioBorderBrush}" />
+
+                    <!-- Zoom Cluster -->
+                    <TextBlock Text="缩放" FontSize="11" Opacity="0.68" VerticalAlignment="Center" Margin="2,0,2,0" />
+                    <Button Width="24" Height="24" Padding="0" FontSize="12" Background="Transparent" BorderThickness="0" Click="OnNavZoomOutClick" ToolTipService.ToolTip="缩小视图">-</Button>
+                    <Button x:Name="QuickZoomButton" MinWidth="50" Height="24" Padding="6,0" FontSize="11" FontFamily="Cascadia Mono, Consolas" Background="{ThemeResource StudioWellBg}" BorderBrush="{ThemeResource StudioBorderBrush}" BorderThickness="1" Click="OnFitCanvasClick" ToolTipService.ToolTip="点击适应窗口 (Ctrl+0)">100%</Button>
+                    <Button Width="24" Height="24" Padding="0" FontSize="12" Background="Transparent" BorderThickness="0" Click="OnNavZoomInClick" ToolTipService.ToolTip="放大视图">+</Button>
+                    <Button Height="24" Padding="6,0" FontSize="10.5" FontFamily="Cascadia Mono, Consolas" Background="Transparent" BorderThickness="0" Click="OnActualPixelsClick" ToolTipService.ToolTip="实际像素 (Ctrl+1)">1:1</Button>
+
+                    <Border Width="1" Height="16" Margin="4,0" Background="{ThemeResource StudioBorderBrush}" />
+
+                    <!-- Rotation Cluster -->
+                    <TextBlock Text="旋转" FontSize="11" Opacity="0.68" VerticalAlignment="Center" Margin="2,0,2,0" />
+                    <Button Height="24" Padding="5,0" FontSize="10.5" Background="Transparent" BorderThickness="0" Click="OnNavRotateLeftClick" ToolTipService.ToolTip="逆时针旋转 15°">-15°</Button>
+                    <Button x:Name="QuickRotButton" MinWidth="42" Height="24" Padding="6,0" FontSize="11" FontFamily="Cascadia Mono, Consolas" Background="{ThemeResource StudioWellBg}" BorderBrush="{ThemeResource StudioBorderBrush}" BorderThickness="1" Click="OnResetRotationClick" ToolTipService.ToolTip="点击角度归零 (R)">0°</Button>
+                    <Button Height="24" Padding="5,0" FontSize="10.5" Background="Transparent" BorderThickness="0" Click="OnNavRotateRightClick" ToolTipService.ToolTip="顺时针旋转 15°">+15°</Button>
+
+                    <Border Width="1" Height="16" Margin="4,0" Background="{ThemeResource StudioBorderBrush}" />
+
+                    <!-- Quick View Toggles -->
+                    <ToggleButton x:Name="QuickFlipButton" Height="24" Padding="7,0" FontSize="11" BorderThickness="0" Click="OnFlipHClick" ToolTipService.ToolTip="水平镜像视图 (H)">镜像</ToggleButton>
+                    <ToggleButton x:Name="QuickGridButton" Height="24" Padding="7,0" FontSize="11" BorderThickness="0" Click="OnToggleGridClick" ToolTipService.ToolTip="显示 / 隐藏参考网格">网格</ToggleButton>
+
+                    <Border Width="1" Height="16" Margin="4,0" Background="{ThemeResource StudioBorderBrush}" />
+
+                    <!-- Stabilizer Quick Control -->
+                    <TextBlock Text="手抖修正" FontSize="11" Opacity="0.72" VerticalAlignment="Center" Margin="2,0,4,0" />
+                    <ComboBox x:Name="QuickStabilizerCombo" Width="82" Height="24" MinHeight="24" Padding="8,1,24,1" FontSize="11" FontFamily="Cascadia Mono, Consolas" SelectionChanged="OnQuickStabilizerChanged" ToolTipService.ToolTip="全局手抖修正 (0 关闭 · 1-15 平滑 · S-1~S-7 牵引绳)" />
+                </StackPanel>
+            </ScrollViewer>
+        </Border>
+
+        <!-- Row 3: Dockable Dual-Left / Classic / Floating SAI2 Modern Studio Workspace -->
+        <Grid x:Name="WorkspaceGrid" Grid.Row="3">
             <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" />
@@ -373,9 +437,50 @@
                 </Grid>
             </Border>
 
-            <!-- Left Dock Host -->
-            <Border x:Name="LeftDock" Grid.Column="1" Width="252" Background="{ThemeResource StudioPanelBg}" BorderBrush="{ThemeResource StudioBorderBrush}" BorderThickness="0,0,1,0">
-                <Grid x:Name="LeftDockGrid" Padding="6" RowSpacing="2">
+            <!-- Far-Left Outer Dock Host (SAI2 Dual-Left Column: Navigator + Layers) -->
+            <Border x:Name="LeftOuterDock" Grid.Column="1" Width="192" Visibility="Collapsed" Background="{ThemeResource StudioPanelBg}" BorderBrush="{ThemeResource StudioBorderBrush}" BorderThickness="0,0,1,0">
+                <Grid x:Name="LeftOuterDockGrid" Padding="4" RowSpacing="2">
+                    <Grid.RowDefinitions>
+                        <RowDefinition x:Name="LeftOuterScrollRow" Height="Auto" />
+                        <RowDefinition x:Name="LeftOuterVSplitRow" Height="0" />
+                        <RowDefinition x:Name="LeftOuterLayersRow" Height="*" />
+                    </Grid.RowDefinitions>
+                    <ScrollViewer x:Name="LeftOuterDockScroll" Grid.Row="0" VerticalScrollBarVisibility="Hidden">
+                        <StackPanel x:Name="LeftOuterDockStack" Spacing="4" />
+                    </ScrollViewer>
+                    <Border
+                        x:Name="LeftOuterVerticalSplitter"
+                        Grid.Row="1"
+                        Height="5"
+                        Visibility="Collapsed"
+                        Background="Transparent"
+                        PointerEntered="OnSplitterPointerEntered"
+                        PointerExited="OnSplitterPointerExited"
+                        PointerPressed="OnLeftOuterVSplitterPressed"
+                        PointerMoved="OnLeftOuterVSplitterMoved"
+                        PointerReleased="OnLeftOuterVSplitterReleased"
+                        PointerCanceled="OnLeftOuterVSplitterReleased" />
+                    <Grid x:Name="LeftOuterLayersSlot" Grid.Row="2" Visibility="Collapsed" />
+                </Grid>
+            </Border>
+
+            <!-- Far-Left Outer Dock Resize Splitter -->
+            <Border
+                x:Name="LeftOuterDockSplitter"
+                Grid.Column="2"
+                Width="4"
+                Visibility="Collapsed"
+                Background="Transparent"
+                PointerEntered="OnSplitterPointerEntered"
+                PointerExited="OnSplitterPointerExited"
+                PointerPressed="OnLeftOuterSplitterPressed"
+                PointerMoved="OnLeftOuterSplitterMoved"
+                PointerReleased="OnLeftOuterSplitterReleased"
+                PointerCanceled="OnLeftOuterSplitterReleased" />
+
+            <!-- Inner-Left Dock Host -->
+            <Border x:Name="LeftDock" Grid.Column="3" Width="236" Background="{ThemeResource StudioPanelBg}" BorderBrush="{ThemeResource StudioBorderBrush}" BorderThickness="0,0,1,0">
+                <Grid x:Name="LeftDockGrid" Padding="4" RowSpacing="2">
                     <Grid.RowDefinitions>
                         <RowDefinition x:Name="LeftScrollRow" Height="*" />
                         <RowDefinition x:Name="LeftVSplitRow" Height="0" />
@@ -415,8 +520,8 @@
                                         <StackPanel x:Name="ColorWheelTabView" Spacing="6">
                                             <controls:Sai2ColorWheel
                                                 x:Name="ColorWheel"
-                                                Width="188"
-                                                Height="188"
+                                                Width="176"
+                                                Height="176"
                                                 HorizontalAlignment="Center"
                                                 ColorPicked="OnWheelColorPicked"
                                                 StyleChangeRequested="OnWheelStyleRequested" />
@@ -495,6 +600,9 @@
                                                     </Button.Flyout>
                                                 </Button>
                                             </Grid>
+
+                                            <!-- Recent Colors Strip -->
+                                            <Grid x:Name="RecentColorsGrid" ColumnSpacing="3" Height="16" Visibility="Collapsed" />
                                         </StackPanel>
 
                                         <!-- Tab 1: Tucked HSV / RGB Numeric Sliders -->
@@ -559,6 +667,7 @@
                                                             <MenuFlyoutItem Text="导出笔刷包…" Click="OnExportBrushFileClick" />
                                                             <MenuFlyoutSeparator />
                                                             <ToggleMenuFlyoutItem x:Name="CompactBrushMenuItem" Text="SAI2 精简参数模式" Click="OnToggleCompactBrushClick" />
+                                                            <ToggleMenuFlyoutItem x:Name="UseSizeMatrixMenuItem" Text="SAI2 点阵尺寸矩阵" IsChecked="True" Click="OnToggleSizeMatrixClick" />
                                                             <MenuFlyoutItem Text="重置笔刷默认参数" Click="OnResetBrushClick" />
                                                         </MenuFlyout>
                                                     </Button.Flyout>
@@ -566,7 +675,13 @@
                                             </StackPanel>
                                         </Grid>
 
-                                        <!-- Zone B: 6-Tab Classic / Sketch / Water / Paint / FX / Custom Shelf -->
+                                        <!-- Zone B: Inline Tool Matrix (shown in Dual-Left mode when standalone ToolRail is hidden) -->
+                                        <StackPanel x:Name="InlineToolStrip" Visibility="Collapsed" Spacing="3">
+                                            <Grid x:Name="InlineToolGrid" ColumnSpacing="2" RowSpacing="2" />
+                                            <Border Height="1" Background="{ThemeResource StudioBorderBrush}" Opacity="0.6" />
+                                        </StackPanel>
+
+                                        <!-- Zone C: 6-Tab Classic / Sketch / Water / Paint / FX / Custom Shelf -->
                                         <StackPanel Spacing="5">
                                             <Grid x:Name="BrushShelfTabsGrid" ColumnSpacing="2">
                                                 <Grid.ColumnDefinitions>
@@ -591,36 +706,64 @@
 
                                         <Border Height="1" Background="{ThemeResource StudioBorderBrush}" Opacity="0.7" />
 
-                                        <!-- Zone C: 8-Dot Progressive Quick Brush Size Strip -->
+                                        <!-- Zone C2: Live Tapered Stroke Preview -->
+                                        <controls:BrushStrokePreview x:Name="BrushStrokePreviewCtrl" />
+
+                                        <!-- Zone D: Calibrated Compact Fluent 2 Sliders -->
                                         <StackPanel Spacing="3">
-                                            <Grid>
-                                                <TextBlock Text="常用尺寸" FontSize="10.5" Opacity="0.72" />
-                                                <TextBlock x:Name="BrushSizeValueText" Text="16 px" FontSize="10.5" FontFamily="Consolas" HorizontalAlignment="Right" Opacity="0.72" />
-                                            </Grid>
-                                            <Grid x:Name="QuickBrushSizesGrid" ColumnSpacing="2" Height="24" />
+                                            <controls:CompactValueSlider x:Name="BrushSizeSlider" Label="画笔直径" Minimum="1" Maximum="512" Value="16" Step="1" Suffix=" px" NonlinearPower="2.2" ValueChanged="OnBrushSizeSliderChanged" />
+                                            <controls:CompactValueSlider x:Name="BrushOpacitySlider" Label="不透明度" Minimum="1" Maximum="100" Value="100" Step="1" Suffix="%" ValueChanged="OnBrushOpacitySliderChanged" />
+                                            <controls:CompactValueSlider x:Name="BrushHardnessSlider" Label="笔锋硬度" Minimum="0" Maximum="100" Value="85" Step="1" Suffix="%" ValueChanged="OnBrushHardnessSliderChanged" />
+                                            <controls:CompactValueSlider x:Name="StabilizerSlider" Label="抖动修正" Minimum="0" Maximum="22" Value="0" Step="1" ValueChanged="OnStabilizerSliderChanged" />
                                         </StackPanel>
 
-                                        <!-- Zone D: Calibrated Core Sliders -->
-                                        <StackPanel Spacing="1">
-                                            <Grid><TextBlock Text="直径" FontSize="11" Opacity="0.78" /></Grid>
-                                            <Slider x:Name="BrushSizeSlider" Minimum="1" Maximum="512" Value="16" StepFrequency="1" ValueChanged="OnBrushSizeChanged" />
-                                        </StackPanel>
-                                        <StackPanel Spacing="1">
-                                            <Grid><TextBlock Text="不透明度" FontSize="11" Opacity="0.78" /><TextBlock x:Name="BrushOpacityValueText" Text="100%" FontSize="10.5" HorizontalAlignment="Right" Opacity="0.7" /></Grid>
-                                            <Slider x:Name="BrushOpacitySlider" Minimum="1" Maximum="100" Value="100" StepFrequency="1" ValueChanged="OnBrushOpacityChanged" />
-                                        </StackPanel>
-                                        <StackPanel Spacing="1">
-                                            <Grid><TextBlock Text="硬度" FontSize="11" Opacity="0.78" /><TextBlock x:Name="BrushHardnessValueText" Text="85%" FontSize="10.5" HorizontalAlignment="Right" Opacity="0.7" /></Grid>
-                                            <Slider x:Name="BrushHardnessSlider" Minimum="0" Maximum="100" Value="85" StepFrequency="1" ValueChanged="OnBrushHardnessChanged" />
-                                        </StackPanel>
-                                        <StackPanel Spacing="1">
-                                            <Grid><TextBlock Text="抖动修正" FontSize="11" Opacity="0.78" /><TextBlock x:Name="StabilizerValueText" Text="0" FontSize="10.5" HorizontalAlignment="Right" Opacity="0.7" /></Grid>
-                                            <Slider x:Name="StabilizerSlider" Minimum="0" Maximum="22" Value="0" StepFrequency="1" ValueChanged="OnStabilizerChanged" />
+                                        <StackPanel x:Name="LassoFillFeatherPanel" Visibility="Collapsed" Spacing="2">
+                                            <controls:CompactValueSlider x:Name="LassoFillFeatherSlider" Label="套索羽化" Minimum="0" Maximum="32" Value="0" Step="1" Suffix=" px" ValueChanged="OnLassoFillFeatherSliderChanged" />
                                         </StackPanel>
 
-                                        <StackPanel x:Name="LassoFillFeatherPanel" Visibility="Collapsed" Spacing="1">
-                                            <Grid><TextBlock Text="套索填充羽化" FontSize="11" Opacity="0.78" /><TextBlock x:Name="LassoFillFeatherText" Text="0 px" FontSize="10.5" HorizontalAlignment="Right" Opacity="0.7" /></Grid>
-                                            <Slider x:Name="LassoFillFeatherSlider" Minimum="0" Maximum="32" Value="0" StepFrequency="1" ValueChanged="OnLassoFillFeatherChanged" />
+                                        <!-- Contextual Tool Params: Flood Fill / Magic Wand / Liquify / Gradient -->
+                                        <StackPanel x:Name="FloodFillParamsPanel" Visibility="Collapsed" Spacing="3" Padding="0,2">
+                                            <TextBlock Text="油漆桶参数" FontSize="10.5" FontWeight="SemiBold" Opacity="0.78" />
+                                            <controls:CompactValueSlider x:Name="FillToleranceSlider" Label="容差" Minimum="0" Maximum="100" Value="20" Step="1" Suffix="%" ValueChanged="OnFillToleranceSliderChanged" />
+                                            <controls:CompactValueSlider x:Name="FillCloseGapSlider" Label="闭合间隙" Minimum="0" Maximum="16" Value="0" Step="1" Suffix=" px" ValueChanged="OnFillCloseGapSliderChanged" />
+                                            <controls:CompactValueSlider x:Name="FillExpandSlider" Label="选区扩展" Minimum="-4" Maximum="8" Value="0" Step="1" Suffix=" px" ValueChanged="OnFillExpandSliderChanged" />
+                                            <ComboBox x:Name="FillSampleModeCombo" Header="采样来源" HorizontalAlignment="Stretch" FontSize="11" SelectionChanged="OnFillSampleModeChanged">
+                                                <ComboBoxItem Content="所有可见层" Tag="all_visible" />
+                                                <ComboBoxItem Content="线稿参考层" Tag="line_art" />
+                                                <ComboBoxItem Content="仅当前图层" Tag="active_layer" />
+                                            </ComboBox>
+                                        </StackPanel>
+
+                                        <StackPanel x:Name="MagicWandParamsPanel" Visibility="Collapsed" Spacing="3" Padding="0,2">
+                                            <TextBlock Text="魔棒参数" FontSize="10.5" FontWeight="SemiBold" Opacity="0.78" />
+                                            <controls:CompactValueSlider x:Name="WandToleranceSlider" Label="容差" Minimum="0" Maximum="100" Value="20" Step="1" Suffix="%" ValueChanged="OnWandToleranceSliderChanged" />
+                                            <controls:CompactValueSlider x:Name="WandCloseGapSlider" Label="闭合间隙" Minimum="0" Maximum="16" Value="0" Step="1" Suffix=" px" ValueChanged="OnWandCloseGapSliderChanged" />
+                                            <ToggleButton x:Name="WandContiguousToggle" Content="仅连续区域" FontSize="10.5" Padding="6,2" Click="OnWandContiguousClick" />
+                                            <ComboBox x:Name="WandSampleModeCombo" Header="采样来源" HorizontalAlignment="Stretch" FontSize="11" SelectionChanged="OnWandSampleModeChanged">
+                                                <ComboBoxItem Content="所有可见层" Tag="all_visible" />
+                                                <ComboBoxItem Content="线稿参考层" Tag="line_art" />
+                                                <ComboBoxItem Content="仅当前图层" Tag="active_layer" />
+                                            </ComboBox>
+                                        </StackPanel>
+
+                                        <StackPanel x:Name="LiquifyParamsPanel" Visibility="Collapsed" Spacing="3" Padding="0,2">
+                                            <TextBlock Text="液化参数" FontSize="10.5" FontWeight="SemiBold" Opacity="0.78" />
+                                            <ComboBox x:Name="LiquifyModeCombo" Header="变形模式" HorizontalAlignment="Stretch" FontSize="11" SelectionChanged="OnLiquifyModeChanged">
+                                                <ComboBoxItem Content="推移 (Push)" Tag="push" />
+                                                <ComboBoxItem Content="膨胀 (Bloat)" Tag="bloat" />
+                                                <ComboBoxItem Content="收缩 (Pinch)" Tag="pinch" />
+                                                <ComboBoxItem Content="顺时针扭曲" Tag="twirl_cw" />
+                                                <ComboBoxItem Content="逆时针扭曲" Tag="twirl_ccw" />
+                                            </ComboBox>
+                                            <controls:CompactValueSlider x:Name="LiquifyStrengthSlider" Label="强度" Minimum="5" Maximum="100" Value="50" Step="1" Suffix="%" ValueChanged="OnLiquifyStrengthSliderChanged" />
+                                        </StackPanel>
+
+                                        <StackPanel x:Name="GradientParamsPanel" Visibility="Collapsed" Spacing="3" Padding="0,2">
+                                            <TextBlock Text="渐变参数" FontSize="10.5" FontWeight="SemiBold" Opacity="0.78" />
+                                            <StackPanel Orientation="Horizontal" Spacing="4">
+                                                <ToggleButton x:Name="GradientRadialToggle" Content="径向渐变" FontSize="10.5" Padding="6,2" Click="OnGradientRadialClick" />
+                                                <ToggleButton x:Name="GradientToTransparentToggle" Content="到透明" FontSize="10.5" Padding="6,2" Click="OnGradientToTransparentClick" />
+                                            </StackPanel>
                                         </StackPanel>
 
                                         <StackPanel Orientation="Horizontal" Spacing="4">
@@ -628,24 +771,45 @@
                                             <ToggleButton x:Name="PressureOpacityToggle" Content="压感·浓度" FontSize="10.5" Padding="6,2" Click="OnPressureOpacityClick" />
                                         </StackPanel>
 
+                                        <!-- Zone E: Classic SAI2 4×5 Brush Size Dot Matrix (or compact 8-dot strip) -->
+                                        <StackPanel Spacing="2">
+                                            <Grid x:Name="BrushSizeMatrixGrid" ColumnSpacing="2" RowSpacing="2" />
+                                            <Grid x:Name="QuickBrushSizesGrid" ColumnSpacing="2" Height="24" Visibility="Collapsed" />
+                                        </StackPanel>
+
                                         <Expander x:Name="WetMediaExpander" Header="混色与湿画法" HorizontalAlignment="Stretch" IsExpanded="False">
-                                            <StackPanel Spacing="6" Padding="0,4">
-                                                <Slider x:Name="BrushBlendingSlider" Header="混色量" Minimum="0" Maximum="100" StepFrequency="1" ValueChanged="OnBrushBlendingChanged" />
-                                                <Slider x:Name="BrushPigmentSlider" Header="颜料混色" Minimum="0" Maximum="100" StepFrequency="1" ValueChanged="OnBrushPigmentChanged" />
-                                                <Slider x:Name="BrushWaterSlider" Header="水量" Minimum="0" Maximum="100" StepFrequency="1" ValueChanged="OnBrushWaterChanged" />
-                                                <Slider x:Name="BrushWetEdgeSlider" Header="水彩湿边" Minimum="0" Maximum="100" StepFrequency="1" ValueChanged="OnBrushWetEdgeChanged" />
-                                                <Slider x:Name="BrushImpastoSlider" Header="厚涂厚度" Minimum="0" Maximum="100" StepFrequency="1" ValueChanged="OnBrushImpastoChanged" />
+                                            <StackPanel Spacing="4" Padding="0,2">
+                                                <ComboBox x:Name="ColorMixSpaceCombo" Header="混色空间" HorizontalAlignment="Stretch" FontSize="11" SelectionChanged="OnColorMixSpaceChanged">
+                                                    <ComboBoxItem Content="线性混色 (Linear)" Tag="linear" />
+                                                    <ComboBoxItem Content="SAI2 传统 (sRGB)" Tag="srgb" />
+                                                </ComboBox>
+                                                <controls:CompactValueSlider x:Name="BrushBlendingSlider" Label="混色量" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushBlendingSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="BrushPigmentSlider" Label="颜料混色" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushPigmentSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="BrushWaterSlider" Label="水量" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushWaterSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="BrushWetEdgeSlider" Label="水彩湿边" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushWetEdgeSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="BrushImpastoSlider" Label="厚涂厚度" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushImpastoSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="BrushImpastoGlossSlider" Label="厚涂光泽" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushImpastoGlossSliderChanged" />
                                                 <ToggleButton x:Name="KeepOpacityToggle" Content="保持不透明度" FontSize="10.5" Click="OnKeepOpacityClick" />
+                                                <Border Height="1" Background="{ThemeResource StudioBorderBrush}" Opacity="0.5" Margin="0,2" />
+                                                <ToggleButton x:Name="ImpastoLightingToggle" Content="启用厚涂光照" FontSize="10.5" Click="OnImpastoLightingChanged" />
+                                                <controls:CompactValueSlider x:Name="ImpastoAzimuthSlider" Label="光照方位" Minimum="0" Maximum="360" Value="45" Step="1" Suffix="°" ValueChanged="OnImpastoLightingSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="ImpastoElevationSlider" Label="光照仰角" Minimum="5" Maximum="85" Value="45" Step="1" Suffix="°" ValueChanged="OnImpastoLightingSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="ImpastoStrengthSlider" Label="光照强度" Minimum="0" Maximum="100" Value="50" Step="1" Suffix="%" ValueChanged="OnImpastoLightingSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="ImpastoSpecularSlider" Label="高光反射" Minimum="0" Maximum="100" Value="35" Step="1" Suffix="%" ValueChanged="OnImpastoLightingSliderChanged" />
                                             </StackPanel>
                                         </Expander>
 
                                         <Expander x:Name="DynamicsExpander" Header="动态与材质" HorizontalAlignment="Stretch" IsExpanded="False">
-                                            <StackPanel Spacing="6" Padding="0,4">
-                                                <Slider x:Name="BrushMinSizeSlider" Header="最小直径 (%)" Minimum="0" Maximum="100" StepFrequency="1" ValueChanged="OnBrushMinSizeChanged" />
-                                                <Slider x:Name="BrushRoundnessSlider" Header="圆度" Minimum="10" Maximum="100" Value="100" StepFrequency="1" ValueChanged="OnBrushRoundnessChanged" />
-                                                <Slider x:Name="BrushScatterSlider" Header="散布" Minimum="0" Maximum="100" StepFrequency="1" ValueChanged="OnBrushScatterChanged" />
-                                                <Slider x:Name="BrushSizeJitterSlider" Header="大小抖动" Minimum="0" Maximum="100" StepFrequency="1" ValueChanged="OnBrushSizeJitterChanged" />
-                                                <Slider x:Name="BrushTextureStrengthSlider" Header="纸纹强度" Minimum="0" Maximum="100" StepFrequency="1" ValueChanged="OnBrushTextureStrengthChanged" />
+                                            <StackPanel Spacing="4" Padding="0,2">
+                                                <controls:CompactValueSlider x:Name="BrushMinSizeSlider" Label="最小直径" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushMinSizeSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="BrushMinDensitySlider" Label="最小浓度" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushMinDensitySliderChanged" />
+                                                <controls:CompactValueSlider x:Name="BrushRoundnessSlider" Label="圆度" Minimum="10" Maximum="100" Value="100" Step="1" Suffix="%" ValueChanged="OnBrushRoundnessSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="BrushRotationSlider" Label="笔尖角度" Minimum="0" Maximum="360" Value="0" Step="1" Suffix="°" ValueChanged="OnBrushRotationSliderChanged" />
+                                                <ToggleButton x:Name="BrushAngleFollowToggle" Content="角度跟随笔锋方向" FontSize="10.5" Click="OnBrushAngleFollowClick" />
+                                                <controls:CompactValueSlider x:Name="BrushScatterSlider" Label="散布" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushScatterSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="BrushSizeJitterSlider" Label="大小抖动" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushSizeJitterSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="BrushAngleJitterSlider" Label="角度抖动" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushAngleJitterSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="BrushTextureStrengthSlider" Label="纸纹强度" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushTextureStrengthSliderChanged" />
                                                 <ComboBox x:Name="BrushTextureCombo" Header="纸纹类型" HorizontalAlignment="Stretch" SelectionChanged="OnBrushTextureChanged">
                                                     <ComboBoxItem Content="无" Tag="none" />
                                                     <ComboBoxItem Content="水彩纸" Tag="watercolor" />
@@ -659,6 +823,37 @@
                                                     </Grid>
                                                     <StackPanel x:Name="CustomTexturesPanel" Spacing="3" />
                                                 </StackPanel>
+
+                                                <Border Height="1" Background="{ThemeResource StudioBorderBrush}" Opacity="0.5" Margin="0,3" />
+                                                <TextBlock Text="色彩动态" FontSize="10.5" FontWeight="SemiBold" Opacity="0.76" />
+                                                <controls:CompactValueSlider x:Name="BrushHueJitterSlider" Label="色相抖动" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushHueJitterSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="BrushSatJitterSlider" Label="饱和度抖动" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushSatJitterSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="BrushLightJitterSlider" Label="明度抖动" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushLightJitterSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="BrushFgBgJitterSlider" Label="前/背景抖动" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushFgBgJitterSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="BrushColorPressureShiftSlider" Label="压感色移" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushColorPressureShiftSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="BrushColorVelocityShiftSlider" Label="速度色移" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushColorVelocityShiftSliderChanged" />
+
+                                                <Border Height="1" Background="{ThemeResource StudioBorderBrush}" Opacity="0.5" Margin="0,3" />
+                                                <TextBlock Text="倾斜动态" FontSize="10.5" FontWeight="SemiBold" Opacity="0.76" />
+                                                <controls:CompactValueSlider x:Name="BrushTiltSizeSlider" Label="倾斜→大小" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushTiltSizeSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="BrushTiltRoundnessSlider" Label="倾斜→扁度" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushTiltRoundnessSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="BrushTiltAngleSlider" Label="倾斜→角度" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushTiltAngleSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="BrushTiltScatterSlider" Label="倾斜→散布" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushTiltScatterSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="BrushTiltTexDensitySlider" Label="倾斜→纹理" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnBrushTiltTexDensitySliderChanged" />
+
+                                                <Border Height="1" Background="{ThemeResource StudioBorderBrush}" Opacity="0.5" Margin="0,3" />
+                                                <TextBlock Text="双笔尖 (Dual Brush)" FontSize="10.5" FontWeight="SemiBold" Opacity="0.76" />
+                                                <ComboBox x:Name="DualTipCombo" Header="副笔尖" HorizontalAlignment="Stretch" FontSize="11" SelectionChanged="OnDualTipChanged" />
+                                                <ComboBox x:Name="DualTipBlendCombo" Header="混合模式" HorizontalAlignment="Stretch" FontSize="11" SelectionChanged="OnDualTipBlendChanged">
+                                                    <ComboBoxItem Content="正片叠底" Tag="multiply" />
+                                                    <ComboBoxItem Content="减去" Tag="subtract" />
+                                                    <ComboBoxItem Content="最小值" Tag="min" />
+                                                    <ComboBoxItem Content="叠加" Tag="overlay" />
+                                                </ComboBox>
+                                                <controls:CompactValueSlider x:Name="DualTipScaleSlider" Label="副笔尖缩放" Minimum="20" Maximum="300" Value="100" Step="1" Suffix="%" ValueChanged="OnDualTipScaleSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="DualTipScatterSlider" Label="副笔尖散布" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnDualTipScatterSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="DualTipRotationSlider" Label="副笔尖角度" Minimum="0" Maximum="360" Step="1" Suffix="°" ValueChanged="OnDualTipRotationSliderChanged" />
+                                                <controls:CompactValueSlider x:Name="DualTipStrengthSlider" Label="副笔尖强度" Minimum="0" Maximum="100" Step="1" Suffix="%" ValueChanged="OnDualTipStrengthSliderChanged" />
                                             </StackPanel>
                                         </Expander>
                                     </StackPanel>
@@ -682,10 +877,10 @@
                 </Grid>
             </Border>
 
-            <!-- Left Dock Resize Splitter -->
+            <!-- Inner-Left Dock Resize Splitter -->
             <Border
                 x:Name="LeftDockSplitter"
-                Grid.Column="2"
+                Grid.Column="4"
                 Width="4"
                 Background="Transparent"
                 PointerEntered="OnSplitterPointerEntered"
@@ -695,8 +890,8 @@
                 PointerReleased="OnLeftSplitterReleased"
                 PointerCanceled="OnLeftSplitterReleased" />
 
-            <!-- Center Pure DX12 SwapChainPanel Canvas + Contextual Overlays -->
-            <Grid Grid.Column="3" Background="{ThemeResource StudioCanvasBackdrop}" AllowDrop="True" DragOver="OnCanvasDragOver" Drop="OnCanvasDrop">
+            <!-- Center Pure DX12 SwapChainPanel Canvas + Live Brush/Selection Overlay + Contextual Overlays -->
+            <controls:CanvasCursorHost x:Name="CanvasHost" Grid.Column="5" Background="{ThemeResource StudioCanvasBackdrop}" AllowDrop="True" DragOver="OnCanvasDragOver" Drop="OnCanvasDrop">
                 <SwapChainPanel
                     x:Name="CanvasPanel"
                     HorizontalAlignment="Stretch"
@@ -712,15 +907,32 @@
                     PointerExited="OnCanvasPointerExited"
                     PointerWheelChanged="OnCanvasPointerWheelChanged" />
 
-                <!-- Top Contextual Notification Bar -->
-                <InfoBar
-                    x:Name="ContextInfoBar"
-                    VerticalAlignment="Top"
-                    HorizontalAlignment="Center"
-                    Margin="12,10,12,0"
-                    IsOpen="False"
-                    IsClosable="True"
-                    Closed="OnContextInfoBarClosed" />
+                <!-- 120Hz Brush Size Ring, Resize HUD, Stabilizer Tether & Selection Marching Ants -->
+                <controls:CanvasOverlayView
+                    x:Name="CanvasOverlay"
+                    HorizontalAlignment="Stretch"
+                    VerticalAlignment="Stretch" />
+
+                <!-- Inline On-Canvas IME Composition Sink (positioned at caret when editing text) -->
+                <Canvas IsHitTestVisible="False">
+                    <TextBox
+                        x:Name="CanvasImeInputBox"
+                        Width="4"
+                        Height="22"
+                        MinWidth="0"
+                        MinHeight="0"
+                        Padding="0"
+                        BorderThickness="0"
+                        Opacity="0.01"
+                        Visibility="Collapsed"
+                        AcceptsReturn="False"
+                        IsSpellCheckEnabled="False"
+                        TextChanging="OnCanvasImeTextChanging"
+                        TextCompositionStarted="OnCanvasImeCompositionStarted"
+                        TextCompositionChanged="OnCanvasImeCompositionChanged"
+                        TextCompositionEnded="OnCanvasImeCompositionEnded"
+                        PreviewKeyDown="OnCanvasImePreviewKeyDown" />
+                </Canvas>
 
                 <!-- Contextual Free Transform Bar -->
                 <Border
@@ -736,6 +948,11 @@
                     BorderThickness="1">
                     <StackPanel Orientation="Horizontal" Spacing="6">
                         <TextBlock Text="自由变换" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" Margin="4,0" />
+                        <ComboBox x:Name="TransformModeCombo" Width="106" Height="28" MinHeight="28" FontSize="11.5" SelectionChanged="OnTransformModeChanged">
+                            <ComboBoxItem Content="缩放旋转" Tag="scale_rotate" />
+                            <ComboBoxItem Content="透视变形" Tag="perspective" />
+                            <ComboBoxItem Content="网格变形" Tag="mesh_warp" />
+                        </ComboBox>
                         <Button Content="水平翻转" FontSize="11.5" Click="OnTransformFlipHClick" />
                         <Button Content="垂直翻转" FontSize="11.5" Click="OnTransformFlipVClick" />
                         <Button Content="旋转90°" FontSize="11.5" Click="OnTransformRotate90Click" />
@@ -743,6 +960,41 @@
                         <Button Content="取消" FontSize="11.5" Click="OnTransformCancelClick" />
                     </StackPanel>
                 </Border>
+
+                <!-- Contextual On-Canvas Text Edit Bar -->
+                <Border
+                    x:Name="TextEditBar"
+                    Visibility="Collapsed"
+                    VerticalAlignment="Top"
+                    HorizontalAlignment="Center"
+                    Margin="0,12,0,0"
+                    Padding="8,6"
+                    CornerRadius="10"
+                    Background="{ThemeResource StudioPillBg}"
+                    BorderBrush="{ThemeResource StudioBorderBrush}"
+                    BorderThickness="1">
+                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <TextBlock Text="文字编辑" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" Margin="2,0" />
+                        <ComboBox x:Name="TextFontFamilyCombo" Width="136" Height="28" MinHeight="28" FontSize="11.5" SelectionChanged="OnTextEditFontChanged" />
+                        <controls:CompactValueSlider x:Name="TextFontSizeSlider" Width="108" Label="字号" Minimum="8" Maximum="240" Value="48" Step="1" Suffix="px" ValueChanged="OnTextEditFontSizeChanged" />
+                        <ToggleButton x:Name="TextBoldToggle" Content="B" FontWeight="Bold" Width="28" Height="28" Padding="0" Click="OnTextEditStyleToggled" ToolTipService.ToolTip="粗体" />
+                        <ToggleButton x:Name="TextItalicToggle" Content="I" FontStyle="Italic" Width="28" Height="28" Padding="0" Click="OnTextEditStyleToggled" ToolTipService.ToolTip="斜体" />
+                        <ToggleButton x:Name="TextVerticalToggle" Content="竖排" Height="28" Padding="7,0" FontSize="11" Click="OnTextEditStyleToggled" ToolTipService.ToolTip="竖排文字" />
+                        <controls:CompactValueSlider x:Name="TextOutlineSlider" Width="96" Label="描边" Minimum="0" Maximum="24" Value="0" Step="1" Suffix="px" ValueChanged="OnTextEditOutlineChanged" />
+                        <Button Content="应用" Style="{ThemeResource AccentButtonStyle}" FontSize="11.5" Click="OnTextEditCommitClick" />
+                        <Button Content="取消" FontSize="11.5" Click="OnTextEditCancelClick" />
+                    </StackPanel>
+                </Border>
+
+                <!-- Top Contextual Notification Bar -->
+                <InfoBar
+                    x:Name="ContextInfoBar"
+                    VerticalAlignment="Top"
+                    HorizontalAlignment="Center"
+                    Margin="12,10,12,0"
+                    IsOpen="False"
+                    IsClosable="True"
+                    Closed="OnContextInfoBarClosed" />
 
                 <!-- Contextual AI Proposal Bar -->
                 <Border
@@ -872,12 +1124,12 @@
                         <ToggleButton x:Name="TimelapseRecButton" Content="录制" FontSize="11.5" Padding="8,4" Background="Transparent" BorderThickness="0" Click="OnToggleTimelapseClick" ToolTipService.ToolTip="切换延时摄影录制" />
                     </StackPanel>
                 </Border>
-            </Grid>
+            </controls:CanvasCursorHost>
 
             <!-- Right Dock Resize Splitter -->
             <Border
                 x:Name="RightDockSplitter"
-                Grid.Column="4"
+                Grid.Column="6"
                 Width="4"
                 Background="Transparent"
                 PointerEntered="OnSplitterPointerEntered"
@@ -888,8 +1140,8 @@
                 PointerCanceled="OnRightSplitterReleased" />
 
             <!-- Right Dock Host -->
-            <Border x:Name="RightDock" Grid.Column="5" Width="264" Background="{ThemeResource StudioPanelBg}" BorderBrush="{ThemeResource StudioBorderBrush}" BorderThickness="1,0,0,0">
-                <Grid x:Name="RightDockGrid" Padding="6" RowSpacing="2">
+            <Border x:Name="RightDock" Grid.Column="7" Width="264" Background="{ThemeResource StudioPanelBg}" BorderBrush="{ThemeResource StudioBorderBrush}" BorderThickness="1,0,0,0">
+                <Grid x:Name="RightDockGrid" Padding="4" RowSpacing="2">
                     <Grid.RowDefinitions>
                         <RowDefinition x:Name="RightScrollRow" Height="Auto" />
                         <RowDefinition x:Name="RightVSplitRow" Height="5" />
@@ -908,8 +1160,8 @@
                                             BorderBrush="{ThemeResource StudioBorderBrush}"
                                             BorderThickness="1"
                                             CornerRadius="5"
-                                            Padding="4"
-                                            Height="104"
+                                            Padding="3"
+                                            Height="88"
                                             ToolTipService.ToolTip="点击或拖拽缩略图快速定位画布"
                                             PointerPressed="OnNavigatorPointerPressed"
                                             PointerMoved="OnNavigatorPointerMoved"
@@ -971,35 +1223,35 @@
                                         <RowDefinition Height="*" />
                                     </Grid.RowDefinitions>
 
-                                    <StackPanel Grid.Row="0" Orientation="Horizontal" Spacing="1">
-                                        <Button Width="24" Height="24" Padding="0" Click="OnAddLayerClick" ToolTipService.ToolTip="新建栅格层" Background="Transparent" BorderThickness="0">
-                                            <FontIcon Glyph="&#xE710;" FontSize="10.5" />
+                                    <StackPanel Grid.Row="0" Orientation="Horizontal" Spacing="0">
+                                        <Button Width="21" Height="22" Padding="0" Click="OnAddLayerClick" ToolTipService.ToolTip="新建栅格层" Background="Transparent" BorderThickness="0">
+                                            <FontIcon Glyph="&#xE710;" FontSize="10" />
                                         </Button>
-                                        <Button Width="24" Height="24" Padding="0" Click="OnAddVectorLayerClick" ToolTipService.ToolTip="新建矢量层" Background="Transparent" BorderThickness="0">
-                                            <FontIcon Glyph="&#xEC4E;" FontSize="10.5" />
+                                        <Button Width="21" Height="22" Padding="0" Click="OnAddVectorLayerClick" ToolTipService.ToolTip="新建矢量层" Background="Transparent" BorderThickness="0">
+                                            <FontIcon Glyph="&#xEC4E;" FontSize="10" />
                                         </Button>
-                                        <Button Width="24" Height="24" Padding="0" Click="OnAddGroupLayerClick" ToolTipService.ToolTip="新建图层组" Background="Transparent" BorderThickness="0">
-                                            <FontIcon Glyph="&#xE8B7;" FontSize="10.5" />
+                                        <Button Width="21" Height="22" Padding="0" Click="OnAddGroupLayerClick" ToolTipService.ToolTip="新建图层组" Background="Transparent" BorderThickness="0">
+                                            <FontIcon Glyph="&#xE8B7;" FontSize="10" />
                                         </Button>
-                                        <Button Width="24" Height="24" Padding="0" Click="OnDuplicateLayerClick" ToolTipService.ToolTip="复制图层" Background="Transparent" BorderThickness="0">
-                                            <FontIcon Glyph="&#xE8C8;" FontSize="10.5" />
+                                        <Button Width="21" Height="22" Padding="0" Click="OnDuplicateLayerClick" ToolTipService.ToolTip="复制图层" Background="Transparent" BorderThickness="0">
+                                            <FontIcon Glyph="&#xE8C8;" FontSize="10" />
                                         </Button>
-                                        <Button Width="24" Height="24" Padding="0" Click="OnMoveLayerUpClick" ToolTipService.ToolTip="上移" Background="Transparent" BorderThickness="0">
-                                            <FontIcon Glyph="&#xE70E;" FontSize="9.5" />
+                                        <Button Width="21" Height="22" Padding="0" Click="OnMoveLayerUpClick" ToolTipService.ToolTip="上移" Background="Transparent" BorderThickness="0">
+                                            <FontIcon Glyph="&#xE70E;" FontSize="9" />
                                         </Button>
-                                        <Button Width="24" Height="24" Padding="0" Click="OnMoveLayerDownClick" ToolTipService.ToolTip="下移" Background="Transparent" BorderThickness="0">
-                                            <FontIcon Glyph="&#xE70D;" FontSize="9.5" />
+                                        <Button Width="21" Height="22" Padding="0" Click="OnMoveLayerDownClick" ToolTipService.ToolTip="下移" Background="Transparent" BorderThickness="0">
+                                            <FontIcon Glyph="&#xE70D;" FontSize="9" />
                                         </Button>
-                                        <Button Width="24" Height="24" Padding="0" Click="OnMergeDownClick" ToolTipService.ToolTip="向下合并" Background="Transparent" BorderThickness="0">
-                                            <FontIcon Glyph="&#xE8AB;" FontSize="10.5" />
+                                        <Button Width="21" Height="22" Padding="0" Click="OnMergeDownClick" ToolTipService.ToolTip="向下合并" Background="Transparent" BorderThickness="0">
+                                            <FontIcon Glyph="&#xE8AB;" FontSize="10" />
                                         </Button>
-                                        <Button Width="24" Height="24" Padding="0" Click="OnDeleteLayerClick" ToolTipService.ToolTip="删除" Background="Transparent" BorderThickness="0">
-                                            <FontIcon Glyph="&#xE74D;" FontSize="10.5" />
+                                        <Button Width="21" Height="22" Padding="0" Click="OnDeleteLayerClick" ToolTipService.ToolTip="删除" Background="Transparent" BorderThickness="0">
+                                            <FontIcon Glyph="&#xE74D;" FontSize="10" />
                                         </Button>
                                     </StackPanel>
 
-                                    <StackPanel Grid.Row="1" Spacing="5">
-                                        <ComboBox x:Name="LayerBlendCombo" HorizontalAlignment="Stretch" SelectionChanged="OnLayerBlendChanged" FontSize="11.5">
+                                    <StackPanel Grid.Row="1" Spacing="4">
+                                        <ComboBox x:Name="LayerBlendCombo" HorizontalAlignment="Stretch" MinHeight="26" Height="26" Padding="8,2,24,2" SelectionChanged="OnLayerBlendChanged" FontSize="11">
                                             <ComboBoxItem Content="正常" Tag="normal" />
                                             <ComboBoxItem Content="正片叠底" Tag="multiply" />
                                             <ComboBoxItem Content="滤色" Tag="screen" />
@@ -1008,27 +1260,35 @@
                                             <ComboBoxItem Content="变暗" Tag="darken" />
                                             <ComboBoxItem Content="变亮" Tag="lighten" />
                                         </ComboBox>
-                                        <StackPanel Orientation="Horizontal" Spacing="3">
-                                            <ToggleButton x:Name="LockAlphaButton" Content="锁透明" FontSize="10.5" Padding="6,2" Click="OnToggleLockAlphaClick" />
-                                            <ToggleButton x:Name="ClippingButton" Content="剪贴" FontSize="10.5" Padding="6,2" Click="OnToggleClippingClick" />
-                                            <ToggleButton x:Name="LayerLockedButton" Content="锁定" FontSize="10.5" Padding="6,2" Click="OnToggleLayerLockedClick" />
-                                            <Button Content="蒙版" FontSize="10.5" Padding="6,2" Click="OnToggleMaskPresenceClick" />
-                                        </StackPanel>
+                                        <Grid ColumnSpacing="2">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="*" />
+                                            </Grid.ColumnDefinitions>
+                                            <ToggleButton Grid.Column="0" x:Name="LockAlphaButton" Content="锁透" FontSize="9.5" Padding="1,2" MinWidth="0" HorizontalAlignment="Stretch" Click="OnToggleLockAlphaClick" ToolTipService.ToolTip="锁定透明像素" />
+                                            <ToggleButton Grid.Column="1" x:Name="ClippingButton" Content="剪贴" FontSize="9.5" Padding="1,2" MinWidth="0" HorizontalAlignment="Stretch" Click="OnToggleClippingClick" ToolTipService.ToolTip="剪贴蒙版" />
+                                            <ToggleButton Grid.Column="2" x:Name="LayerLockedButton" Content="锁定" FontSize="9.5" Padding="1,2" MinWidth="0" HorizontalAlignment="Stretch" Click="OnToggleLayerLockedClick" ToolTipService.ToolTip="锁定图层" />
+                                            <ToggleButton Grid.Column="3" x:Name="SelectionSourceButton" Content="选区源" FontSize="9.5" Padding="1,2" MinWidth="0" HorizontalAlignment="Stretch" Click="OnToggleSelectionSourceClick" ToolTipService.ToolTip="指定为选区样本（油漆桶 / 魔棒参考层）" />
+                                            <Button Grid.Column="4" Content="蒙版" FontSize="9.5" Padding="1,2" MinWidth="0" HorizontalAlignment="Stretch" Click="OnToggleMaskPresenceClick" ToolTipService.ToolTip="添加 / 移除图层蒙版" />
+                                        </Grid>
                                     </StackPanel>
 
-                                    <StackPanel Grid.Row="2" Spacing="1">
-                                        <Grid>
-                                            <TextBlock Text="图层不透明度" FontSize="10.5" Opacity="0.74" />
-                                            <TextBlock x:Name="LayerOpacityValueText" Text="100%" FontSize="10.5" HorizontalAlignment="Right" Opacity="0.7" />
-                                        </Grid>
-                                        <Slider x:Name="LayerOpacitySlider" Minimum="0" Maximum="100" Value="100" StepFrequency="1" ValueChanged="OnLayerOpacityChanged" />
-                                    </StackPanel>
+                                    <controls:CompactValueSlider Grid.Row="2" x:Name="LayerOpacitySlider" Label="不透明度" Minimum="0" Maximum="100" Value="100" Step="1" Suffix="%" ValueChanged="OnLayerOpacitySliderChanged" />
 
                                     <ListView
                                         x:Name="LayerListView"
                                         Grid.Row="3"
                                         MinHeight="120"
                                         SelectionMode="Single"
+                                        CanDragItems="True"
+                                        CanReorderItems="True"
+                                        AllowDrop="True"
+                                        DragItemsStarting="OnLayerDragItemsStarting"
+                                        DragItemsCompleted="OnLayerDragItemsCompleted"
+                                        DoubleTapped="OnLayerListDoubleTapped"
                                         SelectionChanged="OnLayerSelectionChanged"
                                         RightTapped="OnLayerListRightTapped"
                                         Background="{ThemeResource StudioPanelBg}"
@@ -1061,7 +1321,16 @@
             </Border>
 
             <!-- Floating Panels & Edge Drop Hints Overlay (null background passes hits to SwapChainPanel) -->
-            <Canvas x:Name="FloatingOverlayCanvas" Grid.ColumnSpan="7" Background="{x:Null}">
+            <Canvas x:Name="FloatingOverlayCanvas" Grid.ColumnSpan="9" Background="{x:Null}">
+                <Border
+                    x:Name="LeftOuterDropHint"
+                    Visibility="Collapsed"
+                    Width="40"
+                    CornerRadius="8"
+                    BorderThickness="2"
+                    BorderBrush="{ThemeResource AccentFillColorDefaultBrush}"
+                    Background="#322563EB"
+                    IsHitTestVisible="False" />
                 <Border
                     x:Name="LeftDropHint"
                     Visibility="Collapsed"
@@ -1083,8 +1352,8 @@
             </Canvas>
         </Grid>
 
-        <!-- Row 3: Classic SAI2 24px Bottom Status Bar -->
-        <Border x:Name="BottomStatusBar" Grid.Row="3" Height="24" Background="{ThemeResource StudioChromeBg}" BorderBrush="{ThemeResource StudioBorderBrush}" BorderThickness="0,1,0,0" Padding="10,0">
+        <!-- Row 4: Classic SAI2 24px Bottom Status Bar -->
+        <Border x:Name="BottomStatusBar" Grid.Row="4" Height="24" Background="{ThemeResource StudioChromeBg}" BorderBrush="{ThemeResource StudioBorderBrush}" BorderThickness="0,1,0,0" Padding="10,0">
             <Grid>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
@@ -1099,7 +1368,9 @@
                     <TextBlock x:Name="CursorCoordText" Text="(--, --)" FontSize="10.5" FontFamily="Consolas" Opacity="0.72" VerticalAlignment="Center" />
                     <Button x:Name="ColorGamutButton" Content="sRGB" FontSize="10" FontFamily="Consolas" Padding="6,1" Height="19" Background="Transparent" BorderThickness="0" Click="OnToggleSoftProofClick" ToolTipService.ToolTip="点击切换 CMYK 软打样" />
                     <Border Width="1" Height="11" Background="{ThemeResource StudioBorderBrush}" />
-                    <TextBlock Text="Tab 沉浸 · 空格平移 · Alt+空格旋转 · Ctrl+Alt调笔径 · 右键吸色 · H 镜像" FontSize="10" Opacity="0.54" VerticalAlignment="Center" />
+                    <TextBlock x:Name="MemoryStatusText" Text="-- MB" FontSize="10" FontFamily="Cascadia Mono, Consolas" Opacity="0.62" VerticalAlignment="Center" ToolTipService.ToolTip="当前进程内存占用" />
+                    <Border Width="1" Height="11" Background="{ThemeResource StudioBorderBrush}" />
+                    <TextBlock Text="Tab 沉浸 · 空格平移 · Alt+空格旋转 · Ctrl+Alt调笔径 · Shift直线 · 右键吸色" FontSize="10" Opacity="0.54" VerticalAlignment="Center" />
                 </StackPanel>
             </Grid>
         </Border>

@@ -10,20 +10,26 @@
             </ResourceDictionary.MergedDictionaries>
             <ResourceDictionary.ThemeDictionaries>
                 <ResourceDictionary x:Key="Light">
-                    <SolidColorBrush x:Key="StudioChromeBg" Color="#FFE8E9EC" />
-                    <SolidColorBrush x:Key="StudioPanelBg" Color="#FFF2F3F5" />
+                    <SolidColorBrush x:Key="StudioChromeBg" Color="#FFECEDF0" />
+                    <SolidColorBrush x:Key="StudioPanelBg" Color="#FFF3F4F6" />
                     <SolidColorBrush x:Key="StudioCardBg" Color="#FFFFFFFF" />
-                    <SolidColorBrush x:Key="StudioCanvasBackdrop" Color="#FFD4D5D9" />
-                    <SolidColorBrush x:Key="StudioBorderBrush" Color="#1F181A20" />
-                    <SolidColorBrush x:Key="StudioPillBg" Color="#E6FFFFFF" />
+                    <SolidColorBrush x:Key="StudioWellBg" Color="#FFE6E8EC" />
+                    <SolidColorBrush x:Key="StudioHoverBg" Color="#10181A20" />
+                    <SolidColorBrush x:Key="StudioCanvasBackdrop" Color="#FFC5C7CE" />
+                    <SolidColorBrush x:Key="StudioBorderBrush" Color="#1C181A20" />
+                    <SolidColorBrush x:Key="StudioDividerBrush" Color="#14181A20" />
+                    <SolidColorBrush x:Key="StudioPillBg" Color="#EBFFFFFF" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Dark">
-                    <SolidColorBrush x:Key="StudioChromeBg" Color="#FF212328" />
-                    <SolidColorBrush x:Key="StudioPanelBg" Color="#FF1C1E22" />
-                    <SolidColorBrush x:Key="StudioCardBg" Color="#FF292C33" />
-                    <SolidColorBrush x:Key="StudioCanvasBackdrop" Color="#FF141518" />
-                    <SolidColorBrush x:Key="StudioBorderBrush" Color="#1AFFFFFF" />
-                    <SolidColorBrush x:Key="StudioPillBg" Color="#E6262930" />
+                    <SolidColorBrush x:Key="StudioChromeBg" Color="#FF202227" />
+                    <SolidColorBrush x:Key="StudioPanelBg" Color="#FF1A1C20" />
+                    <SolidColorBrush x:Key="StudioCardBg" Color="#FF24272D" />
+                    <SolidColorBrush x:Key="StudioWellBg" Color="#FF17191D" />
+                    <SolidColorBrush x:Key="StudioHoverBg" Color="#14FFFFFF" />
+                    <SolidColorBrush x:Key="StudioCanvasBackdrop" Color="#FF131518" />
+                    <SolidColorBrush x:Key="StudioBorderBrush" Color="#1EFFFFFF" />
+                    <SolidColorBrush x:Key="StudioDividerBrush" Color="#14FFFFFF" />
+                    <SolidColorBrush x:Key="StudioPillBg" Color="#EB252830" />
                 </ResourceDictionary>
             </ResourceDictionary.ThemeDictionaries>
         </ResourceDictionary>

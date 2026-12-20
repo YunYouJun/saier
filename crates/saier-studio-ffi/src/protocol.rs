@@ -358,6 +358,9 @@ pub struct MacWorkspaceLayout {
     pub show_left_dock: bool,
     pub show_right_dock: bool,
     pub left_dock_width: f32,
+    pub left_outer_dock_width: f32,
+    pub left_dual_columns: bool,
+    pub left_outer_panels: Vec<String>,
     pub right_dock_width: f32,
     pub left_split_ratio: f32,
     pub right_split_ratio: f32,
@@ -725,6 +728,8 @@ pub struct MacStudioSnapshot {
     pub impasto_lighting_strength: f32,
     pub impasto_lighting_specular: f32,
     pub has_dryable_wet_media: bool,
+    pub onboarding_completed: bool,
+    pub show_welcome_on_startup: bool,
     pub workspace_layout: MacWorkspaceLayout,
     pub plugins: Vec<MacPluginView>,
     pub plugin_errors: Vec<MacPluginLoadErrorView>,
@@ -1749,6 +1754,17 @@ pub enum MacStudioCommand {
         panel: String,
         side: String,
     },
+    DockPanelToLeftOuter {
+        panel: String,
+    },
+    SetLeftOuterDockWidth {
+        width: f32,
+    },
+    CompleteOnboarding,
+    ReopenOnboarding,
+    SetShowWelcomeOnStartup {
+        enabled: bool,
+    },
     TogglePanelCollapsed {
         panel: String,
     },
@@ -2436,6 +2452,8 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         impasto_lighting_strength: vm.impasto_lighting.strength,
         impasto_lighting_specular: vm.impasto_lighting.specular,
         has_dryable_wet_media: vm.has_dryable_wet_media,
+        onboarding_completed: vm.onboarding_completed,
+        show_welcome_on_startup: vm.show_welcome_on_startup,
         workspace_layout: MacWorkspaceLayout {
             preset: vm.workspace_layout.preset.as_str().to_owned(),
             active_custom_workspace: vm.active_custom_workspace.clone(),
@@ -2444,6 +2462,14 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
             show_left_dock: vm.show_left_dock,
             show_right_dock: vm.show_right_dock,
             left_dock_width: vm.workspace_layout.left_dock_width,
+            left_outer_dock_width: vm.workspace_layout.left_outer_dock_width,
+            left_dual_columns: vm.workspace_layout.left_dual_columns,
+            left_outer_panels: vm
+                .workspace_layout
+                .left_outer_panels
+                .iter()
+                .map(|p| p.as_str().to_owned())
+                .collect(),
             right_dock_width: vm.workspace_layout.right_dock_width,
             left_split_ratio: vm.workspace_layout.left_split_ratio,
             right_split_ratio: vm.workspace_layout.right_split_ratio,
@@ -3928,6 +3954,20 @@ pub fn apply_mac_command(
                 return false;
             };
             StudioAction::DockPanelToSide { panel: p, side: s }
+        }
+        MacStudioCommand::DockPanelToLeftOuter { panel } => {
+            let Some(p) = StudioPanelId::from_str(&panel) else {
+                return false;
+            };
+            StudioAction::DockPanelToLeftOuter(p)
+        }
+        MacStudioCommand::SetLeftOuterDockWidth { width } => {
+            StudioAction::SetLeftOuterDockWidth(width)
+        }
+        MacStudioCommand::CompleteOnboarding => StudioAction::CompleteOnboarding,
+        MacStudioCommand::ReopenOnboarding => StudioAction::ReopenOnboarding,
+        MacStudioCommand::SetShowWelcomeOnStartup { enabled } => {
+            StudioAction::SetShowWelcomeOnStartup(enabled)
         }
         MacStudioCommand::TogglePanelCollapsed { panel } => {
             let Some(p) = StudioPanelId::from_str(&panel) else {

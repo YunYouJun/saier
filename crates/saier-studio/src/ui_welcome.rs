@@ -114,6 +114,13 @@ fn workspace_preset_label(loc: Locale, preset: WorkspacePreset) -> (&'static str
                 "Color/Brush left · Nav/Layers right",
             ),
         ),
+        WorkspacePreset::Sai2DualLeft => (
+            loc.pick("SAI2 现代双左列", "SAI2 Dual Left"),
+            loc.pick(
+                "最左导航图层 · 内左色彩笔刷",
+                "Nav/Layers far-left · Color/Brush inner-left",
+            ),
+        ),
         WorkspacePreset::CspDualLeft => (
             loc.pick("CSP 左双栏", "CSP Dual Left"),
             loc.pick(
@@ -458,6 +465,7 @@ fn render_onboarding_step_habits(
     ui.add_space(4.0);
     ui.columns(2, |cols| {
         for (idx, preset) in [
+            WorkspacePreset::Sai2DualLeft,
             WorkspacePreset::Sai2Classic,
             WorkspacePreset::CspDualLeft,
             WorkspacePreset::LeftHanded,

@@ -18,6 +18,7 @@ using Windows.Foundation;
 using Windows.Graphics;
 using Windows.System;
 using Windows.UI;
+using Windows.UI.ViewManagement;
 
 namespace SaierWin;
 
@@ -33,6 +34,7 @@ internal sealed class LayerRowViewModel
     public bool LockAlpha { get; init; }
     public bool ClippingMask { get; init; }
     public bool Locked { get; init; }
+    public bool SelectionSource { get; init; }
     public bool HasMask { get; init; }
     public WriteableBitmap? Thumbnail { get; init; }
 
@@ -42,7 +44,8 @@ internal sealed class LayerRowViewModel
         {
             string indent = Depth > 0 ? new string(' ', Math.Min(Depth, 4) * 2) : "";
             string mask = HasMask ? " [M]" : "";
-            return $"{indent}{Name}{mask}";
+            string selSrc = SelectionSource ? " [选]" : "";
+            return $"{indent}{Name}{mask}{selSrc}";
         }
     }
 
@@ -69,11 +72,16 @@ public sealed partial class MainWindow : Window
 
     private readonly StudioSession _session;
     private readonly CanvasInputController _canvasInput;
+    private readonly WintabTabletService _wintabService;
+    private IndependentCanvasInputService? _independentInput;
     private readonly ObservableCollection<LayerRowViewModel> _layerRows = [];
     private readonly Dictionary<ulong, WriteableBitmap> _layerThumbs = [];
     private readonly Dictionary<string, StudioDockPanel> _panels = [];
     private readonly List<MenuFlyoutItemBase> _dynamicCustomWorkspaceItems = [];
     private readonly List<(float DiameterPx, ToggleButton Button, Microsoft.UI.Xaml.Shapes.Ellipse Dot)> _quickSizeButtons = [];
+    private readonly List<(float DiameterPx, ToggleButton Button, Microsoft.UI.Xaml.Shapes.Ellipse Dot, TextBlock Label)> _sizeMatrixButtons = [];
+    private readonly Dictionary<string, ToggleButton> _inlineToolButtons = [];
+    private readonly UISettings _uiSettings = new();
     private readonly string[] _startupPaths;
 
     private bool _initialized;
@@ -82,12 +90,18 @@ public sealed partial class MainWindow : Window
     private bool _focusMode;
     private bool _allowClose;
     private bool _closingPromptOpen;
+    private bool _onboardingDialogShown;
+    private bool _useSizeMatrix = true;
+    private bool? _standaloneToolRailOverride;
     private StudioSnapshot? _snapshot;
     private ulong _lastNavigatorRev;
     private ulong _lastThumbnailsRev;
     private ulong _lastRefRev;
     private ulong _lastSplitRev;
     private int _lastUserSwatchesCount = -1;
+    private string _lastRecentColorsSignature = "";
+    private string _lastDualTipsSignature = "";
+    private string _lastSystemFontsSignature = "";
     private string _activeBrushShelfTab = "classic";
     private string? _lastSyncedBuiltinPreset;
     private string? _lastSyncedCustomPreset;
@@ -96,6 +110,22 @@ public sealed partial class MainWindow : Window
     private string _lastLayoutSignature = "";
     private string _lastCustomWorkspacesSignature = "";
     private float _currentBrushRadius = 8f;
+    private float _currentBrushRoundness = 1f;
+    private float _currentBrushRotDeg;
+    private float _currentZoom = 1f;
+    private float _currentCanvasRotDeg;
+    private string _currentTool = "pen";
+    private bool _currentTransparentErase;
+    private bool _cursorInsideCanvas;
+    private double _lastCanvasX;
+    private double _lastCanvasY;
+    private long _lastMemoryUpdateTick;
+    private long _lastAutosaveTick = Environment.TickCount64;
+    private bool _startupUpdateCheckSent;
+    private bool _imeComposing;
+    private ulong? _activeTextEditLayerId;
+    private ulong? _draggedLayerId;
+    private int _draggedLayerStartIndex = -1;
     private WriteableBitmap? _navigatorBitmap;
     private WriteableBitmap? _referenceBitmap;
     private WriteableBitmap? _splitBitmap;
@@ -106,6 +136,8 @@ public sealed partial class MainWindow : Window
     private int _nextFloatingZ = 10;
 
     // Dock splitter resize state
+    private bool _draggingLeftOuterSplitter;
+    private bool _draggingLeftOuterVSplitter;
     private bool _draggingLeftSplitter;
     private bool _draggingRightSplitter;
     private bool _draggingLeftVSplitter;
@@ -133,6 +165,11 @@ public sealed partial class MainWindow : Window
         RegisterDockPanels();
         PopulateBuiltinSwatches();
         PopulateQuickBrushSizes();
+        PopulateBrushSizeMatrix();
+        PopulateInlineToolGrid();
+        PopulateQuickStabilizerCombo();
+
+        StabilizerSlider.CustomFormatter = FormatStabilizerLabel;
 
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(TitleDragArea);
@@ -143,19 +180,63 @@ public sealed partial class MainWindow : Window
             AppWindow.SetIcon(iconPath);
         }
         AppWindow.Closing += OnAppWindowClosing;
+        Activated += OnWindowActivated;
         Closed += OnWindowClosed;
+
+        _uiSettings.ColorValuesChanged += OnSystemColorValuesChanged;
+
+        nint hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        _wintabService = new WintabTabletService(hwnd);
 
         _session = new StudioSession();
         _session.StateChanged += ApplySnapshot;
         _session.ViewportChanged += ApplyViewportState;
+        _session.SelectionOverlayChanged += overlay => CanvasOverlay.UpdateSelectionOverlay(overlay);
+        _session.SetSystemAppearance(IsSystemLightTheme());
+
         _canvasInput = new CanvasInputController(CanvasPanel, _session)
         {
             GetBrushRadius = () => _currentBrushRadius,
+            GetActiveTool = () => _currentTool,
+            IsExternalTabletInContact = () => _wintabService.IsInContact,
             OnLiveBrushRadiusDrag = r =>
             {
                 _currentBrushRadius = r;
-                BrushSizeValueText.Text = $"{Math.Round(r * 2f)} px";
+                BrushSizeSlider.Value = Math.Clamp(r * 2f, 1f, 512f);
                 _session.SetBrushRadius(r);
+            },
+            OnCursorMoved = (x, y, _) =>
+            {
+                _cursorInsideCanvas = true;
+                _lastCanvasX = x;
+                _lastCanvasY = y;
+                RefreshBrushCursorRing();
+            },
+            OnCursorLeft = () =>
+            {
+                _cursorInsideCanvas = false;
+                CanvasOverlay.HideCursor();
+            },
+            OnBrushResizeHudChanged = (ax, ay, rDoc, active) =>
+            {
+                float screenR = Math.Max(3f, rDoc * _currentZoom);
+                CanvasOverlay.UpdateResizeHud(ax, ay, screenR, rDoc * 2f, active);
+                if (!active)
+                {
+                    RefreshBrushCursorRing();
+                }
+            },
+            OnCursorShapeChanged = shape =>
+            {
+                CanvasHost.SetCursorShape(shape);
+                _independentInput?.SetCursorShape(shape);
+            },
+            OnCanvasFocused = () =>
+            {
+                if (_activeTextEditLayerId is null && FocusManager.GetFocusedElement(RootGrid.XamlRoot) is TextBox)
+                {
+                    CanvasHost.Focus(FocusState.Programmatic);
+                }
             },
         };
 
@@ -164,7 +245,187 @@ public sealed partial class MainWindow : Window
         {
             _session.DropFile(path);
         }
+        RootGrid.Loaded += OnRootGridLoaded;
         _initialized = true;
+    }
+
+    private static string FormatStabilizerLabel(double level)
+    {
+        int lv = Math.Clamp((int)Math.Round(level), 0, 22);
+        return lv == 0 ? "0 · 关" : (lv <= 15 ? $"{lv} · 平滑" : $"S-{lv - 15} · 牵引");
+    }
+
+    private bool IsSystemLightTheme()
+    {
+        try
+        {
+            var bg = _uiSettings.GetColorValue(UIColorType.Background);
+            return (5 * bg.G + 2 * bg.R + bg.B) > 1024;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private void OnSystemColorValuesChanged(UISettings sender, object args)
+    {
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!_initialized) return;
+            bool prefersLight = IsSystemLightTheme();
+            _session.SetSystemAppearance(prefersLight);
+            if (_snapshot is null || _snapshot.ThemeMode == "system")
+            {
+                ApplyTitleBarTheme(!prefersLight);
+            }
+        });
+    }
+
+    private async void OnRootGridLoaded(object sender, RoutedEventArgs e)
+    {
+        if (!_startupUpdateCheckSent)
+        {
+            _startupUpdateCheckSent = true;
+            _session.MaybeStartStartupUpdateCheck();
+        }
+        if (_onboardingDialogShown || _snapshot is null || _snapshot.OnboardingCompleted)
+        {
+            return;
+        }
+        _onboardingDialogShown = true;
+        await Task.Delay(120);
+        if (_snapshot is not null && !_snapshot.OnboardingCompleted && RootGrid.XamlRoot is not null)
+        {
+            await WorkspaceOnboardingDialog.ShowAsync(this, RootGrid.XamlRoot, _snapshot, _session, IsSystemLightTheme);
+        }
+    }
+
+    private void PopulateQuickStabilizerCombo()
+    {
+        QuickStabilizerCombo.Items.Clear();
+        for (int i = 0; i <= 22; i++)
+        {
+            string label = i <= 15 ? i.ToString() : $"S-{i - 15}";
+            QuickStabilizerCombo.Items.Add(new ComboBoxItem { Content = label, Tag = i });
+        }
+        QuickStabilizerCombo.SelectedIndex = 0;
+    }
+
+    private void PopulateInlineToolGrid()
+    {
+        InlineToolGrid.Children.Clear();
+        InlineToolGrid.ColumnDefinitions.Clear();
+        InlineToolGrid.RowDefinitions.Clear();
+        _inlineToolButtons.Clear();
+
+        (string Tag, string Glyph, string Tip)[] tools =
+        [
+            ("pen", "\uE70F", "钢笔 / 画笔 (B)"),
+            ("pencil", "\uEE56", "铅笔 (P)"),
+            ("watercolor", "\uEB42", "水彩"),
+            ("airbrush", "\uE9F5", "喷枪"),
+            ("smudge", "\uE81E", "涂抹 / 混色"),
+            ("blur", "\uE9CA", "模糊"),
+            ("eraser", "\uE75C", "橡皮 (E)"),
+            ("select_rect", "\uE7B3", "矩形选区 (M)"),
+            ("select_lasso", "\uE922", "套索选区 (L)"),
+            ("magic_wand", "\uE734", "魔棒 (W)"),
+            ("selection_pen", "\uED63", "选区笔"),
+            ("flood_fill", "\uE790", "油漆桶 (G)"),
+            ("eyedropper", "\uEF3C", "吸管 (I)"),
+            ("text", "\uE8D2", "文字 (T)"),
+        ];
+
+        const int cols = 7;
+        for (int c = 0; c < cols; c++) InlineToolGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        for (int r = 0; r < 2; r++) InlineToolGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(26) });
+
+        for (int i = 0; i < tools.Length; i++)
+        {
+            var (tag, glyph, tip) = tools[i];
+            var btn = new ToggleButton
+            {
+                Tag = tag,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                VerticalAlignment = VerticalAlignment.Stretch,
+                MinWidth = 0,
+                MinHeight = 0,
+                Padding = new Thickness(0),
+                BorderThickness = new Thickness(0),
+                CornerRadius = new CornerRadius(4),
+                Content = new FontIcon { Glyph = glyph, FontSize = 11.5 },
+            };
+            ToolTipService.SetToolTip(btn, tip);
+            btn.Click += OnToolClick;
+            Grid.SetColumn(btn, i % cols);
+            Grid.SetRow(btn, i / cols);
+            InlineToolGrid.Children.Add(btn);
+            _inlineToolButtons[tag] = btn;
+        }
+    }
+
+    private void PopulateBrushSizeMatrix()
+    {
+        BrushSizeMatrixGrid.Children.Clear();
+        BrushSizeMatrixGrid.ColumnDefinitions.Clear();
+        BrushSizeMatrixGrid.RowDefinitions.Clear();
+        _sizeMatrixButtons.Clear();
+
+        const int cols = 5;
+        int rows = (BrushCatalog.Sai2SizeMatrix.Length + cols - 1) / cols;
+        for (int c = 0; c < cols; c++) BrushSizeMatrixGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        for (int r = 0; r < rows; r++) BrushSizeMatrixGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(31) });
+
+        for (int i = 0; i < BrushCatalog.Sai2SizeMatrix.Length; i++)
+        {
+            var (diam, dotR) = BrushCatalog.Sai2SizeMatrix[i];
+            var dot = new Microsoft.UI.Xaml.Shapes.Ellipse
+            {
+                Width = dotR * 2.0,
+                Height = dotR * 2.0,
+                Fill = new SolidColorBrush(Color.FromArgb(220, 128, 132, 144)),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            var lbl = new TextBlock
+            {
+                Text = diam >= 1f ? ((int)MathF.Round(diam)).ToString() : diam.ToString("0.#"),
+                FontSize = 9,
+                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                Opacity = 0.78,
+                HorizontalAlignment = HorizontalAlignment.Center,
+            };
+            var stack = new StackPanel
+            {
+                Spacing = 0,
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Center,
+            };
+            var dotBox = new Grid { Height = 16 };
+            dotBox.Children.Add(dot);
+            stack.Children.Add(dotBox);
+            stack.Children.Add(lbl);
+
+            float capturedDiam = diam;
+            var btn = new ToggleButton
+            {
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                VerticalAlignment = VerticalAlignment.Stretch,
+                MinWidth = 0,
+                MinHeight = 0,
+                Padding = new Thickness(0),
+                BorderThickness = new Thickness(0),
+                CornerRadius = new CornerRadius(4),
+                Content = stack,
+            };
+            ToolTipService.SetToolTip(btn, $"{diam:0.#} px");
+            btn.Click += (_, _) => _session.SetBrushRadius(capturedDiam * 0.5f);
+            Grid.SetColumn(btn, i % cols);
+            Grid.SetRow(btn, i / cols);
+            BrushSizeMatrixGrid.Children.Add(btn);
+            _sizeMatrixButtons.Add((diam, btn, dot, lbl));
+        }
     }
 
     private void PopulateQuickBrushSizes()
@@ -217,7 +478,12 @@ public sealed partial class MainWindow : Window
             panel.ResizeCompleted += OnPanelResizeCompleted;
             panel.CollapseToggled += p => _session.TogglePanelCollapsed(p.PanelId);
             panel.FloatToggled += p => _session.TogglePanelFloating(p.PanelId);
-            panel.DockSideRequested += (p, side) => _session.DockPanelToSide(p.PanelId, side);
+            panel.DockSideRequested += (p, side) =>
+            {
+                _lastLayoutSignature = "";
+                if (side == "left_outer") _session.DockPanelToLeftOuter(p.PanelId);
+                else _session.DockPanelToSide(p.PanelId, side);
+            };
             panel.HideRequested += p => _session.SetPanelHidden(p.PanelId, true);
         }
     }
@@ -290,10 +556,24 @@ public sealed partial class MainWindow : Window
     {
         var (pw, ph, lw, lh) = MeasureCanvas();
         _session.AttachSwapChainPanel(CanvasPanel, pw, ph, lw, lh);
+        if (_independentInput is null)
+        {
+            _independentInput = new IndependentCanvasInputService(CanvasPanel, DispatcherQueue, DrainIndependentInput);
+            _independentInput.Start();
+        }
         if (!_renderingHooked)
         {
             CompositionTarget.Rendering += OnCompositionRendering;
             _renderingHooked = true;
+        }
+    }
+
+    private void DrainIndependentInput()
+    {
+        if (_independentInput is null) return;
+        while (_independentInput.TryDequeue(out var pkt))
+        {
+            _canvasInput.ProcessPacket(pkt);
         }
     }
 
@@ -307,14 +587,109 @@ public sealed partial class MainWindow : Window
         else _session.AttachSwapChainPanel(CanvasPanel, pw, ph, lw, lh);
     }
 
-    private void OnCompositionRendering(object? sender, object e) => _session.RenderTick();
+    private static bool ToolShowsBrushRing(string tool) => tool is
+        "pen" or "binary_pen" or "pencil" or "marker" or "watercolor" or
+        "airbrush" or "smudge" or "blur" or "liquify" or "eraser" or
+        "selection_pen" or "selection_eraser";
+
+    private void RefreshBrushCursorRing()
+    {
+        if (!_cursorInsideCanvas || !ToolShowsBrushRing(_currentTool))
+        {
+            CanvasOverlay.HideCursor();
+            return;
+        }
+        float screenRadius = MathF.Max(2.5f, _currentBrushRadius * _currentZoom);
+        bool isEraser = _currentTransparentErase || _currentTool is "eraser" or "selection_eraser";
+        CanvasOverlay.UpdateBrushCursor(
+            _lastCanvasX,
+            _lastCanvasY,
+            visible: true,
+            screenRadius,
+            _currentBrushRoundness,
+            _currentBrushRotDeg + _currentCanvasRotDeg,
+            isEraser);
+    }
+
+    private void OnCompositionRendering(object? sender, object e)
+    {
+        DrainIndependentInput();
+        if (_wintabService.IsWintabActive)
+        {
+            _wintabService.PollAndDispatch(
+                _session,
+                ClientPxToCanvasDip,
+                _canvasInput.ApplyStylusEraserState,
+                (x, y, _) =>
+                {
+                    _cursorInsideCanvas = true;
+                    _lastCanvasX = x;
+                    _lastCanvasY = y;
+                    RefreshBrushCursorRing();
+                });
+        }
+        _session.RenderTick();
+        long now = Environment.TickCount64;
+        if (now - _lastAutosaveTick >= 20_000)
+        {
+            _lastAutosaveTick = now;
+            _session.RequestAutosaveIfDirty();
+        }
+        if (now - _lastMemoryUpdateTick >= 2000)
+        {
+            _lastMemoryUpdateTick = now;
+            long mb = Environment.WorkingSet / (1024 * 1024);
+            MemoryStatusText.Text = $"{mb} MB";
+        }
+    }
+
+    private (bool Inside, double X, double Y) ClientPxToCanvasDip(double clientPxX, double clientPxY)
+    {
+        try
+        {
+            double scale = RootGrid.XamlRoot?.RasterizationScale ?? 1.0;
+            double rootX = clientPxX / Math.Max(0.5, scale);
+            double rootY = clientPxY / Math.Max(0.5, scale);
+            var transform = RootGrid.TransformToVisual(CanvasPanel);
+            var pt = transform.TransformPoint(new Point(rootX, rootY));
+            bool inside = pt.X >= 0 && pt.Y >= 0 && pt.X <= CanvasPanel.ActualWidth && pt.Y <= CanvasPanel.ActualHeight;
+            return (inside, pt.X, pt.Y);
+        }
+        catch
+        {
+            return (false, 0, 0);
+        }
+    }
+
+    private void OnWindowActivated(object sender, WindowActivatedEventArgs args)
+    {
+        bool active = args.WindowActivationState != WindowActivationState.Deactivated;
+        _wintabService.OnWindowActivated(active);
+        if (!active)
+        {
+            _session.RequestAutosaveIfDirty();
+        }
+    }
 
     private void ApplyViewportState(SaierViewportState vp)
     {
-        ZoomTextButton.Content = $"{Math.Round(vp.Zoom * 100f)}%";
+        _currentZoom = MathF.Max(0.01f, vp.Zoom);
+        _currentCanvasRotDeg = vp.RotationDeg;
+        string zStr = $"{Math.Round(vp.Zoom * 100f)}%";
+        ZoomTextButton.Content = zStr;
+        QuickZoomButton.Content = zStr;
+        NavZoomButton.Content = zStr;
+        float rotRounded = MathF.Round(vp.RotationDeg);
+        QuickRotButton.Content = $"{rotRounded:+0;-0;0}°";
         _suppressUiEvents = true;
-        try { FlipHButton.IsChecked = vp.FlipH; }
+        try
+        {
+            FlipHButton.IsChecked = vp.FlipH;
+            QuickFlipButton.IsChecked = vp.FlipH;
+            NavFlipButton.IsChecked = vp.FlipH;
+        }
         finally { _suppressUiEvents = false; }
+        RefreshBrushCursorRing();
     }
 
     private void ApplySnapshot(StudioSnapshot snap)
@@ -332,9 +707,32 @@ public sealed partial class MainWindow : Window
             RedoButton.IsEnabled = snap.CanRedo;
             StatusText.Text = snap.StatusMessage;
 
-            RootGrid.RequestedTheme = snap.DarkTheme ? ElementTheme.Dark : ElementTheme.Light;
-            ThemeIcon.Glyph = snap.DarkTheme ? "\uE706" : "\uE708";
-            ApplyTitleBarTheme(snap.DarkTheme);
+            string themeMode = string.IsNullOrEmpty(snap.ThemeMode) ? "system" : snap.ThemeMode;
+            RootGrid.RequestedTheme = themeMode switch
+            {
+                "light" => ElementTheme.Light,
+                "dark" => ElementTheme.Dark,
+                _ => ElementTheme.Default,
+            };
+            bool effectiveDark = themeMode == "system" ? !IsSystemLightTheme() : snap.DarkTheme;
+            ThemeIcon.Glyph = themeMode switch
+            {
+                "light" => "\uE706",
+                "dark" => "\uE708",
+                _ => "\uE770",
+            };
+            ThemeModeSystemItem.IsChecked = themeMode == "system";
+            ThemeModeLightItem.IsChecked = themeMode == "light";
+            ThemeModeDarkItem.IsChecked = themeMode == "dark";
+            ApplyTitleBarTheme(effectiveDark);
+
+            _currentTool = snap.Tool;
+            _currentBrushRadius = Math.Clamp(snap.BrushRadius, 0.5f, 256f);
+            _currentBrushRoundness = Math.Clamp(snap.BrushRoundness, 0.08f, 1f);
+            _currentBrushRotDeg = snap.BrushRotation * (180f / MathF.PI);
+            _currentZoom = MathF.Max(0.01f, snap.Zoom);
+            _currentCanvasRotDeg = snap.RotationDeg;
+            _currentTransparentErase = snap.TransparentEraseMode;
 
             SyncToolButtons(snap.Tool);
             SyncColorControls(snap);
@@ -343,17 +741,25 @@ public sealed partial class MainWindow : Window
             SyncLayers(snap);
             SyncWorkspaceLayout(snap.WorkspaceLayout);
             SyncContextualOverlays(snap);
+            CanvasOverlay.UpdateSceneOverlay(snap);
+            _wintabService.SetBackendPreference(snap.StylusBackend);
+            RefreshBrushCursorRing();
 
-            ZoomTextButton.Content = $"{Math.Round(snap.Zoom * 100f)}%";
-            NavZoomButton.Content = $"{Math.Round(snap.Zoom * 100f)}%";
+            string zoomStr = $"{Math.Round(snap.Zoom * 100f)}%";
+            ZoomTextButton.Content = zoomStr;
+            NavZoomButton.Content = zoomStr;
+            QuickZoomButton.Content = zoomStr;
             FlipHButton.IsChecked = snap.FlipH;
             NavFlipButton.IsChecked = snap.FlipH;
+            QuickFlipButton.IsChecked = snap.FlipH;
+            QuickGridButton.IsChecked = snap.ShowGrid;
             TimelapseRecButton.IsChecked = snap.TimelapseRecording;
             NavDpiButton.Content = $"{Math.Round(snap.CanvasDpi)} DPI";
 
             float rotRounded = MathF.Round(snap.RotationDeg);
             RotationTextButton.Visibility = MathF.Abs(rotRounded) >= 0.5f ? Visibility.Visible : Visibility.Collapsed;
             RotationTextButton.Content = $"{rotRounded:+0;-0;0}°";
+            QuickRotButton.Content = $"{rotRounded:+0;-0;0}°";
 
             NavigatorMetaText.Text = (snap.FlipH, MathF.Abs(rotRounded) >= 0.5f) switch
             {
@@ -459,6 +865,33 @@ public sealed partial class MainWindow : Window
             _lastUserSwatchesCount = snap.UserSwatches.Count;
             RebuildUserSwatches(snap.UserSwatches);
         }
+
+        string recentSig = string.Join(";", snap.RecentColors.Take(8).Select(c => c.Length >= 3 ? $"{c[0]:0.00},{c[1]:0.00},{c[2]:0.00}" : ""));
+        if (recentSig != _lastRecentColorsSignature)
+        {
+            _lastRecentColorsSignature = recentSig;
+            RebuildRecentColors(snap.RecentColors);
+        }
+    }
+
+    private void RebuildRecentColors(List<float[]> recent)
+    {
+        RecentColorsGrid.Children.Clear();
+        RecentColorsGrid.ColumnDefinitions.Clear();
+        var items = recent.Where(c => c.Length >= 3).Take(8).ToList();
+        RecentColorsGrid.Visibility = items.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (items.Count == 0) return;
+        for (int i = 0; i < 8; i++)
+        {
+            RecentColorsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        }
+        for (int i = 0; i < items.Count; i++)
+        {
+            var c = FloatRgbToColor(items[i][0], items[i][1], items[i][2]);
+            var btn = CreateSwatchButton(c);
+            Grid.SetColumn(btn, i);
+            RecentColorsGrid.Children.Add(btn);
+        }
     }
 
     private void SyncWorkspaceLayout(WorkspaceLayoutDto layout)
@@ -469,6 +902,10 @@ public sealed partial class MainWindow : Window
         }
 
         // Update dock widths only when not actively dragging a splitter
+        if (!_draggingLeftOuterSplitter && layout.LeftOuterDockWidth >= 150f)
+        {
+            LeftOuterDock.Width = Math.Clamp(layout.LeftOuterDockWidth, 160f, 320f);
+        }
         if (!_draggingLeftSplitter && layout.LeftDockWidth >= 200f)
         {
             LeftDock.Width = Math.Clamp(layout.LeftDockWidth, 220f, 380f);
@@ -482,6 +919,8 @@ public sealed partial class MainWindow : Window
         DockMenuLeft.IsChecked = layout.ShowLeftDock;
         DockMenuRight.IsChecked = layout.ShowRightDock;
         ToolRailSideMenuItem.IsChecked = string.Equals(layout.ToolStripSide, "right", StringComparison.OrdinalIgnoreCase);
+        bool showStandaloneRail = _standaloneToolRailOverride ?? !layout.LeftDualColumns;
+        ShowStandaloneToolRailMenuItem.IsChecked = showStandaloneRail;
         DeleteCustomWorkspaceItem.IsEnabled = !string.IsNullOrEmpty(layout.ActiveCustomWorkspace);
 
         foreach (var p in layout.Panels)
@@ -520,7 +959,9 @@ public sealed partial class MainWindow : Window
         }
 
         // Compute structural signature to avoid unnecessary reparenting
-        string sig = $"{layout.ToolStripSide}|{layout.ShowLeftDock}|{layout.ShowRightDock}|{_focusMode}|" +
+        string outerSig = string.Join(",", layout.LeftOuterPanels);
+        bool railPref = _standaloneToolRailOverride ?? !layout.LeftDualColumns;
+        string sig = $"{layout.ToolStripSide}|{layout.ShowLeftDock}|{layout.ShowRightDock}|{layout.LeftDualColumns}|{outerSig}|{railPref}|{_focusMode}|" +
             string.Join(";", layout.Panels.Select(p => $"{p.Id}:{p.Side}:{p.Floating}:{p.Hidden}:{p.Collapsed}"));
 
         if (sig != _lastLayoutSignature && _draggingPanel is null)
@@ -555,12 +996,18 @@ public sealed partial class MainWindow : Window
 
     private void ApplyLayoutStructure(WorkspaceLayoutDto layout)
     {
-        // Tool rail side
+        // Tool rail side & Dual-Left inline tool fallback
         bool railRight = string.Equals(layout.ToolStripSide, "right", StringComparison.OrdinalIgnoreCase);
-        Grid.SetColumn(ToolRail, railRight ? 6 : 0);
+        bool showStandaloneRail = !_focusMode && (_standaloneToolRailOverride ?? !layout.LeftDualColumns);
+        ToolRail.Visibility = showStandaloneRail ? Visibility.Visible : Visibility.Collapsed;
+        Grid.SetColumn(ToolRail, railRight ? 8 : 0);
         ToolRail.BorderThickness = railRight ? new Thickness(1, 0, 0, 0) : new Thickness(0, 0, 1, 0);
+        InlineToolStrip.Visibility = showStandaloneRail ? Visibility.Collapsed : Visibility.Visible;
+        CanvasQuickBar.Visibility = _focusMode ? Visibility.Collapsed : Visibility.Visible;
 
         // Explicitly clear all dock/floating slots so panels are guaranteed detached even before Loaded
+        LeftOuterDockStack.Children.Clear();
+        LeftOuterLayersSlot.Children.Clear();
         LeftDockStack.Children.Clear();
         RightDockStack.Children.Clear();
         LeftLayersSlot.Children.Clear();
@@ -579,10 +1026,13 @@ public sealed partial class MainWindow : Window
             panel.Height = double.NaN;
         }
 
+        int leftOuterDocked = 0;
         int leftDocked = 0;
         int rightDocked = 0;
+        bool layersOnLeftOuter = false;
         bool layersOnLeft = false;
         bool layersOnRight = false;
+        var outerSet = layout.LeftOuterPanels.ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         foreach (var state in layout.Panels)
         {
@@ -610,25 +1060,46 @@ public sealed partial class MainWindow : Window
             }
 
             bool isRight = string.Equals(state.Side, "right", StringComparison.OrdinalIgnoreCase);
+            bool isLeftOuter = !isRight && layout.LeftDualColumns && outerSet.Contains(state.Id);
             if (state.Id == "layers" && !state.Collapsed)
             {
                 panel.BodyFillsHeight = true;
                 if (isRight) { RightLayersSlot.Children.Add(panel); layersOnRight = true; rightDocked++; }
+                else if (isLeftOuter) { LeftOuterLayersSlot.Children.Add(panel); layersOnLeftOuter = true; leftOuterDocked++; }
                 else { LeftLayersSlot.Children.Add(panel); layersOnLeft = true; leftDocked++; }
             }
             else
             {
                 panel.BodyFillsHeight = false;
                 if (isRight) { RightDockStack.Children.Add(panel); rightDocked++; }
+                else if (isLeftOuter) { LeftOuterDockStack.Children.Add(panel); leftOuterDocked++; }
                 else { LeftDockStack.Children.Add(panel); leftDocked++; }
             }
         }
 
         // Update dock row heights so layers fills remaining space cleanly and respects split ratios
+        bool hasUpperLeftOuter = LeftOuterDockStack.Children.Count > 0;
         bool hasUpperLeft = LeftDockStack.Children.Count > 0;
         bool hasUpperRight = RightDockStack.Children.Count > 0;
-        double leftDockH = Math.Max(420.0, WorkspaceGrid.ActualHeight - 24.0);
-        double rightDockH = Math.Max(420.0, WorkspaceGrid.ActualHeight - 24.0);
+        double dockH = Math.Max(420.0, WorkspaceGrid.ActualHeight - 24.0);
+
+        LeftOuterLayersSlot.Visibility = layersOnLeftOuter ? Visibility.Visible : Visibility.Collapsed;
+        LeftOuterVerticalSplitter.Visibility = layersOnLeftOuter && hasUpperLeftOuter ? Visibility.Visible : Visibility.Collapsed;
+        LeftOuterVSplitRow.Height = layersOnLeftOuter && hasUpperLeftOuter ? new GridLength(5) : new GridLength(0);
+        if (layersOnLeftOuter && hasUpperLeftOuter)
+        {
+            if (!_draggingLeftOuterVSplitter)
+            {
+                double h = Math.Clamp(dockH * Math.Clamp(layout.RightSplitRatio, 0.2f, 0.65f), 140.0, 420.0);
+                LeftOuterScrollRow.Height = new GridLength(h);
+            }
+            LeftOuterLayersRow.Height = new GridLength(1, GridUnitType.Star);
+        }
+        else
+        {
+            LeftOuterScrollRow.Height = layersOnLeftOuter ? GridLength.Auto : new GridLength(1, GridUnitType.Star);
+            LeftOuterLayersRow.Height = layersOnLeftOuter ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
+        }
 
         LeftLayersSlot.Visibility = layersOnLeft ? Visibility.Visible : Visibility.Collapsed;
         LeftVerticalSplitter.Visibility = layersOnLeft && hasUpperLeft ? Visibility.Visible : Visibility.Collapsed;
@@ -637,7 +1108,7 @@ public sealed partial class MainWindow : Window
         {
             if (!_draggingLeftVSplitter)
             {
-                double h = Math.Clamp(leftDockH * Math.Clamp(layout.LeftSplitRatio, 0.2f, 0.72f), 140.0, 520.0);
+                double h = Math.Clamp(dockH * Math.Clamp(layout.LeftSplitRatio, 0.2f, 0.72f), 140.0, 520.0);
                 LeftScrollRow.Height = new GridLength(h);
             }
             LeftLayersRow.Height = new GridLength(1, GridUnitType.Star);
@@ -655,7 +1126,7 @@ public sealed partial class MainWindow : Window
         {
             if (!_draggingRightVSplitter)
             {
-                double h = Math.Clamp(rightDockH * Math.Clamp(layout.RightSplitRatio, 0.18f, 0.65f), 140.0, 460.0);
+                double h = Math.Clamp(dockH * Math.Clamp(layout.RightSplitRatio, 0.18f, 0.65f), 140.0, 460.0);
                 RightScrollRow.Height = new GridLength(h);
             }
             RightLayersRow.Height = new GridLength(1, GridUnitType.Star);
@@ -666,8 +1137,11 @@ public sealed partial class MainWindow : Window
             RightLayersRow.Height = layersOnRight ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
         }
 
+        bool showLeftOuter = !_focusMode && layout.ShowLeftDock && leftOuterDocked > 0;
         bool showLeft = !_focusMode && layout.ShowLeftDock && leftDocked > 0;
         bool showRight = !_focusMode && layout.ShowRightDock && rightDocked > 0;
+        LeftOuterDock.Visibility = showLeftOuter ? Visibility.Visible : Visibility.Collapsed;
+        LeftOuterDockSplitter.Visibility = showLeftOuter ? Visibility.Visible : Visibility.Collapsed;
         LeftDock.Visibility = showLeft ? Visibility.Visible : Visibility.Collapsed;
         LeftDockSplitter.Visibility = showLeft ? Visibility.Visible : Visibility.Collapsed;
         RightDock.Visibility = showRight ? Visibility.Visible : Visibility.Collapsed;
@@ -677,6 +1151,8 @@ public sealed partial class MainWindow : Window
 
     private void DetachFromParent(FrameworkElement el)
     {
+        LeftOuterDockStack.Children.Remove(el);
+        LeftOuterLayersSlot.Children.Remove(el);
         LeftDockStack.Children.Remove(el);
         RightDockStack.Children.Remove(el);
         LeftLayersSlot.Children.Remove(el);
@@ -723,11 +1199,19 @@ public sealed partial class MainWindow : Window
     {
         if (_draggingPanel != panel) return;
         _draggingPanel = null;
+        LeftOuterDropHint.Visibility = Visibility.Collapsed;
         LeftDropHint.Visibility = Visibility.Collapsed;
         RightDropHint.Visibility = Visibility.Collapsed;
 
         double w = Math.Max(1.0, WorkspaceGrid.ActualWidth);
-        if (workspacePos.X <= 52)
+        double outerEdge = LeftOuterDock.Visibility == Visibility.Visible ? LeftOuterDock.ActualWidth + 46.0 : 46.0;
+        if (workspacePos.X <= 46)
+        {
+            _lastLayoutSignature = "";
+            _session.DockPanelToLeftOuter(panel.PanelId);
+            return;
+        }
+        if (LeftOuterDock.Visibility == Visibility.Visible && workspacePos.X <= outerEdge)
         {
             _lastLayoutSignature = "";
             _session.DockPanelToSide(panel.PanelId, "left");
@@ -762,14 +1246,26 @@ public sealed partial class MainWindow : Window
     {
         double w = WorkspaceGrid.ActualWidth;
         double h = Math.Max(80, WorkspaceGrid.ActualHeight - 16);
-        bool nearLeft = workspacePos.X <= 52;
+        bool outerVisible = LeftOuterDock.Visibility == Visibility.Visible;
+        double outerX = outerVisible ? LeftOuterDock.ActualWidth : 0.0;
+
+        bool nearLeftOuter = workspacePos.X <= 46;
+        bool nearLeft = outerVisible && workspacePos.X > 46 && workspacePos.X <= outerX + 46;
         bool nearRight = workspacePos.X >= w - 52;
+
+        LeftOuterDropHint.Visibility = nearLeftOuter ? Visibility.Visible : Visibility.Collapsed;
+        if (nearLeftOuter)
+        {
+            LeftOuterDropHint.Height = h;
+            Canvas.SetLeft(LeftOuterDropHint, 4);
+            Canvas.SetTop(LeftOuterDropHint, 8);
+        }
 
         LeftDropHint.Visibility = nearLeft ? Visibility.Visible : Visibility.Collapsed;
         if (nearLeft)
         {
             LeftDropHint.Height = h;
-            Canvas.SetLeft(LeftDropHint, 6);
+            Canvas.SetLeft(LeftDropHint, outerX + 6);
             Canvas.SetTop(LeftDropHint, 8);
         }
 
@@ -801,11 +1297,69 @@ public sealed partial class MainWindow : Window
 
     private void OnSplitterPointerExited(object sender, PointerRoutedEventArgs e)
     {
-        if (!_draggingLeftSplitter && !_draggingRightSplitter && sender is Border b)
+        if (!_draggingLeftOuterSplitter && !_draggingLeftSplitter && !_draggingRightSplitter && sender is Border b)
         {
             b.Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
             b.Opacity = 1.0;
         }
+    }
+
+    private void OnLeftOuterSplitterPressed(object sender, PointerRoutedEventArgs e)
+    {
+        _draggingLeftOuterSplitter = true;
+        _splitterStartX = e.GetCurrentPoint(WorkspaceGrid).Position.X;
+        _splitterStartWidth = LeftOuterDock.ActualWidth;
+        LeftOuterDockSplitter.CapturePointer(e.Pointer);
+        e.Handled = true;
+    }
+
+    private void OnLeftOuterSplitterMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_draggingLeftOuterSplitter) return;
+        double dx = e.GetCurrentPoint(WorkspaceGrid).Position.X - _splitterStartX;
+        LeftOuterDock.Width = Math.Clamp(_splitterStartWidth + dx, 160, 320);
+        e.Handled = true;
+    }
+
+    private void OnLeftOuterSplitterReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_draggingLeftOuterSplitter) return;
+        _draggingLeftOuterSplitter = false;
+        LeftOuterDockSplitter.ReleasePointerCapture(e.Pointer);
+        LeftOuterDockSplitter.Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
+        LeftOuterDockSplitter.Opacity = 1.0;
+        _session.SetLeftOuterDockWidth((float)LeftOuterDock.Width);
+        e.Handled = true;
+    }
+
+    private void OnLeftOuterVSplitterPressed(object sender, PointerRoutedEventArgs e)
+    {
+        _draggingLeftOuterVSplitter = true;
+        _vSplitterStartY = e.GetCurrentPoint(LeftOuterDockGrid).Position.Y;
+        _vSplitterStartHeight = LeftOuterDockScroll.ActualHeight;
+        LeftOuterVerticalSplitter.CapturePointer(e.Pointer);
+        e.Handled = true;
+    }
+
+    private void OnLeftOuterVSplitterMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_draggingLeftOuterVSplitter) return;
+        double dy = e.GetCurrentPoint(LeftOuterDockGrid).Position.Y - _vSplitterStartY;
+        double maxH = Math.Max(180.0, LeftOuterDockGrid.ActualHeight - 160.0);
+        LeftOuterScrollRow.Height = new GridLength(Math.Clamp(_vSplitterStartHeight + dy, 120.0, maxH));
+        e.Handled = true;
+    }
+
+    private void OnLeftOuterVSplitterReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_draggingLeftOuterVSplitter) return;
+        _draggingLeftOuterVSplitter = false;
+        LeftOuterVerticalSplitter.ReleasePointerCapture(e.Pointer);
+        LeftOuterVerticalSplitter.Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
+        LeftOuterVerticalSplitter.Opacity = 1.0;
+        float ratio = (float)Math.Clamp(LeftOuterDockScroll.ActualHeight / Math.Max(1.0, LeftOuterDockGrid.ActualHeight), 0.2, 0.65);
+        _session.SetDockMetrics(rightSplitRatio: ratio);
+        e.Handled = true;
     }
 
     private void OnLeftSplitterPressed(object sender, PointerRoutedEventArgs e)
@@ -1066,6 +1620,10 @@ public sealed partial class MainWindow : Window
         ToolMagicWand.IsChecked = tool == "magic_wand";
         ToolSelectionPen.IsChecked = tool == "selection_pen";
         ToolSelectionEraser.IsChecked = tool == "selection_eraser";
+        foreach (var (tag, btn) in _inlineToolButtons)
+        {
+            btn.IsChecked = tag == tool;
+        }
     }
 
     private void SyncBrushControls(StudioSnapshot snap)
@@ -1073,50 +1631,134 @@ public sealed partial class MainWindow : Window
         _currentBrushRadius = Math.Clamp(snap.BrushRadius, 0.5f, 256f);
         float diameter = Math.Clamp(_currentBrushRadius * 2f, 1f, 512f);
         BrushSizeSlider.Value = diameter;
-        BrushSizeValueText.Text = $"{Math.Round(diameter)} px";
         BrushOpacitySlider.Value = Math.Clamp(snap.BrushOpacity * 100f, 1f, 100f);
-        BrushOpacityValueText.Text = $"{Math.Round(snap.BrushOpacity * 100f)}%";
         BrushHardnessSlider.Value = Math.Clamp(snap.BrushHardness * 100f, 0f, 100f);
-        BrushHardnessValueText.Text = $"{Math.Round(snap.BrushHardness * 100f)}%";
         StabilizerSlider.Value = Math.Clamp(snap.StabilizerLevel, (byte)0, (byte)22);
-        string stabMode = snap.StabilizerLevel == 0 ? "关闭" : (snap.StabilizerLevel <= 15 ? "平滑" : "牵引绳");
-        StabilizerValueText.Text = $"{snap.StabilizerLabel} · {stabMode}";
+        QuickStabilizerCombo.SelectedIndex = Math.Clamp((int)snap.StabilizerLevel, 0, QuickStabilizerCombo.Items.Count - 1);
         PressureSizeToggle.IsChecked = snap.PressureAffectsSize;
         PressureOpacityToggle.IsChecked = snap.PressureAffectsOpacity;
         KeepOpacityToggle.IsChecked = snap.BrushKeepOpacity;
 
+        BrushStrokePreviewCtrl.Update(
+            diameter,
+            snap.BrushOpacity,
+            snap.BrushHardness,
+            snap.BrushMinSize,
+            snap.PressureAffectsSize,
+            snap.Tool == "binary_pen",
+            snap.TransparentEraseMode || snap.Tool == "eraser");
+
         LassoFillFeatherPanel.Visibility = snap.Tool == "lasso_fill" ? Visibility.Visible : Visibility.Collapsed;
         LassoFillFeatherSlider.Value = Math.Clamp(snap.LassoFillFeatherPx, 0f, 32f);
-        LassoFillFeatherText.Text = $"{Math.Round(snap.LassoFillFeatherPx)} px";
+
+        FloodFillParamsPanel.Visibility = snap.Tool == "flood_fill" ? Visibility.Visible : Visibility.Collapsed;
+        FillToleranceSlider.Value = Math.Clamp(snap.FillTolerance * 100f, 0f, 100f);
+        FillCloseGapSlider.Value = Math.Clamp(snap.FillCloseGapPx, 0u, 16u);
+        FillExpandSlider.Value = Math.Clamp(snap.FillExpandPx, -4, 8);
+        SelectComboTag(FillSampleModeCombo, snap.FillSampleMode);
+
+        MagicWandParamsPanel.Visibility = snap.Tool == "magic_wand" ? Visibility.Visible : Visibility.Collapsed;
+        WandToleranceSlider.Value = Math.Clamp(snap.WandTolerance * 100f, 0f, 100f);
+        WandCloseGapSlider.Value = Math.Clamp(snap.WandCloseGapPx, 0u, 16u);
+        WandContiguousToggle.IsChecked = snap.WandContiguous;
+        SelectComboTag(WandSampleModeCombo, snap.WandSampleMode);
+
+        LiquifyParamsPanel.Visibility = snap.Tool == "liquify" ? Visibility.Visible : Visibility.Collapsed;
+        SelectComboTag(LiquifyModeCombo, snap.LiquifyMode);
+        LiquifyStrengthSlider.Value = Math.Clamp(snap.LiquifyStrength * 100f, 5f, 100f);
+
+        GradientParamsPanel.Visibility = snap.Tool == "gradient" ? Visibility.Visible : Visibility.Collapsed;
+        GradientRadialToggle.IsChecked = snap.GradientRadial;
+        GradientToTransparentToggle.IsChecked = snap.GradientToTransparent;
 
         CompactBrushMenuItem.IsChecked = snap.Sai2CompactBrushPanel;
+        UseSizeMatrixMenuItem.IsChecked = _useSizeMatrix;
+        BrushSizeMatrixGrid.Visibility = _useSizeMatrix ? Visibility.Visible : Visibility.Collapsed;
+        QuickBrushSizesGrid.Visibility = _useSizeMatrix ? Visibility.Collapsed : Visibility.Visible;
         var extraVis = snap.Sai2CompactBrushPanel ? Visibility.Collapsed : Visibility.Visible;
         WetMediaExpander.Visibility = extraVis;
         DynamicsExpander.Visibility = extraVis;
 
+        SelectComboTag(ColorMixSpaceCombo, snap.BrushColorMixSpace);
         BrushMinSizeSlider.Value = Math.Clamp(snap.BrushMinSize * 100f, 0f, 100f);
+        BrushMinDensitySlider.Value = Math.Clamp(snap.BrushMinDensity * 100f, 0f, 100f);
         BrushBlendingSlider.Value = Math.Clamp(snap.BrushBlending * 100f, 0f, 100f);
         BrushPigmentSlider.Value = Math.Clamp(snap.BrushPigmentMix * 100f, 0f, 100f);
         BrushWaterSlider.Value = Math.Clamp(snap.BrushWaterAmount * 100f, 0f, 100f);
         BrushWetEdgeSlider.Value = Math.Clamp(snap.WatercolorWetEdge * 100f, 0f, 100f);
         BrushImpastoSlider.Value = Math.Clamp(snap.BrushImpastoDepth * 100f, 0f, 100f);
+        BrushImpastoGlossSlider.Value = Math.Clamp(snap.BrushImpastoGloss * 100f, 0f, 100f);
+        ImpastoLightingToggle.IsChecked = snap.ImpastoLightingEnabled;
+        ImpastoAzimuthSlider.Value = Math.Clamp(snap.ImpastoLightingAzimuthDeg, 0f, 360f);
+        ImpastoElevationSlider.Value = Math.Clamp(snap.ImpastoLightingElevationDeg, 5f, 85f);
+        ImpastoStrengthSlider.Value = Math.Clamp(snap.ImpastoLightingStrength * 100f, 0f, 100f);
+        ImpastoSpecularSlider.Value = Math.Clamp(snap.ImpastoLightingSpecular * 100f, 0f, 100f);
+
         BrushRoundnessSlider.Value = Math.Clamp(snap.BrushRoundness * 100f, 10f, 100f);
+        float rotDeg = ((snap.BrushRotation * (180f / MathF.PI)) % 360f + 360f) % 360f;
+        BrushRotationSlider.Value = rotDeg;
+        BrushAngleFollowToggle.IsChecked = snap.BrushAngleFollow;
         BrushScatterSlider.Value = Math.Clamp(snap.BrushScatter * 100f, 0f, 100f);
         BrushSizeJitterSlider.Value = Math.Clamp(snap.BrushSizeJitter * 100f, 0f, 100f);
+        BrushAngleJitterSlider.Value = Math.Clamp(snap.BrushAngleJitter * 100f, 0f, 100f);
         BrushTextureStrengthSlider.Value = Math.Clamp(snap.BrushTextureStrength * 100f, 0f, 100f);
         SelectComboTag(BrushTextureCombo, snap.BrushTexture);
 
-        // Quick size dots highlight
+        BrushHueJitterSlider.Value = Math.Clamp(snap.BrushHueJitter * 100f, 0f, 100f);
+        BrushSatJitterSlider.Value = Math.Clamp(snap.BrushSaturationJitter * 100f, 0f, 100f);
+        BrushLightJitterSlider.Value = Math.Clamp(snap.BrushLightnessJitter * 100f, 0f, 100f);
+        BrushFgBgJitterSlider.Value = Math.Clamp(snap.BrushFgBgJitter * 100f, 0f, 100f);
+        BrushColorPressureShiftSlider.Value = Math.Clamp(snap.BrushColorPressureShift * 100f, 0f, 100f);
+        BrushColorVelocityShiftSlider.Value = Math.Clamp(snap.BrushColorVelocityShift * 100f, 0f, 100f);
+
+        BrushTiltSizeSlider.Value = Math.Clamp(snap.BrushTiltSize * 100f, 0f, 100f);
+        BrushTiltRoundnessSlider.Value = Math.Clamp(snap.BrushTiltRoundness * 100f, 0f, 100f);
+        BrushTiltAngleSlider.Value = Math.Clamp(snap.BrushTiltAngleFollow * 100f, 0f, 100f);
+        BrushTiltScatterSlider.Value = Math.Clamp(snap.BrushTiltScatter * 100f, 0f, 100f);
+        BrushTiltTexDensitySlider.Value = Math.Clamp(snap.BrushTiltTextureDensity * 100f, 0f, 100f);
+
+        string tipSig = string.Join(";", snap.CustomTips.Select(t => $"{t.Id}:{t.Name}"));
+        if (tipSig != _lastDualTipsSignature)
+        {
+            _lastDualTipsSignature = tipSig;
+            DualTipCombo.Items.Clear();
+            DualTipCombo.Items.Add(new ComboBoxItem { Content = "关闭", Tag = "" });
+            DualTipCombo.Items.Add(new ComboBoxItem { Content = "软圆", Tag = "round_soft" });
+            DualTipCombo.Items.Add(new ComboBoxItem { Content = "炭笔", Tag = "charcoal" });
+            DualTipCombo.Items.Add(new ComboBoxItem { Content = "毛刷", Tag = "bristle" });
+            foreach (var tip in snap.CustomTips)
+            {
+                DualTipCombo.Items.Add(new ComboBoxItem { Content = tip.Name, Tag = tip.Id });
+            }
+        }
+        SelectComboTag(DualTipCombo, snap.BrushDualTipId ?? "");
+        SelectComboTag(DualTipBlendCombo, snap.BrushDualTipBlend);
+        DualTipScaleSlider.Value = Math.Clamp(snap.BrushDualTipScale * 100f, 20f, 300f);
+        DualTipScatterSlider.Value = Math.Clamp(snap.BrushDualTipScatter * 100f, 0f, 100f);
+        DualTipRotationSlider.Value = ((snap.BrushDualTipRotation * (180f / MathF.PI)) % 360f + 360f) % 360f;
+        DualTipStrengthSlider.Value = Math.Clamp(snap.BrushDualTipStrength * 100f, 0f, 100f);
+
+        // Quick size dots & 4x5 matrix highlight
+        bool effectiveDark = snap.ThemeMode == "system" ? !IsSystemLightTheme() : snap.DarkTheme;
         var activeDotBrush = Application.Current.Resources.TryGetValue("AccentFillColorDefaultBrush", out object? ab) && ab is Brush accentBrush
             ? accentBrush
             : new SolidColorBrush(Color.FromArgb(255, 37, 99, 235));
-        var normalDotColor = snap.DarkTheme ? Color.FromArgb(220, 226, 230, 238) : Color.FromArgb(215, 42, 46, 54);
+        var normalDotColor = effectiveDark ? Color.FromArgb(220, 226, 230, 238) : Color.FromArgb(215, 42, 46, 54);
+        var normalDotBrush = new SolidColorBrush(normalDotColor);
         foreach (var (d, btn, dot) in _quickSizeButtons)
         {
             float tol = MathF.Max(0.75f, d * 0.12f);
             bool active = MathF.Abs(diameter - d) <= tol;
             btn.IsChecked = active;
-            dot.Fill = active ? activeDotBrush : new SolidColorBrush(normalDotColor);
+            dot.Fill = active ? activeDotBrush : normalDotBrush;
+        }
+        foreach (var (d, btn, dot, lbl) in _sizeMatrixButtons)
+        {
+            float tol = MathF.Max(0.45f, d * 0.10f);
+            bool active = MathF.Abs(diameter - d) <= tol;
+            btn.IsChecked = active;
+            dot.Fill = active ? activeDotBrush : normalDotBrush;
+            lbl.Opacity = active ? 1.0 : 0.72;
         }
 
         // Active brush title
@@ -1430,6 +2072,7 @@ public sealed partial class MainWindow : Window
                 LockAlpha = l.LockAlpha,
                 ClippingMask = l.ClippingMask,
                 Locked = l.Locked,
+                SelectionSource = l.SelectionSource,
                 HasMask = l.HasMask,
                 Thumbnail = _layerThumbs.GetValueOrDefault(l.Id),
             });
@@ -1444,10 +2087,10 @@ public sealed partial class MainWindow : Window
             LayerListView.SelectedIndex = selectedIndex;
             var active = _layerRows[selectedIndex];
             LayerOpacitySlider.Value = Math.Clamp(active.Opacity * 100f, 0f, 100f);
-            LayerOpacityValueText.Text = $"{Math.Round(active.Opacity * 100f)}%";
             LockAlphaButton.IsChecked = active.LockAlpha;
             ClippingButton.IsChecked = active.ClippingMask;
             LayerLockedButton.IsChecked = active.Locked;
+            SelectionSourceButton.IsChecked = active.SelectionSource;
             SelectComboTag(LayerBlendCombo, active.BlendMode);
         }
     }
@@ -1455,7 +2098,60 @@ public sealed partial class MainWindow : Window
     private void SyncContextualOverlays(StudioSnapshot snap)
     {
         TransformBar.Visibility = snap.FreeTransformActive ? Visibility.Visible : Visibility.Collapsed;
+        if (snap.FreeTransformActive)
+        {
+            SelectComboTag(TransformModeCombo, snap.TransformMode);
+        }
         ProposalBar.Visibility = snap.ActiveProposalId is not null ? Visibility.Visible : Visibility.Collapsed;
+
+        // On-Canvas Inline IME Text Edit Overlay & Bar
+        if (snap.TextEditOverlay is { } textOv)
+        {
+            bool justOpened = _activeTextEditLayerId != textOv.LayerId;
+            _activeTextEditLayerId = textOv.LayerId;
+            TextEditBar.Visibility = Visibility.Visible;
+
+            string fontsSig = string.Join("|", snap.SystemFonts.Take(120));
+            if (fontsSig != _lastSystemFontsSignature)
+            {
+                _lastSystemFontsSignature = fontsSig;
+                TextFontFamilyCombo.Items.Clear();
+                foreach (string f in snap.SystemFonts.Take(120))
+                {
+                    TextFontFamilyCombo.Items.Add(f);
+                }
+            }
+            if (!string.IsNullOrEmpty(textOv.FontFamily) && TextFontFamilyCombo.Items.Contains(textOv.FontFamily))
+            {
+                TextFontFamilyCombo.SelectedItem = textOv.FontFamily;
+            }
+            TextFontSizeSlider.Value = Math.Clamp(textOv.FontSize, 8f, 240f);
+            TextBoldToggle.IsChecked = textOv.FontWeight >= 600;
+            TextItalicToggle.IsChecked = textOv.Italic;
+            TextVerticalToggle.IsChecked = textOv.Vertical;
+            TextOutlineSlider.Value = Math.Clamp(textOv.OutlineWidth, 0f, 24f);
+
+            if (textOv.ImeRectScreen.Length >= 4)
+            {
+                Canvas.SetLeft(CanvasImeInputBox, Math.Max(0, textOv.ImeRectScreen[0]));
+                Canvas.SetTop(CanvasImeInputBox, Math.Max(0, textOv.ImeRectScreen[1]));
+                CanvasImeInputBox.Height = Math.Clamp(textOv.ImeRectScreen[3], 14, 120);
+            }
+            CanvasImeInputBox.Visibility = Visibility.Visible;
+            if (justOpened)
+            {
+                CanvasImeInputBox.Text = "";
+                DispatcherQueue.TryEnqueue(() => CanvasImeInputBox.Focus(FocusState.Programmatic));
+            }
+        }
+        else if (_activeTextEditLayerId is not null)
+        {
+            _activeTextEditLayerId = null;
+            _imeComposing = false;
+            TextEditBar.Visibility = Visibility.Collapsed;
+            CanvasImeInputBox.Visibility = Visibility.Collapsed;
+            CanvasImeInputBox.Text = "";
+        }
 
         ReferenceCard.Visibility = snap.RefImage.Visible ? Visibility.Visible : Visibility.Collapsed;
         if (snap.RefImage.Visible && snap.RefImage.Loaded && snap.RefImage.Rev != _lastRefRev)
@@ -1609,6 +2305,17 @@ public sealed partial class MainWindow : Window
         bool shift = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
         if (e.Key == VirtualKey.Space) { _canvasInput.SpaceHeld = true; return; }
         if (e.Key == VirtualKey.Tab) { ToggleFocusMode(); e.Handled = true; return; }
+        if (e.Key == VirtualKey.Enter)
+        {
+            if (_snapshot?.FreeTransformActive == true) { _session.CommitFreeTransform(); e.Handled = true; return; }
+            if (_snapshot?.HasActiveVectorCurve == true) { _session.CommitActiveVectorCurve(); e.Handled = true; return; }
+        }
+        if (e.Key == VirtualKey.Escape)
+        {
+            if (_snapshot?.TextEditOverlay is not null) { _session.CancelTextEdit(); e.Handled = true; return; }
+            if (_snapshot?.FreeTransformActive == true) { _session.CancelFreeTransform(); e.Handled = true; return; }
+            if (_snapshot?.HasActiveVectorCurve == true) { _session.CancelActiveVectorCurve(); e.Handled = true; return; }
+        }
 
         if (ctrl)
         {
@@ -1720,6 +2427,47 @@ public sealed partial class MainWindow : Window
         if (_snapshot is not null) _session.SetSai2CompactBrushPanel(!_snapshot.Sai2CompactBrushPanel);
     }
 
+    private void OnToggleSizeMatrixClick(object sender, RoutedEventArgs e)
+    {
+        _useSizeMatrix = !_useSizeMatrix;
+        UseSizeMatrixMenuItem.IsChecked = _useSizeMatrix;
+        BrushSizeMatrixGrid.Visibility = _useSizeMatrix ? Visibility.Visible : Visibility.Collapsed;
+        QuickBrushSizesGrid.Visibility = _useSizeMatrix ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void OnToggleStandaloneToolRailClick(object sender, RoutedEventArgs e)
+    {
+        bool current = _standaloneToolRailOverride ?? !(_snapshot?.WorkspaceLayout.LeftDualColumns ?? false);
+        _standaloneToolRailOverride = !current;
+        _lastLayoutSignature = "";
+        if (_snapshot is not null) SyncWorkspaceLayout(_snapshot.WorkspaceLayout);
+    }
+
+    private void OnQuickStabilizerChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_initialized || _suppressUiEvents) return;
+        if (QuickStabilizerCombo.SelectedItem is ComboBoxItem item && item.Tag is int lv)
+        {
+            _session.SetStabilizerLevel((byte)Math.Clamp(lv, 0, 22));
+        }
+    }
+
+    private void OnSelectThemeModeClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement el && el.Tag is string mode)
+        {
+            _session.SetThemeMode(mode, IsSystemLightTheme());
+        }
+    }
+
+    private async void OnOpenOnboardingClick(object sender, RoutedEventArgs e)
+    {
+        if (_snapshot is not null && RootGrid.XamlRoot is not null)
+        {
+            await WorkspaceOnboardingDialog.ShowAsync(this, RootGrid.XamlRoot, _snapshot, _session, IsSystemLightTheme);
+        }
+    }
+
     private void OnClearCustomTextureClick(object sender, RoutedEventArgs e) => _session.SelectCustomBrushTexture(null);
 
     private void OnColorTabClick(object sender, RoutedEventArgs e)
@@ -1812,28 +2560,177 @@ public sealed partial class MainWindow : Window
         _session.SaveCustomBrushPreset();
     }
     private void OnResetBrushClick(object sender, RoutedEventArgs e) => _session.ResetActiveBrushToDefault();
-    private void OnBrushSizeChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; BrushSizeValueText.Text = $"{Math.Round(e.NewValue)} px"; _session.SetBrushRadius((float)(e.NewValue * 0.5)); }
-    private void OnLassoFillFeatherChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; LassoFillFeatherText.Text = $"{Math.Round(e.NewValue)} px"; _session.SetLassoFillFeather((float)e.NewValue); }
-    private void OnBrushMinSizeChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushMinSize((float)(e.NewValue / 100.0)); }
-    private void OnBrushOpacityChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; BrushOpacityValueText.Text = $"{Math.Round(e.NewValue)}%"; _session.SetBrushOpacity((float)(e.NewValue / 100.0)); }
-    private void OnBrushHardnessChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; BrushHardnessValueText.Text = $"{Math.Round(e.NewValue)}%"; _session.SetBrushHardness((float)(e.NewValue / 100.0)); }
-    private void OnStabilizerChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetStabilizerLevel((byte)Math.Round(e.NewValue)); }
+    private void OnBrushSizeSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushRadius((float)(value * 0.5)); }
+    private void OnLassoFillFeatherSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetLassoFillFeather((float)value); }
+    private void OnBrushMinSizeSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushMinSize((float)(value / 100.0)); }
+    private void OnBrushOpacitySliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushOpacity((float)(value / 100.0)); }
+    private void OnBrushHardnessSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushHardness((float)(value / 100.0)); }
+    private void OnStabilizerSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetStabilizerLevel((byte)Math.Round(value)); }
     private void OnPressureSizeClick(object sender, RoutedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetPressureAffectsSize(PressureSizeToggle.IsChecked == true); }
     private void OnPressureOpacityClick(object sender, RoutedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetPressureAffectsOpacity(PressureOpacityToggle.IsChecked == true); }
-    private void OnBrushBlendingChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushBlending((float)(e.NewValue / 100.0)); }
-    private void OnBrushPigmentChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushPigmentMix((float)(e.NewValue / 100.0)); }
-    private void OnBrushWaterChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushWaterAmount((float)(e.NewValue / 100.0)); }
-    private void OnBrushWetEdgeChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetWatercolorWetEdge((float)(e.NewValue / 100.0)); }
-    private void OnBrushImpastoChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushImpastoDepth((float)(e.NewValue / 100.0)); }
+    private void OnBrushBlendingSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushBlending((float)(value / 100.0)); }
+    private void OnBrushPigmentSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushPigmentMix((float)(value / 100.0)); }
+    private void OnBrushWaterSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushWaterAmount((float)(value / 100.0)); }
+    private void OnBrushWetEdgeSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetWatercolorWetEdge((float)(value / 100.0)); }
+    private void OnBrushImpastoSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushImpastoDepth((float)(value / 100.0)); }
     private void OnKeepOpacityClick(object sender, RoutedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushKeepOpacity(KeepOpacityToggle.IsChecked == true); }
-    private void OnBrushRoundnessChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushRoundness((float)(e.NewValue / 100.0)); }
-    private void OnBrushScatterChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushScatter((float)(e.NewValue / 100.0)); }
-    private void OnBrushSizeJitterChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushSizeJitter((float)(e.NewValue / 100.0)); }
-    private void OnBrushTextureStrengthChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushTextureStrength((float)(e.NewValue / 100.0)); }
+    private void OnBrushRoundnessSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushRoundness((float)(value / 100.0)); }
+    private void OnBrushScatterSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushScatter((float)(value / 100.0)); }
+    private void OnBrushSizeJitterSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushSizeJitter((float)(value / 100.0)); }
+    private void OnBrushTextureStrengthSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushTextureStrength((float)(value / 100.0)); }
     private void OnBrushTextureChanged(object sender, SelectionChangedEventArgs e)
     {
         if (!_initialized || _suppressUiEvents) return;
         if (BrushTextureCombo.SelectedItem is ComboBoxItem item && item.Tag is string tex) _session.SetBrushTexture(tex);
+    }
+
+    // Tool context, SAI2 color mix space, impasto lighting, advanced dynamics & dual brush
+    private void OnFillToleranceSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetFillTolerance((float)(value / 100.0)); }
+    private void OnFillCloseGapSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetFillCloseGap((uint)Math.Max(0, Math.Round(value))); }
+    private void OnFillExpandSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetFillExpand((int)Math.Round(value)); }
+    private void OnFillSampleModeChanged(object sender, SelectionChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; if (FillSampleModeCombo.SelectedItem is ComboBoxItem item && item.Tag is string m) _session.SetFillSampleMode(m); }
+    private void OnWandToleranceSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetWandTolerance((float)(value / 100.0)); }
+    private void OnWandCloseGapSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetWandCloseGap((uint)Math.Max(0, Math.Round(value))); }
+    private void OnWandContiguousClick(object sender, RoutedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetWandContiguous(WandContiguousToggle.IsChecked == true); }
+    private void OnWandSampleModeChanged(object sender, SelectionChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; if (WandSampleModeCombo.SelectedItem is ComboBoxItem item && item.Tag is string m) _session.SetWandSampleMode(m); }
+    private void OnLiquifyModeChanged(object sender, SelectionChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; if (LiquifyModeCombo.SelectedItem is ComboBoxItem item && item.Tag is string m) _session.SetLiquifyMode(m); }
+    private void OnLiquifyStrengthSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetLiquifyStrength((float)(value / 100.0)); }
+    private void OnGradientRadialClick(object sender, RoutedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetGradientRadial(GradientRadialToggle.IsChecked == true); }
+    private void OnGradientToTransparentClick(object sender, RoutedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetGradientToTransparent(GradientToTransparentToggle.IsChecked == true); }
+    private void OnColorMixSpaceChanged(object sender, SelectionChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; if (ColorMixSpaceCombo.SelectedItem is ComboBoxItem item && item.Tag is string s) _session.SetBrushColorMixSpace(s); }
+    private void OnBrushImpastoGlossSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushImpastoGloss((float)(value / 100.0)); }
+    private void OnImpastoLightingChanged(object sender, RoutedEventArgs e) => PushImpastoLighting();
+    private void OnImpastoLightingSliderChanged(double value) => PushImpastoLighting();
+    private void PushImpastoLighting()
+    {
+        if (!_initialized || _suppressUiEvents) return;
+        _session.SetImpastoLighting(
+            ImpastoLightingToggle.IsChecked == true,
+            (float)ImpastoAzimuthSlider.Value,
+            (float)ImpastoElevationSlider.Value,
+            (float)(ImpastoStrengthSlider.Value / 100.0),
+            (float)(ImpastoSpecularSlider.Value / 100.0));
+    }
+    private void OnBrushMinDensitySliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushMinDensity((float)(value / 100.0)); }
+    private void OnBrushRotationSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushRotation((float)(value * Math.PI / 180.0)); }
+    private void OnBrushAngleFollowClick(object sender, RoutedEventArgs e) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushAngleFollow(BrushAngleFollowToggle.IsChecked == true); }
+    private void OnBrushAngleJitterSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushAngleJitter((float)(value / 100.0)); }
+    private void OnBrushHueJitterSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushHueJitter((float)(value / 100.0)); }
+    private void OnBrushSatJitterSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushSaturationJitter((float)(value / 100.0)); }
+    private void OnBrushLightJitterSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushLightnessJitter((float)(value / 100.0)); }
+    private void OnBrushFgBgJitterSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushFgBgJitter((float)(value / 100.0)); }
+    private void OnBrushColorPressureShiftSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushColorPressureShift((float)(value / 100.0)); }
+    private void OnBrushColorVelocityShiftSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushColorVelocityShift((float)(value / 100.0)); }
+    private void OnBrushTiltSizeSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushTiltSize((float)(value / 100.0)); }
+    private void OnBrushTiltRoundnessSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushTiltRoundness((float)(value / 100.0)); }
+    private void OnBrushTiltAngleSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushTiltAngleFollow((float)(value / 100.0)); }
+    private void OnBrushTiltScatterSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushTiltScatter((float)(value / 100.0)); }
+    private void OnBrushTiltTexDensitySliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushTiltTextureDensity((float)(value / 100.0)); }
+    private void OnDualTipChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_initialized || _suppressUiEvents) return;
+        if (DualTipCombo.SelectedItem is ComboBoxItem item && item.Tag is string id)
+        {
+            _session.SetBrushDualTipId(string.IsNullOrEmpty(id) ? null : id);
+        }
+    }
+    private void OnDualTipBlendChanged(object sender, SelectionChangedEventArgs e) { if (!_initialized || _suppressUiEvents) return; if (DualTipBlendCombo.SelectedItem is ComboBoxItem item && item.Tag is string b) _session.SetBrushDualTipBlend(b); }
+    private void OnDualTipScaleSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushDualTipScale((float)(value / 100.0)); }
+    private void OnDualTipScatterSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushDualTipScatter((float)(value / 100.0)); }
+    private void OnDualTipRotationSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushDualTipRotation((float)(value * Math.PI / 180.0)); }
+    private void OnDualTipStrengthSliderChanged(double value) { if (!_initialized || _suppressUiEvents) return; _session.SetBrushDualTipStrength((float)(value / 100.0)); }
+
+    // On-Canvas Inline IME Text Editing
+    private void OnCanvasImeCompositionStarted(TextBox sender, TextCompositionStartedEventArgs args) => _imeComposing = true;
+    private void OnCanvasImeCompositionChanged(TextBox sender, TextCompositionChangedEventArgs args)
+    {
+        if (_activeTextEditLayerId is null) return;
+        _imeComposing = true;
+        _session.TextEditPreedit(sender.Text, args.StartIndex, args.Length);
+    }
+    private void OnCanvasImeCompositionEnded(TextBox sender, TextCompositionEndedEventArgs args)
+    {
+        if (_activeTextEditLayerId is null) return;
+        _imeComposing = false;
+        string committed = sender.Text;
+        _session.TextEditPreedit("", 0, 0);
+        if (!string.IsNullOrEmpty(committed))
+        {
+            _session.TextEditInsert(committed);
+        }
+        sender.Text = "";
+    }
+    private void OnCanvasImeTextChanging(TextBox sender, TextBoxTextChangingEventArgs args)
+    {
+        if (_activeTextEditLayerId is null || _imeComposing || string.IsNullOrEmpty(sender.Text)) return;
+        string text = sender.Text;
+        sender.Text = "";
+        _session.TextEditInsert(text);
+    }
+    private void OnCanvasImePreviewKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (_activeTextEditLayerId is null || _imeComposing) return;
+        bool shift = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+        bool ctrl = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+        if (ctrl && e.Key == VirtualKey.Enter) { _session.CommitTextEdit(); e.Handled = true; return; }
+        if (ctrl && e.Key == VirtualKey.A) { _session.TextEditKey("select_all"); e.Handled = true; return; }
+        string? keyName = e.Key switch
+        {
+            VirtualKey.Back => "backspace",
+            VirtualKey.Delete => "delete",
+            VirtualKey.Enter => "enter",
+            VirtualKey.Left => "left",
+            VirtualKey.Right => "right",
+            VirtualKey.Up => "up",
+            VirtualKey.Down => "down",
+            VirtualKey.Home => "home",
+            VirtualKey.End => "end",
+            _ => null,
+        };
+        if (keyName is not null)
+        {
+            _session.TextEditKey(keyName, shift);
+            e.Handled = true;
+        }
+        else if (e.Key == VirtualKey.Escape)
+        {
+            _session.CancelTextEdit();
+            e.Handled = true;
+        }
+    }
+    private void OnTextEditFontChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_initialized || _suppressUiEvents || _activeTextEditLayerId is null) return;
+        if (TextFontFamilyCombo.SelectedItem is string f) _session.UpdateActiveTextEditSpec(fontFamily: f);
+    }
+    private void OnTextEditFontSizeChanged(double value)
+    {
+        if (!_initialized || _suppressUiEvents || _activeTextEditLayerId is null) return;
+        _session.UpdateActiveTextEditSpec(fontSize: (float)value);
+    }
+    private void OnTextEditStyleToggled(object sender, RoutedEventArgs e)
+    {
+        if (!_initialized || _suppressUiEvents || _activeTextEditLayerId is null) return;
+        _session.UpdateActiveTextEditSpec(
+            fontWeight: TextBoldToggle.IsChecked == true ? (ushort)700 : (ushort)400,
+            italic: TextItalicToggle.IsChecked == true,
+            vertical: TextVerticalToggle.IsChecked == true);
+    }
+    private void OnTextEditOutlineChanged(double value)
+    {
+        if (!_initialized || _suppressUiEvents || _activeTextEditLayerId is null) return;
+        _session.UpdateActiveTextEditSpec(outlineWidth: (float)value);
+    }
+    private void OnTextEditCommitClick(object sender, RoutedEventArgs e) => _session.CommitTextEdit();
+    private void OnTextEditCancelClick(object sender, RoutedEventArgs e) => _session.CancelTextEdit();
+    private void OnTransformModeChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_initialized || _suppressUiEvents) return;
+        if (TransformModeCombo.SelectedItem is ComboBoxItem item && item.Tag is string m) _session.SetTransformMode(m);
+    }
+    private void OnAddRulerLayerClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement el && el.Tag is string kind) _session.AddRulerLayer(kind);
     }
 
     // Workspace layout menu handlers
@@ -1850,6 +2747,7 @@ public sealed partial class MainWindow : Window
     {
         if (sender is FrameworkElement el && el.Tag is string preset)
         {
+            _standaloneToolRailOverride = null;
             _lastLayoutSignature = "";
             _session.SetWorkspacePreset(preset);
         }
@@ -1905,11 +2803,60 @@ public sealed partial class MainWindow : Window
     }
     private void OnLayerSelectionChanged(object sender, SelectionChangedEventArgs e) { if (!_initialized || _suppressUiEvents || LayerListView.SelectedItem is not LayerRowViewModel row) return; _session.SelectLayer(row.Id); }
     private void OnLayerVisibleToggle(object sender, RoutedEventArgs e) { if (!_initialized || _suppressUiEvents || sender is not CheckBox cb || cb.Tag is not ulong id) return; _session.SetLayerVisible(id, cb.IsChecked == true); }
-    private void OnLayerOpacityChanged(object sender, RangeBaseValueChangedEventArgs e) { if (!_initialized || _suppressUiEvents || _snapshot?.ActiveLayerId is not ulong id) return; LayerOpacityValueText.Text = $"{Math.Round(e.NewValue)}%"; _session.SetLayerOpacity(id, (float)(e.NewValue / 100.0)); }
+    private void OnLayerOpacitySliderChanged(double value) { if (!_initialized || _suppressUiEvents || _snapshot?.ActiveLayerId is not ulong id) return; _session.SetLayerOpacity(id, (float)(value / 100.0)); }
     private void OnLayerBlendChanged(object sender, SelectionChangedEventArgs e) { if (!_initialized || _suppressUiEvents || _snapshot?.ActiveLayerId is not ulong id) return; if (LayerBlendCombo.SelectedItem is ComboBoxItem item && item.Tag is string m) _session.SetLayerBlendMode(id, m); }
     private void OnToggleLockAlphaClick(object sender, RoutedEventArgs e) { if (!_initialized || _suppressUiEvents || _snapshot?.ActiveLayerId is not ulong id) return; _session.SetLayerLockAlpha(id, LockAlphaButton.IsChecked == true); }
     private void OnToggleClippingClick(object sender, RoutedEventArgs e) { if (!_initialized || _suppressUiEvents || _snapshot?.ActiveLayerId is not ulong id) return; _session.SetLayerClipping(id, ClippingButton.IsChecked == true); }
     private void OnToggleLayerLockedClick(object sender, RoutedEventArgs e) { if (!_initialized || _suppressUiEvents || _snapshot?.ActiveLayerId is not ulong id) return; _session.SetLayerLocked(id, LayerLockedButton.IsChecked == true); }
+    private void OnToggleSelectionSourceClick(object sender, RoutedEventArgs e) { if (!_initialized || _suppressUiEvents || _snapshot?.ActiveLayerId is not ulong id) return; _session.SetLayerSelectionSource(id, SelectionSourceButton.IsChecked == true); }
+
+    private void OnLayerDragItemsStarting(object sender, DragItemsStartingEventArgs e)
+    {
+        if (e.Items.FirstOrDefault() is LayerRowViewModel row)
+        {
+            _draggedLayerId = row.Id;
+            _draggedLayerStartIndex = _layerRows.IndexOf(row);
+        }
+    }
+
+    private void OnLayerDragItemsCompleted(ListViewBase sender, DragItemsCompletedEventArgs args)
+    {
+        if (_draggedLayerId is not ulong draggedId || _draggedLayerStartIndex < 0)
+        {
+            _draggedLayerId = null;
+            _draggedLayerStartIndex = -1;
+            return;
+        }
+        int newIdx = -1;
+        for (int i = 0; i < _layerRows.Count; i++)
+        {
+            if (_layerRows[i].Id == draggedId) { newIdx = i; break; }
+        }
+        int oldIdx = _draggedLayerStartIndex;
+        _draggedLayerId = null;
+        _draggedLayerStartIndex = -1;
+        if (newIdx < 0 || newIdx == oldIdx || _layerRows.Count < 2)
+        {
+            return;
+        }
+        if (newIdx < _layerRows.Count - 1)
+        {
+            _session.ReorderLayer(draggedId, _layerRows[newIdx + 1].Id, placeAbove: true);
+        }
+        else
+        {
+            _session.ReorderLayer(draggedId, _layerRows[newIdx - 1].Id, placeAbove: false);
+        }
+    }
+
+    private void OnLayerListDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+    {
+        if (e.OriginalSource is FrameworkElement src && src.DataContext is LayerRowViewModel row && row.KindId == "text")
+        {
+            _session.BeginTextEdit(row.Id);
+            e.Handled = true;
+        }
+    }
 
     private void OnLayerListRightTapped(object sender, RightTappedRoutedEventArgs e)
     {
@@ -1954,9 +2901,18 @@ public sealed partial class MainWindow : Window
         }
         else if (row.KindId == "text")
         {
+            var editCanvas = new MenuFlyoutItem { Text = "画布内编辑文字" };
+            editCanvas.Click += (_, _) => _session.BeginTextEdit(row.Id);
+            menu.Items.Add(editCanvas);
             var rast = new MenuFlyoutItem { Text = "栅格化文字图层" };
             rast.Click += (_, _) => _session.RasterizeTextLayer(row.Id);
             menu.Items.Add(rast);
+        }
+        else if (row.KindId == "ruler")
+        {
+            var focusRuler = new MenuFlyoutItem { Text = "聚焦编辑此尺子" };
+            focusRuler.Click += (_, _) => _session.FocusRulerLayer(row.Id);
+            menu.Items.Add(focusRuler);
         }
         menu.Items.Add(new MenuFlyoutSeparator());
         menu.Items.Add(del);
@@ -2057,11 +3013,11 @@ public sealed partial class MainWindow : Window
     // Dialog hubs
     private async void OnWelcomeHubClick(object sender, RoutedEventArgs e)
     {
-        if (_snapshot is not null) await WelcomeHubDialog.ShowAsync(this, RootGrid.XamlRoot, _snapshot, _session);
+        if (_snapshot is not null) await WelcomeHubDialog.ShowAsync(this, RootGrid.XamlRoot, _snapshot, _session, IsSystemLightTheme);
     }
     private async void OnSettingsHubClick(object sender, RoutedEventArgs e)
     {
-        if (_snapshot is not null) await StudioSettingsDialog.ShowAsync(this, RootGrid.XamlRoot, _snapshot, _session);
+        if (_snapshot is not null) await StudioSettingsDialog.ShowAsync(this, RootGrid.XamlRoot, _snapshot, _session, IsSystemLightTheme);
     }
     private async void OnShortcutsClick(object sender, RoutedEventArgs e) => await ShortcutsDialog.ShowAsync(RootGrid.XamlRoot);
     private async void OnNewCustomCanvasClick(object sender, RoutedEventArgs e)
@@ -2150,13 +3106,53 @@ public sealed partial class MainWindow : Window
         finally { _closingPromptOpen = false; }
     }
 
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool ShowWindow(nint hWnd, int nCmdShow);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool IsIconic(nint hWnd);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(nint hWnd);
+
+    public void HandleExternalLaunchPaths(string[] paths)
+    {
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            foreach (string path in paths)
+            {
+                if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+                {
+                    _session.DropFile(path);
+                }
+            }
+            nint hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+            if (hwnd != 0)
+            {
+                if (IsIconic(hwnd)) ShowWindow(hwnd, 9); // SW_RESTORE
+                SetForegroundWindow(hwnd);
+            }
+            AppWindow.MoveInZOrderAtTop();
+        });
+    }
+
     private void OnWindowClosed(object sender, WindowEventArgs args)
     {
+        _uiSettings.ColorValuesChanged -= OnSystemColorValuesChanged;
+        Activated -= OnWindowActivated;
         if (_renderingHooked)
         {
             CompositionTarget.Rendering -= OnCompositionRendering;
             _renderingHooked = false;
         }
+        if (_snapshot?.HasUnsavedChanges == true)
+        {
+            _session.AutosaveIfDirty();
+        }
+        _independentInput?.Dispose();
+        _independentInput = null;
+        _wintabService.Dispose();
         _session.Dispose();
+        (Application.Current as App)?.ShutdownSingleInstance();
     }
 }

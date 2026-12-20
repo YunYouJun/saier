@@ -117,13 +117,13 @@ public sealed class StudioDockPanel : Grid
         ActualThemeChanged += (_, _) => ApplyThemeBrushes();
 
         _rootGrid = new Grid();
-        _rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(28) });
+        _rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(26) });
         _rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        // Slim 28px header bar
+        // Slim 26px header bar
         _headerBar = new Grid
         {
-            Padding = new Thickness(8, 0, 4, 0),
+            Padding = new Thickness(7, 0, 3, 0),
             Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0)),
         };
         _headerBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -181,7 +181,7 @@ public sealed class StudioDockPanel : Grid
         Grid.SetRow(_headerBar, 0);
         _rootGrid.Children.Add(_headerBar);
 
-        _bodyHost = new Border { Padding = new Thickness(8, 2, 8, 8) };
+        _bodyHost = new Border { Padding = new Thickness(6, 2, 6, 6) };
         Grid.SetRow(_bodyHost, 1);
         _rootGrid.Children.Add(_bodyHost);
 
@@ -251,11 +251,15 @@ public sealed class StudioDockPanel : Grid
     {
         var menu = new MenuFlyout();
 
-        var dockLeft = new MenuFlyoutItem { Text = "停靠到左侧" };
+        var dockLeftOuter = new MenuFlyoutItem { Text = "停靠到最左列 (导航/图层)" };
+        dockLeftOuter.Click += (_, _) => DockSideRequested?.Invoke(this, "left_outer");
+        menu.Items.Add(dockLeftOuter);
+
+        var dockLeft = new MenuFlyoutItem { Text = "停靠到内左列 (色彩/笔刷)" };
         dockLeft.Click += (_, _) => DockSideRequested?.Invoke(this, "left");
         menu.Items.Add(dockLeft);
 
-        var dockRight = new MenuFlyoutItem { Text = "停靠到右侧" };
+        var dockRight = new MenuFlyoutItem { Text = "停靠到右侧栏" };
         dockRight.Click += (_, _) => DockSideRequested?.Invoke(this, "right");
         menu.Items.Add(dockRight);
 

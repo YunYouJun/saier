@@ -113,7 +113,7 @@ Consume `https://dl.yunle.fun/saier/studio-latest.json` first, with transitional
 
 Saier Studio desktop builds consume `studio-latest.json` natively on startup using zero extra Cargo dependencies:
 
-- **Version propagation**: `scripts/bundle-windows-studio.ps1`, `scripts/bundle-macos-native.sh`, and `.github/workflows/studio-release.yml` pass `SAIER_STUDIO_VERSION` at compile time (`saier_studio::app_version()`), while `build.rs` embeds it into Windows `VERSIONINFO`.
+- **Version propagation**: `scripts/bundle-windows-native.ps1`, `scripts/bundle-macos-native.sh`, and `.github/workflows/studio-release.yml` pass `SAIER_STUDIO_VERSION` at compile time (`saier_studio::app_version()`), while `SaierWin.csproj` embeds `<Version>` into Windows `VERSIONINFO`.
 - **Silent fetch & SHA-256 verification**: Manifest lookup tries `https://dl.yunle.fun/saier/studio-latest.json` first (with transitional `release-meta` mirror fallback); downloads stream to `<app_data_dir>/updates/<version>/<asset>.part`, verify the manifest's 64-char SHA-256 hex digest with pure-Rust FIPS 180-4 hashing before renaming, and launch the verified `.exe` installer / `.dmg` image on user action.
 - **Manual off switch**: Users can disable automatic startup update checks in **Settings -> Software Updates** (`auto_check_updates: false` persisted in `<app_data_dir>/preferences.json`) or directly from the update banner (**Disable Auto-Check**), or override via `SAIER_DISABLE_AUTO_UPDATE=1`. Manual **Check for Updates** always remains available on demand.
 
@@ -133,8 +133,8 @@ Desktop runtime latency and numerical correctness take priority over shaving the
    - Package DMG with `-format ULFO` (LZFSE, supported macOS 10.11+) for faster mount decompression and smaller `.dmg` size without touching app bits.
    - Wrap `xcrun actool` `.icon` compilation with a clean fallback to `AppIcon.icns` so older Xcode runners do not abort.
    - CI records exact executable and final package sizes separately for `macos-native` (SwiftUI) and `windows-studio` in `$GITHUB_STEP_SUMMARY`.
-3. **Windows Bundling**:
-   - Link official MSVC `SDL3-devel-*-VC.zip` (`lib\x64\SDL3.lib`) and ship `saier-studio.exe` + `SDL3.dll` via `scripts/bundle-windows-studio.ps1`, emitting both a portable `.zip` and a per-user NSIS installer (`Saier-Studio-windows-x86_64-setup.exe` with `.saier`, `.saierbrush`, and `.psd` associations).
+3. **Windows Bundling (Self-Contained WinUI 3 + DX12)**:
+   - Ship the self-contained native WinUI 3 shell (`SaierWin.exe`, `SaierWin.dll`, `saier_studio_ffi.dll`, `.NET` runtime & Windows App SDK — zero prerequisites) via `scripts/bundle-windows-native.ps1 -Release -SelfContained -CanonicalName -Zip -Installer`, emitting both `Saier-Studio-windows-x86_64.zip` and the per-user NSIS installer `Saier-Studio-windows-x86_64-setup.exe` (with `.saier`, `.saierbrush`, `.psd`, and `.sai2` associations). Supports `-PrepareSigning` / `-UsePreparedBinaries` for SignPath signing of Saier-owned PE files.
 
 ---
 

@@ -167,6 +167,7 @@ pub struct FloatingPanelRect {
 pub enum WorkspacePreset {
     #[default]
     Sai2Classic,
+    Sai2DualLeft,
     CspDualLeft,
     LeftHanded,
     MinimalFocus,
@@ -177,6 +178,7 @@ impl WorkspacePreset {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Sai2Classic => "sai2_classic",
+            Self::Sai2DualLeft => "sai2_dual_left",
             Self::CspDualLeft => "csp_dual_left",
             Self::LeftHanded => "left_handed",
             Self::MinimalFocus => "minimal_focus",
@@ -188,6 +190,7 @@ impl WorkspacePreset {
     pub fn from_str(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "sai2_classic" => Some(Self::Sai2Classic),
+            "sai2_dual_left" => Some(Self::Sai2DualLeft),
             "csp_dual_left" => Some(Self::CspDualLeft),
             "left_handed" => Some(Self::LeftHanded),
             "minimal_focus" => Some(Self::MinimalFocus),
@@ -247,6 +250,12 @@ pub struct WorkspaceLayout {
     pub layers_hidden: bool,
     #[serde(default = "default_left_dock_width")]
     pub left_dock_width: f32,
+    #[serde(default = "default_left_outer_dock_width")]
+    pub left_outer_dock_width: f32,
+    #[serde(default)]
+    pub left_dual_columns: bool,
+    #[serde(default)]
+    pub left_outer_panels: Vec<StudioPanelId>,
     #[serde(default = "default_right_dock_width")]
     pub right_dock_width: f32,
     #[serde(default = "default_left_split_ratio")]
@@ -267,6 +276,10 @@ const fn default_dock_right() -> DockSide {
 
 const fn default_left_dock_width() -> f32 {
     256.0
+}
+
+const fn default_left_outer_dock_width() -> f32 {
+    192.0
 }
 
 const fn default_right_dock_width() -> f32 {
@@ -311,6 +324,9 @@ impl WorkspaceLayout {
             navigator_hidden: false,
             layers_hidden: false,
             left_dock_width: default_left_dock_width(),
+            left_outer_dock_width: default_left_outer_dock_width(),
+            left_dual_columns: false,
+            left_outer_panels: Vec::new(),
             right_dock_width: default_right_dock_width(),
             left_split_ratio: default_left_split_ratio(),
             right_split_ratio: default_right_split_ratio(),
@@ -320,6 +336,24 @@ impl WorkspaceLayout {
         };
         match preset {
             WorkspacePreset::Sai2Classic => (base, true, true),
+            WorkspacePreset::Sai2DualLeft => (
+                Self {
+                    tool_strip_side: DockSide::Left,
+                    color_side: DockSide::Left,
+                    brush_side: DockSide::Left,
+                    navigator_side: DockSide::Left,
+                    layers_side: DockSide::Left,
+                    left_dock_width: 236.0,
+                    left_outer_dock_width: default_left_outer_dock_width(),
+                    left_dual_columns: true,
+                    left_outer_panels: vec![StudioPanelId::Navigator, StudioPanelId::Layers],
+                    left_split_ratio: 0.34,
+                    right_split_ratio: 0.26,
+                    ..base
+                },
+                true,
+                false,
+            ),
             WorkspacePreset::CspDualLeft => (
                 Self {
                     layers_side: DockSide::Left,
@@ -352,6 +386,18 @@ impl WorkspaceLayout {
         } else {
             default_left_dock_width()
         };
+        self.left_outer_dock_width = if self.left_outer_dock_width.is_finite() {
+            self.left_outer_dock_width.clamp(160.0, 320.0)
+        } else {
+            default_left_outer_dock_width()
+        };
+        let mut deduped = Vec::with_capacity(self.left_outer_panels.len());
+        for panel in std::mem::take(&mut self.left_outer_panels) {
+            if self.panel_side(panel) == DockSide::Left && !deduped.contains(&panel) {
+                deduped.push(panel);
+            }
+        }
+        self.left_outer_panels = deduped;
         self.right_dock_width = if self.right_dock_width.is_finite() {
             self.right_dock_width.clamp(240.0, 380.0)
         } else {
@@ -488,9 +534,26 @@ impl WorkspaceLayout {
 
     pub fn dock_panel(&mut self, panel: StudioPanelId, side: DockSide) {
         self.set_panel_side(panel, side);
+        self.left_outer_panels.retain(|&p| p != panel);
         self.set_floating(panel, false);
         self.set_hidden(panel, false);
         self.set_collapsed(panel, false);
+    }
+
+    #[must_use]
+    pub fn is_left_outer(&self, panel: StudioPanelId) -> bool {
+        self.panel_side(panel) == DockSide::Left && self.left_outer_panels.contains(&panel)
+    }
+
+    pub fn dock_panel_left_outer(&mut self, panel: StudioPanelId) {
+        self.set_panel_side(panel, DockSide::Left);
+        self.set_floating(panel, false);
+        self.set_hidden(panel, false);
+        self.set_collapsed(panel, false);
+        if !self.left_outer_panels.contains(&panel) {
+            self.left_outer_panels.push(panel);
+        }
+        self.left_dual_columns = true;
     }
 
     #[must_use]

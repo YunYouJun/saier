@@ -32,31 +32,31 @@ title: Windows Native Studio (WinUI 3 + DX12 SwapChainPanel)
 
 ## 三、低延迟手写笔输入路线
 
-1. **M1（POC）**：在 `SwapChainPanel` 上接入 WinUI 3 `PointerPressed` / `PointerMoved` / `PointerReleased` / `PointerWheelChanged`：
-   - `GetIntermediatePoints(CanvasPanel)` 返回**逆时间序**采样点，必须从 `Count - 1` 倒序遍历到 `0`，逐点调用 `saier_studio_map_pen_pressure`、`saier_studio_set_pen_tilt` 与 `saier_studio_pointer_begin / move / end`。
-   - 支持 Space / 中键拖拽平移、滚轮缩放、`Ctrl+0` 居中适配。
-2. **M2 / M3（极致跟手与双驱动兜底）**：
-   - 评估接入 `CoreIndependentInputSource`（独立输入线程）采集 240Hz+ Windows Ink 轨迹，彻底脱离 XAML UI 线程抖动。
-   - 针对旧版 Wintab 驱动数位板，复用 Win32 `HWND` 接入现有 `crates/saier-studio/src/windows_tablet.rs`。
+1. **主通路（240Hz+ 独立输入线程）**：`IndependentCanvasInputService` 在专用 `DispatcherQueueController` 线程调用 `SwapChainPanel.CreateCoreIndependentInputSource`，按时间正序提取 `GetIntermediatePoints()`，并通过无锁队列合并回放至 Rust 引擎；创建失败时自动回退至 XAML 指针事件。
+2. **反馈抑制与旧版 Wintab 兜底**：`WintabTabletService` 启动时通过 `SetPropW("MicrosoftTabletPenServiceProperty", ...)` 抑制 Windows Ink 长按圆环、水波纹与 flicks；用户显式切换至 `wintab` 后端时，动态从 `System32` 加载 `wintab32.dll` 轮询压感包。
+3. **画布交互叠层（全覆盖）**：`CanvasOverlayView` 完整绘制对称轴、独立尺子层射线与手柄、Shift 直线预览、渐变预览线、矢量曲线/控制点/压感百分比、自由变换框/旋转柄/网格变形控制点、双色吸管放大镜圆环、画布内联 IME 文字选区/预编辑/光标以及 AI 线稿清理 ROI 高亮。
 
 ## 四、SAI2 极简原生工作台布局（85% 中性创作台 + 15% Fluent 2 壳层）
 
 遵循 [UI 统一设计规范](./ui-guidelines)：严禁在画布、色轮或图层检查器区域大面积使用 Mica/Acrylic 透色，保持极低饱和中性灰底色：
 
-- **一体化顶栏（40px）**：`ExtendsContentIntoTitleBar = true`，内置精简 `MenuBar`（文件 / 编辑 / 视图）、文档标题与未保存圆点、撤销/重做按钮、明暗主题切换。
-- **左窄工具条（44px）**：画笔、橡皮、吸管、填充、选区、抓手、专注模式（`Tab`）。
-- **左停靠栏（252px · 可拖拽浮窗与停靠）**：
-  - 色彩面板：自绘三模式 `Sai2ColorWheel`（方形 / 圆盘 / 三角）+ 重叠前/背景色块 + 透明色开关 + `#RRGGBB` 浮窗输入 + HSV/RGB 滑块与经典/收藏色板页签。
-  - 笔刷面板：6 标签笔刷架（经典 / 线稿 / 水彩 / 厚涂 / 特效 / 自定义分组管理与 `.saierbrush`/`.abr`/SAI2 目录导入导出）+ 8 档常用尺寸圆点条 + 直径/不透明度/硬度/抖动修正（含牵引绳模式）+ 折叠 `Expander`（混色与湿画法 / 动态与材质及自定义纸纹）。
-- **中间主画布**：纯净无遮挡 DX12 `SwapChainPanel` + 可拖动参考图/明度预览卡片 + 底部居中半透明悬浮胶囊（缩放比例、适应窗口、水平翻转、录制）。
-- **右停靠栏（264px · 可拖拽浮窗与停靠）**：导航器 + 图层面板（新建/组/复制/上下移/合并/删除、混合模式、锁透明/剪贴/锁定/蒙版、实时缩略图 `ListView`）。
-- **原生弹窗**：退出存在未保存更改时拦截 `AppWindow.Closing`，弹出 WinUI 3 原生 `ContentDialog`（保存并退出 / 不保存 / 取消），并内置快捷键速查 `ShortcutsDialog`。
+- **一体顶栏与快捷工具条**：
+  - 顶栏（40px）：`ExtendsContentIntoTitleBar = true`，内置 8 类完整 `MenuBar`、文档标题与未保存圆点、撤销/重做、欢迎页、双侧栏开关与外观主题菜单（**跟随系统 / 浅色中性灰 / 深色石墨灰**，默认跟随 Windows 系统主题）。
+  - 画布与防抖快捷条（32px）：选区快捷（全选/取消/反选/变换）、缩放（`-/百分比/+/1:1`）、旋转（`-15°/0°/+15°`）、镜像/网格开关与全局防抖下拉（`0–15` / `S-1~S-7`）。
+- **可自由自定义布局（`WorkspacePreset::Sai2DualLeft` 等 5 套预设）**：
+  - **SAI2 现代双左列（推荐）**：最左列（默认 192px）上导航器、下图层；内左列（默认 236px）上色彩（三模式 `Sai2ColorWheel` + 滑块/色板切换）、中笔刷（内嵌 14 项高频工具、6 标签笔刷架、34px 实时收尖笔迹预览 `BrushStrokePreview`、22px 紧凑填充进度滑块 `CompactValueSlider`、4×5 点阵尺寸矩阵与可折叠混色/动态参数）；右侧全留给画布。
+  - 兼容经典三栏、CSP 左双栏、左手画师镜像与极简专注（`Tab`），支持拖动面板标题栏吸附至「最左列 / 内左列 / 右侧栏」或任意位置浮窗、拖动分隔线调列宽，并在 `窗口 → 自定义布局` 持久化保存。
+- **中间主画布与 120Hz 实时反馈**：
+  - 纯净 DX12 `SwapChainPanel` + `CanvasCursorHost`（动态切换十字/抓手/水平缩放光标）+ 零抖动 `CanvasOverlayView`（椭圆/旋转/橡皮配色笔刷圆圈与中心点、`Ctrl+Alt` 实时笔径 HUD、S-1~S-7 防抖牵引绳与选区蚁行线预览）。
+  - 支持 `Shift+Click` 直线、数位笔橡皮端自动切换、单实例命名管道文件路由与底部状态栏实时进程内存指示。
+- **引导与原生弹窗**：首次启动自动弹出 `WorkspaceOnboardingDialog`（2×2 线框布局卡片 + 跟随系统/浅色/深色卡片实时预览），退出未保存拦截 `AppWindow.Closing` 弹出 `ContentDialog`，内置 `WelcomeHubDialog`、`StudioSettingsDialog` 与 `ShortcutsDialog`。
+- **正式安装包**：`apps/windows/SaierWin.csproj` 嵌入 `AppIcon.ico` 与产品/版本元数据，`scripts/bundle-windows-native.ps1 -Release -Zip -Installer` 调用 `scripts/windows-winui-installer.nsi` 生成便携 `.zip` 与每用户 NSIS 安装包（自动清理旧版 egui 二进制但保留用户 `.saier` 工程，支持 `-SelfContained`）。
 
 ## 五、里程碑与验收标准
 
-| 阶段   | 内容                                                         | 核心验收标准                                                                                                                                                   |
-| ------ | ------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **M0** | 立项文档（本文件）                                           | 明确 FFI、DX12 `SwapChainPanel`、SAI2 极简布局与演进路线                                                                                                       |
-| **M1** | `saier_studio_ffi.dll` DX12 挂载 + `apps/windows` 最小原生壳 | `dotnet build` 通过；启动窗口实时渲染 DX12 画布；鼠标/数位笔流畅绘制、缩放、平移、明暗切换、图层增删与 `ContentDialog` 退出拦截                                |
-| **M2** | SAI2 完整画师工作台闭环（已完成）                            | 多标签页、6 标签笔刷架与 8 档常用尺寸、SAI2 三模式色轮、浮窗拖拽/停靠与自定义布局、导航器、欢迎页、快捷键速查与命令行文件打开                                  |
-| **M3** | 主力化切换与 CI/发行迁移（进行中）                           | `pnpm studio:win:desktop` 默认启动 WinUI 3；新增 `bundle-windows-native.ps1` 与 `windows-native-winui-check` CI 任务；待签名与 NSIS 迁完后归档旧 egui 发行链路 |
+| 阶段   | 内容                                                         | 核心验收标准                                                                                                                                                                                                                               |
+| ------ | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **M0** | 立项文档（本文件）                                           | 明确 FFI、DX12 `SwapChainPanel`、SAI2 极简布局与演进路线                                                                                                                                                                                   |
+| **M1** | `saier_studio_ffi.dll` DX12 挂载 + `apps/windows` 最小原生壳 | `dotnet build` 通过；启动窗口实时渲染 DX12 画布；鼠标/数位笔流畅绘制、缩放、平移、明暗切换、图层增删与 `ContentDialog` 退出拦截                                                                                                            |
+| **M2** | SAI2 完整画师工作台闭环（已完成）                            | 双左列与 5 套预设、顶部快捷条、紧凑进度条滑块、笔迹预览、4×5 尺寸矩阵、笔刷圆圈与选区/防抖叠加层、单实例路由、初始引导与跟随系统主题                                                                                                       |
+| **M3** | 主力化切换与 CI/发行迁移（已完成）                           | `studio-release.yml` 已全面切换至 WinUI 3 **自包含（`-SelfContained`）** 正式包（`Saier-Studio-windows-x86_64-setup.exe` / `.zip`），支持 SignPath `-PrepareSigning` / `-UsePreparedBinaries`、ctypes FFI 校验与保留用户 `.saier` 卸载校验 |

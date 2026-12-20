@@ -303,6 +303,37 @@ struct MacRecentArtwork: Identifiable, Codable, Equatable, Sendable {
     let formatBadge: String
     let exists: Bool
     let pinned: Bool
+    let parentDir: String?
+    let parentExists: Bool?
+
+    init(
+        path: String,
+        title: String,
+        formatBadge: String,
+        exists: Bool,
+        pinned: Bool,
+        parentDir: String? = nil,
+        parentExists: Bool? = nil
+    ) {
+        self.path = path
+        self.title = title
+        self.formatBadge = formatBadge
+        self.exists = exists
+        self.pinned = pinned
+        self.parentDir = parentDir
+        self.parentExists = parentExists
+    }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        path = try c.decode(String.self, forKey: .path)
+        title = try c.decode(String.self, forKey: .title)
+        formatBadge = try c.decode(String.self, forKey: .formatBadge)
+        exists = try c.decode(Bool.self, forKey: .exists)
+        pinned = try c.decode(Bool.self, forKey: .pinned)
+        parentDir = try c.decodeIfPresent(String.self, forKey: .parentDir)
+        parentExists = try c.decodeIfPresent(Bool.self, forKey: .parentExists)
+    }
 
     enum CodingKeys: String, CodingKey {
         case path
@@ -310,6 +341,8 @@ struct MacRecentArtwork: Identifiable, Codable, Equatable, Sendable {
         case formatBadge = "format_badge"
         case exists
         case pinned
+        case parentDir = "parent_dir"
+        case parentExists = "parent_exists"
     }
 }
 
@@ -661,10 +694,120 @@ struct MacCustomTipItem: Identifiable, Codable, Equatable, Sendable {
     let name: String
 }
 
+struct MacPluginParamOption: Codable, Hashable, Sendable {
+    var value: String = ""
+    var label: String = ""
+}
+
+struct MacPluginParamView: Codable, Hashable, Identifiable, Sendable {
+    var id: String = ""
+    var label: String = ""
+    var description: String = ""
+    var kind: String = "number"
+    var min: Double? = nil
+    var max: Double? = nil
+    var step: Double? = nil
+    var unit: String? = nil
+    var options: [MacPluginParamOption] = []
+    var defaultNumber: Double? = nil
+    var defaultInt: Int? = nil
+    var defaultBool: Bool? = nil
+    var defaultString: String? = nil
+    var defaultColorRGBA: [Double]? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id, label, description, kind, min, max, step, unit, options
+        case defaultValue = "default_value"
+    }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        label = try c.decodeIfPresent(String.self, forKey: .label) ?? ""
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "number"
+        min = try c.decodeIfPresent(Double.self, forKey: .min)
+        max = try c.decodeIfPresent(Double.self, forKey: .max)
+        step = try c.decodeIfPresent(Double.self, forKey: .step)
+        unit = try c.decodeIfPresent(String.self, forKey: .unit)
+        options = try c.decodeIfPresent([MacPluginParamOption].self, forKey: .options) ?? []
+
+        if let b = try? c.decode(Bool.self, forKey: .defaultValue) {
+            defaultBool = b
+        } else if let i = try? c.decode(Int.self, forKey: .defaultValue) {
+            defaultInt = i
+            defaultNumber = Double(i)
+        } else if let d = try? c.decode(Double.self, forKey: .defaultValue) {
+            defaultNumber = d
+            defaultInt = Int(d.rounded())
+        } else if let s = try? c.decode(String.self, forKey: .defaultValue) {
+            defaultString = s
+        } else if let arr = try? c.decode([Double].self, forKey: .defaultValue), arr.count >= 3 {
+            let a = arr.count >= 4 ? arr[3] : 1.0
+            defaultColorRGBA = [arr[0], arr[1], arr[2], a]
+        }
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(label, forKey: .label)
+        try c.encode(description, forKey: .description)
+        try c.encode(kind, forKey: .kind)
+        try c.encodeIfPresent(min, forKey: .min)
+        try c.encodeIfPresent(max, forKey: .max)
+        try c.encodeIfPresent(step, forKey: .step)
+        try c.encodeIfPresent(unit, forKey: .unit)
+        try c.encode(options, forKey: .options)
+        if let b = defaultBool {
+            try c.encode(b, forKey: .defaultValue)
+        } else if kind == "int", let i = defaultInt {
+            try c.encode(i, forKey: .defaultValue)
+        } else if let d = defaultNumber {
+            try c.encode(d, forKey: .defaultValue)
+        } else if let s = defaultString {
+            try c.encode(s, forKey: .defaultValue)
+        } else if let rgba = defaultColorRGBA {
+            try c.encode(rgba, forKey: .defaultValue)
+        }
+    }
+}
+
 struct MacPluginActionView: Codable, Hashable, Identifiable, Sendable {
     var id: String = ""
     var label: String = ""
     var description: String = ""
+    var category: String? = nil
+    var params: [MacPluginParamView] = []
+
+    var hasParameters: Bool { !params.isEmpty }
+
+    enum CodingKeys: String, CodingKey {
+        case id, label, description, category, params
+    }
+
+    init(
+        id: String = "",
+        label: String = "",
+        description: String = "",
+        category: String? = nil,
+        params: [MacPluginParamView] = []
+    ) {
+        self.id = id
+        self.label = label
+        self.description = description
+        self.category = category
+        self.params = params
+    }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        label = try c.decodeIfPresent(String.self, forKey: .label) ?? ""
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        category = try c.decodeIfPresent(String.self, forKey: .category)
+        params = try c.decodeIfPresent([MacPluginParamView].self, forKey: .params) ?? []
+    }
 }
 
 struct MacPluginView: Codable, Hashable, Identifiable, Sendable {
@@ -675,7 +818,93 @@ struct MacPluginView: Codable, Hashable, Identifiable, Sendable {
     var description: String = ""
     var capabilities: [String] = []
     var enabled: Bool = true
+    var source: String = "builtin"
+    var installPath: String? = nil
+    var sha256: String? = nil
+    var themeIds: [String] = []
+    var brushCount: Int = 0
+    var textureCount: Int = 0
     var actions: [MacPluginActionView] = []
+
+    var isUserInstalled: Bool { source == "user_installed" }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, version, author, description, capabilities, enabled, source
+        case installPath = "install_path"
+        case sha256
+        case themeIds = "theme_ids"
+        case brushCount = "brush_count"
+        case textureCount = "texture_count"
+        case actions
+    }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        version = try c.decodeIfPresent(String.self, forKey: .version) ?? ""
+        author = try c.decodeIfPresent(String.self, forKey: .author) ?? ""
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        capabilities = try c.decodeIfPresent([String].self, forKey: .capabilities) ?? []
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        source = try c.decodeIfPresent(String.self, forKey: .source) ?? "builtin"
+        installPath = try c.decodeIfPresent(String.self, forKey: .installPath)
+        sha256 = try c.decodeIfPresent(String.self, forKey: .sha256)
+        themeIds = try c.decodeIfPresent([String].self, forKey: .themeIds) ?? []
+        brushCount = try c.decodeIfPresent(Int.self, forKey: .brushCount) ?? 0
+        textureCount = try c.decodeIfPresent(Int.self, forKey: .textureCount) ?? 0
+        actions = try c.decodeIfPresent([MacPluginActionView].self, forKey: .actions) ?? []
+    }
+}
+
+struct MacPluginLoadError: Codable, Hashable, Identifiable, Sendable {
+    var id: String { "\(path):\(message)" }
+    var path: String = ""
+    var message: String = ""
+}
+
+struct MacComponentView: Codable, Hashable, Identifiable, Sendable {
+    var id: String = ""
+    var name: String = ""
+    var description: String = ""
+    var state: String = "not_installed"
+    var version: String? = nil
+    var previousVersion: String? = nil
+    var canRollback: Bool = false
+    var resolvedPath: String? = nil
+    var managed: Bool = false
+    var sha256: String? = nil
+    var progressBytes: UInt64? = nil
+    var totalBytes: UInt64? = nil
+    var error: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, description, state, version
+        case previousVersion = "previous_version"
+        case canRollback = "can_rollback"
+        case resolvedPath = "resolved_path"
+        case managed, sha256
+        case progressBytes = "progress_bytes"
+        case totalBytes = "total_bytes"
+        case error
+    }
+}
+
+struct MacThemeItemView: Codable, Hashable, Identifiable, Sendable {
+    var id: String = ""
+    var name: String = ""
+    var isDark: Bool = true
+
+    enum CodingKeys: String, CodingKey {
+        case id, name
+        case isDark = "is_dark"
+    }
+}
+
+struct PendingPluginAction: Identifiable, Hashable, Sendable {
+    var id: String { "\(plugin.id):\(action.id)" }
+    let plugin: MacPluginView
+    let action: MacPluginActionView
 }
 
 struct MacUpdateView: Codable, Equatable, Sendable {
@@ -1005,6 +1234,12 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var hasDryableWetMedia: Bool = false
     private var workspaceLayoutRaw: MacWorkspaceLayout? = nil
     private var pluginsRaw: [MacPluginView]? = nil
+    private var pluginErrorsRaw: [MacPluginLoadError]? = nil
+    private var pluginsDirRaw: String? = nil
+    private var componentsRaw: [MacComponentView]? = nil
+    private var componentsDirRaw: String? = nil
+    private var availableThemesRaw: [MacThemeItemView]? = nil
+    private var activeThemeCanvasBackdropRaw: [UInt8]? = nil
     private var updateRaw: MacUpdateView? = nil
 
     var workspaceLayout: MacWorkspaceLayout {
@@ -1015,6 +1250,36 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var plugins: [MacPluginView] {
         get { pluginsRaw ?? [] }
         set { pluginsRaw = newValue }
+    }
+
+    var pluginErrors: [MacPluginLoadError] {
+        get { pluginErrorsRaw ?? [] }
+        set { pluginErrorsRaw = newValue }
+    }
+
+    var pluginsDir: String {
+        get { pluginsDirRaw ?? "" }
+        set { pluginsDirRaw = newValue }
+    }
+
+    var components: [MacComponentView] {
+        get { componentsRaw ?? [] }
+        set { componentsRaw = newValue }
+    }
+
+    var componentsDir: String {
+        get { componentsDirRaw ?? "" }
+        set { componentsDirRaw = newValue }
+    }
+
+    var availableThemes: [MacThemeItemView] {
+        get { availableThemesRaw ?? [] }
+        set { availableThemesRaw = newValue }
+    }
+
+    var activeThemeCanvasBackdrop: [UInt8]? {
+        get { activeThemeCanvasBackdropRaw }
+        set { activeThemeCanvasBackdropRaw = newValue }
     }
 
     var update: MacUpdateView {
@@ -1257,6 +1522,12 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
         case hasDryableWetMedia = "has_dryable_wet_media"
         case workspaceLayoutRaw = "workspace_layout"
         case pluginsRaw = "plugins"
+        case pluginErrorsRaw = "plugin_errors"
+        case pluginsDirRaw = "plugins_dir"
+        case componentsRaw = "components"
+        case componentsDirRaw = "components_dir"
+        case availableThemesRaw = "available_themes"
+        case activeThemeCanvasBackdropRaw = "active_theme_canvas_backdrop"
         case updateRaw = "update"
     }
 }
@@ -1731,6 +2002,9 @@ final class StudioModel {
     var showSaveWorkspaceSheet: Bool = false
     var showAiCleanupSheet: Bool = false
     var showCloudArtworksSheet: Bool = false
+    var showWelcomeHubSheet: Bool = false
+    var showShortcutsSheet: Bool = false
+    var pendingPluginAction: PendingPluginAction? = nil
     var layerSearchQuery: String = "" {
         didSet { layerListState.syncFilter(layerSearchQuery) }
     }
@@ -3026,11 +3300,33 @@ final class StudioModel {
     func openDocumentURLs(_ urls: [URL]) {
         for (index, url) in urls.enumerated() {
             let ext = cloudCoordinator.logicalExtension(for: url)
+            if ext == "saierext" {
+                promptAndInstallExtension(at: url)
+                continue
+            }
             if Self.documentReplacingExtensions.contains(ext) || Self.imageDocumentExtensions.contains(ext) {
                 loadOrHydrateDocument(path: url.path, openInNewTab: index > 0)
             } else {
                 dispatch(["type": "open_external_file", "path": url.path])
             }
+        }
+    }
+
+    private func promptAndInstallExtension(at url: URL) {
+        let isZh = self.isZh
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = L10n.pick(isZh, "安装声明式扩展插件？", "Install Declarative Extension?")
+        alert.informativeText = L10n.pick(
+            isZh,
+            "将验证并安装「\(url.lastPathComponent)」到本地扩展目录。该扩展仅包含声明式滤镜、宏、笔刷与皮肤，不含可执行代码。",
+            "Verifies and installs \"\(url.lastPathComponent)\" into your extensions folder. Declarative packages contain no executable code."
+        )
+        alert.addButton(withTitle: L10n.pick(isZh, "安装", "Install"))
+        alert.addButton(withTitle: L10n.pick(isZh, "取消", "Cancel"))
+        if alert.runModal() == .alertFirstButtonReturn {
+            installPluginFromPath(url.path)
+            WorkspaceRegistry.shared.reloadPluginsAll()
         }
     }
 
@@ -3910,11 +4206,139 @@ final class StudioModel {
         dispatch(["type": "skip_update_version", "version": version, "persist": persist])
     }
 
-    func runPluginAction(pluginId: String, actionId: String) {
-        dispatch(["type": "run_plugin_action", "plugin_id": pluginId, "action_id": actionId])
+    func triggerPluginAction(plugin: MacPluginView, action: MacPluginActionView) {
+        if action.hasParameters {
+            pendingPluginAction = PendingPluginAction(plugin: plugin, action: action)
+        } else {
+            runPluginAction(pluginId: plugin.id, actionId: action.id)
+        }
     }
+
+    func runPluginAction(pluginId: String, actionId: String, params: [String: Any] = [:]) {
+        dispatch([
+            "type": "run_plugin_action",
+            "plugin_id": pluginId,
+            "action_id": actionId,
+            "params": params,
+        ])
+    }
+
     func togglePluginEnabled(_ pluginId: String) {
         dispatch(["type": "toggle_plugin_enabled", "plugin_id": pluginId])
+    }
+
+    func installPluginFromPath(_ path: String) {
+        dispatch(["type": "install_plugin", "path": path])
+    }
+
+    func installPluginPanel() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        var types: [UTType] = [.json, .zip]
+        if let extType = UTType(filenameExtension: "saierext") {
+            types.insert(extType, at: 0)
+        }
+        panel.allowedContentTypes = types
+        presentPanel(panel) { [weak self] url in
+            guard let self else { return }
+            self.installPluginFromPath(url.path)
+            WorkspaceRegistry.shared.reloadPluginsAll()
+        }
+    }
+
+    func uninstallPlugin(_ pluginId: String) {
+        dispatch(["type": "uninstall_plugin", "plugin_id": pluginId])
+    }
+
+    func reloadPlugins() {
+        dispatch(["type": "reload_plugins"])
+    }
+
+    func exportStarterPlugin(to path: String) {
+        dispatch(["type": "export_starter_plugin", "path": path])
+    }
+
+    func exportStarterPluginPanel() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "starter-pack.saierext"
+        if let extType = UTType(filenameExtension: "saierext") {
+            panel.allowedContentTypes = [extType]
+        }
+        presentPanel(panel) { [weak self] url in
+            self?.exportStarterPlugin(to: url.path)
+        }
+    }
+
+    func revealPluginsDir() {
+        dispatch(["type": "reveal_plugins_dir"])
+    }
+
+    func selectTheme(_ themeId: String) {
+        dispatch(["type": "select_theme", "theme_id": themeId])
+    }
+
+    func refreshComponents() {
+        dispatch(["type": "refresh_components"])
+    }
+
+    func installComponentFromPath(
+        componentId: String,
+        path: String,
+        version: String,
+        sha256: String? = nil
+    ) {
+        var payload: [String: Any] = [
+            "type": "install_component_from_path",
+            "component_id": componentId,
+            "path": path,
+            "version": version,
+        ]
+        if let sha256 { payload["sha256"] = sha256 }
+        dispatch(payload)
+    }
+
+    func installComponentFromPathPanel(componentId: String) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        presentPanel(panel) { [weak self] url in
+            self?.installComponentFromPath(
+                componentId: componentId,
+                path: url.path,
+                version: "local"
+            )
+        }
+    }
+
+    func rollbackComponent(_ componentId: String) {
+        dispatch(["type": "rollback_component", "component_id": componentId])
+    }
+
+    func uninstallComponent(_ componentId: String) {
+        dispatch(["type": "uninstall_component", "component_id": componentId])
+    }
+
+    func cancelComponentJob() {
+        dispatch(["type": "cancel_component_job"])
+    }
+
+    func revealComponentsDir() {
+        dispatch(["type": "reveal_components_dir"])
+    }
+
+    func setSecondaryColor(r: Float, g: Float, b: Float, a: Float = 1.0) {
+        dispatch(["type": "set_secondary_color", "r": r, "g": g, "b": b, "a": a])
+    }
+
+    func setToolStripSide(_ side: String) {
+        dispatch(["type": "set_tool_strip_side", "side": side])
+    }
+
+    func panToDocPoint(x: Float, y: Float) {
+        dispatch(["type": "pan_to_doc_point", "x": x, "y": y])
     }
 
     func setSelectionOp(_ op: String) { dispatch(["type": "set_selection_op", "op": op]) }
@@ -4445,6 +4869,31 @@ final class StudioModel {
 
     func openRecentArtwork(path: String) {
         openDocumentURLs([URL(fileURLWithPath: path)])
+    }
+
+    func saveProject(to path: String) {
+        dispatch(["type": "save_project_as", "path": path])
+    }
+
+    func relocateRecentArtwork(oldPath: String, newPath: String) {
+        dispatch([
+            "type": "relocate_recent_artwork",
+            "old_path": oldPath,
+            "new_path": newPath,
+        ])
+    }
+
+    func relocateRecentArtworkPanel(entry: MacRecentArtwork) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        if let parentDir = entry.parentDir, entry.parentExists == true {
+            panel.directoryURL = URL(fileURLWithPath: parentDir)
+        }
+        presentPanel(panel) { [weak self] url in
+            self?.relocateRecentArtwork(oldPath: entry.path, newPath: url.path)
+        }
     }
 
     func clearRecentArtworks() { dispatch(["type": "clear_recent_artworks"]) }

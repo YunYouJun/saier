@@ -410,8 +410,21 @@ internal sealed class StudioSession : IDisposable
     public void DeleteCustomWorkspace(string name) => Send(new { type = "delete_custom_workspace", name });
     public void ResetWorkspaceLayout() => Send(new { type = "reset_workspace_layout" });
     public void TogglePluginEnabled(string pluginId) => Send(new { type = "toggle_plugin_enabled", plugin_id = pluginId });
-    public void RunPluginAction(string pluginId, string actionId) =>
-        Send(new { type = "run_plugin_action", plugin_id = pluginId, action_id = actionId });
+    public void RunPluginAction(string pluginId, string actionId, Dictionary<string, object?>? @params = null) =>
+        Send(new { type = "run_plugin_action", plugin_id = pluginId, action_id = actionId, @params = @params ?? new Dictionary<string, object?>() });
+    public void InstallPlugin(string path) => Send(new { type = "install_plugin", path });
+    public void UninstallPlugin(string pluginId) => Send(new { type = "uninstall_plugin", plugin_id = pluginId });
+    public void ReloadPlugins() => Send(new { type = "reload_plugins" });
+    public void ExportStarterPlugin(string path) => Send(new { type = "export_starter_plugin", path });
+    public void RevealPluginsDir() => Send(new { type = "reveal_plugins_dir" });
+    public void SelectTheme(string themeId) => Send(new { type = "select_theme", theme_id = themeId });
+    public void RefreshComponents() => Send(new { type = "refresh_components" });
+    public void InstallComponentFromPath(string componentId, string path, string version, string? sha256 = null) =>
+        Send(new { type = "install_component_from_path", component_id = componentId, path, version, sha256 });
+    public void RollbackComponent(string componentId) => Send(new { type = "rollback_component", component_id = componentId });
+    public void UninstallComponent(string componentId) => Send(new { type = "uninstall_component", component_id = componentId });
+    public void CancelComponentJob() => Send(new { type = "cancel_component_job" });
+    public void RevealComponentsDir() => Send(new { type = "reveal_components_dir" });
     public void CheckForUpdates() => Send(new { type = "check_for_updates" });
     public void DownloadUpdate() => Send(new { type = "download_update" });
     public void LaunchDownloadedUpdate() => Send(new { type = "launch_downloaded_update" });

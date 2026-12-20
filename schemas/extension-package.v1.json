@@ -1,0 +1,302 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saier.yunle.fun/schemas/extension-package.v1.json",
+  "title": "Saier Declarative Extension Package v1 (.saierext)",
+  "description": "Portable, sandboxed declarative extension package for Saier Studio (ADR D20 / M11-04). Supports themes, bitmap paper textures, brush presets, parameterized raster filter pipelines, and atomic command macros.",
+  "type": "object",
+  "required": ["format", "schemaVersion", "id", "name", "version", "author"],
+  "additionalProperties": false,
+  "properties": {
+    "format": {
+      "const": "saier.extension-package.v1"
+    },
+    "schemaVersion": {
+      "const": 1
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$",
+      "description": "Globally unique extension ID. Must not contain '..' or path separators or conflict with built-in IDs."
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120
+    },
+    "version": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 48
+    },
+    "author": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 1024,
+      "default": ""
+    },
+    "homepage": {
+      "type": "string",
+      "format": "uri"
+    },
+    "license": {
+      "type": "string",
+      "maxLength": 64
+    },
+    "minStudioVersion": {
+      "type": "string",
+      "maxLength": 48
+    },
+    "capabilities": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "raster_filter",
+          "brush_pack",
+          "theme_pack",
+          "command_macro",
+          "texture_pack"
+        ]
+      },
+      "uniqueItems": true
+    },
+    "themes": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/themeSpec" }
+    },
+    "textures": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/textureAsset" }
+    },
+    "brushes": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/brushPreset" }
+    },
+    "actions": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/actionDef" }
+    }
+  },
+  "$defs": {
+    "rgbaByteArray": {
+      "type": "array",
+      "items": { "type": "integer", "minimum": 0, "maximum": 255 },
+      "minItems": 4,
+      "maxItems": 4
+    },
+    "rgbaFloatArray": {
+      "type": "array",
+      "items": { "type": "number", "minimum": 0, "maximum": 1 },
+      "minItems": 4,
+      "maxItems": 4
+    },
+    "themeSpec": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "is_dark",
+        "panel_bg",
+        "toolbar_bg",
+        "control_bg",
+        "control_hover",
+        "border",
+        "text_primary",
+        "text_muted",
+        "accent",
+        "accent_fill",
+        "canvas_backdrop",
+        "shadow_color",
+        "panel_radius",
+        "control_radius",
+        "shadow_blur"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "is_dark": { "type": "boolean" },
+        "panel_bg": { "$ref": "#/$defs/rgbaByteArray" },
+        "toolbar_bg": { "$ref": "#/$defs/rgbaByteArray" },
+        "control_bg": { "$ref": "#/$defs/rgbaByteArray" },
+        "control_hover": { "$ref": "#/$defs/rgbaByteArray" },
+        "border": { "$ref": "#/$defs/rgbaByteArray" },
+        "text_primary": { "$ref": "#/$defs/rgbaByteArray" },
+        "text_muted": { "$ref": "#/$defs/rgbaByteArray" },
+        "accent": { "$ref": "#/$defs/rgbaByteArray" },
+        "accent_fill": { "$ref": "#/$defs/rgbaByteArray" },
+        "canvas_backdrop": { "$ref": "#/$defs/rgbaByteArray" },
+        "shadow_color": { "$ref": "#/$defs/rgbaByteArray" },
+        "panel_radius": { "type": "integer", "minimum": 0, "maximum": 32 },
+        "control_radius": { "type": "integer", "minimum": 0, "maximum": 24 },
+        "shadow_blur": { "type": "integer", "minimum": 0, "maximum": 64 }
+      }
+    },
+    "textureAsset": {
+      "type": "object",
+      "required": ["id", "name"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$" },
+        "name": { "type": "string", "minLength": 1 },
+        "pngBase64": { "type": "string" },
+        "path": { "type": "string", "description": "Relative PNG path inside the .saierext ZIP or directory." }
+      }
+    },
+    "brushPreset": {
+      "type": "object",
+      "required": ["id", "name", "toolId"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "toolId": { "type": "string", "enum": ["pen", "binary_pen", "pencil", "marker", "watercolor", "airbrush", "smudge", "blur", "eraser"] },
+        "radius": { "type": "number", "minimum": 0.5, "maximum": 500 },
+        "opacity": { "type": "number", "minimum": 0.01, "maximum": 1 },
+        "hardness": { "type": "number", "minimum": 0, "maximum": 1 },
+        "roundness": { "type": "number", "minimum": 0.05, "maximum": 1 },
+        "rotation": { "type": "number" },
+        "scatter": { "type": "number", "minimum": 0, "maximum": 1 },
+        "texture": { "type": "string" },
+        "customTextureId": { "type": "string" },
+        "strength": { "type": "number", "minimum": 0, "maximum": 1 },
+        "blending": { "type": "number", "minimum": 0, "maximum": 1 },
+        "keepOpacity": { "type": "boolean" },
+        "colorMixSpace": { "type": "string", "enum": ["linear", "srgb"] },
+        "pigmentMix": { "type": "number", "minimum": 0, "maximum": 1 },
+        "dilution": { "type": "number", "minimum": 0, "maximum": 1 },
+        "persistence": { "type": "number", "minimum": 0, "maximum": 0.98 },
+        "wetEdge": { "type": "number", "minimum": 0, "maximum": 1 },
+        "waterAmount": { "type": "number", "minimum": 0, "maximum": 1 },
+        "waterDiffusion": { "type": "number", "minimum": 0, "maximum": 1 },
+        "granulation": { "type": "number", "minimum": 0, "maximum": 1 },
+        "backrunStrength": { "type": "number", "minimum": 0, "maximum": 1 },
+        "impastoDepth": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "paramValue": {
+      "oneOf": [
+        { "type": "number" },
+        { "type": "integer" },
+        { "type": "boolean" },
+        { "type": "string" },
+        { "$ref": "#/$defs/rgbaFloatArray" },
+        {
+          "type": "object",
+          "required": ["param"],
+          "properties": { "param": { "type": "string" } },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "paramSpec": {
+      "type": "object",
+      "required": ["id", "label", "kind", "default"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "label": { "type": "string", "minLength": 1 },
+        "description": { "type": "string", "default": "" },
+        "kind": { "type": "string", "enum": ["number", "int", "bool", "enum", "color"] },
+        "min": { "type": "number" },
+        "max": { "type": "number" },
+        "step": { "type": "number" },
+        "unit": { "type": "string" },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["value", "label"],
+            "properties": {
+              "value": { "type": "string" },
+              "label": { "type": "string" }
+            }
+          }
+        },
+        "default": {}
+      }
+    },
+    "filterStep": {
+      "type": "object",
+      "required": ["op"],
+      "properties": {
+        "op": {
+          "type": "string",
+          "enum": [
+            "luminance_to_alpha",
+            "ink_strengthen",
+            "brightness_contrast",
+            "hue_saturation",
+            "levels",
+            "gaussian_blur",
+            "outline_stroke",
+            "drop_shadow",
+            "chromatic_aberration",
+            "halftone_dots",
+            "film_grain",
+            "gradient_map",
+            "invert_colors",
+            "threshold",
+            "posterize",
+            "color_tint",
+            "color_matrix"
+          ]
+        }
+      }
+    },
+    "macroStep": {
+      "type": "object",
+      "required": ["op"],
+      "properties": {
+        "op": {
+          "type": "string",
+          "enum": [
+            "create_raster_layer",
+            "duplicate_active_layer",
+            "set_active_layer_props",
+            "merge_down",
+            "clear_active_layer",
+            "fill_active_layer",
+            "apply_filter_pipeline",
+            "select_tool",
+            "apply_brush_preset",
+            "set_color",
+            "set_secondary_color",
+            "set_layer_paper_texture",
+            "deselect",
+            "invert_selection",
+            "dry_wet_media"
+          ]
+        }
+      }
+    },
+    "actionDef": {
+      "type": "object",
+      "required": ["id", "label", "kind"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "label": { "type": "string", "minLength": 1 },
+        "description": { "type": "string", "default": "" },
+        "category": { "type": "string" },
+        "params": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/paramSpec" }
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["apply_brush_preset", "filter_pipeline", "command_macro"]
+        },
+        "brushId": { "type": "string" },
+        "brush": { "$ref": "#/$defs/brushPreset" },
+        "filters": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/filterStep" }
+        },
+        "steps": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/macroStep" }
+        }
+      }
+    }
+  }
+}

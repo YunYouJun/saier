@@ -21,7 +21,7 @@ use saier_studio::controller::{
 use saier_studio::filters::{poster_gradient_map_spec, GRADIENT_MAP_PRESETS};
 use saier_studio::i18n::Locale;
 use saier_studio::keymap::{KeyChord, KeyCodeName, KeyCommand, KeymapPreset};
-use saier_studio::plugin::PluginCapability;
+use saier_studio::plugin::{PluginCapability, PluginParamKind};
 use saier_studio::prefs::{
     DockSide, FloatingPanelRect, SplitViewMode, StudioPanelId, StylusBackendPref, WorkspacePreset,
 };
@@ -365,10 +365,32 @@ pub struct MacWorkspaceLayout {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct MacPluginParamOptionView {
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MacPluginParamView {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub kind: String,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub step: Option<f64>,
+    pub unit: Option<String>,
+    pub options: Vec<MacPluginParamOptionView>,
+    pub default_value: serde_json::Value,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct MacPluginActionView {
     pub id: String,
     pub label: String,
     pub description: String,
+    pub category: Option<String>,
+    pub params: Vec<MacPluginParamView>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -380,7 +402,43 @@ pub struct MacPluginView {
     pub description: String,
     pub capabilities: Vec<String>,
     pub enabled: bool,
+    pub source: String,
+    pub install_path: Option<String>,
+    pub sha256: Option<String>,
+    pub theme_ids: Vec<String>,
+    pub brush_count: usize,
+    pub texture_count: usize,
     pub actions: Vec<MacPluginActionView>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MacPluginLoadErrorView {
+    pub path: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MacComponentView {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub state: String,
+    pub version: Option<String>,
+    pub previous_version: Option<String>,
+    pub can_rollback: bool,
+    pub resolved_path: Option<String>,
+    pub managed: bool,
+    pub sha256: Option<String>,
+    pub progress_bytes: Option<u64>,
+    pub total_bytes: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MacThemeItemView {
+    pub id: String,
+    pub name: String,
+    pub is_dark: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -669,6 +727,12 @@ pub struct MacStudioSnapshot {
     pub has_dryable_wet_media: bool,
     pub workspace_layout: MacWorkspaceLayout,
     pub plugins: Vec<MacPluginView>,
+    pub plugin_errors: Vec<MacPluginLoadErrorView>,
+    pub plugins_dir: String,
+    pub components: Vec<MacComponentView>,
+    pub components_dir: String,
+    pub available_themes: Vec<MacThemeItemView>,
+    pub active_theme_canvas_backdrop: [u8; 4],
     pub update: MacUpdateView,
 }
 
@@ -1744,10 +1808,42 @@ pub enum MacStudioCommand {
     RunPluginAction {
         plugin_id: String,
         action_id: String,
+        #[serde(default)]
+        params: serde_json::Value,
     },
     TogglePluginEnabled {
         plugin_id: String,
     },
+    InstallPlugin {
+        path: String,
+    },
+    UninstallPlugin {
+        plugin_id: String,
+    },
+    ReloadPlugins,
+    ExportStarterPlugin {
+        path: String,
+    },
+    RevealPluginsDir,
+    SelectTheme {
+        theme_id: String,
+    },
+    RefreshComponents,
+    InstallComponentFromPath {
+        component_id: String,
+        path: String,
+        version: String,
+        #[serde(default)]
+        sha256: Option<String>,
+    },
+    RollbackComponent {
+        component_id: String,
+    },
+    UninstallComponent {
+        component_id: String,
+    },
+    CancelComponentJob,
+    RevealComponentsDir,
 }
 
 /// Projects [`StudioViewModel`] and controller state into a [`MacStudioSnapshot`].
@@ -2371,39 +2467,115 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
                 .collect(),
         },
         plugins: vm
-            .plugins
+            .plugin_records
             .into_iter()
-            .map(|(manifest, enabled)| MacPluginView {
-                id: manifest.id,
-                name: manifest.name,
-                version: manifest.version,
-                author: manifest.author,
-                description: manifest.description,
-                capabilities: manifest
-                    .capabilities
-                    .into_iter()
-                    .map(|cap| {
-                        match cap {
-                            PluginCapability::RasterFilter => "raster_filter",
-                            PluginCapability::BrushPack => "brush_pack",
-                            PluginCapability::ThemePack => "theme_pack",
-                            PluginCapability::CommandMacro => "command_macro",
-                        }
-                        .to_owned()
-                    })
-                    .collect(),
-                enabled,
-                actions: manifest
-                    .actions
-                    .into_iter()
-                    .map(|act| MacPluginActionView {
-                        id: act.id,
-                        label: act.label,
-                        description: act.description,
-                    })
-                    .collect(),
+            .map(|rec| {
+                let manifest = rec.manifest;
+                MacPluginView {
+                    id: manifest.id,
+                    name: manifest.name,
+                    version: manifest.version,
+                    author: manifest.author,
+                    description: manifest.description,
+                    capabilities: manifest
+                        .capabilities
+                        .into_iter()
+                        .map(|cap| {
+                            match cap {
+                                PluginCapability::RasterFilter => "raster_filter",
+                                PluginCapability::BrushPack => "brush_pack",
+                                PluginCapability::ThemePack => "theme_pack",
+                                PluginCapability::CommandMacro => "command_macro",
+                                PluginCapability::TexturePack => "texture_pack",
+                            }
+                            .to_owned()
+                        })
+                        .collect(),
+                    enabled: rec.enabled,
+                    source: rec.source.as_str().to_owned(),
+                    install_path: rec.install_path,
+                    sha256: rec.sha256,
+                    theme_ids: rec.theme_ids,
+                    brush_count: rec.brush_count,
+                    texture_count: rec.texture_count,
+                    actions: manifest
+                        .actions
+                        .into_iter()
+                        .map(|act| MacPluginActionView {
+                            id: act.id,
+                            label: act.label,
+                            description: act.description,
+                            category: act.category,
+                            params: act
+                                .params
+                                .into_iter()
+                                .map(|ps| MacPluginParamView {
+                                    id: ps.id,
+                                    label: ps.label,
+                                    description: ps.description,
+                                    kind: match ps.kind {
+                                        PluginParamKind::Number => "number",
+                                        PluginParamKind::Int => "int",
+                                        PluginParamKind::Bool => "bool",
+                                        PluginParamKind::Enum => "enum",
+                                        PluginParamKind::Color => "color",
+                                    }
+                                    .to_owned(),
+                                    min: ps.min,
+                                    max: ps.max,
+                                    step: ps.step,
+                                    unit: ps.unit,
+                                    options: ps
+                                        .options
+                                        .into_iter()
+                                        .map(|o| MacPluginParamOptionView {
+                                            value: o.value,
+                                            label: o.label,
+                                        })
+                                        .collect(),
+                                    default_value: ps.default_value,
+                                })
+                                .collect(),
+                        })
+                        .collect(),
+                }
             })
             .collect(),
+        plugin_errors: vm
+            .plugin_errors
+            .into_iter()
+            .map(|e| MacPluginLoadErrorView {
+                path: e.path,
+                message: e.message,
+            })
+            .collect(),
+        plugins_dir: vm.plugins_dir,
+        components: vm
+            .components
+            .into_iter()
+            .map(|c| MacComponentView {
+                id: c.id,
+                name: c.name,
+                description: c.description,
+                state: c.state.as_str().to_owned(),
+                version: c.version,
+                previous_version: c.previous_version,
+                can_rollback: c.can_rollback,
+                resolved_path: c.resolved_path,
+                managed: c.managed,
+                sha256: c.sha256,
+                progress_bytes: c.progress_bytes,
+                total_bytes: c.total_bytes,
+                error: c.error,
+            })
+            .collect(),
+        components_dir: vm.components_dir,
+        available_themes: vm
+            .available_themes
+            .into_iter()
+            .map(|(id, name, is_dark)| MacThemeItemView { id, name, is_dark })
+            .collect(),
+        active_theme_canvas_backdrop: vm.active_theme.canvas_backdrop,
         update: {
             let u = vm.update;
             let (status, info, version, installer_path, error, downloaded_bytes) = match &u.state {
@@ -3853,13 +4025,45 @@ pub fn apply_mac_command(
         MacStudioCommand::RunPluginAction {
             plugin_id,
             action_id,
+            params,
         } => StudioAction::RunPluginAction {
             plugin_id,
             action_id,
+            params,
         },
         MacStudioCommand::TogglePluginEnabled { plugin_id } => {
             StudioAction::TogglePluginEnabled(plugin_id)
         }
+        MacStudioCommand::InstallPlugin { path } => {
+            StudioAction::InstallPluginFromPath(PathBuf::from(path))
+        }
+        MacStudioCommand::UninstallPlugin { plugin_id } => StudioAction::UninstallPlugin(plugin_id),
+        MacStudioCommand::ReloadPlugins => StudioAction::ReloadPlugins,
+        MacStudioCommand::ExportStarterPlugin { path } => {
+            StudioAction::ExportStarterPluginTemplate(PathBuf::from(path))
+        }
+        MacStudioCommand::RevealPluginsDir => StudioAction::RevealPluginsDir,
+        MacStudioCommand::SelectTheme { theme_id } => StudioAction::SelectTheme(theme_id),
+        MacStudioCommand::RefreshComponents => StudioAction::RefreshComponents,
+        MacStudioCommand::InstallComponentFromPath {
+            component_id,
+            path,
+            version,
+            sha256,
+        } => StudioAction::InstallComponentFromPath {
+            component_id,
+            path: PathBuf::from(path),
+            version,
+            sha256,
+        },
+        MacStudioCommand::RollbackComponent { component_id } => {
+            StudioAction::RollbackComponent(component_id)
+        }
+        MacStudioCommand::UninstallComponent { component_id } => {
+            StudioAction::UninstallComponent(component_id)
+        }
+        MacStudioCommand::CancelComponentJob => StudioAction::CancelComponentJob,
+        MacStudioCommand::RevealComponentsDir => StudioAction::RevealComponentsDir,
     };
     ctrl.apply_action(action, vw, vh);
     true
@@ -5385,5 +5589,133 @@ mod tests {
         )
         .unwrap();
         assert!(apply_mac_command(&mut ctrl, pan_cmd, 1280.0, 720.0));
+    }
+
+    #[test]
+    fn plugin_lifecycle_parameterized_run_theme_and_component_roundtrip() {
+        let root = std::env::temp_dir().join(format!(
+            "saier-ffi-ext-comp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let prev = std::env::var_os("SAIER_APP_DATA_DIR");
+        std::env::set_var("SAIER_APP_DATA_DIR", &root);
+
+        let mut ctrl = test_controller();
+        let starter_path = root.join("starter.saierext");
+
+        // 1. Export starter .saierext & install
+        let exp: NativeStudioCommand = serde_json::from_value(serde_json::json!({
+            "type": "export_starter_plugin",
+            "path": starter_path.to_string_lossy()
+        }))
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, exp, 1280.0, 720.0));
+        assert!(starter_path.is_file());
+
+        let inst: NativeStudioCommand = serde_json::from_value(serde_json::json!({
+            "type": "install_plugin",
+            "path": starter_path.to_string_lossy()
+        }))
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, inst, 1280.0, 720.0));
+
+        let snap = build_snapshot(&ctrl, 1);
+        assert!(snap
+            .plugins
+            .iter()
+            .any(|p| p.id == "community.starter-pack" && p.source == "user_installed"));
+        assert!(snap
+            .available_themes
+            .iter()
+            .any(|t| t.id == "community_mist_slate"));
+
+        // 2. Select plugin theme
+        let sel_theme: NativeStudioCommand = serde_json::from_value(serde_json::json!({
+            "type": "select_theme",
+            "theme_id": "community_mist_slate"
+        }))
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, sel_theme, 1280.0, 720.0));
+        assert_eq!(
+            build_snapshot(&ctrl, 2).active_theme_id,
+            "community_mist_slate"
+        );
+
+        // 3. Run parameterized built-in macro (single undo)
+        let layers_before = build_snapshot(&ctrl, 2).layers.len();
+        let run_macro: NativeStudioCommand = serde_json::from_value(serde_json::json!({
+            "type": "run_plugin_action",
+            "plugin_id": "saier_workflow_macros",
+            "action_id": "setup_lineart_color_stack",
+            "params": { "shadow_opacity": 0.4 }
+        }))
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, run_macro, 1280.0, 720.0));
+        assert_eq!(build_snapshot(&ctrl, 3).layers.len(), layers_before + 3);
+        let undo_cmd: NativeStudioCommand =
+            serde_json::from_value(serde_json::json!({ "type": "undo" })).unwrap();
+        assert!(apply_mac_command(&mut ctrl, undo_cmd, 1280.0, 720.0));
+        assert_eq!(build_snapshot(&ctrl, 4).layers.len(), layers_before);
+
+        // 4. Uninstall plugin falls back theme cleanly
+        let uninst: NativeStudioCommand = serde_json::from_value(serde_json::json!({
+            "type": "uninstall_plugin",
+            "plugin_id": "community.starter-pack"
+        }))
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, uninst, 1280.0, 720.0));
+        assert_eq!(build_snapshot(&ctrl, 5).active_theme_id, "saier_dark");
+
+        // 5. Component local install -> upgrade -> rollback -> uninstall
+        let v1 = root.join("ff1");
+        let v2 = root.join("ff2");
+        std::fs::write(&v1, b"ff-v1").unwrap();
+        std::fs::write(&v2, b"ff-v2").unwrap();
+        let ic1: NativeStudioCommand = serde_json::from_value(serde_json::json!({
+            "type": "install_component_from_path",
+            "component_id": "ffmpeg",
+            "path": v1.to_string_lossy(),
+            "version": "7.0.0"
+        }))
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, ic1, 1280.0, 720.0));
+        let ic2: NativeStudioCommand = serde_json::from_value(serde_json::json!({
+            "type": "install_component_from_path",
+            "component_id": "ffmpeg",
+            "path": v2.to_string_lossy(),
+            "version": "7.1.0"
+        }))
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, ic2, 1280.0, 720.0));
+        let rb: NativeStudioCommand = serde_json::from_value(serde_json::json!({
+            "type": "rollback_component",
+            "component_id": "ffmpeg"
+        }))
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, rb, 1280.0, 720.0));
+        let comp_ff = build_snapshot(&ctrl, 6)
+            .components
+            .into_iter()
+            .find(|c| c.id == "ffmpeg")
+            .unwrap();
+        assert_eq!(comp_ff.version.as_deref(), Some("7.0.0"));
+        let rm_comp: NativeStudioCommand = serde_json::from_value(serde_json::json!({
+            "type": "uninstall_component",
+            "component_id": "ffmpeg"
+        }))
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, rm_comp, 1280.0, 720.0));
+
+        if let Some(p) = prev {
+            std::env::set_var("SAIER_APP_DATA_DIR", p);
+        } else {
+            std::env::remove_var("SAIER_APP_DATA_DIR");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

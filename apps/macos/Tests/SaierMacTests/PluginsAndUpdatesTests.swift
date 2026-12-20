@@ -535,4 +535,194 @@ final class PluginsAndUpdatesTests: XCTestCase {
             )
         )
     }
+
+    func testLegacySnapshotWithoutD20ExtensionAndParityFieldsDecodesCleanly() throws {
+        try withIsolatedEnvironment {
+            let model = StudioModel()
+            defer { model.shutdown() }
+            let handle = try XCTUnwrap(model.activeHandle)
+            let cStr = try XCTUnwrap(saier_studio_copy_state_json(handle))
+            defer { saier_studio_free_string(cStr) }
+            let rawData = Data(String(cString: cStr).utf8)
+            var dict = try XCTUnwrap(JSONSerialization.jsonObject(with: rawData) as? [String: Any])
+            for key in [
+                "plugin_errors",
+                "plugins_dir",
+                "components",
+                "components_dir",
+                "available_themes",
+                "active_theme_canvas_backdrop",
+            ] {
+                dict.removeValue(forKey: key)
+            }
+            if var plugins = dict["plugins"] as? [[String: Any]] {
+                for i in plugins.indices {
+                    plugins[i].removeValue(forKey: "source")
+                    plugins[i].removeValue(forKey: "install_path")
+                    plugins[i].removeValue(forKey: "sha256")
+                    plugins[i].removeValue(forKey: "theme_ids")
+                    plugins[i].removeValue(forKey: "brush_count")
+                    plugins[i].removeValue(forKey: "texture_count")
+                    if var actions = plugins[i]["actions"] as? [[String: Any]] {
+                        for j in actions.indices {
+                            actions[j].removeValue(forKey: "category")
+                            actions[j].removeValue(forKey: "params")
+                        }
+                        plugins[i]["actions"] = actions
+                    }
+                }
+                dict["plugins"] = plugins
+            }
+            if var recent = dict["recent_artworks"] as? [[String: Any]] {
+                for i in recent.indices {
+                    recent[i].removeValue(forKey: "parent_dir")
+                    recent[i].removeValue(forKey: "parent_exists")
+                }
+                dict["recent_artworks"] = recent
+            }
+            let legacyData = try JSONSerialization.data(withJSONObject: dict)
+            let decoded = try JSONDecoder().decode(MacStudioSnapshot.self, from: legacyData)
+            XCTAssertTrue(decoded.pluginErrors.isEmpty)
+            XCTAssertTrue(decoded.components.isEmpty)
+            XCTAssertTrue(decoded.availableThemes.isEmpty)
+            XCTAssertNil(decoded.activeThemeCanvasBackdrop)
+            XCTAssertTrue(decoded.plugins.allSatisfy { $0.source == "builtin" })
+        }
+    }
+
+    func testExtensionInstallRunMacroThemeRollbackAndPersistAcrossRelaunch() throws {
+        try withIsolatedEnvironment(disablePrefs: false) {
+            let appDataDir = URL(
+                fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["SAIER_APP_DATA_DIR"])
+            )
+            let starterURL = appDataDir.appendingPathComponent("starter.saierext")
+
+            let model = StudioModel()
+            model.exportStarterPlugin(to: starterURL.path)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: starterURL.path))
+
+            model.installPluginFromPath(starterURL.path)
+            XCTAssertTrue(model.snapshot.plugins.contains(where: {
+                $0.id == "community.starter-pack" && $0.isUserInstalled
+            }))
+            XCTAssertTrue(model.snapshot.availableThemes.contains(where: {
+                $0.id == "community_mist_slate"
+            }))
+
+            // Run parameterized built-in macro and verify single-step undo.
+            let initialLayerCount = model.snapshot.layers.count
+            model.runPluginAction(
+                pluginId: "saier_workflow_macros",
+                actionId: "setup_lineart_color_stack",
+                params: ["shadow_opacity": 0.4]
+            )
+            XCTAssertEqual(model.snapshot.layers.count, initialLayerCount + 3)
+            model.undo()
+            XCTAssertEqual(model.snapshot.layers.count, initialLayerCount)
+
+            // Select plugin theme, toggle plugin off across windows -> falls back cleanly and persists across relaunch.
+            let registry = WorkspaceRegistry()
+            let winA = UUID()
+            let winB = UUID()
+            let sibling = StudioModel()
+            registry.register(id: winA, model: model)
+            registry.register(id: winB, model: sibling)
+            sibling.reloadPlugins()
+
+            model.selectTheme("community_mist_slate")
+            XCTAssertEqual(model.snapshot.activeThemeId, "community_mist_slate")
+            registry.togglePluginEnabledAll("community.starter-pack")
+            XCTAssertEqual(model.snapshot.activeThemeId, "saier_dark")
+            XCTAssertEqual(
+                sibling.snapshot.plugins.first(where: { $0.id == "community.starter-pack" })?.enabled,
+                false,
+                "sibling window must pick up persisted disabled_plugins on reload"
+            )
+            registry.unregister(id: winA)
+            registry.unregister(id: winB)
+
+            let reopened = StudioModel()
+            defer { reopened.shutdown() }
+            let ext = try XCTUnwrap(reopened.snapshot.plugins.first(where: {
+                $0.id == "community.starter-pack"
+            }))
+            XCTAssertFalse(ext.enabled, "disabled plugin state must persist across relaunch")
+
+            reopened.uninstallPlugin("community.starter-pack")
+            XCTAssertFalse(reopened.snapshot.plugins.contains(where: {
+                $0.id == "community.starter-pack"
+            }))
+        }
+    }
+
+    func testComponentLifecycleAndWinUIParityMethodsOnMac() throws {
+        try withIsolatedEnvironment {
+            let appDataDir = URL(
+                fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["SAIER_APP_DATA_DIR"])
+            )
+            let v1 = appDataDir.appendingPathComponent("ff1")
+            let v2 = appDataDir.appendingPathComponent("ff2")
+            try Data("ff-v1".utf8).write(to: v1)
+            try Data("ff-v2".utf8).write(to: v2)
+
+            let model = StudioModel()
+            defer { model.shutdown() }
+
+            model.installComponentFromPath(componentId: "ffmpeg", path: v1.path, version: "7.0.0")
+            model.installComponentFromPath(componentId: "ffmpeg", path: v2.path, version: "7.1.0")
+            var ff = try XCTUnwrap(model.snapshot.components.first(where: { $0.id == "ffmpeg" }))
+            XCTAssertEqual(ff.version, "7.1.0")
+            XCTAssertTrue(ff.canRollback)
+
+            model.rollbackComponent("ffmpeg")
+            ff = try XCTUnwrap(model.snapshot.components.first(where: { $0.id == "ffmpeg" }))
+            XCTAssertEqual(ff.version, "7.0.0")
+
+            model.uninstallComponent("ffmpeg")
+            ff = try XCTUnwrap(model.snapshot.components.first(where: { $0.id == "ffmpeg" }))
+            XCTAssertFalse(ff.managed)
+
+            // Verify origin/main parity methods & Navigator coordinate mapping helper.
+            model.setToolStripSide("right")
+            XCTAssertEqual(model.snapshot.workspaceLayout.toolStripSide, "right")
+            model.setToolStripSide("left")
+            XCTAssertEqual(model.snapshot.workspaceLayout.toolStripSide, "left")
+
+            let oldFile = appDataDir.appendingPathComponent("old.saier")
+            let newFile = appDataDir.appendingPathComponent("moved.saier")
+            try Data("saier".utf8).write(to: newFile)
+            model.saveProject(to: oldFile.path)
+            try? FileManager.default.removeItem(at: oldFile)
+            model.syncFromEngine(force: true)
+            model.relocateRecentArtwork(oldPath: oldFile.path, newPath: newFile.path)
+            XCTAssertTrue(model.snapshot.recentArtworks.contains(where: {
+                $0.path == newFile.path && $0.exists
+            }))
+
+            let wBefore = model.snapshot.canvasWidth
+            let hBefore = model.snapshot.canvasHeight
+            model.resizeCanvas(width: 400, height: 200, anchorCenter: true)
+            model.rotateCanvasDocument90Cw()
+            XCTAssertEqual(model.snapshot.canvasWidth, 200)
+            XCTAssertEqual(model.snapshot.canvasHeight, 400)
+            model.undo()
+            XCTAssertEqual(model.snapshot.canvasWidth, 400)
+            XCTAssertEqual(model.snapshot.canvasHeight, 200)
+            model.undo()
+            XCTAssertEqual(model.snapshot.canvasWidth, wBefore)
+            XCTAssertEqual(model.snapshot.canvasHeight, hBefore)
+
+            // Navigator letterboxed fit coordinate mapping.
+            let mapped = try XCTUnwrap(
+                NavigatorPanelView.docPoint(
+                    for: CGPoint(x: 100, y: 50),
+                    in: CGSize(width: 200, height: 100),
+                    canvasSize: CGSize(width: 1000, height: 1000)
+                )
+            )
+            XCTAssertEqual(mapped.x, 500, accuracy: 0.5)
+            XCTAssertEqual(mapped.y, 500, accuracy: 0.5)
+            model.panToDocPoint(x: mapped.x, y: mapped.y)
+        }
+    }
 }

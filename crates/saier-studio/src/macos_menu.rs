@@ -653,6 +653,7 @@ pub fn resolve_menu_command(
         } => Some(StudioAction::RunPluginAction {
             plugin_id,
             action_id,
+            params: serde_json::Value::Object(Default::default()),
         }),
 
         NativeMenuCommand::ZoomIn => Some(StudioAction::ZoomBy(1.25)),

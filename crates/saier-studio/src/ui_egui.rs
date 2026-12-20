@@ -234,6 +234,8 @@ pub struct UiRuntimeState {
     #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub show_menu_mnemonics: bool,
     pub pending_psd_export_confirm: bool,
+    pub pending_plugin_action: Option<(String, String, serde_json::Map<String, serde_json::Value>)>,
+    pub component_install_version_input: String,
 }
 
 impl Default for UiRuntimeState {
@@ -312,6 +314,8 @@ impl Default for UiRuntimeState {
             open_menu_mnemonic: None,
             show_menu_mnemonics: false,
             pending_psd_export_confirm: false,
+            pending_plugin_action: None,
+            component_install_version_input: "7.1.0".to_owned(),
         }
     }
 }
@@ -1116,7 +1120,7 @@ pub fn render_ui(
             render_actions_popover(&ctx, &p, vm, state, &mut actions);
         }
         ActivePopover::PluginsAndKeys => {
-            render_plugins_keys_popover(&ctx, &p, vm, &mut actions);
+            render_plugins_keys_popover(&ctx, &p, vm, state, &mut actions);
         }
         ActivePopover::BlenderBridge => {
             render_blender_bridge_popover(&ctx, &p, vm, &mut actions);
@@ -10140,6 +10144,7 @@ fn render_plugins_keys_popover(
     ctx: &egui::Context,
     p: &ThemePalette,
     vm: &StudioViewModel,
+    state: &mut UiRuntimeState,
     actions: &mut Vec<StudioAction>,
 ) {
     let loc = vm.locale;
@@ -10389,75 +10394,353 @@ fn render_plugins_keys_popover(
                         ui.add_space(6.0);
                         ui.separator();
 
-                        // 3. Plugins
-                        ui.label(
-                            RichText::new(loc.pick("内置插件扩展机制", "Extensions & Filters"))
-                                .size(11.5)
-                                .color(p.accent),
-                        );
-                        for (manifest, enabled) in &vm.plugins {
+                        // 3. Extensions (.saierext) & First-Party On-Demand Components (ADR D20)
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(loc.pick("扩展插件 (.saierext)", "Extensions (.saierext)"))
+                                    .size(11.5)
+                                    .color(p.accent),
+                            );
+                            if ui
+                                .button(RichText::new(loc.pick("安装扩展…", "Install…")).size(10.5))
+                                .clicked()
+                            {
+                                if let Some(path) = saier_studio::native_dialog::pick_open_file(
+                                    loc.pick("选择 .saierext 扩展包", "Select .saierext Extension"),
+                                    &["saierext", "json", "zip"],
+                                ) {
+                                    actions.push(StudioAction::InstallPluginFromPath(path));
+                                }
+                            }
+                            if ui
+                                .button(RichText::new(loc.pick("重载", "Reload")).size(10.5))
+                                .clicked()
+                            {
+                                actions.push(StudioAction::ReloadPlugins);
+                            }
+                            if ui
+                                .button(RichText::new(loc.pick("打开目录", "Open Folder")).size(10.5))
+                                .clicked()
+                            {
+                                actions.push(StudioAction::RevealPluginsDir);
+                            }
+                            if ui
+                                .button(RichText::new(loc.pick("导出模板…", "Starter…")).size(10.5))
+                                .clicked()
+                            {
+                                if let Some(path) = saier_studio::native_dialog::pick_save_file(
+                                    loc.pick("导出示例 .saierext 扩展", "Export Starter .saierext"),
+                                    "starter-pack.saierext",
+                                    &["saierext"],
+                                ) {
+                                    actions.push(StudioAction::ExportStarterPluginTemplate(path));
+                                }
+                            }
+                        });
+                        if !vm.plugin_errors.is_empty() {
                             ui.add_space(4.0);
                             card_frame(p, 8).show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&manifest.name).strong().size(11.5),
-                                            )
-                                            .truncate(),
-                                        );
-                                        ui.label(
-                                            RichText::new(format!("v{}", manifest.version))
-                                                .monospace()
-                                                .size(10.0)
-                                                .color(p.text_muted),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                let mut on = *enabled;
-                                                if toggle_switch(
-                                                    ui,
-                                                    p,
-                                                    &mut on,
-                                                    loc.pick("启用", "Enable"),
-                                                )
-                                                .changed()
-                                                {
-                                                    actions.push(
-                                                        StudioAction::TogglePluginEnabled(
-                                                            manifest.id.clone(),
-                                                        ),
-                                                    );
-                                                }
-                                            },
-                                        );
-                                    });
+                                ui.label(
+                                    RichText::new(loc.pick("扩展加载错误", "Extension Load Errors"))
+                                        .strong()
+                                        .size(10.5)
+                                        .color(egui::Color32::from_rgb(0xd9, 0x77, 0x06)),
+                                );
+                                for err in &vm.plugin_errors {
                                     ui.label(
-                                        RichText::new(&manifest.description)
-                                            .size(10.5)
+                                        RichText::new(format!("{}: {}", err.path, err.message))
+                                            .size(10.0)
                                             .color(p.text_muted),
                                     );
-                                    ui.add_space(4.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        for act in &manifest.actions {
-                                            if ui
-                                                .add_enabled(
-                                                    *enabled,
-                                                    egui::Button::new(
-                                                        RichText::new(&act.label).size(10.5),
-                                                    ),
-                                                )
-                                                .on_hover_text(&act.description)
-                                                .clicked()
+                                }
+                            });
+                        }
+                        for rec in &vm.plugin_records {
+                            let manifest = &rec.manifest;
+                            let enabled = rec.enabled;
+                            let is_user =
+                                rec.source == saier_studio::plugin::PluginSource::UserInstalled;
+                            ui.add_space(4.0);
+                            card_frame(p, 8).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&manifest.name).strong().size(11.5),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("v{}", manifest.version))
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(p.text_muted),
+                                    );
+                                    ui.label(
+                                        RichText::new(if is_user {
+                                            loc.pick("[已安装]", "[Installed]")
+                                        } else {
+                                            loc.pick("[内置]", "[Built-in]")
+                                        })
+                                        .size(9.5)
+                                        .color(p.text_muted),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let mut on = enabled;
+                                            if toggle_switch(
+                                                ui,
+                                                p,
+                                                &mut on,
+                                                loc.pick("启用", "Enable"),
+                                            )
+                                            .changed()
                                             {
+                                                actions.push(StudioAction::TogglePluginEnabled(
+                                                    manifest.id.clone(),
+                                                ));
+                                            }
+                                            if is_user
+                                                && ui
+                                                    .button(
+                                                        RichText::new(loc.pick("卸载", "Remove"))
+                                                            .size(10.0),
+                                                    )
+                                                    .clicked()
+                                            {
+                                                actions.push(StudioAction::UninstallPlugin(
+                                                    manifest.id.clone(),
+                                                ));
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.label(
+                                    RichText::new(&manifest.description)
+                                        .size(10.5)
+                                        .color(p.text_muted),
+                                );
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    for act in &manifest.actions {
+                                        let label = if act.params.is_empty() {
+                                            act.label.clone()
+                                        } else {
+                                            format!("{}…", act.label)
+                                        };
+                                        if ui
+                                            .add_enabled(
+                                                enabled,
+                                                egui::Button::new(RichText::new(label).size(10.5)),
+                                            )
+                                            .on_hover_text(&act.description)
+                                            .clicked()
+                                        {
+                                            if act.params.is_empty() {
                                                 actions.push(StudioAction::RunPluginAction {
                                                     plugin_id: manifest.id.clone(),
                                                     action_id: act.id.clone(),
+                                                    params: serde_json::Value::Object(
+                                                        Default::default(),
+                                                    ),
+                                                });
+                                            } else {
+                                                let mut defaults = serde_json::Map::new();
+                                                for ps in &act.params {
+                                                    defaults.insert(
+                                                        ps.id.clone(),
+                                                        ps.default_value.clone(),
+                                                    );
+                                                }
+                                                state.pending_plugin_action = Some((
+                                                    manifest.id.clone(),
+                                                    act.id.clone(),
+                                                    defaults,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                        }
+
+                        if let Some((pid, aid, mut param_map)) =
+                            state.pending_plugin_action.clone()
+                        {
+                            if let Some(act_spec) = vm
+                                .plugin_records
+                                .iter()
+                                .find(|r| r.manifest.id == pid)
+                                .and_then(|r| r.manifest.actions.iter().find(|a| a.id == aid))
+                            {
+                                ui.add_space(6.0);
+                                card_frame(p, 8).show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{} — {}", loc.pick("参数", "Parameters"), act_spec.label))
+                                            .strong()
+                                            .size(11.0),
+                                    );
+                                    for ps in &act_spec.params {
+                                        let entry = param_map
+                                            .entry(ps.id.clone())
+                                            .or_insert_with(|| ps.default_value.clone());
+                                        match ps.kind {
+                                            saier_studio::plugin::PluginParamKind::Number => {
+                                                let mut v = entry.as_f64().unwrap_or(0.0);
+                                                let lo = ps.min.unwrap_or(0.0);
+                                                let hi = ps.max.unwrap_or(1.0);
+                                                ui.horizontal(|ui| {
+                                                    ui.label(RichText::new(&ps.label).size(10.5));
+                                                    if ui.add(egui::Slider::new(&mut v, lo..=hi)).changed() {
+                                                        *entry = serde_json::json!(v);
+                                                    }
+                                                });
+                                            }
+                                            saier_studio::plugin::PluginParamKind::Int => {
+                                                let mut v = entry.as_i64().unwrap_or(0);
+                                                let lo = ps.min.unwrap_or(0.0).round() as i64;
+                                                let hi = ps.max.unwrap_or(100.0).round() as i64;
+                                                ui.horizontal(|ui| {
+                                                    ui.label(RichText::new(&ps.label).size(10.5));
+                                                    if ui.add(egui::Slider::new(&mut v, lo..=hi)).changed() {
+                                                        *entry = serde_json::json!(v);
+                                                    }
+                                                });
+                                            }
+                                            saier_studio::plugin::PluginParamKind::Bool => {
+                                                let mut b = entry.as_bool().unwrap_or(false);
+                                                if ui.checkbox(&mut b, &ps.label).changed() {
+                                                    *entry = serde_json::Value::Bool(b);
+                                                }
+                                            }
+                                            saier_studio::plugin::PluginParamKind::Enum => {
+                                                let cur = entry.as_str().unwrap_or("").to_owned();
+                                                let mut next_val = cur.clone();
+                                                egui::ComboBox::from_id_salt(("ext_param", &pid, &aid, &ps.id))
+                                                    .selected_text(
+                                                        ps.options
+                                                            .iter()
+                                                            .find(|o| o.value == cur)
+                                                            .map_or(cur.as_str(), |o| o.label.as_str()),
+                                                    )
+                                                    .show_ui(ui, |ui| {
+                                                        for opt in &ps.options {
+                                                            ui.selectable_value(&mut next_val, opt.value.clone(), &opt.label);
+                                                        }
+                                                    });
+                                                if next_val != cur {
+                                                    *entry = serde_json::Value::String(next_val);
+                                                }
+                                            }
+                                            saier_studio::plugin::PluginParamKind::Color => {
+                                                let arr = entry.as_array();
+                                                let mut rgba = [
+                                                    arr.and_then(|a| a.first()).and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
+                                                    arr.and_then(|a| a.get(1)).and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
+                                                    arr.and_then(|a| a.get(2)).and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
+                                                    arr.and_then(|a| a.get(3)).and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
+                                                ];
+                                                ui.horizontal(|ui| {
+                                                    ui.label(RichText::new(&ps.label).size(10.5));
+                                                    if ui.color_edit_button_rgba_unmultiplied(&mut rgba).changed() {
+                                                        *entry = serde_json::json!(rgba);
+                                                    }
                                                 });
                                             }
                                         }
+                                    }
+                                    ui.horizontal(|ui| {
+                                        if ui.button(loc.pick("运行", "Run")).clicked() {
+                                            actions.push(StudioAction::RunPluginAction {
+                                                plugin_id: pid.clone(),
+                                                action_id: aid.clone(),
+                                                params: serde_json::Value::Object(param_map.clone()),
+                                            });
+                                            state.pending_plugin_action = None;
+                                        } else if ui.button(loc.pick("取消", "Cancel")).clicked() {
+                                            state.pending_plugin_action = None;
+                                        } else {
+                                            state.pending_plugin_action = Some((pid, aid, param_map));
+                                        }
                                     });
                                 });
+                            } else {
+                                state.pending_plugin_action = None;
+                            }
+                        }
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(loc.pick("按需组件 (FFmpeg / Blender)", "On-Demand Components"))
+                                    .size(11.5)
+                                    .color(p.accent),
+                            );
+                            if ui
+                                .button(RichText::new(loc.pick("刷新", "Refresh")).size(10.5))
+                                .clicked()
+                            {
+                                actions.push(StudioAction::RefreshComponents);
+                            }
+                            if ui
+                                .button(RichText::new(loc.pick("打开目录", "Open Folder")).size(10.5))
+                                .clicked()
+                            {
+                                actions.push(StudioAction::RevealComponentsDir);
+                            }
+                        });
+                        for comp in &vm.components {
+                            ui.add_space(4.0);
+                            card_frame(p, 8).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(&comp.name).strong().size(11.0));
+                                    ui.label(
+                                        RichText::new(comp.state.as_str())
+                                            .monospace()
+                                            .size(9.5)
+                                            .color(p.text_muted),
+                                    );
+                                    if let Some(ver) = &comp.version {
+                                        ui.label(RichText::new(format!("v{ver}")).monospace().size(9.5).color(p.text_muted));
+                                    }
+                                });
+                                ui.label(RichText::new(&comp.description).size(10.0).color(p.text_muted));
+                                if let Some(path) = &comp.resolved_path {
+                                    ui.label(RichText::new(path).monospace().size(9.5).color(p.text_muted));
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    if comp.state == saier_studio::components::ComponentState::Installing {
+                                        if ui.button(loc.pick("取消下载", "Cancel")).clicked() {
+                                            actions.push(StudioAction::CancelComponentJob);
+                                        }
+                                    } else {
+                                        if ui.button(RichText::new(loc.pick("从本地包安装…", "Install File…")).size(10.0)).clicked() {
+                                            if let Some(path) = saier_studio::native_dialog::pick_open_file(
+                                                &format!("Install {}", comp.name),
+                                                &["exe", "bin", "app"],
+                                            ) {
+                                                actions.push(StudioAction::InstallComponentFromPath {
+                                                    component_id: comp.id.clone(),
+                                                    path,
+                                                    version: state.component_install_version_input.clone(),
+                                                    sha256: None,
+                                                });
+                                            }
+                                        }
+                                        if comp.can_rollback
+                                            && ui.button(RichText::new(loc.pick("回滚", "Rollback")).size(10.0)).clicked()
+                                        {
+                                            actions.push(StudioAction::RollbackComponent(comp.id.clone()));
+                                        }
+                                        if comp.managed
+                                            && ui.button(RichText::new(loc.pick("卸载", "Uninstall")).size(10.0)).clicked()
+                                        {
+                                            actions.push(StudioAction::UninstallComponent(comp.id.clone()));
+                                        }
+                                    }
+                                });
+                            });
                         }
                     });
             });

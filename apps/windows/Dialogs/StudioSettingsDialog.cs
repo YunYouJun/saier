@@ -137,11 +137,60 @@ internal static class StudioSettingsDialog
         }
         puPanel.Children.Add(uBtns);
         puPanel.Children.Add(new TextBlock { Text = $"已加载插件 ({snap.Plugins.Count})", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 6, 0, 0) });
+        var pBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var pInstall = new Button { Content = "安装 .saierext…" };
+        pInstall.Click += async (_, _) =>
+        {
+            string? path = await FileDialogService.PickOpenFileAsync(owner, [".saierext", ".json", ".zip"]);
+            if (path is not null) session.InstallPlugin(path);
+        };
+        var pReload = new Button { Content = "重载插件" };
+        pReload.Click += (_, _) => session.ReloadPlugins();
+        var pDir = new Button { Content = "打开插件目录" };
+        pDir.Click += (_, _) => session.RevealPluginsDir();
+        pBtns.Children.Add(pInstall);
+        pBtns.Children.Add(pReload);
+        pBtns.Children.Add(pDir);
+        puPanel.Children.Add(pBtns);
         foreach (var pl in snap.Plugins)
         {
-            var sw = new ToggleSwitch { Header = $"{pl.Name} v{pl.Version}", IsOn = pl.Enabled };
+            var row = new StackPanel { Spacing = 4 };
+            var sw = new ToggleSwitch { Header = $"{pl.Name} v{pl.Version} ({(pl.Source == "user_installed" ? "已安装" : "内置")})", IsOn = pl.Enabled };
             sw.Toggled += (_, _) => session.TogglePluginEnabled(pl.Id);
-            puPanel.Children.Add(sw);
+            row.Children.Add(sw);
+            if (pl.Source == "user_installed")
+            {
+                var rm = new Button { Content = "卸载", FontSize = 11 };
+                rm.Click += (_, _) => session.UninstallPlugin(pl.Id);
+                row.Children.Add(rm);
+            }
+            puPanel.Children.Add(row);
+        }
+        if (snap.Components.Count > 0)
+        {
+            puPanel.Children.Add(new TextBlock { Text = "按需组件 (FFmpeg / Blender)", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 8, 0, 0) });
+            foreach (var comp in snap.Components)
+            {
+                var cRow = new StackPanel { Spacing = 2 };
+                cRow.Children.Add(new TextBlock { Text = $"{comp.Name} · {comp.State}{(comp.Version is not null ? $" v{comp.Version}" : "")}", FontSize = 12 });
+                if (comp.ResolvedPath is not null)
+                    cRow.Children.Add(new TextBlock { Text = comp.ResolvedPath, Opacity = 0.65, FontSize = 11 });
+                var cBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+                if (comp.CanRollback)
+                {
+                    var rb = new Button { Content = "回滚", FontSize = 11 };
+                    rb.Click += (_, _) => session.RollbackComponent(comp.Id);
+                    cBtns.Children.Add(rb);
+                }
+                if (comp.Managed)
+                {
+                    var un = new Button { Content = "卸载", FontSize = 11 };
+                    un.Click += (_, _) => session.UninstallComponent(comp.Id);
+                    cBtns.Children.Add(un);
+                }
+                if (cBtns.Children.Count > 0) cRow.Children.Add(cBtns);
+                puPanel.Children.Add(cRow);
+            }
         }
         pivot.Items.Add(new PivotItem { Header = "插件与更新", Content = puPanel });
 

@@ -1220,6 +1220,7 @@ dependencies = [
  "base64",
  "egui",
  "egui-wgpu",
+ "flate2",
  "png",
  "pollster",
  "saier-brush",

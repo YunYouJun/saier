@@ -533,6 +533,24 @@ pub fn default_app_bin_dir() -> PathBuf {
     std::env::temp_dir().join("saier-studio-bin")
 }
 
+static MANAGED_FFMPEG_BIN_DIR: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> =
+    std::sync::OnceLock::new();
+
+/// Registers (or clears) the app-managed component bin directory consulted first by [`find_ffmpeg`].
+pub fn set_managed_ffmpeg_bin_dir(dir: Option<PathBuf>) {
+    let cell = MANAGED_FFMPEG_BIN_DIR.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        *guard = dir;
+    }
+}
+
+/// Returns the currently registered app-managed FFmpeg component bin directory, if any.
+#[must_use]
+pub fn managed_ffmpeg_bin_dir() -> Option<PathBuf> {
+    let cell = MANAGED_FFMPEG_BIN_DIR.get_or_init(|| std::sync::Mutex::new(None));
+    cell.lock().ok().and_then(|g| g.clone())
+}
+
 /// Searches for a working `ffmpeg` executable in app-managed, bundled, common OS paths, and `PATH`.
 #[must_use]
 pub fn find_ffmpeg(custom_bin_dir: Option<&Path>) -> Option<PathBuf> {
@@ -544,6 +562,9 @@ pub fn find_ffmpeg(custom_bin_dir: Option<&Path>) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(dir) = custom_bin_dir {
         candidates.push(dir.join(exe_name));
+    }
+    if let Some(managed) = managed_ffmpeg_bin_dir() {
+        candidates.push(managed.join(exe_name));
     }
     candidates.push(default_app_bin_dir().join(exe_name));
 

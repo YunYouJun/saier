@@ -227,6 +227,36 @@ final class WorkspaceRegistry {
         }
     }
 
+    func selectThemeAll(_ themeId: String) {
+        for id in windowOrder {
+            windows[id]?.selectTheme(themeId)
+        }
+        floatingPanels.syncWithActiveModel()
+    }
+
+    func togglePluginEnabledAll(_ pluginId: String) {
+        var iterator = windowOrder.makeIterator()
+        guard let firstId = iterator.next(), let first = windows[firstId] else { return }
+        first.togglePluginEnabled(pluginId)
+        while let id = iterator.next() {
+            windows[id]?.reloadPlugins()
+        }
+        floatingPanels.syncWithActiveModel()
+    }
+
+    func reloadPluginsAll() {
+        for id in windowOrder {
+            windows[id]?.reloadPlugins()
+        }
+        floatingPanels.syncWithActiveModel()
+    }
+
+    func refreshComponentsAll() {
+        for id in windowOrder {
+            windows[id]?.refreshComponents()
+        }
+    }
+
     func setSyncLibraryDirAll(_ path: String?) {
         // Persist in one window (writes shared library/prefs), then update siblings without overwriting prefs.
         var iterator = windowOrder.makeIterator()

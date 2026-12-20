@@ -81,6 +81,7 @@ use crate::blender_runtime::{self, BlenderInstallation};
 use crate::bridge::{
     configured_bridge_port, BridgeDecodedSync, BridgeExportSnapshot, BridgePassKind, BridgeServer,
 };
+use crate::components::{ComponentManager, ComponentStatusView};
 use crate::cursor::{
     should_draw_brush_ring, BrushCursorSpec, BrushRingKind, CanvasCursorInput, CanvasNavState,
     TransformHoverZone,
@@ -97,21 +98,26 @@ use crate::filters::{
     normalize_gradient_stops, poster_gradient_map_spec,
 };
 use crate::i18n::{
-    key_command_label, keymap_preset_label, plugin_action_description, plugin_action_label,
-    plugin_description, plugin_name, texture_label, theme_display_name, tool_label, Locale,
+    component_description, key_command_label, keymap_preset_label, plugin_action_description,
+    plugin_action_label, plugin_description, plugin_name, texture_label, theme_display_name,
+    tool_label, Locale,
 };
 use crate::keymap::{KeyChord, KeyCodeName, KeyCommand, KeymapPreset, KeymapRegistry};
 use crate::native_dialog::{open_external_url, pick_save_file, reveal_path_in_file_manager};
 use crate::perspective::{
     compute_perspective_guide, split_rgba_by_depth_map, CameraSpec, PerspectiveGuide,
 };
-use crate::plugin::{register_builtin_plugins, PluginHost, PluginManifest, PluginRegistry};
+use crate::plugin::{
+    install_package_from_path, make_layer_paper_texture, register_builtin_plugins,
+    uninstall_plugin, write_starter_extension_template, PluginControllerEffect, PluginHost,
+    PluginLoadError, PluginManifest, PluginRecordInfo, PluginRegistry,
+};
 use crate::prefs::{
-    autosave_dir, autosave_project_path, default_local_library_dir, recent_paths_equal,
-    recent_thumbnail_key, recent_thumbnails_dir, updates_cache_dir, ColorWheelStyle,
-    CustomWorkspacePreset, DockSide, FloatingPanelRect, PenButtonAction, RecentArtworkEntry,
-    SplitViewMode, StudioPanelId, StudioPreferences, StylusBackendPref, WindowGeometryPrefs,
-    WorkspaceLayout, WorkspacePreset,
+    autosave_dir, autosave_project_path, default_local_library_dir, plugins_dir,
+    recent_paths_equal, recent_thumbnail_key, recent_thumbnails_dir, themes_dir, updates_cache_dir,
+    ColorWheelStyle, CustomWorkspacePreset, DockSide, FloatingPanelRect, PenButtonAction,
+    RecentArtworkEntry, SplitViewMode, StudioPanelId, StudioPreferences, StylusBackendPref,
+    WindowGeometryPrefs, WorkspaceLayout, WorkspacePreset,
 };
 use crate::rulers::{
     apply_ruler_handle_drag, build_ruler_guide_rays_doc, compute_ruler_handles_doc,
@@ -824,6 +830,11 @@ pub struct StudioViewModel {
     pub keymap_snapshot: KeymapRegistry,
     pub tool_shortcuts: Vec<(ActiveTool, String)>,
     pub plugins: Vec<(PluginManifest, bool)>,
+    pub plugin_records: Vec<PluginRecordInfo>,
+    pub plugin_errors: Vec<PluginLoadError>,
+    pub plugins_dir: String,
+    pub components: Vec<ComponentStatusView>,
+    pub components_dir: String,
     pub perspective_overlay: PerspectiveOverlayViewModel,
     pub blender_bridge: BlenderBridgeViewModel,
     pub has_unsaved_changes: bool,
@@ -1317,8 +1328,32 @@ pub enum StudioAction {
     RunPluginAction {
         plugin_id: String,
         action_id: String,
+        params: serde_json::Value,
     },
     TogglePluginEnabled(String),
+    InstallPluginFromPath(PathBuf),
+    UninstallPlugin(String),
+    ReloadPlugins,
+    ExportStarterPluginTemplate(PathBuf),
+    RevealPluginsDir,
+    RefreshComponents,
+    InstallComponentFromPath {
+        component_id: String,
+        path: PathBuf,
+        version: String,
+        sha256: Option<String>,
+    },
+    InstallComponentFromUrl {
+        component_id: String,
+        url: String,
+        version: String,
+        sha256: String,
+        total_bytes: Option<u64>,
+    },
+    RollbackComponent(String),
+    UninstallComponent(String),
+    CancelComponentJob,
+    RevealComponentsDir,
     TriggerDemoAiProposal,
     ProposalSetOpacity(f32),
     ProposalSetSplitMode(bool),
@@ -4181,6 +4216,8 @@ pub struct StudioController {
     themes: ThemeRegistry,
     keymap: KeymapRegistry,
     plugins: PluginRegistry,
+    components: ComponentManager,
+    disabled_plugins: Vec<String>,
     locale: Locale,
     status_message: String,
     pub telemetry: FrameTelemetry,
@@ -4735,10 +4772,13 @@ impl StudioController {
             themes: {
                 let mut reg = ThemeRegistry::new();
                 reg.load_from_dir("themes");
+                reg.load_from_dir(themes_dir());
                 reg
             },
             keymap: KeymapRegistry::default(),
             plugins: PluginRegistry::new(),
+            components: ComponentManager::new(),
+            disabled_plugins: Vec::new(),
             locale,
             status_message: locale
                 .pick("就绪 · 压感笔/鼠标作画", "Ready · Pen or Mouse to Paint")
@@ -7223,6 +7263,18 @@ impl StudioController {
         if self.poll_ai_cleanup_job() {
             changed = true;
         }
+        if let Some(comp_res) = self.components.poll() {
+            self.components.sync_global_ffmpeg_dir();
+            self.video_backend = detect_video_backend().0;
+            self.status_message = match comp_res {
+                Ok(msg) => msg,
+                Err(err) => format!(
+                    "{}: {err}",
+                    self.locale.pick("组件安装失败", "Component install failed")
+                ),
+            };
+            changed = true;
+        }
         changed
     }
 
@@ -8527,6 +8579,36 @@ impl StudioController {
                 (m, enabled)
             })
             .collect();
+        let plugin_records: Vec<PluginRecordInfo> = self
+            .plugins
+            .list_records()
+            .into_iter()
+            .map(|mut rec| {
+                let pid = rec.manifest.id.clone();
+                rec.manifest.name = plugin_name(self.locale, &pid, &rec.manifest.name);
+                rec.manifest.description =
+                    plugin_description(self.locale, &pid, &rec.manifest.description);
+                for act in &mut rec.manifest.actions {
+                    act.label = plugin_action_label(self.locale, &pid, &act.id, &act.label);
+                    act.description =
+                        plugin_action_description(self.locale, &pid, &act.id, &act.description);
+                }
+                rec
+            })
+            .collect();
+        let plugin_errors = self.plugins.load_errors().to_vec();
+        let plugins_dir_str = plugins_dir().to_string_lossy().into_owned();
+        let components: Vec<ComponentStatusView> = self
+            .components
+            .statuses()
+            .iter()
+            .cloned()
+            .map(|mut c| {
+                c.description = component_description(self.locale, &c.id, &c.description);
+                c
+            })
+            .collect();
+        let components_dir_str = self.components.root_dir().to_string_lossy().into_owned();
 
         let perspective_overlay = if let Some(guide) = &self.perspective_guide {
             PerspectiveOverlayViewModel {
@@ -9188,6 +9270,11 @@ impl StudioController {
             keymap_snapshot: self.keymap.clone(),
             tool_shortcuts,
             plugins,
+            plugin_records,
+            plugin_errors,
+            plugins_dir: plugins_dir_str,
+            components,
+            components_dir: components_dir_str,
             perspective_overlay,
             blender_bridge,
             has_unsaved_changes: self.has_unsaved_changes(),
@@ -11440,6 +11527,7 @@ impl StudioController {
             StudioAction::RunPluginAction {
                 plugin_id,
                 action_id,
+                params,
             } => {
                 self.clear_filter_preview();
                 let sel_clone = (!self.selection.is_empty()).then(|| self.selection.clone());
@@ -11448,34 +11536,26 @@ impl StudioController {
                     self.active_layer,
                     sel_clone.as_ref(),
                 );
-                let res = self.plugins.execute(&plugin_id, &action_id, &mut host);
+                let res = self
+                    .plugins
+                    .execute_with_params(&plugin_id, &action_id, &params, &mut host);
                 let staged_pack = host.pending_brush_pack();
+                let staged_effects = host.take_effects();
+                let final_active_layer = host.final_active_layer();
                 let committed = host.did_commit_tiles();
-                if let Some(pack) = staged_pack {
-                    let next_tool = match pack.tool_id {
-                        "watercolor" => ActiveTool::Watercolor,
-                        "pencil" => ActiveTool::Pencil,
-                        "marker" => ActiveTool::Marker,
-                        "airbrush" => ActiveTool::Airbrush,
-                        _ => ActiveTool::Pen,
-                    };
-                    if next_tool != self.tool {
-                        // Save the outgoing tool profile BEFORE mutating any brush fields.
-                        self.save_active_tool_profile();
-                        self.tool = next_tool;
-                        self.load_tool_profile(next_tool);
+                let committed_doc = host.did_commit_document();
+                if res.is_ok() {
+                    if let Some(new_active) = final_active_layer {
+                        self.active_layer = new_active;
                     }
-                    self.brush_texture = pack.texture;
-                    self.brush_texture_strength = pack.strength;
-                    if let Some(dil) = pack.dilution {
-                        self.watercolor_dilution = dil;
+                    if let Some(pack) = staged_pack {
+                        self.apply_plugin_brush_preset(pack);
                     }
-                    if let Some(per) = pack.persistence {
-                        self.watercolor_persistence = per;
+                    for eff in staged_effects {
+                        self.apply_plugin_controller_effect(eff);
                     }
-                    self.save_active_tool_profile();
                 }
-                if committed {
+                if committed || committed_doc {
                     self.committed_dirty = true;
                     self.refresh_layer_thumbnails();
                 }
@@ -11497,7 +11577,189 @@ impl StudioController {
                 }
             }
             StudioAction::TogglePluginEnabled(id) => {
-                self.plugins.toggle_enabled(&id);
+                let prev_dark = self.themes.active().is_dark;
+                if self.plugins.toggle_enabled(&id, &mut self.themes).is_some() {
+                    self.disabled_plugins = self.plugins.disabled_ids();
+                    self.sync_plugin_textures();
+                    let now_dark = self.themes.active().is_dark;
+                    if now_dark != prev_dark {
+                        self.dark_theme = now_dark;
+                    }
+                    self.save_user_preferences_if_loaded();
+                }
+            }
+            StudioAction::InstallPluginFromPath(path) => {
+                match install_package_from_path(&plugins_dir(), &path) {
+                    Ok((id, _, _)) => {
+                        self.reload_plugins_and_sync();
+                        self.status_message = format!(
+                            "{}: {id}",
+                            loc.pick("已安装扩展插件", "Installed extension")
+                        );
+                    }
+                    Err(err) => {
+                        self.status_message = format!(
+                            "{}: {err}",
+                            loc.pick("安装扩展失败", "Failed to install extension")
+                        );
+                    }
+                }
+            }
+            StudioAction::UninstallPlugin(id) => match uninstall_plugin(&plugins_dir(), &id) {
+                Ok(()) => {
+                    self.disabled_plugins.retain(|d| d != &id);
+                    self.reload_plugins_and_sync();
+                    self.save_user_preferences_if_loaded();
+                    self.status_message = format!(
+                        "{}: {id}",
+                        loc.pick("已卸载扩展插件", "Uninstalled extension")
+                    );
+                }
+                Err(err) => {
+                    self.status_message = format!(
+                        "{}: {err}",
+                        loc.pick("卸载扩展失败", "Failed to uninstall extension")
+                    );
+                }
+            },
+            StudioAction::ReloadPlugins => {
+                if self.prefs_loaded && std::env::var_os("SAIER_DISABLE_PREFS").is_none() {
+                    self.disabled_plugins = StudioPreferences::load().disabled_plugins;
+                }
+                self.reload_plugins_and_sync();
+                let err_count = self.plugins.load_errors().len();
+                self.status_message = if err_count == 0 {
+                    loc.pick("已重新加载全部扩展插件", "Reloaded all extensions")
+                        .to_owned()
+                } else {
+                    format!(
+                        "{} ({err_count})",
+                        loc.pick(
+                            "已重新加载扩展，部分失败",
+                            "Reloaded extensions with errors"
+                        )
+                    )
+                };
+            }
+            StudioAction::ExportStarterPluginTemplate(path) => {
+                match write_starter_extension_template(&path) {
+                    Ok(()) => {
+                        self.status_message = format!(
+                            "{}: {}",
+                            loc.pick("已导出示例扩展模板", "Exported starter extension"),
+                            path.display()
+                        );
+                    }
+                    Err(err) => {
+                        self.status_message = format!(
+                            "{}: {err}",
+                            loc.pick("导出示例扩展失败", "Failed exporting starter extension")
+                        );
+                    }
+                }
+            }
+            StudioAction::RevealPluginsDir => {
+                let dir = plugins_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = reveal_path_in_file_manager(&dir);
+            }
+            StudioAction::RefreshComponents => {
+                self.components
+                    .set_blender_custom_path(self.blender_custom_path.clone());
+                self.components.sync_global_ffmpeg_dir();
+                self.video_backend = detect_video_backend().0;
+            }
+            StudioAction::InstallComponentFromPath {
+                component_id,
+                path,
+                version,
+                sha256,
+            } => {
+                match self.components.install_from_local_path(
+                    &component_id,
+                    &path,
+                    &version,
+                    sha256.as_deref(),
+                ) {
+                    Ok(msg) => {
+                        self.components.sync_global_ffmpeg_dir();
+                        self.video_backend = detect_video_backend().0;
+                        self.status_message = msg;
+                    }
+                    Err(err) => {
+                        self.status_message = format!(
+                            "{}: {err}",
+                            loc.pick("组件安装失败", "Component install failed")
+                        );
+                    }
+                }
+            }
+            StudioAction::InstallComponentFromUrl {
+                component_id,
+                url,
+                version,
+                sha256,
+                total_bytes,
+            } => {
+                match self.components.start_url_install(
+                    component_id,
+                    url,
+                    version,
+                    sha256,
+                    total_bytes,
+                ) {
+                    Ok(()) => {
+                        self.status_message = loc
+                            .pick(
+                                "正在后台下载并校验组件…",
+                                "Downloading and verifying component…",
+                            )
+                            .to_owned();
+                    }
+                    Err(err) => {
+                        self.status_message = format!(
+                            "{}: {err}",
+                            loc.pick("启动组件下载失败", "Failed starting component download")
+                        );
+                    }
+                }
+            }
+            StudioAction::RollbackComponent(id) => match self.components.rollback(&id) {
+                Ok(msg) => {
+                    self.components.sync_global_ffmpeg_dir();
+                    self.video_backend = detect_video_backend().0;
+                    self.status_message = msg;
+                }
+                Err(err) => {
+                    self.status_message = format!(
+                        "{}: {err}",
+                        loc.pick("组件回滚失败", "Component rollback failed")
+                    );
+                }
+            },
+            StudioAction::UninstallComponent(id) => match self.components.uninstall(&id) {
+                Ok(msg) => {
+                    self.components.sync_global_ffmpeg_dir();
+                    self.video_backend = detect_video_backend().0;
+                    self.status_message = msg;
+                }
+                Err(err) => {
+                    self.status_message = format!(
+                        "{}: {err}",
+                        loc.pick("组件卸载失败", "Component uninstall failed")
+                    );
+                }
+            },
+            StudioAction::CancelComponentJob => {
+                self.components.cancel_active_job();
+                self.status_message = loc
+                    .pick("已请求取消组件下载", "Requested component download cancel")
+                    .to_owned();
+            }
+            StudioAction::RevealComponentsDir => {
+                let dir = self.components.root_dir().to_path_buf();
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = reveal_path_in_file_manager(&dir);
             }
             StudioAction::ExportTimelapse => {
                 let out_dir = PathBuf::from("saier-timelapse-export");
@@ -30440,6 +30702,17 @@ impl StudioController {
         crate::stylus_backend::apply_sdl_stylus_hints(self.stylus_backend);
         self.sai2_compact_brush_panel = prefs.sai2_compact_brush_panel;
         self.color_wheel_style = prefs.color_wheel_style;
+        self.disabled_plugins = prefs.disabled_plugins.clone();
+        self.reload_plugins_and_sync();
+        if let Some(theme_id) = &prefs.theme_id {
+            if self.themes.select(theme_id) {
+                self.dark_theme = self.themes.active().is_dark;
+            }
+        }
+        self.components
+            .set_blender_custom_path(prefs.blender_executable_path.clone());
+        self.components.sync_global_ffmpeg_dir();
+        self.video_backend = detect_video_backend().0;
         self.workspace_layout = prefs.workspace_layout.sanitized();
         self.custom_workspaces = prefs
             .custom_workspaces
@@ -30510,6 +30783,7 @@ impl StudioController {
             stylus_backend: self.stylus_backend,
             sai2_compact_brush_panel: self.sai2_compact_brush_panel,
             color_wheel_style: self.color_wheel_style,
+            disabled_plugins: self.disabled_plugins.clone(),
             workspace_layout: self.workspace_layout.clone(),
             custom_workspaces: self.custom_workspaces.clone(),
             active_custom_workspace: self.active_custom_workspace.clone(),
@@ -31419,6 +31693,186 @@ impl StudioController {
             true
         } else {
             false
+        }
+    }
+
+    fn apply_plugin_brush_preset(&mut self, pack: crate::plugin::BrushPackPresetRequest) {
+        let next_tool = match pack.tool_id.as_str() {
+            "binary_pen" => ActiveTool::BinaryPen,
+            "watercolor" => ActiveTool::Watercolor,
+            "pencil" => ActiveTool::Pencil,
+            "marker" => ActiveTool::Marker,
+            "airbrush" => ActiveTool::Airbrush,
+            "smudge" => ActiveTool::Smudge,
+            "blur" => ActiveTool::Blur,
+            "eraser" => ActiveTool::Eraser,
+            _ => ActiveTool::Pen,
+        };
+        if next_tool != self.tool {
+            self.save_active_tool_profile();
+            self.tool = next_tool;
+            self.load_tool_profile(next_tool);
+        }
+        if let Some(r) = pack.radius {
+            self.brush_radius = r.clamp(0.5, 500.0);
+        }
+        if let Some(o) = pack.opacity {
+            self.brush_opacity = o.clamp(0.01, 1.0);
+        }
+        if let Some(h) = pack.hardness {
+            self.brush_hardness = h.clamp(0.0, 1.0);
+        }
+        if let Some(rn) = pack.roundness {
+            self.brush_roundness = rn.clamp(0.05, 1.0);
+        }
+        if let Some(rot) = pack.rotation {
+            self.brush_rotation = rot;
+        }
+        if let Some(sc) = pack.scatter {
+            self.brush_scatter = sc.clamp(0.0, 1.0);
+        }
+        if let Some(tex) = pack.texture {
+            self.brush_texture = tex;
+        }
+        if let Some(ref cid) = pack.custom_texture_id {
+            if self.custom_textures.contains_key(cid) {
+                self.active_custom_texture_id = Some(cid.clone());
+            }
+        }
+        if let Some(st) = pack.strength {
+            self.brush_texture_strength = st.clamp(0.0, 1.0);
+        }
+        if let Some(b) = pack.blending {
+            self.brush_blending = b.clamp(0.0, 1.0);
+        }
+        if let Some(ko) = pack.keep_opacity {
+            self.brush_keep_opacity = ko;
+        }
+        if let Some(ms) = pack.color_mix_space {
+            self.brush_color_mix_space = ms;
+        }
+        if let Some(pm) = pack.pigment_mix {
+            self.brush_pigment_mix = pm.clamp(0.0, 1.0);
+        }
+        if let Some(dil) = pack.dilution {
+            self.watercolor_dilution = dil.clamp(0.0, 1.0);
+        }
+        if let Some(per) = pack.persistence {
+            self.watercolor_persistence = per.clamp(0.0, 0.98);
+        }
+        if let Some(we) = pack.wet_edge {
+            self.watercolor_wet_edge = we.clamp(0.0, 1.0);
+        }
+        if let Some(wa) = pack.water_amount {
+            self.brush_water_amount = wa.clamp(0.0, 1.0);
+        }
+        if let Some(wd) = pack.water_diffusion {
+            self.brush_water_diffusion = wd.clamp(0.0, 1.0);
+        }
+        if let Some(gr) = pack.granulation {
+            self.brush_granulation = gr.clamp(0.0, 1.0);
+        }
+        if let Some(br) = pack.backrun_strength {
+            self.brush_backrun_strength = br.clamp(0.0, 1.0);
+        }
+        if let Some(imp) = pack.impasto_depth {
+            self.brush_impasto_depth = imp.clamp(0.0, 1.0);
+        }
+        self.save_active_tool_profile();
+    }
+
+    fn apply_plugin_controller_effect(&mut self, effect: PluginControllerEffect) {
+        match effect {
+            PluginControllerEffect::SelectTool(tool_id) => {
+                let next_tool = match tool_id.as_str() {
+                    "binary_pen" => ActiveTool::BinaryPen,
+                    "watercolor" => ActiveTool::Watercolor,
+                    "pencil" => ActiveTool::Pencil,
+                    "marker" => ActiveTool::Marker,
+                    "airbrush" => ActiveTool::Airbrush,
+                    "smudge" => ActiveTool::Smudge,
+                    "blur" => ActiveTool::Blur,
+                    "eraser" => ActiveTool::Eraser,
+                    "flood_fill" => ActiveTool::FloodFill,
+                    "lasso_fill" => ActiveTool::LassoFill,
+                    "gradient" => ActiveTool::Gradient,
+                    "eyedropper" => ActiveTool::Eyedropper,
+                    "select_rect" => ActiveTool::SelectRect,
+                    "select_ellipse" => ActiveTool::SelectEllipse,
+                    "select_lasso" => ActiveTool::SelectLasso,
+                    "magic_wand" => ActiveTool::MagicWand,
+                    _ => ActiveTool::Pen,
+                };
+                if next_tool != self.tool {
+                    self.save_active_tool_profile();
+                    self.tool = next_tool;
+                    self.load_tool_profile(next_tool);
+                }
+            }
+            PluginControllerEffect::ApplyBrushPreset(req) => self.apply_plugin_brush_preset(*req),
+            PluginControllerEffect::SetColor(c) => {
+                self.color = [
+                    c[0].clamp(0.0, 1.0),
+                    c[1].clamp(0.0, 1.0),
+                    c[2].clamp(0.0, 1.0),
+                    c[3].clamp(0.0, 1.0),
+                ];
+            }
+            PluginControllerEffect::SetSecondaryColor(c) => {
+                self.secondary_color = [
+                    c[0].clamp(0.0, 1.0),
+                    c[1].clamp(0.0, 1.0),
+                    c[2].clamp(0.0, 1.0),
+                    c[3].clamp(0.0, 1.0),
+                ];
+            }
+            PluginControllerEffect::Deselect => {
+                self.cancel_selection_drag();
+                self.selection.clear();
+                self.rebuild_selection_contours();
+            }
+            PluginControllerEffect::InvertSelection => {
+                self.selection.invert();
+                self.rebuild_selection_contours();
+            }
+            PluginControllerEffect::DryWetMedia => {
+                self.dry_active_layer();
+            }
+            PluginControllerEffect::SetLayerPaperTexture {
+                texture,
+                scale,
+                strength,
+            } => {
+                let spec = make_layer_paper_texture(&texture, scale, strength);
+                self.commit_layer_patch(
+                    self.active_layer,
+                    NodePropsPatch {
+                        paper_texture: Some(spec),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    }
+
+    fn reload_plugins_and_sync(&mut self) {
+        self.plugins
+            .reload_all(&plugins_dir(), &self.disabled_plugins, &mut self.themes);
+        self.sync_plugin_textures();
+        self.dark_theme = self.themes.active().is_dark;
+    }
+
+    fn sync_plugin_textures(&mut self) {
+        self.custom_textures.retain(|k, _| !k.starts_with("ext:"));
+        self.custom_texture_alpha_arcs
+            .retain(|k, _| !k.starts_with("ext:"));
+        for (key, tex) in self.plugins.user_textures() {
+            Self::intern_custom_texture(
+                &mut self.custom_textures,
+                &mut self.custom_texture_alpha_arcs,
+                key,
+                tex,
+            );
         }
     }
 

@@ -30,6 +30,28 @@ struct ColorPanelView: View {
 struct NavigatorPanelView: View {
     var model: StudioModel
 
+    /// Maps a local point inside the navigator preview container to clamped document coordinates
+    /// accounting for `.aspectRatio(contentMode: .fit)` letterboxing.
+    static func docPoint(
+        for location: CGPoint,
+        in containerSize: CGSize,
+        canvasSize: CGSize
+    ) -> (x: Float, y: Float)? {
+        guard containerSize.width > 1, containerSize.height > 1,
+              canvasSize.width > 0, canvasSize.height > 0
+        else {
+            return nil
+        }
+        let scale = min(containerSize.width / canvasSize.width, containerSize.height / canvasSize.height)
+        let fitW = canvasSize.width * scale
+        let fitH = canvasSize.height * scale
+        let originX = (containerSize.width - fitW) * 0.5
+        let originY = (containerSize.height - fitH) * 0.5
+        let nx = min(1.0, max(0.0, (location.x - originX) / max(1.0, fitW)))
+        let ny = min(1.0, max(0.0, (location.y - originY) / max(1.0, fitH)))
+        return (Float(nx * canvasSize.width), Float(ny * canvasSize.height))
+    }
+
     var body: some View {
         let isZh = model.isZh
         let snap = model.snapshot
@@ -45,22 +67,44 @@ struct NavigatorPanelView: View {
                     .foregroundStyle(.tertiary)
             }
 
-            ZStack {
-                CheckerboardBackground(cellSize: 6)
-                    .clipShape(RoundedRectangle(cornerRadius: MacRadius.sm, style: .continuous))
-                if let nav = model.navigatorImage {
-                    Image(decorative: nav, scale: 1.0)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .clipShape(RoundedRectangle(cornerRadius: MacRadius.xs, style: .continuous))
-                        .padding(MacSpacing.xs)
+            GeometryReader { geo in
+                ZStack {
+                    CheckerboardBackground(cellSize: 6)
+                        .clipShape(RoundedRectangle(cornerRadius: MacRadius.sm, style: .continuous))
+                    if let nav = model.navigatorImage {
+                        Image(decorative: nav, scale: 1.0)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .clipShape(RoundedRectangle(cornerRadius: MacRadius.xs, style: .continuous))
+                            .padding(MacSpacing.xs)
+                    }
                 }
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            let pad: CGFloat = MacSpacing.xs
+                            let innerSize = CGSize(
+                                width: max(1, geo.size.width - pad * 2),
+                                height: max(1, geo.size.height - pad * 2)
+                            )
+                            let local = CGPoint(x: value.location.x - pad, y: value.location.y - pad)
+                            if let pt = Self.docPoint(
+                                for: local,
+                                in: innerSize,
+                                canvasSize: CGSize(width: CGFloat(snap.canvasWidth), height: CGFloat(snap.canvasHeight))
+                            ) {
+                                model.panToDocPoint(x: pt.x, y: pt.y)
+                            }
+                        }
+                )
             }
             .frame(minHeight: 96, maxHeight: .infinity)
             .overlay(
                 RoundedRectangle(cornerRadius: MacRadius.sm, style: .continuous)
                     .strokeBorder(.primary.opacity(0.12), lineWidth: 0.5)
             )
+            .help(L10n.pick(isZh, "点击或拖拽缩略图快速平移画布视野", "Click or drag preview to pan viewport"))
             .accessibilityLabel(L10n.pick(isZh, "画布导航缩略图", "Canvas Navigator Preview"))
 
             HStack(spacing: MacSpacing.xs) {

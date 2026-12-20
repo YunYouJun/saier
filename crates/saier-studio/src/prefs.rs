@@ -632,6 +632,24 @@ pub fn blender_install_dir() -> PathBuf {
     app_data_dir().join("blender")
 }
 
+/// Directory where user-installed declarative `.saierext` extension packages live.
+#[must_use]
+pub fn plugins_dir() -> PathBuf {
+    app_data_dir().join("plugins")
+}
+
+/// Directory where verified first-party on-demand components (e.g. FFmpeg) are installed.
+#[must_use]
+pub fn components_dir() -> PathBuf {
+    app_data_dir().join("components")
+}
+
+/// Directory where user custom theme JSON skins live.
+#[must_use]
+pub fn themes_dir() -> PathBuf {
+    app_data_dir().join("themes")
+}
+
 fn normalize_recent_path_key(path: &str) -> String {
     let trimmed = path.trim();
     let unprefixed = if let Some(unc) = trimmed
@@ -785,6 +803,8 @@ pub struct StudioPreferences {
     #[serde(default)]
     pub color_wheel_style: ColorWheelStyle,
     #[serde(default)]
+    pub disabled_plugins: Vec<String>,
+    #[serde(default)]
     pub ai_assist: AiAssistPrefs,
 }
 
@@ -820,6 +840,7 @@ impl Default for StudioPreferences {
             stylus_backend: StylusBackendPref::Auto,
             sai2_compact_brush_panel: false,
             color_wheel_style: ColorWheelStyle::default(),
+            disabled_plugins: Vec::new(),
             ai_assist: AiAssistPrefs::default(),
         }
     }

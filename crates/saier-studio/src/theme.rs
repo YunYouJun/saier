@@ -224,6 +224,35 @@ impl ThemeRegistry {
         }
     }
 
+    /// Removes a non-built-in theme skin by ID. Built-in `"saier_dark"` and `"saier_light"`
+    /// are protected. If the active theme is removed, falls back to the built-in skin matching
+    /// its `is_dark` polarity.
+    pub fn unregister(&mut self, id: &str) -> bool {
+        if id == "saier_dark" || id == "saier_light" {
+            return false;
+        }
+        let Some(pos) = self.themes.iter().position(|t| t.id == id) else {
+            return false;
+        };
+        let was_active = self.active_id == id;
+        let removed_is_dark = self.themes.remove(pos).is_dark;
+        if was_active {
+            self.active_id = if removed_is_dark {
+                "saier_dark".to_owned()
+            } else {
+                "saier_light".to_owned()
+            };
+        }
+        true
+    }
+
+    /// Removes all non-built-in theme skins whose IDs are listed in `ids`.
+    pub fn remove_by_ids(&mut self, ids: &[String]) {
+        for id in ids {
+            self.unregister(id);
+        }
+    }
+
     /// Scans `dir` for `*.json` custom theme skins and registers valid definitions.
     pub fn load_from_dir(&mut self, dir: impl AsRef<Path>) -> usize {
         let Ok(entries) = std::fs::read_dir(dir) else {

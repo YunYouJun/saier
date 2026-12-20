@@ -10,6 +10,7 @@ pub const APP_DISPLAY_NAME: &str = APP_NAME_ZH;
 pub const APP_IDENTIFIER: &str = "fun.yunle.saier";
 
 pub mod ai_cleanup;
+pub mod app_icon;
 pub mod blender_runtime;
 pub mod bridge;
 pub mod components;
@@ -98,6 +99,7 @@ fn is_supported_initial_open_file(arg: &str) -> bool {
                 | "sai2"
                 | "saierbrush"
                 | "saierbrushes"
+                | "saierext"
                 | "abr"
                 | "ini"
                 | "png"
@@ -143,35 +145,7 @@ pub fn extract_initial_open_file(args: &[String]) -> Option<std::path::PathBuf> 
     Some(std::path::PathBuf::from(arg))
 }
 
-/// Decodes raw PNG bytes into straight RGBA8 `(width, height, pixels)`.
-#[must_use]
-pub fn decode_png_rgba_bytes(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
-    let mut reader = decoder.read_info().ok()?;
-    let buf_size = reader.output_buffer_size()?;
-    let mut buf = vec![0u8; buf_size];
-    let info = reader.next_frame(&mut buf).ok()?;
-    let raw = &buf[..info.buffer_size()];
-    let rgba = match info.color_type {
-        png::ColorType::Rgba => raw.to_vec(),
-        png::ColorType::Rgb => raw
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .flat_map(|px| [px[0], px[1], px[2], 255])
-            .collect(),
-        png::ColorType::GrayscaleAlpha => raw
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .flat_map(|px| [px[0], px[0], px[0], px[1]])
-            .collect(),
-        png::ColorType::Grayscale => raw.iter().flat_map(|&v| [v, v, v, 255]).collect(),
-        _ => return None,
-    };
-    Some((info.width, info.height, rgba))
-}
+pub use app_icon::decode_png_rgba_bytes;
 
 /// Loads a PNG icon from `path` and resizes it with bilinear center-crop to `target_size x target_size`.
 pub fn decode_custom_icon_png(

@@ -6145,5 +6145,28 @@ mod tests {
                 "invalid AI line style in StudioSettingsDialog.cs: {tag}"
             );
         }
+
+        // 5. Declarative plugin action menu & parameterized dialog wiring.
+        assert!(
+            xaml_src.contains("x:Name=\"PluginActionsMenu\""),
+            "MainWindow.xaml must expose PluginActionsMenu for .saierext actions"
+        );
+        let plugin_dialog_src = std::fs::read_to_string(
+            manifest.join("../../apps/windows/Dialogs/PluginActionDialog.cs"),
+        )
+        .expect("read PluginActionDialog.cs");
+        assert!(
+            plugin_dialog_src.contains("RunPluginAction"),
+            "PluginActionDialog.cs must invoke session.RunPluginAction"
+        );
+        assert!(
+            settings_src.contains("RunPluginAction")
+                && settings_src.contains("ExportStarterPlugin"),
+            "StudioSettingsDialog.cs must wire RunPluginAction and ExportStarterPlugin"
+        );
+        assert!(
+            main_cs_src.contains("RunPluginAction") && main_cs_src.contains("PluginActionDialog"),
+            "MainWindow.xaml.cs must wire PluginActionsMenu to RunPluginAction and PluginActionDialog"
+        );
     }
 }

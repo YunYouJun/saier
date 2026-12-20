@@ -550,17 +550,17 @@ const messages: Record<SiteLocale, SiteMessages> = {
       rows: [
         {
           feature: 'Footprint & Startup',
-          native: '~9 MB pure-Rust binary (macOS ~9.6 MB / Win ~8.7 MB / CLI ~4 MB), zero Electron/Chromium bloat, instant cold start',
+          native: 'macOS .dmg ~9.6 MB / Windows self-contained WinUI 3 + DX12 / CLI ~4 MB — zero Electron/Chromium bloat',
           web: 'Zero install — opens directly in the browser',
         },
         {
           feature: 'Native MCP AI',
-          native: 'Built-in saier-studio mcp-stdio (21 native tools) for Claude / Cursor / Codex; MVCC shadow-branch split review & single-step undo',
+          native: 'Built-in saier-studio mcp-stdio (22 native tools) for Claude / Cursor / Codex; MVCC shadow-branch split review & single-step undo',
           web: 'Browser collaboration & cloud rooms (no local stdio MCP server)',
         },
         {
           feature: 'Rendering & FPS',
-          native: 'Rust + wgpu Metal/Vulkan GPU tile compute (macOS native SwiftUI/Metal & Windows x64), 120+ FPS low latency',
+          native: 'Rust + wgpu Metal / DX12 GPU tile compute (macOS native SwiftUI/Metal & Windows WinUI 3/DX12), 120+ FPS low latency',
           web: 'Browser PixiJS / WebGL (sandboxed memory & JS main-thread caps)',
         },
         {
@@ -597,7 +597,7 @@ const messages: Record<SiteLocale, SiteMessages> = {
       eyebrow: 'Saier Studio Native Desktop & CLI',
       firstLaunchSubtitle: 'Current MVP builds are unsigned; follow these steps on first open.',
       firstLaunchTitle: 'First-Launch Notes',
-      heroSubtitle: '~9 MB ultra-lightweight pure-Rust desktop client (zero Electron) with built-in 21-tool MCP AI collaboration (saier-studio mcp-stdio), wgpu GPU tile compute, SQLite .saier 60s autosave, timelapse MP4/MOV export & Blender 5.2 bridge.',
+      heroSubtitle: 'Ultra-lightweight pure-Rust desktop engine (macOS ~9.6 MB .dmg, self-contained Windows WinUI 3 + DX12, zero Electron) with built-in 22-tool MCP AI collaboration (saier-studio mcp-stdio), wgpu GPU tile compute, SQLite .saier 60s autosave, timelapse MP4/MOV export & Blender 5.2 bridge.',
       heroTitle: 'Download Saier Studio',
       openWebPreview: 'Launch Web Preview',
       releaseNotesLink: 'Release Notes on GitHub',
@@ -1239,17 +1239,17 @@ const messages: Record<SiteLocale, SiteMessages> = {
       rows: [
         {
           feature: '体积与启动',
-          native: '约 9 MB 纯 Rust 安装包（macOS ~9.6 MB / Win ~8.7 MB / CLI ~4 MB），零 Electron/Chromium 臃肿，秒级冷启动',
+          native: 'macOS .dmg ~9.6 MB / Windows 自包含 WinUI 3 + DX12 / CLI ~4 MB，零 Electron/Chromium 臃肿',
           web: '免安装 — 浏览器打开即用',
         },
         {
           feature: '原生 MCP AI 协绘',
-          native: '内置 saier-studio mcp-stdio（21 个原生工具）直连 Claude / Cursor / Codex；MVCC 影子分支分屏验收与单步撤回',
+          native: '内置 saier-studio mcp-stdio（22 个原生工具）直连 Claude / Cursor / Codex；MVCC 影子分支分屏验收与单步撤回',
           web: '支持云端共享房间互动（不提供本地 stdio MCP 服务）',
         },
         {
           feature: '渲染与流畅度',
-          native: 'Rust + wgpu 原生 Metal/Vulkan GPU 渲染（macOS 原生 SwiftUI/Metal & Windows x64），高刷低延迟',
+          native: 'Rust + wgpu 原生 Metal / DX12 GPU 渲染（macOS SwiftUI/Metal & Windows WinUI 3/DX12），高刷低延迟',
           web: '浏览器 PixiJS / WebGL 预览引擎，受限于浏览器沙盒与 JS 主线程',
         },
         {
@@ -1286,7 +1286,7 @@ const messages: Record<SiteLocale, SiteMessages> = {
       eyebrow: 'Saier Studio 原生桌面客户端 & CLI',
       firstLaunchSubtitle: '当前测试版尚未启用商业代码签名，首次打开请按以下说明放行。',
       firstLaunchTitle: '首次启动说明',
-      heroSubtitle: '约 9 MB 极致轻量纯 Rust 桌面客户端（零 Electron），内置 21 工具 MCP AI 协绘（saier-studio mcp-stdio）、wgpu GPU 瓦片计算、SQLite .saier 60 秒自动保存、纯净延时 MP4/MOV 导出与 Blender 5.2 实时桥接。',
+      heroSubtitle: '轻量级纯 Rust 桌面引擎（macOS ~9.6 MB .dmg / Windows 自包含 WinUI 3 + DX12，零 Electron），内置 22 工具 MCP AI 协绘（saier-studio mcp-stdio）、wgpu GPU 瓦片计算、SQLite .saier 60 秒自动保存、纯净延时 MP4/MOV 导出与 Blender 5.2 实时桥接。',
       heroTitle: '下载 云绘 Saier Studio',
       openWebPreview: '打开 Web 预览版',
       releaseNotesLink: '查看 GitHub Release 说明',

@@ -11625,21 +11625,7 @@ impl StudioController {
                 }
             }
             StudioAction::InstallPluginFromPath(path) => {
-                match install_package_from_path(&plugins_dir(), &path) {
-                    Ok((id, _, _)) => {
-                        self.reload_plugins_and_sync();
-                        self.status_message = format!(
-                            "{}: {id}",
-                            loc.pick("已安装扩展插件", "Installed extension")
-                        );
-                    }
-                    Err(err) => {
-                        self.status_message = format!(
-                            "{}: {err}",
-                            loc.pick("安装扩展失败", "Failed to install extension")
-                        );
-                    }
-                }
+                self.install_plugin_from_path(&path);
             }
             StudioAction::UninstallPlugin(id) => match uninstall_plugin(&plugins_dir(), &id) {
                 Ok(()) => {
@@ -29670,12 +29656,6 @@ impl StudioController {
         }
     }
 
-    #[allow(dead_code)]
-    fn stamp_text_at(&mut self, dx: f32, dy: f32) -> Option<NodeId> {
-        let spec = self.default_text_spec_at(dx, dy);
-        self.add_text_layer(spec)
-    }
-
     fn add_text_layer(&mut self, spec: TextLayerSpec) -> Option<NodeId> {
         let tiles =
             crate::text_render::rasterize_text_layer_to_tiles(&spec, self.canvas_w, self.canvas_h);
@@ -34115,6 +34095,25 @@ impl StudioController {
         }
     }
 
+    fn install_plugin_from_path(&mut self, path: &Path) {
+        let loc = self.locale;
+        match install_package_from_path(&plugins_dir(), path) {
+            Ok((id, _, _)) => {
+                self.reload_plugins_and_sync();
+                self.status_message = format!(
+                    "{}: {id}",
+                    loc.pick("已安装扩展插件", "Installed extension")
+                );
+            }
+            Err(err) => {
+                self.status_message = format!(
+                    "{}: {err}",
+                    loc.pick("安装扩展失败", "Failed to install extension")
+                );
+            }
+        }
+    }
+
     fn handle_open_external_file(&mut self, path: &Path, viewport_w: f32, viewport_h: f32) {
         let ext = path
             .extension()
@@ -34128,6 +34127,7 @@ impl StudioController {
             "saierbrush" | "saierbrushes" | "abr" | "ini" => {
                 self.import_brush_package_from_path(path)
             }
+            "saierext" => self.install_plugin_from_path(path),
             "png" | "jpg" | "jpeg" | "webp" | "bmp" => {
                 self.open_image_as_document(path, path, [viewport_w, viewport_h]);
             }
@@ -34159,6 +34159,7 @@ impl StudioController {
             "saierbrush" | "saierbrushes" | "abr" | "ini" => {
                 self.import_brush_package_from_path(path)
             }
+            "saierext" => self.install_plugin_from_path(path),
             "png" | "jpg" | "jpeg" | "webp" | "bmp" => self.import_image_as_layer(path),
             _ => {
                 self.status_message = format!(

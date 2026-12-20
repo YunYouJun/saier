@@ -2,13 +2,14 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import type { Interface } from 'node:readline'
 import { spawn } from 'node:child_process'
 import { appendFileSync, existsSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { createInterface } from 'node:readline'
 
 export interface McpClientOptions {
   bin?: string
+  binArgs?: string[]
   width?: number
   height?: number
   projectPath: string
@@ -43,7 +44,8 @@ export class SaierMcpClient {
   private transcriptPath: string | null
 
   constructor(options: McpClientOptions) {
-    const bin = options.bin ?? process.env.SAIER_STUDIO_BIN ?? '/Users/yunyou/.cargo/bin/saier-studio'
+    const defaultBin = join(homedir(), '.cargo', 'bin', process.platform === 'win32' ? 'saier-studio.exe' : 'saier-studio')
+    const bin = options.bin ?? process.env.SAIER_STUDIO_BIN ?? defaultBin
     const width = String(options.width ?? 768)
     const height = String(options.height ?? 768)
     this.timeoutMs = options.timeoutMs ?? 60_000
@@ -60,7 +62,7 @@ export class SaierMcpClient {
     else {
       this.transcriptPath = null
     }
-    const args = ['mcp-stdio', '--width', width, '--height', height, '--project', options.projectPath]
+    const args = [...(options.binArgs ?? []), 'mcp-stdio', '--width', width, '--height', height, '--project', options.projectPath]
     if (options.autosave !== false)
       args.push('--autosave')
 

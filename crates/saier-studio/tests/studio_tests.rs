@@ -416,6 +416,14 @@ fn macos_bundle_detection_and_launch_mode_resolution() {
         "desktop"
     );
     assert_eq!(
+        resolve_launch_mode(&["/tmp/pack.saierext".to_owned()], false, true),
+        "desktop"
+    );
+    assert_eq!(
+        extract_initial_open_file(&["/tmp/pack.saierext".to_owned()]),
+        Some(std::path::PathBuf::from("/tmp/pack.saierext"))
+    );
+    assert_eq!(
         resolve_launch_mode(&["unknown-flag".to_owned()], true, true),
         "unknown-flag"
     );
@@ -4338,13 +4346,14 @@ fn cloud_export_does_not_mutate_active_text_or_inactive_tabs_and_open_preserves_
     let _ = std::fs::remove_dir_all(&tab0_export.staging_dir);
 }
 
+static STUDIO_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn component_url_install_reports_pending_job_and_managed_blender_discovery() {
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::sync::{mpsc, Mutex};
+    use std::sync::mpsc;
 
-    static COMPONENT_ENV_LOCK: Mutex<()> = Mutex::new(());
     struct EnvGuard {
         dir: std::path::PathBuf,
         prev_app_data: Option<std::ffi::OsString>,
@@ -4375,7 +4384,7 @@ fn component_url_install_reports_pending_job_and_managed_blender_discovery() {
         }
     }
 
-    let _lock = COMPONENT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = STUDIO_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("saier_studio_comp_wiring_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -4472,4 +4481,52 @@ fn component_url_install_reports_pending_job_and_managed_blender_discovery() {
         saier_studio::components::COMPONENT_ID_BLENDER
     )
     .is_none());
+}
+
+#[test]
+fn open_external_file_installs_saierext_starter_package() {
+    struct EnvGuard {
+        dir: std::path::PathBuf,
+        prev_app_data: Option<std::ffi::OsString>,
+        prev_disable_prefs: Option<std::ffi::OsString>,
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match self.prev_app_data.take() {
+                Some(v) => std::env::set_var("SAIER_APP_DATA_DIR", v),
+                None => std::env::remove_var("SAIER_APP_DATA_DIR"),
+            }
+            match self.prev_disable_prefs.take() {
+                Some(v) => std::env::set_var("SAIER_DISABLE_PREFS", v),
+                None => std::env::remove_var("SAIER_DISABLE_PREFS"),
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    let _lock = STUDIO_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir =
+        std::env::temp_dir().join(format!("saier_studio_saierext_open_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _env = EnvGuard {
+        dir: dir.clone(),
+        prev_app_data: std::env::var_os("SAIER_APP_DATA_DIR"),
+        prev_disable_prefs: std::env::var_os("SAIER_DISABLE_PREFS"),
+    };
+    std::env::set_var("SAIER_APP_DATA_DIR", &dir);
+    std::env::set_var("SAIER_DISABLE_PREFS", "1");
+
+    let ext_path = dir.join("starter.saierext");
+    saier_studio::plugin::write_starter_extension_template(&ext_path).unwrap();
+
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(StudioAction::OpenExternalFile(ext_path), 1280.0, 720.0);
+    let records = ctrl.view_model().plugin_records;
+    assert!(
+        records
+            .iter()
+            .any(|p| p.source == saier_studio::plugin::PluginSource::UserInstalled),
+        "OpenExternalFile(.saierext) should install the extension package"
+    );
 }

@@ -356,16 +356,3 @@ pub fn build_yunhui_ico_bytes() -> Result<Vec<u8>, String> {
     }
     Ok(ico)
 }
-
-/// Exports the multi-resolution YunHui `.ico` file to `path`.
-#[allow(dead_code)]
-pub fn write_yunhui_ico(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let ico_bytes = build_yunhui_ico_bytes()?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    std::fs::write(path, ico_bytes)?;
-    Ok(())
-}

@@ -49,8 +49,8 @@ title: Windows Native Studio (WinUI 3 + DX12 SwapChainPanel)
 - **中间主画布与 120Hz 实时反馈**：
   - 纯净 DX12 `SwapChainPanel` + `CanvasCursorHost`（动态切换十字/抓手/水平缩放光标）+ 零抖动 `CanvasOverlayView`（椭圆/旋转/橡皮配色笔刷圆圈与中心点、`Ctrl+Alt` 实时笔径 HUD、S-1~S-7 防抖牵引绳与选区蚁行线预览）。
   - 支持 `Shift+Click` 直线、数位笔橡皮端自动切换、单实例命名管道文件路由与底部状态栏实时进程内存指示。
-- **引导与原生弹窗**：首次启动自动弹出 `WorkspaceOnboardingDialog`（2×2 线框布局卡片 + 跟随系统/浅色/深色卡片实时预览），退出未保存拦截 `AppWindow.Closing` 弹出 `ContentDialog`，内置 `WelcomeHubDialog`、`StudioSettingsDialog` 与 `ShortcutsDialog`。
-- **正式安装包**：`apps/windows/SaierWin.csproj` 嵌入 `AppIcon.ico` 与产品/版本元数据，`scripts/bundle-windows-native.ps1 -Release -Zip -Installer` 调用 `scripts/windows-winui-installer.nsi` 生成便携 `.zip` 与每用户 NSIS 安装包（自动清理旧版 egui 二进制但保留用户 `.saier` 工程，支持 `-SelfContained`）。
+- **引导与原生弹窗**：首次启动自动弹出 `WorkspaceOnboardingDialog`（2×2 线框布局卡片 + 跟随系统/浅色/深色卡片实时预览），退出未保存拦截 `AppWindow.Closing` 弹出 `ContentDialog`，内置 `WelcomeHubDialog`、`StudioSettingsDialog`、`PluginActionDialog`（`.saierext` 参数化原生表单）与 `ShortcutsDialog`；`滤镜 → 扩展与线稿动作` 菜单与设置页全面支持扩展启用/安装/导出模板/执行与组件下载进度条。
+- **正式安装包**：`apps/windows/SaierWin.csproj` 嵌入 `AppIcon.ico` 与产品/版本元数据，`scripts/bundle-windows-native.ps1 -Release -Zip -Installer` 调用 `scripts/windows-winui-installer.nsi` 生成便携 `.zip` 与每用户 NSIS 安装包（注册 `.saier` / `.saierbrush` / `.saierext` / `.psd` / `.sai2` 关联，自动清理旧版 egui 二进制但保留用户 `.saier` 工程，支持 `-SelfContained`）。
 
 ## 五、里程碑与验收标准
 

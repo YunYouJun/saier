@@ -112,6 +112,7 @@ public sealed partial class MainWindow : Window
     private string _lastCustomTexturesSignature = "";
     private string _lastLayoutSignature = "";
     private string _lastCustomWorkspacesSignature = "";
+    private string _lastPluginsMenuSignature = "";
     private float _currentBrushRadius = 8f;
     private float _currentBrushRoundness = 1f;
     private float _currentBrushRotDeg;
@@ -848,6 +849,7 @@ public sealed partial class MainWindow : Window
             SyncTabs(snap);
             SyncLayers(snap);
             SyncWorkspaceLayout(snap.WorkspaceLayout);
+            SyncPluginActionsMenu(snap);
             SyncContextualOverlays(snap);
             CanvasOverlay.UpdateSceneOverlay(snap);
             _wintabService.SetBackendPreference(snap.StylusBackend);
@@ -999,6 +1001,68 @@ public sealed partial class MainWindow : Window
             var btn = CreateSwatchButton(c);
             Grid.SetColumn(btn, i);
             RecentColorsGrid.Children.Add(btn);
+        }
+    }
+
+    private void SyncPluginActionsMenu(StudioSnapshot snap)
+    {
+        string sig = string.Join(";", snap.Plugins.Select(p =>
+            $"{p.Id}|{p.Name}|{p.Enabled}|" +
+            string.Join(",", p.Actions.Select(a => $"{a.Id}:{a.Label}:{a.Params.Count}"))));
+        if (sig == _lastPluginsMenuSignature)
+        {
+            return;
+        }
+        _lastPluginsMenuSignature = sig;
+        PluginActionsMenu.Items.Clear();
+
+        var installItem = new MenuFlyoutItem { Text = "安装扩展 (.saierext)…" };
+        installItem.Click += async (_, _) =>
+        {
+            string? path = await FileDialogService.PickOpenFileAsync(this, [".saierext", ".json", ".zip"]);
+            if (path is not null) _session.InstallPlugin(path);
+        };
+        var reloadItem = new MenuFlyoutItem { Text = "重新加载扩展" };
+        reloadItem.Click += (_, _) => _session.ReloadPlugins();
+        PluginActionsMenu.Items.Add(installItem);
+        PluginActionsMenu.Items.Add(reloadItem);
+
+        bool hasPluginSection = false;
+        foreach (var plugin in snap.Plugins)
+        {
+            if (plugin.Actions.Count == 0)
+            {
+                continue;
+            }
+            PluginActionsMenu.Items.Add(new MenuFlyoutSeparator());
+            hasPluginSection = true;
+            var capturedPlugin = plugin;
+            foreach (var action in plugin.Actions)
+            {
+                var capturedAction = action;
+                var item = new MenuFlyoutItem
+                {
+                    Text = $"{plugin.Name} · {(action.Params.Count > 0 ? $"{action.Label}…" : action.Label)}",
+                    IsEnabled = plugin.Enabled,
+                };
+                item.Click += async (_, _) =>
+                {
+                    if (capturedAction.Params.Count == 0)
+                    {
+                        _session.RunPluginAction(capturedPlugin.Id, capturedAction.Id);
+                    }
+                    else
+                    {
+                        await PluginActionDialog.ShowAsync(RootGrid.XamlRoot, capturedPlugin, capturedAction, _session);
+                    }
+                };
+                PluginActionsMenu.Items.Add(item);
+            }
+        }
+        if (!hasPluginSection && snap.Plugins.Count == 0)
+        {
+            PluginActionsMenu.Items.Add(new MenuFlyoutSeparator());
+            PluginActionsMenu.Items.Add(new MenuFlyoutItem { Text = "暂无可用扩展动作", IsEnabled = false });
         }
     }
 

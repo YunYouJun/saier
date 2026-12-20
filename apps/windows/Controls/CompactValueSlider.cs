@@ -153,14 +153,15 @@ public sealed class CompactValueSlider : Grid
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Stretch,
             CornerRadius = new CornerRadius(3, 0, 0, 3),
-            Opacity = 0.24,
+            Opacity = 0.14,
         };
         _edgeLine = new Border
         {
-            Width = 2,
+            Height = 2,
             HorizontalAlignment = HorizontalAlignment.Left,
-            VerticalAlignment = VerticalAlignment.Stretch,
-            Opacity = 0.62,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            CornerRadius = new CornerRadius(0, 1, 0, 3),
+            Opacity = 0.72,
         };
         _fillHost.Children.Add(_fillBar);
         _fillHost.Children.Add(_edgeLine);
@@ -247,8 +248,8 @@ public sealed class CompactValueSlider : Grid
 
     private void ApplyFillEmphasis()
     {
-        _fillBar.Opacity = (_dragging || _hovered) ? 0.34 : 0.24;
-        _edgeLine.Opacity = _dragging ? 0.92 : (_hovered ? 0.78 : 0.55);
+        _fillBar.Opacity = (_dragging || _hovered) ? 0.22 : 0.14;
+        _edgeLine.Opacity = _dragging ? 0.95 : (_hovered ? 0.85 : 0.68);
     }
 
     private static Brush? LookupThemeBrush(string themeKey, string key)
@@ -317,8 +318,8 @@ public sealed class CompactValueSlider : Grid
         double norm = ValueToNormalized(_value);
         double fillW = Math.Clamp(w * norm, 0.0, w);
         _fillBar.Width = fillW;
-        _edgeLine.Visibility = fillW >= 2.0 && fillW <= w - 1.0 ? Visibility.Visible : Visibility.Collapsed;
-        _edgeLine.Margin = new Thickness(Math.Max(0.0, fillW - 1.5), 0, 0, 0);
+        _edgeLine.Width = fillW;
+        _edgeLine.Visibility = fillW >= 2.0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void SetFromPointerX(double x)
@@ -339,9 +340,9 @@ public sealed class CompactValueSlider : Grid
         if (_editing) return;
         var pt = e.GetCurrentPoint(this);
         if (!pt.Properties.IsLeftButtonPressed) return;
+        if (!CapturePointer(e.Pointer)) return;
         _dragging = true;
         ApplyFillEmphasis();
-        CapturePointer(e.Pointer);
         SetFromPointerX(pt.Position.X);
         e.Handled = true;
     }

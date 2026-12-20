@@ -166,7 +166,7 @@ public sealed partial class MainWindow : Window
         LayerListView.ItemsSource = _layerRows;
 
         RegisterDockPanels();
-        ApplyCustomToolRailIcons();
+        ApplyCustomStudioIcons();
         PopulateBuiltinSwatches();
         PopulateQuickBrushSizes();
         PopulateBrushSizeMatrix();
@@ -336,39 +336,54 @@ public sealed partial class MainWindow : Window
         QuickStabilizerCombo.SelectedIndex = 0;
     }
 
-    private void ApplyCustomToolRailIcons()
+    private void ApplyCustomStudioIcons()
     {
-        (FrameworkElement Control, string IconKey)[] railIcons =
+        (FrameworkElement Control, string IconKey, double Size)[] icons =
         [
-            (ToolPen, "pen"),
-            (ToolBinaryPen, "binary_pen"),
-            (ToolPencil, "pencil"),
-            (ToolMarker, "marker"),
-            (ToolWatercolor, "watercolor"),
-            (ToolAirbrush, "airbrush"),
-            (ToolSmudge, "smudge"),
-            (ToolBlur, "blur"),
-            (ToolLiquify, "liquify"),
-            (ToolEraser, "eraser"),
-            (ToolFill, "flood_fill"),
-            (ToolLassoFill, "lasso_fill"),
-            (ToolGradient, "gradient"),
-            (ToolEyedropper, "eyedropper"),
-            (ToolText, "text"),
-            (ToolVectorMenuButton, "vector"),
-            (ToolSelectRect, "select_rect"),
-            (ToolSelectEllipse, "select_ellipse"),
-            (ToolSelectLasso, "select_lasso"),
-            (ToolMagicWand, "magic_wand"),
-            (ToolSelectionPen, "selection_pen"),
-            (ToolSelectionEraser, "selection_eraser"),
-            (ToolFocusButton, "focus"),
+            // Tool rail
+            (ToolPen, "pen", 15.5),
+            (ToolBinaryPen, "binary_pen", 15.5),
+            (ToolPencil, "pencil", 15.5),
+            (ToolMarker, "marker", 15.5),
+            (ToolWatercolor, "watercolor", 15.5),
+            (ToolAirbrush, "airbrush", 15.5),
+            (ToolSmudge, "smudge", 15.5),
+            (ToolBlur, "blur", 15.5),
+            (ToolLiquify, "liquify", 15.5),
+            (ToolEraser, "eraser", 15.5),
+            (ToolFill, "flood_fill", 15.5),
+            (ToolLassoFill, "lasso_fill", 15.5),
+            (ToolGradient, "gradient", 15.5),
+            (ToolEyedropper, "eyedropper", 15.5),
+            (ToolText, "text", 15.5),
+            (ToolVectorMenuButton, "vector", 15.5),
+            (ToolSelectRect, "select_rect", 15.5),
+            (ToolSelectEllipse, "select_ellipse", 15.5),
+            (ToolSelectLasso, "select_lasso", 15.5),
+            (ToolMagicWand, "magic_wand", 15.5),
+            (ToolSelectionPen, "selection_pen", 15.5),
+            (ToolSelectionEraser, "selection_eraser", 15.5),
+            (ToolFocusButton, "focus", 14.5),
+            // Title bar dock toggles (replaces broken Segoe glyphs that showed "1" / "2")
+            (ToggleLeftDockBtn, "sidebar_left", 14.5),
+            (ToggleRightDockBtn, "sidebar_right", 14.5),
+            // Color panel mode tabs
+            (ColorTabWheel, "color_wheel", 13.5),
+            (ColorTabSliders, "color_sliders", 13.5),
+            (ColorTabSwatches, "color_swatches", 13.5),
+            // Layer toolbar (replaces desktop-monitor glyph on vector layer)
+            (AddLayerBtn, "layer_add", 12.5),
+            (AddVectorLayerBtn, "vector", 12.5),
+            (AddGroupLayerBtn, "layer_group", 12.5),
+            (DupLayerBtn, "layer_dup", 12.5),
+            (MergeDownBtn, "layer_merge", 12.5),
+            (DeleteLayerBtn, "layer_delete", 12.5),
         ];
-        foreach (var (control, key) in railIcons)
+        foreach (var (control, key, size) in icons)
         {
             if (control is ContentControl cc)
             {
-                cc.Content = StudioIcons.CreateToolIcon(key, 15);
+                cc.Content = StudioIcons.CreateToolIcon(key, size);
             }
         }
     }
@@ -2189,6 +2204,7 @@ public sealed partial class MainWindow : Window
     private void SyncTabs(StudioSnapshot snap)
     {
         TabsPanel.Children.Clear();
+        var softStyle = Application.Current.Resources.TryGetValue("StudioSoftToggleStyle", out object? st) && st is Style s ? s : null;
         for (int i = 0; i < snap.Tabs.Count; i++)
         {
             var tab = snap.Tabs[i];
@@ -2197,12 +2213,13 @@ public sealed partial class MainWindow : Window
             var container = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2 };
             var switchBtn = new ToggleButton
             {
+                Style = softStyle,
                 Content = label,
                 IsChecked = tab.Active,
                 FontSize = 11.5,
                 Padding = new Thickness(10, 2, 8, 2),
                 Height = 24,
-                BorderThickness = new Thickness(0),
+                CornerRadius = new CornerRadius(5),
             };
             switchBtn.Click += (_, _) => _session.SwitchDocumentTab(idx);
             container.Children.Add(switchBtn);

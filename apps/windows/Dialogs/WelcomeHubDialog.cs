@@ -15,7 +15,7 @@ internal static class WelcomeHubDialog
     public static async Task ShowAsync(Window owner, XamlRoot xamlRoot, StudioSnapshot snapshot, StudioSession session, Func<bool>? isSystemLight = null)
     {
         ContentDialog? dialog = null;
-        var root = new StackPanel { Spacing = 12, MinWidth = 560, MaxWidth = 640 };
+        var root = new StackPanel { Spacing = 12, MinWidth = 480, MaxWidth = 590, HorizontalAlignment = HorizontalAlignment.Stretch };
 
         // Quick Start presets
         root.Children.Add(new TextBlock { Text = "快速新建画布", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, FontSize = 13 });
@@ -189,6 +189,7 @@ internal static class WelcomeHubDialog
             SecondaryButtonText = "布局与外观引导…",
             CloseButtonText = "继续当前画布",
         };
+        dialog.Resources["ContentDialogMaxWidth"] = 660.0;
         var result = await dialog.ShowAsync();
         if (result == ContentDialogResult.Primary)
         {

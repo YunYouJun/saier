@@ -741,13 +741,9 @@ private struct BrushInspectorView: View {
 
             Divider()
 
-            DisclosureGroup(L10n.pick(isZh, "内置笔刷预设", "Built-in Brush Presets"), isExpanded: $builtinPresetsExpanded) {
-                BuiltinBrushPresetGrid(
-                    isZh: isZh,
-                    activePresetId: snap.activeBuiltinPresetId,
-                    onSelect: model.selectBuiltinBrushPreset
-                )
-                .padding(.top, MacSpacing.xs)
+            DisclosureGroup(L10n.pick(isZh, "笔刷架", "Brush Shelf"), isExpanded: $builtinPresetsExpanded) {
+                Sai2BrushShelfView(model: model)
+                    .padding(.top, MacSpacing.xs)
             }
             .font(MacTypography.sectionHeader)
 
@@ -1466,89 +1462,734 @@ private struct BrushInspectorView: View {
     }
 }
 
-private struct BuiltinBrushPresetGrid: View {
-    var isZh: Bool
-    var activePresetId: String?
-    var onSelect: (String) -> Void
-    @State private var groupIndex = 0
+private struct Sai2BrushShelfView: View {
+    var model: StudioModel
 
-    private typealias Preset = (id: String, zh: String, en: String)
-    private let groups: [(zh: String, en: String, presets: [Preset])] = [
-        ("SAI2 经典 8 笔", "SAI2 Classic Pack", [
-            ("sai_gpen", "赛璐璐 G 笔", "Cel G-Pen"),
-            ("sai2_pencil", "SAI2 铅笔", "SAI2 Pencil"),
-            ("sai2_watercolor", "压感水彩", "Pressure Watercolor"),
-            ("sai_watercolor_blend", "柔边水彩混色笔", "Soft Blend Watercolor"),
-            ("sai2_marker", "SAI2 马克笔", "SAI2 Marker"),
-            ("sai2_airbrush", "SAI2 喷枪", "SAI2 Airbrush"),
-            ("sai2_blur", "SAI2 模糊笔", "SAI2 Blur"),
-            ("binary_pen", "二值笔", "Binary Pen"),
+    @State private var activeTab = "classic"
+    @State private var measuredWidth: CGFloat = 216
+    @State private var dragShelfHeight: CGFloat? = nil
+    @State private var dragStartHeight: CGFloat? = nil
+    @State private var resizeHandleHovered = false
+    @State private var targetedSlot: Int? = nil
+    @State private var targetedTabId: String? = nil
+    @State private var lastSyncedBuiltin: String? = nil
+    @State private var lastSyncedCustom: String? = nil
+    @State private var pendingSelectNewestTab = false
+    @State private var showTabAlert = false
+    @State private var editingTabId: String? = nil
+    @State private var editingTabName = ""
+
+    private static let minShelfHeight: CGFloat = 76
+    private static let maxShelfHeight: CGFloat = 420
+    private static let defaultShelfHeight: CGFloat = 128
+    private static let cellHeight: CGFloat = 44
+    private static let gridGap: CGFloat = 3
+    private static let minCellWidth: CGFloat = 58
+    private static let maxSlots = 256
+    private static let maxTabs = 16
+
+    private enum BrushSlotRef: Equatable {
+        case builtin(String)
+        case custom(String)
+
+        var canonical: String {
+            switch self {
+            case .builtin(let id): return "builtin:\(id)"
+            case .custom(let id): return "custom:\(id)"
+            }
+        }
+    }
+
+    private typealias Preset = (id: String, zh: String, en: String, symbol: String)
+    private static let builtinGroups: [(key: String, shortZh: String, shortEn: String, presets: [Preset])] = [
+        ("classic", "经典", "Classic", [
+            ("sai_gpen", "赛璐璐 G 笔", "Cel G-Pen", "scribble.variable"),
+            ("sai2_pencil", "SAI2 铅笔", "SAI2 Pencil", "pencil"),
+            ("sai2_watercolor", "压感水彩", "Pressure Watercolor", "drop.fill"),
+            ("sai_watercolor_blend", "柔边水彩混色", "Soft Blend", "drop.halffull"),
+            ("sai2_marker", "SAI2 马克笔", "SAI2 Marker", "highlighter"),
+            ("sai2_airbrush", "SAI2 喷枪", "SAI2 Airbrush", "aqi.medium"),
+            ("sai2_blur", "SAI2 模糊笔", "SAI2 Blur", "circle.dotted"),
+            ("binary_pen", "二值笔", "Binary Pen", "square.grid.2x2.fill"),
         ]),
-        ("起稿与线稿", "Sketch & Line Art", [
-            ("sai_gpen", "赛璐璐 G 笔", "Cel G-Pen"),
-            ("sketch_pencil", "软铅起稿笔", "Soft Sketch Pencil"),
-            ("pen", "勾线笔", "Pen"),
-            ("pencil", "铅笔", "Pencil"),
-            ("charcoal", "炭笔", "Charcoal"),
-            ("crayon", "蜡笔", "Crayon"),
+        ("sketch", "线稿", "Sketch", [
+            ("sketch_pencil", "软铅起稿笔", "Soft Sketch Pencil", "pencil.line"),
+            ("sai_gpen", "赛璐璐 G 笔", "Cel G-Pen", "scribble.variable"),
+            ("charcoal", "炭笔", "Charcoal", "paintbrush.pointed"),
+            ("crayon", "蜡笔", "Crayon", "pencil.tip"),
         ]),
-        ("平涂与水彩", "Flat Color & Watercolor", [
-            ("sai2_watercolor", "压感水彩", "Pressure Watercolor"),
-            ("sai_watercolor_blend", "柔边水彩混色笔", "SAI2 Soft Blend"),
-            ("marker", "马克笔", "Marker"),
-            ("airbrush", "喷枪", "Airbrush"),
-            ("watercolor", "水彩", "Watercolor"),
-            ("pigment_watercolor", "光学水彩", "Pigment Watercolor"),
-            ("wet_watercolor", "湿水彩晕染", "Wet Watercolor"),
+        ("watercolor", "水彩", "Water", [
+            ("sai2_watercolor", "压感水彩", "Pressure Watercolor", "drop.fill"),
+            ("sai_watercolor_blend", "柔边水彩混色", "Soft Blend", "drop.halffull"),
+            ("watercolor", "纸纹水彩", "Watercolor", "drop"),
+            ("pigment_watercolor", "光学水彩", "Pigment Watercolor", "drop.circle"),
+            ("wet_watercolor", "湿水彩晕染", "Wet Watercolor", "humidity"),
         ]),
-        ("厚涂", "Opaque & Impasto", [
-            ("square_gouache", "方头水粉", "Square Gouache"),
-            ("pigment_oil", "光学油画", "Pigment Oil"),
-            ("impasto_oil", "厚涂油画", "Impasto Oil"),
-            ("palette_knife", "油画刮刀", "Palette Knife"),
-            ("bristle", "鬃毛笔", "Bristle"),
-            ("flat_bristle", "平头鬃毛笔", "Flat Bristle"),
+        ("impasto", "厚涂", "Paint", [
+            ("square_gouache", "方头水粉", "Square Gouache", "rectangle.fill"),
+            ("pigment_oil", "光学油画", "Pigment Oil", "paintbrush.fill"),
+            ("impasto_oil", "厚涂油画", "Impasto Oil", "paintbrush.pointed.fill"),
+            ("palette_knife", "油画刮刀", "Palette Knife", "skew"),
+            ("bristle", "鬃毛刷", "Bristle", "line.3.horizontal"),
+            ("flat_bristle", "扁头鬃毛刷", "Flat Bristle", "rectangle.split.3x1"),
         ]),
-        ("双笔刷与特效", "Dual Brushes & Effects", [
-            ("dry_ink_brush", "枯笔飞白", "Dry Ink Brush"),
-            ("dual_chalk", "双笔刷粉笔", "Dual Chalk"),
-            ("foliage_dynamics", "彩叶动力学", "Foliage"),
+        ("effects", "特效", "FX", [
+            ("dry_ink_brush", "枯笔飞白", "Dry Ink Brush", "scribble"),
+            ("dual_chalk", "双笔刷粉笔", "Dual Chalk", "sparkles"),
+            ("foliage_dynamics", "彩叶动力学", "Foliage", "leaf.fill"),
         ]),
+        ("custom", "自定", "Custom", []),
     ]
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: MacSpacing.sm) {
-            Picker(L10n.pick(isZh, "笔刷分组", "Brush Group"), selection: $groupIndex) {
-                ForEach(groups.indices, id: \.self) { index in
-                    Text(L10n.pick(isZh, groups[index].zh, groups[index].en)).tag(index)
-                }
+    private static let allBuiltinPresets: [Preset] = {
+        var seen = Set<String>()
+        var result: [Preset] = []
+        for group in builtinGroups {
+            for preset in group.presets where seen.insert(preset.id).inserted {
+                result.append(preset)
             }
-            .labelsHidden()
-            .controlSize(.small)
+        }
+        return result
+    }()
 
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: MacSpacing.xxs) {
-                ForEach(groups[groupIndex].presets, id: \.id) { preset in
-                    let label = L10n.pick(isZh, preset.zh, preset.en)
-                    let selected = preset.id == activePresetId
-                    Button {
-                        onSelect(preset.id)
-                    } label: {
-                        Text(label)
-                            .font(MacTypography.caption)
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity)
+    private static func findBuiltinPreset(_ id: String) -> Preset? {
+        allBuiltinPresets.first(where: { $0.id == id })
+    }
+
+    private static func defaultTabs(isZh: Bool) -> [MacBrushShelfTab] {
+        builtinGroups.map {
+            MacBrushShelfTab(id: $0.key, name: L10n.pick(isZh, $0.shortZh, $0.shortEn))
+        }
+    }
+
+    private static func parseBrushSlotRef(tabId: String, raw: String) -> BrushSlotRef {
+        if raw.hasPrefix("builtin:") {
+            return .builtin(String(raw.dropFirst("builtin:".count)))
+        }
+        if raw.hasPrefix("custom:") {
+            return .custom(String(raw.dropFirst("custom:".count)))
+        }
+        if tabId == "custom" {
+            return .custom(raw)
+        }
+        if findBuiltinPreset(raw) != nil {
+            return .builtin(raw)
+        }
+        return .custom(raw)
+    }
+
+    private static func defaultSlotsForTab(tabId: String, customPresets: [MacCustomBrushPreset]) -> [String?] {
+        if tabId == "custom" {
+            return customPresets.map { Optional("custom:\($0.id)") }
+        }
+        if let group = builtinGroups.first(where: { $0.key == tabId }) {
+            return group.presets.map { Optional("builtin:\($0.id)") }
+        }
+        return []
+    }
+
+    private static func resolvedSlots(
+        tabId: String,
+        snap: MacStudioSnapshot
+    ) -> [String?] {
+        if let saved = snap.brushShelfSlots?[tabId] {
+            return saved
+        }
+        return defaultSlotsForTab(tabId: tabId, customPresets: snap.customPresets)
+    }
+
+    private var adaptiveColumns: Int {
+        guard measuredWidth.isFinite, measuredWidth > 0 else { return 2 }
+        let raw = Int(floor((measuredWidth + Self.gridGap) / (Self.minCellWidth + Self.gridGap)))
+        return min(6, max(2, raw))
+    }
+
+    private func displaySlotCount(resolvedLen: Int, cols: Int, shelfHeight: CGFloat) -> Int {
+        let safeCols = max(1, cols)
+        let occupiedRows = resolvedLen <= 0 ? 1 : (resolvedLen + safeCols - 1) / safeCols
+        let step = max(1, Self.cellHeight + Self.gridGap)
+        let visibleRows = max(1, Int(ceil((shelfHeight + Self.gridGap) / step)))
+        let totalRows = max(3, max(occupiedRows + 1, visibleRows))
+        return min(Self.maxSlots, totalRows * safeCols)
+    }
+
+    private func parseDragPayload(_ payload: String) -> (tab: String, slot: Int, brushRef: String?)? {
+        let parts = payload.split(separator: ":", maxSplits: 3, omittingEmptySubsequences: false)
+        guard parts.count >= 3,
+              parts[0] == "saier-brush-slot",
+              let slot = Int(parts[2])
+        else {
+            return nil
+        }
+        let ref = parts.count >= 4 && !parts[3].isEmpty ? String(parts[3]) : nil
+        return (String(parts[1]), slot, ref)
+    }
+
+    private func parseDragSlot(_ payload: String, expectedTab: String) -> Int? {
+        guard let parsed = parseDragPayload(payload), parsed.tab == expectedTab else {
+            return nil
+        }
+        return parsed.slot
+    }
+
+    @ViewBuilder
+    private func addToTabMenu(
+        tabs: [MacBrushShelfTab],
+        activeTab: String,
+        brushRef: String,
+        isZh: Bool
+    ) -> some View {
+        let targets = tabs.filter { $0.id != activeTab }
+        if !targets.isEmpty {
+            Menu(L10n.pick(isZh, "添加到标签页", "Add to Tab")) {
+                ForEach(targets) { target in
+                    Button(target.name) {
+                        model.addBrushToShelfTab(tab: target.id, brushRef: brushRef, slot: nil)
                     }
-                    .buttonStyle(.bordered)
-                    .tint(selected ? Color.accentColor : nil)
-                    .controlSize(.small)
-                    .help(label)
-                    .accessibilityAddTraits(selected ? [.isSelected] : [])
                 }
             }
         }
-        .onChange(of: activePresetId, initial: true) { _, next in
-            if let next, let index = groups.firstIndex(where: { $0.presets.contains(where: { $0.id == next }) }) {
-                groupIndex = index
+    }
+
+    @ViewBuilder
+    private func placeExistingBrushMenu(
+        activeTab: String,
+        slotIdx: Int,
+        customPresets: [MacCustomBrushPreset],
+        isZh: Bool
+    ) -> some View {
+        Menu(L10n.pick(isZh, "放入现有笔刷", "Place Existing Brush")) {
+            ForEach(Self.builtinGroups.filter { !$0.presets.isEmpty }, id: \.key) { group in
+                Menu(L10n.pick(isZh, group.shortZh, group.shortEn)) {
+                    ForEach(group.presets, id: \.id) { preset in
+                        Button(L10n.pick(isZh, preset.zh, preset.en)) {
+                            model.addBrushToShelfTab(
+                                tab: activeTab,
+                                brushRef: "builtin:\(preset.id)",
+                                slot: slotIdx
+                            )
+                        }
+                    }
+                }
+            }
+            if !customPresets.isEmpty {
+                Divider()
+                Menu(L10n.pick(isZh, "自定义笔刷", "Custom Brushes")) {
+                    ForEach(customPresets) { preset in
+                        Button(preset.name) {
+                            model.addBrushToShelfTab(
+                                tab: activeTab,
+                                brushRef: "custom:\(preset.id)",
+                                slot: slotIdx
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func syncActiveTab(
+        for targetRef: BrushSlotRef,
+        tabs: [MacBrushShelfTab],
+        snap: MacStudioSnapshot
+    ) {
+        let current = tabs.contains(where: { $0.id == activeTab }) ? activeTab : (tabs.first?.id ?? "classic")
+        let currentSlots = Self.resolvedSlots(tabId: current, snap: snap)
+        if currentSlots.compactMap({ $0 }).contains(where: {
+            Self.parseBrushSlotRef(tabId: current, raw: $0) == targetRef
+        }) {
+            return
+        }
+        if let match = tabs.first(where: { tab in
+            let slots = Self.resolvedSlots(tabId: tab.id, snap: snap)
+            return slots.compactMap({ $0 }).contains(where: {
+                Self.parseBrushSlotRef(tabId: tab.id, raw: $0) == targetRef
+            })
+        }) {
+            activeTab = match.id
+        }
+    }
+
+    var body: some View {
+        let isZh = model.isZh
+        let snap = model.snapshot
+        let resolvedTabs: [MacBrushShelfTab] = {
+            if let serverTabs = snap.brushShelfTabs, !serverTabs.isEmpty {
+                return serverTabs
+            }
+            return Self.defaultTabs(isZh: isZh)
+        }()
+        let effectiveActiveTab = resolvedTabs.contains(where: { $0.id == activeTab })
+            ? activeTab
+            : (resolvedTabs.first?.id ?? "classic")
+        let isBuiltinTab = Self.builtinGroups.contains(where: { $0.key == effectiveActiveTab })
+        let shelfHeight = min(
+            Self.maxShelfHeight,
+            max(Self.minShelfHeight, dragShelfHeight ?? CGFloat(snap.workspaceLayout.resolvedBrushShelfHeight))
+        )
+        let currentSlots = Self.resolvedSlots(tabId: effectiveActiveTab, snap: snap)
+        let cols = adaptiveColumns
+        let totalSlots = displaySlotCount(resolvedLen: currentSlots.count, cols: cols, shelfHeight: shelfHeight)
+        let gridCols = Array(repeating: GridItem(.flexible(minimum: 48), spacing: Self.gridGap), count: cols)
+
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 2) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 2) {
+                        ForEach(Array(resolvedTabs.enumerated()), id: \.element.id) { idx, tab in
+                            let selected = tab.id == effectiveActiveTab
+                            let isDropTargeted = targetedTabId == tab.id
+                            Button {
+                                activeTab = tab.id
+                            } label: {
+                                Text(tab.name)
+                                    .font(.system(size: 10, weight: selected ? .semibold : .regular))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                            .fill(
+                                                isDropTargeted
+                                                    ? Color.accentColor.opacity(0.28)
+                                                    : (selected ? Color.accentColor.opacity(0.18) : Color.clear)
+                                            )
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                            .strokeBorder(
+                                                isDropTargeted ? Color.accentColor : .clear,
+                                                lineWidth: 1
+                                            )
+                                    )
+                                    .foregroundStyle(selected || isDropTargeted ? Color.accentColor : .secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .dropDestination(for: String.self) { items, _ in
+                                guard let payload = items.first,
+                                      let parsed = parseDragPayload(payload),
+                                      let brushRef = parsed.brushRef,
+                                      parsed.tab != tab.id
+                                else {
+                                    return false
+                                }
+                                model.addBrushToShelfTab(tab: tab.id, brushRef: brushRef, slot: nil)
+                                return true
+                            } isTargeted: { targeted in
+                                targetedTabId = targeted ? tab.id : (targetedTabId == tab.id ? nil : targetedTabId)
+                            }
+                            .contextMenu {
+                                Button(L10n.pick(isZh, "重命名…", "Rename…")) {
+                                    editingTabId = tab.id
+                                    editingTabName = tab.name
+                                    showTabAlert = true
+                                }
+                                Button(L10n.pick(isZh, "向左移动", "Move Left")) {
+                                    model.reorderBrushShelfTab(tab.id, delta: -1)
+                                }
+                                .disabled(idx == 0)
+                                Button(L10n.pick(isZh, "向右移动", "Move Right")) {
+                                    model.reorderBrushShelfTab(tab.id, delta: 1)
+                                }
+                                .disabled(idx + 1 >= resolvedTabs.count)
+                                Divider()
+                                Button(L10n.pick(isZh, "紧缩空位", "Compact Gaps")) {
+                                    model.compactBrushShelfTab(tab.id)
+                                }
+                                Button(
+                                    Self.builtinGroups.contains(where: { $0.key == tab.id })
+                                        ? L10n.pick(isZh, "重置排列", "Reset Tab Layout")
+                                        : L10n.pick(isZh, "清空标签页", "Clear Tab")
+                                ) {
+                                    model.resetBrushShelfTab(tab.id)
+                                }
+                                Divider()
+                                Button(role: .destructive) {
+                                    model.deleteBrushShelfTab(tab.id)
+                                } label: {
+                                    Text(L10n.pick(isZh, "删除标签页", "Delete Tab"))
+                                }
+                                .disabled(resolvedTabs.count <= 1)
+                                Button(L10n.pick(isZh, "恢复默认笔刷标签页", "Reset All Default Tabs")) {
+                                    model.resetAllBrushShelfTabs()
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Button {
+                    editingTabId = nil
+                    editingTabName = ""
+                    showTabAlert = true
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 10, weight: .semibold))
+                        .frame(width: 20, height: 20)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .disabled(resolvedTabs.count >= Self.maxTabs)
+                .help(L10n.pick(isZh, "新建笔刷标签页", "New Brush Tab"))
+                .accessibilityLabel(L10n.pick(isZh, "新建笔刷标签页", "New Brush Tab"))
+            }
+            .padding(2)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.primary.opacity(0.05))
+            )
+
+            ScrollView(.vertical, showsIndicators: true) {
+                LazyVGrid(columns: gridCols, spacing: Self.gridGap) {
+                    ForEach(0..<totalSlots, id: \.self) { slotIdx in
+                        let rawSlot = slotIdx < currentSlots.count ? currentSlots[slotIdx] : nil
+                        let parsedRef = rawSlot.map { Self.parseBrushSlotRef(tabId: effectiveActiveTab, raw: $0) }
+                        let builtin: Preset? = {
+                            if case .builtin(let id) = parsedRef {
+                                return Self.findBuiltinPreset(id)
+                            }
+                            return nil
+                        }()
+                        let custom: MacCustomBrushPreset? = {
+                            if case .custom(let id) = parsedRef {
+                                return snap.customPresets.first(where: { $0.id == id })
+                            }
+                            return nil
+                        }()
+                        let isTargeted = targetedSlot == slotIdx
+
+                        if let builtin {
+                            let label = L10n.pick(isZh, builtin.zh, builtin.en)
+                            let selected = snap.activeCustomPresetId == nil && snap.activeBuiltinPresetId == builtin.id
+                            let brushRef = BrushSlotRef.builtin(builtin.id).canonical
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(selected ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.05))
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .strokeBorder(
+                                        isTargeted ? Color.accentColor : (selected ? Color.accentColor.opacity(0.65) : Color.primary.opacity(0.12)),
+                                        lineWidth: isTargeted ? 1.5 : 0.75
+                                    )
+                                VStack(spacing: 0) {
+                                    HStack {
+                                        Text(label)
+                                            .font(.system(size: 10, weight: selected ? .semibold : .regular))
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                        Spacer(minLength: 0)
+                                    }
+                                    Spacer(minLength: 0)
+                                    HStack {
+                                        Spacer(minLength: 0)
+                                        Image(systemName: builtin.symbol)
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(selected ? Color.accentColor : .secondary)
+                                    }
+                                }
+                                .padding(4)
+                            }
+                            .frame(height: Self.cellHeight)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                model.selectBuiltinBrushPreset(builtin.id)
+                            }
+                            .draggable("saier-brush-slot:\(effectiveActiveTab):\(slotIdx):\(brushRef)")
+                            .dropDestination(for: String.self) { items, _ in
+                                guard let payload = items.first,
+                                      let fromSlot = parseDragSlot(payload, expectedTab: effectiveActiveTab),
+                                      fromSlot != slotIdx
+                                else {
+                                    return false
+                                }
+                                model.moveBrushShelfSlot(tab: effectiveActiveTab, fromSlot: fromSlot, toSlot: slotIdx)
+                                return true
+                            } isTargeted: { targeted in
+                                targetedSlot = targeted ? slotIdx : (targetedSlot == slotIdx ? nil : targetedSlot)
+                            }
+                            .help(label)
+                            .contextMenu {
+                                Button(L10n.pick(isZh, "启用此笔刷", "Select")) {
+                                    model.selectBuiltinBrushPreset(builtin.id)
+                                }
+                                Button(L10n.pick(isZh, "存为自定义预设", "Save as Custom Preset")) {
+                                    model.saveCustomBrushPreset()
+                                }
+                                Button(L10n.pick(isZh, "重置默认参数", "Reset Defaults")) {
+                                    model.resetActiveBrushToDefault()
+                                }
+                                addToTabMenu(tabs: resolvedTabs, activeTab: effectiveActiveTab, brushRef: brushRef, isZh: isZh)
+                                Divider()
+                                Button(L10n.pick(isZh, "在此前插入空位", "Insert Blank Before")) {
+                                    model.insertBrushShelfBlankSlot(tab: effectiveActiveTab, slot: slotIdx)
+                                }
+                                Button(L10n.pick(isZh, "从此标签页移出", "Remove from Tab")) {
+                                    model.removeBrushFromShelfTab(tab: effectiveActiveTab, slot: slotIdx)
+                                }
+                                Button(L10n.pick(isZh, "紧缩空位", "Compact Gaps")) {
+                                    model.compactBrushShelfTab(effectiveActiveTab)
+                                }
+                                Button(
+                                    isBuiltinTab
+                                        ? L10n.pick(isZh, "重置排列", "Reset Tab Layout")
+                                        : L10n.pick(isZh, "清空标签页", "Clear Tab")
+                                ) {
+                                    model.resetBrushShelfTab(effectiveActiveTab)
+                                }
+                            }
+                        } else if let custom {
+                            let selected = snap.activeCustomPresetId == custom.id
+                            let brushRef = BrushSlotRef.custom(custom.id).canonical
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(selected ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.05))
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .strokeBorder(
+                                        isTargeted ? Color.accentColor : (selected ? Color.accentColor.opacity(0.65) : Color.primary.opacity(0.12)),
+                                        lineWidth: isTargeted ? 1.5 : 0.75
+                                    )
+                                VStack(spacing: 0) {
+                                    HStack {
+                                        Text(custom.name)
+                                            .font(.system(size: 10, weight: selected ? .semibold : .regular))
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                        Spacer(minLength: 0)
+                                    }
+                                    Spacer(minLength: 0)
+                                    HStack {
+                                        Spacer(minLength: 0)
+                                        Image(systemName: custom.binaryMode ? "square.grid.2x2.fill" : "paintbrush.pointed.fill")
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(selected ? Color.accentColor : .secondary)
+                                    }
+                                }
+                                .padding(4)
+                            }
+                            .frame(height: Self.cellHeight)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                model.selectCustomBrushPreset(custom.id)
+                            }
+                            .draggable("saier-brush-slot:\(effectiveActiveTab):\(slotIdx):\(brushRef)")
+                            .dropDestination(for: String.self) { items, _ in
+                                guard let payload = items.first,
+                                      let fromSlot = parseDragSlot(payload, expectedTab: effectiveActiveTab),
+                                      fromSlot != slotIdx
+                                else {
+                                    return false
+                                }
+                                model.moveBrushShelfSlot(tab: effectiveActiveTab, fromSlot: fromSlot, toSlot: slotIdx)
+                                return true
+                            } isTargeted: { targeted in
+                                targetedSlot = targeted ? slotIdx : (targetedSlot == slotIdx ? nil : targetedSlot)
+                            }
+                            .help("\(custom.name) · \(Int((custom.radius * 2).rounded()))px")
+                            .contextMenu {
+                                Button(L10n.pick(isZh, "启用此笔刷", "Select")) {
+                                    model.selectCustomBrushPreset(custom.id)
+                                }
+                                Button(L10n.pick(isZh, "复制预设", "Duplicate")) {
+                                    model.duplicateCustomBrushPreset(custom.id)
+                                }
+                                Button(L10n.pick(isZh, "上移", "Move Up")) {
+                                    model.reorderCustomBrushPreset(custom.id, delta: -1)
+                                }
+                                Button(L10n.pick(isZh, "下移", "Move Down")) {
+                                    model.reorderCustomBrushPreset(custom.id, delta: 1)
+                                }
+                                addToTabMenu(tabs: resolvedTabs, activeTab: effectiveActiveTab, brushRef: brushRef, isZh: isZh)
+                                Divider()
+                                Button(L10n.pick(isZh, "在此前插入空位", "Insert Blank Before")) {
+                                    model.insertBrushShelfBlankSlot(tab: effectiveActiveTab, slot: slotIdx)
+                                }
+                                Button(L10n.pick(isZh, "从此标签页移出", "Remove from Tab")) {
+                                    model.removeBrushFromShelfTab(tab: effectiveActiveTab, slot: slotIdx)
+                                }
+                                Button(L10n.pick(isZh, "紧缩空位", "Compact Gaps")) {
+                                    model.compactBrushShelfTab(effectiveActiveTab)
+                                }
+                                Button(
+                                    isBuiltinTab
+                                        ? L10n.pick(isZh, "重置排列", "Reset Tab Layout")
+                                        : L10n.pick(isZh, "清空标签页", "Clear Tab")
+                                ) {
+                                    model.resetBrushShelfTab(effectiveActiveTab)
+                                }
+                                Divider()
+                                Button(role: .destructive) {
+                                    model.deleteCustomBrushPreset(custom.id)
+                                } label: {
+                                    Text(L10n.pick(isZh, "删除预设", "Delete Preset"))
+                                }
+                            }
+                        } else {
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .fill(isTargeted ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.02))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .strokeBorder(
+                                            isTargeted ? Color.accentColor : Color.primary.opacity(0.08),
+                                            lineWidth: isTargeted ? 1.5 : 0.75
+                                        )
+                                )
+                                .frame(height: Self.cellHeight)
+                                .contentShape(Rectangle())
+                                .dropDestination(for: String.self) { items, _ in
+                                    guard let payload = items.first,
+                                          let fromSlot = parseDragSlot(payload, expectedTab: effectiveActiveTab),
+                                          fromSlot != slotIdx
+                                    else {
+                                        return false
+                                    }
+                                    model.moveBrushShelfSlot(tab: effectiveActiveTab, fromSlot: fromSlot, toSlot: slotIdx)
+                                    return true
+                                } isTargeted: { targeted in
+                                    targetedSlot = targeted ? slotIdx : (targetedSlot == slotIdx ? nil : targetedSlot)
+                                }
+                                .contextMenu {
+                                    placeExistingBrushMenu(
+                                        activeTab: effectiveActiveTab,
+                                        slotIdx: slotIdx,
+                                        customPresets: snap.customPresets,
+                                        isZh: isZh
+                                    )
+                                    Button(L10n.pick(isZh, "保存当前笔刷至此格", "Save Current Brush Here")) {
+                                        model.saveCustomBrushPresetAtSlot(slotIdx, tab: effectiveActiveTab)
+                                    }
+                                    if slotIdx < currentSlots.count {
+                                        Button(L10n.pick(isZh, "移除此空位", "Remove Blank Slot")) {
+                                            model.removeBrushShelfBlankSlot(tab: effectiveActiveTab, slot: slotIdx)
+                                        }
+                                    }
+                                    Divider()
+                                    Button(L10n.pick(isZh, "紧缩空位", "Compact Gaps")) {
+                                        model.compactBrushShelfTab(effectiveActiveTab)
+                                    }
+                                    Button(
+                                        isBuiltinTab
+                                            ? L10n.pick(isZh, "重置排列", "Reset Tab Layout")
+                                            : L10n.pick(isZh, "清空标签页", "Clear Tab")
+                                    ) {
+                                        model.resetBrushShelfTab(effectiveActiveTab)
+                                    }
+                                }
+                        }
+                    }
+                }
+                .padding(3)
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.width
+                } action: { newWidth in
+                    measuredWidth = newWidth
+                }
+            }
+            .frame(height: shelfHeight)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.primary.opacity(0.03))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
+            )
+
+            // SAI2-style bottom horizontal resize handle
+            ZStack {
+                Color.clear
+                Capsule()
+                    .fill(dragShelfHeight != nil ? Color.accentColor : Color.primary.opacity(0.28))
+                    .frame(width: 28, height: 3)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 10)
+            .contentShape(Rectangle())
+            .onHover { hovering in
+                if hovering && !resizeHandleHovered {
+                    resizeHandleHovered = true
+                    NSCursor.resizeUpDown.push()
+                } else if !hovering && resizeHandleHovered {
+                    resizeHandleHovered = false
+                    NSCursor.pop()
+                }
+            }
+            .onDisappear {
+                if resizeHandleHovered {
+                    resizeHandleHovered = false
+                    NSCursor.pop()
+                }
+            }
+            .gesture(
+                DragGesture(minimumDistance: 1)
+                    .onChanged { value in
+                        let base = dragStartHeight ?? CGFloat(snap.workspaceLayout.resolvedBrushShelfHeight)
+                        if dragStartHeight == nil {
+                            dragStartHeight = base
+                        }
+                        dragShelfHeight = min(Self.maxShelfHeight, max(Self.minShelfHeight, base + value.translation.height))
+                    }
+                    .onEnded { _ in
+                        if let finalH = dragShelfHeight {
+                            model.setBrushShelfHeight(Float(finalH))
+                        }
+                        dragShelfHeight = nil
+                        dragStartHeight = nil
+                    }
+            )
+            .onTapGesture(count: 2) {
+                dragShelfHeight = nil
+                dragStartHeight = nil
+                model.setBrushShelfHeight(Float(Self.defaultShelfHeight))
+            }
+            .help(L10n.pick(isZh, "拖拽调整笔刷区高度（双击重置）", "Drag to resize brush shelf height (double-click to reset)"))
+        }
+        .alert(
+            editingTabId == nil
+                ? L10n.pick(isZh, "新建笔刷标签页", "New Brush Tab")
+                : L10n.pick(isZh, "重命名笔刷标签页", "Rename Brush Tab"),
+            isPresented: $showTabAlert
+        ) {
+            TextField(L10n.pick(isZh, "标签名称", "Tab Name"), text: $editingTabName)
+            Button(L10n.pick(isZh, "取消", "Cancel"), role: .cancel) {
+                editingTabId = nil
+                editingTabName = ""
+            }
+            Button(editingTabId == nil ? L10n.pick(isZh, "创建", "Create") : L10n.pick(isZh, "保存", "Save")) {
+                let trimmed = editingTabName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let tabId = editingTabId {
+                    if !trimmed.isEmpty {
+                        model.renameBrushShelfTab(tabId, name: trimmed)
+                    }
+                } else {
+                    pendingSelectNewestTab = true
+                    model.createBrushShelfTab(trimmed)
+                }
+                editingTabId = nil
+                editingTabName = ""
+            }
+        }
+        .onChange(of: snap.brushShelfTabs) { _, nextTabs in
+            if pendingSelectNewestTab, let newest = nextTabs?.last {
+                pendingSelectNewestTab = false
+                activeTab = newest.id
+            } else if let nextTabs, !nextTabs.contains(where: { $0.id == activeTab }), let first = nextTabs.first {
+                activeTab = first.id
+            }
+        }
+        .onChange(of: snap.activeCustomPresetId, initial: true) { _, next in
+            if next != lastSyncedCustom {
+                lastSyncedCustom = next
+                if let next {
+                    syncActiveTab(for: .custom(next), tabs: resolvedTabs, snap: snap)
+                }
+            }
+        }
+        .onChange(of: snap.activeBuiltinPresetId, initial: true) { _, next in
+            if next != lastSyncedBuiltin {
+                lastSyncedBuiltin = next
+                if let next {
+                    syncActiveTab(for: .builtin(next), tabs: resolvedTabs, snap: snap)
+                }
             }
         }
     }

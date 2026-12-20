@@ -13,6 +13,7 @@ namespace SaierWin.Services;
 internal sealed class StudioSession : IDisposable
 {
     private nint _handle;
+    private SwapChainPanelDpiProxy? _dpiProxy;
     private bool _surfaceAttached;
     private ulong _lastStateRevision;
     private ulong _lastViewportRevision;
@@ -28,26 +29,45 @@ internal sealed class StudioSession : IDisposable
 
     public StudioSession() => _handle = StudioFfi.saier_studio_create();
 
-    public bool AttachSwapChainPanel(SwapChainPanel panel, uint pixelW, uint pixelH, float logicalW, float logicalH)
+    public bool AttachSwapChainPanel(
+        SwapChainPanel panel,
+        uint pixelW,
+        uint pixelH,
+        float logicalW,
+        float logicalH,
+        float scaleX,
+        float scaleY)
     {
         if (_surfaceAttached || _handle == 0 || logicalW < 2f || logicalH < 2f || pixelW == 0 || pixelH == 0)
         {
             return _surfaceAttached;
         }
-        _surfaceAttached = StudioFfi.AttachSwapChainPanel(_handle, panel, pixelW, pixelH, logicalW, logicalH);
+        _surfaceAttached = StudioFfi.AttachSwapChainPanel(
+            _handle,
+            panel,
+            pixelW,
+            pixelH,
+            logicalW,
+            logicalH,
+            scaleX,
+            scaleY,
+            out var proxy);
         if (_surfaceAttached)
         {
+            _dpiProxy = proxy;
+            _dpiProxy?.UpdateScale(scaleX, scaleY);
             StudioFfi.saier_studio_render_frame(_handle);
             SyncState(force: true);
         }
         return _surfaceAttached;
     }
 
-    public void ResizeViewport(uint pixelW, uint pixelH, float logicalW, float logicalH)
+    public void ResizeViewport(uint pixelW, uint pixelH, float logicalW, float logicalH, float scaleX, float scaleY)
     {
         if (_handle != 0 && _surfaceAttached && pixelW > 0 && pixelH > 0)
         {
             StudioFfi.saier_studio_resize_viewport(_handle, pixelW, pixelH, logicalW, logicalH);
+            _dpiProxy?.UpdateScale(scaleX, scaleY);
         }
     }
 
@@ -55,6 +75,8 @@ internal sealed class StudioSession : IDisposable
     {
         if (_handle != 0 && _surfaceAttached)
         {
+            _dpiProxy?.ReleaseSwapChain();
+            _dpiProxy = null;
             StudioFfi.saier_studio_detach_surface(_handle);
             _surfaceAttached = false;
         }
@@ -283,6 +305,36 @@ internal sealed class StudioSession : IDisposable
     public void RenameCustomBrushPreset(string id, string name) => Send(new { type = "rename_custom_brush_preset", id, name });
     public void SetCustomBrushPresetGroup(string id, string? group) => Send(new { type = "set_custom_brush_preset_group", id, group });
     public void ReorderCustomBrushPreset(string id, int delta) => Send(new { type = "reorder_custom_brush_preset", id, delta });
+    public void SetBrushShelfHeight(float height) => Send(new { type = "set_brush_shelf_height", height });
+    public void MoveBrushShelfSlot(string tab, int fromSlot, int toSlot) =>
+        Send(new { type = "move_brush_shelf_slot", tab, from_slot = fromSlot, to_slot = toSlot });
+    public void InsertBrushShelfBlankSlot(string tab, int slot) =>
+        Send(new { type = "insert_brush_shelf_blank_slot", tab, slot });
+    public void RemoveBrushShelfBlankSlot(string tab, int slot) =>
+        Send(new { type = "remove_brush_shelf_blank_slot", tab, slot });
+    public void CompactBrushShelfTab(string tab) => Send(new { type = "compact_brush_shelf_tab", tab });
+    public void ResetBrushShelfTab(string tab) => Send(new { type = "reset_brush_shelf_tab", tab });
+    public void SaveCustomBrushPresetAtSlot(int slot, string? tab = null)
+    {
+        if (tab is not null)
+            Send(new { type = "save_custom_brush_preset_at_slot", slot, tab });
+        else
+            Send(new { type = "save_custom_brush_preset_at_slot", slot });
+    }
+    public void CreateBrushShelfTab(string name) => Send(new { type = "create_brush_shelf_tab", name });
+    public void RenameBrushShelfTab(string tab, string name) => Send(new { type = "rename_brush_shelf_tab", tab, name });
+    public void DeleteBrushShelfTab(string tab) => Send(new { type = "delete_brush_shelf_tab", tab });
+    public void ReorderBrushShelfTab(string tab, int delta) => Send(new { type = "reorder_brush_shelf_tab", tab, delta });
+    public void ResetAllBrushShelfTabs() => Send(new { type = "reset_all_brush_shelf_tabs" });
+    public void AddBrushToShelfTab(string tab, string brushRef, int? slot = null)
+    {
+        if (slot.HasValue)
+            Send(new { type = "add_brush_to_shelf_tab", tab, brush_ref = brushRef, slot = slot.Value });
+        else
+            Send(new { type = "add_brush_to_shelf_tab", tab, brush_ref = brushRef });
+    }
+    public void RemoveBrushFromShelfTab(string tab, int slot) =>
+        Send(new { type = "remove_brush_from_shelf_tab", tab, slot });
     public void SelectCustomBrushTexture(string? id) => Send(new { type = "select_custom_brush_texture", id });
     public void SetSai2CompactBrushPanel(bool enabled) => Send(new { type = "set_sai2_compact_brush_panel", enabled });
     public void SetLassoFillFeather(float px) => Send(new { type = "set_lasso_fill_feather", px });
@@ -372,6 +424,7 @@ internal sealed class StudioSession : IDisposable
     public void SwapColors() => Send(new { type = "swap_colors" });
     public void ToggleTransparentColor() => Send(new { type = "toggle_transparent_color" });
     public void AddUserSwatch(float[] rgba) => Send(new { type = "add_user_swatch", rgba });
+    public void RemoveUserSwatch(int index) => Send(new { type = "remove_user_swatch", index });
     public void SetDocumentColorGamut(string gamut, bool convertPixels) =>
         Send(new { type = "set_document_color_gamut", gamut, convert_pixels = convertPixels });
     public void SetSoftProofProfile(string profile) => Send(new { type = "set_soft_proof_profile", profile });
@@ -554,6 +607,7 @@ internal sealed class StudioSession : IDisposable
     public void LaunchBlenderWithBridge() => Send(new { type = "launch_blender_with_bridge", blend_path = (string?)null });
     public void SetWorkspacePreset(string preset) => Send(new { type = "set_workspace_preset", preset });
     public void SetToolStripSide(string side) => Send(new { type = "set_tool_strip_side", side });
+    public void SetShowToolStrip(bool enabled) => Send(new { type = "set_show_tool_strip", enabled });
     public void ToggleLeftDock() => Send(new { type = "toggle_left_dock" });
     public void ToggleRightDock() => Send(new { type = "toggle_right_dock" });
     public void SetDockVisibility(bool? left, bool? right) => Send(new { type = "set_dock_visibility", left, right });

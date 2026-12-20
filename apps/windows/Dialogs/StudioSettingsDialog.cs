@@ -27,8 +27,67 @@ internal static class StudioSettingsDialog
             v => session.SetKeymapPreset(v)));
         inputPanel.Children.Add(MakeComboRow("数位板后端", ["auto", "windows_ink", "wintab"], snap.StylusBackend,
             v => session.SetStylusBackend(v)));
-        inputPanel.Children.Add(MakeComboRow("工作区布局", ["sai2_dual_left", "sai2_classic", "csp_dual_left", "left_handed", "minimal_focus"], snap.WorkspaceLayout.Preset,
+        inputPanel.Children.Add(MakeLabeledComboRow(
+            "工作区布局",
+            [
+                ("sai2_dual_left", "SAI2 现代双左列"),
+                ("sai2_classic", "SAI2 经典三栏"),
+                ("csp_dual_left", "CSP 左双栏"),
+                ("left_handed", "左手画师镜像"),
+                ("minimal_focus", "极简专注画布"),
+            ],
+            snap.WorkspaceLayout.Preset,
             v => session.SetWorkspacePreset(v)));
+        if (snap.WorkspaceLayout.CustomWorkspaces.Count > 0)
+        {
+            inputPanel.Children.Add(MakeComboRow(
+                "自定义布局",
+                [.. snap.WorkspaceLayout.CustomWorkspaces],
+                snap.WorkspaceLayout.ActiveCustomWorkspace ?? "",
+                v => session.ApplyCustomWorkspace(v)));
+        }
+        var railRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 20 };
+        var showRailSw = new ToggleSwitch
+        {
+            Header = "显示独立工具条",
+            OnContent = "显示",
+            OffContent = "隐藏",
+            IsOn = snap.WorkspaceLayout.ShowToolStrip,
+        };
+        var railRightSw = new ToggleSwitch
+        {
+            Header = "独立工具条靠右",
+            OnContent = "右侧",
+            OffContent = "左侧",
+            IsOn = string.Equals(snap.WorkspaceLayout.ToolStripSide, "right", StringComparison.OrdinalIgnoreCase),
+        };
+        showRailSw.Toggled += (_, _) => session.SetShowToolStrip(showRailSw.IsOn);
+        railRightSw.Toggled += (_, _) => session.SetToolStripSide(railRightSw.IsOn ? "right" : "left");
+        railRow.Children.Add(showRailSw);
+        railRow.Children.Add(railRightSw);
+        inputPanel.Children.Add(railRow);
+
+        var saveCustomRow = new Grid { ColumnSpacing = 8 };
+        saveCustomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        saveCustomRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var customNameBox = new TextBox
+        {
+            PlaceholderText = "输入名称保存当前布局…",
+            Text = snap.WorkspaceLayout.ActiveCustomWorkspace ?? "",
+        };
+        var saveCustomBtn = new Button { Content = "保存自定义布局" };
+        saveCustomBtn.Click += (_, _) =>
+        {
+            string trimmed = customNameBox.Text.Trim();
+            if (trimmed.Length > 0)
+            {
+                session.SaveCustomWorkspace(trimmed);
+            }
+        };
+        Grid.SetColumn(saveCustomBtn, 1);
+        saveCustomRow.Children.Add(customNameBox);
+        saveCustomRow.Children.Add(saveCustomBtn);
+        inputPanel.Children.Add(saveCustomRow);
         if (isSystemLight is not null)
         {
             inputPanel.Children.Add(MakeComboRow("外观主题", ["system", "light", "dark"], string.IsNullOrEmpty(snap.ThemeMode) ? "system" : snap.ThemeMode,
@@ -63,7 +122,7 @@ internal static class StudioSettingsDialog
             brushIo.Children.Add(guideBtn);
         }
         inputPanel.Children.Add(brushIo);
-        pivot.Items.Add(new PivotItem { Header = "压感与布局", Content = inputPanel });
+        pivot.Items.Add(new PivotItem { Header = "压感与布局", Content = new ScrollViewer { MaxHeight = 460, Content = inputPanel } });
 
         // Tab 2: Color Management
         var colorPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 8, 0, 0) };
@@ -379,6 +438,11 @@ internal static class StudioSettingsDialog
             combo.PlaceholderText = "自定义曲线";
             combo.SelectedIndex = -1;
         }
+        else if (string.IsNullOrEmpty(current))
+        {
+            combo.PlaceholderText = "未选择";
+            combo.SelectedIndex = -1;
+        }
         else
         {
             combo.SelectedItem = options.FirstOrDefault();
@@ -387,6 +451,32 @@ internal static class StudioSettingsDialog
         combo.SelectionChanged += (_, _) =>
         {
             if (armed && combo.SelectedItem is string s) onSelect(s);
+        };
+        Grid.SetColumn(combo, 1);
+        grid.Children.Add(combo);
+        return grid;
+    }
+
+    private static Grid MakeLabeledComboRow(string label, (string Id, string Label)[] options, string currentId, Action<string> onSelect)
+    {
+        var grid = new Grid { ColumnSpacing = 12 };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(120) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center, FontSize = 12 });
+        var combo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
+        int selectedIdx = -1;
+        for (int i = 0; i < options.Length; i++)
+        {
+            combo.Items.Add(new ComboBoxItem { Content = options[i].Label, Tag = options[i].Id });
+            if (string.Equals(options[i].Id, currentId, StringComparison.OrdinalIgnoreCase))
+            {
+                selectedIdx = i;
+            }
+        }
+        combo.SelectedIndex = selectedIdx >= 0 ? selectedIdx : 0;
+        combo.SelectionChanged += (_, _) =>
+        {
+            if (combo.SelectedItem is ComboBoxItem item && item.Tag is string id) onSelect(id);
         };
         Grid.SetColumn(combo, 1);
         grid.Children.Add(combo);

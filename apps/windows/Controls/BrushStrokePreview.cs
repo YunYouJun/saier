@@ -15,8 +15,9 @@ namespace SaierWin.Controls;
 /// </summary>
 public sealed class BrushStrokePreview : Grid
 {
-    private const int TexWidth = 240;
-    private const int TexHeight = 42;
+    private const int TexWidth = 480;
+    private const int TexHeight = 84;
+    private const float TexScale = 2f;
 
     private readonly Border _frame;
     private readonly Image _image;
@@ -234,7 +235,7 @@ public sealed class BrushStrokePreview : Grid
                 int idx = (y * TexWidth + x) * 4;
                 if (_transparentErase)
                 {
-                    bool check = ((x / 6) + (y / 6)) % 2 == 0;
+                    bool check = ((x / 12) + (y / 12)) % 2 == 0;
                     byte c = isDark ? (check ? (byte)54 : (byte)40) : (check ? (byte)214 : (byte)236);
                     _pixels[idx] = c;
                     _pixels[idx + 1] = c;
@@ -251,38 +252,38 @@ public sealed class BrushStrokePreview : Grid
             }
         }
 
-        // Visual radius compressed logarithmically so 1px..512px read clearly inside 42px height.
-        float baseR = Math.Clamp(1.1f + MathF.Sqrt(Math.Max(0.5f, _diameterPx)) * 0.96f, 1.1f, 13.0f);
+        // Visual radius compressed logarithmically so 1px..512px read clearly inside 42px DIP height (2x backing).
+        float baseR = Math.Clamp(1.1f + MathF.Sqrt(Math.Max(0.5f, _diameterPx)) * 0.96f, 1.1f, 13.0f) * TexScale;
         float blendSoftness = _blending * 0.35f;
         float hard = _binaryMode ? 1.0f : Math.Clamp(_hardness * (1f - blendSoftness), 0f, 1f);
         float effOpacity = _transparentErase ? 0.85f : _opacity;
         bool hasGrain = _textureKind != "none" || _hasDualTip;
 
-        const float padX = 14f;
-        const float spanX = TexWidth - padX * 2f - 18f;
+        const float padX = 14f * TexScale;
+        const float spanX = TexWidth - padX * 2f - 18f * TexScale;
         const float midY = TexHeight * 0.5f;
-        int steps = _scatter > 0.08f ? 90 : 220;
+        int steps = _scatter > 0.08f ? 110 : 280;
 
         float[] accum = new float[TexWidth * TexHeight];
         for (int i = 0; i <= steps; i++)
         {
             float t = i / (float)steps;
             float cx = padX + t * spanX;
-            float cy = midY - MathF.Sin(t * MathF.Tau) * 6.8f;
+            float cy = midY - MathF.Sin(t * MathF.Tau) * (6.8f * TexScale);
 
             if (_scatter > 0.02f && !_binaryMode)
             {
                 float jitter = (DeterministicHash(i * 17 + 3) - 0.5f) * 2f;
-                cy += jitter * Math.Min(9.5f, baseR * 0.65f * Math.Min(2.0f, _scatter));
-                cx += (DeterministicHash(i * 31 + 11) - 0.5f) * Math.Min(6.0f, _scatter * 3.0f);
+                cy += jitter * Math.Min(9.5f * TexScale, baseR * 0.65f * Math.Min(2.0f, _scatter));
+                cx += (DeterministicHash(i * 31 + 11) - 0.5f) * Math.Min(6.0f * TexScale, _scatter * 3.0f * TexScale);
             }
 
             float taper = MathF.Sin(t * MathF.PI);
             float pressure = _pressureSize ? MathF.Pow(taper, 0.72f) : 1.0f;
-            float rx = Math.Max(0.65f, baseR * (_minSize + (1f - _minSize) * pressure));
-            float ry = Math.Max(0.55f, rx * _roundness);
-            float outerX = rx + (_binaryMode ? 0.25f : 0.9f);
-            float outerY = ry + (_binaryMode ? 0.25f : 0.9f);
+            float rx = Math.Max(0.65f * TexScale, baseR * (_minSize + (1f - _minSize) * pressure));
+            float ry = Math.Max(0.55f * TexScale, rx * _roundness);
+            float outerX = rx + (_binaryMode ? 0.25f : 0.9f) * TexScale;
+            float outerY = ry + (_binaryMode ? 0.25f : 0.9f) * TexScale;
 
             int x0 = Math.Max(0, (int)MathF.Floor(cx - outerX));
             int x1 = Math.Min(TexWidth - 1, (int)MathF.Ceiling(cx + outerX));

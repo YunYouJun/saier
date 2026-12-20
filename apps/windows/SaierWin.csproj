@@ -6,6 +6,7 @@
     <RootNamespace>SaierWin</RootNamespace>
     <AssemblyName>SaierWin</AssemblyName>
     <ApplicationIcon>Assets\AppIcon.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
     <Version Condition="'$(Version)' == ''">0.1.0</Version>
     <Product>云绘 (Saier Studio)</Product>
     <Company>YunLeFun</Company>

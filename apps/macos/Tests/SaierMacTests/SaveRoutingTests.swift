@@ -614,12 +614,22 @@ final class SaveRoutingTests: XCTestCase {
         rawObj.removeValue(forKey: "custom_textures")
         rawObj.removeValue(forKey: "active_custom_texture_id")
         rawObj.removeValue(forKey: "sai2_compact_brush_panel")
+        rawObj.removeValue(forKey: "brush_shelf_tabs")
+        rawObj.removeValue(forKey: "brush_shelf_slots")
         rawObj.removeValue(forKey: "color_wheel_style")
+        if var layoutObj = rawObj["workspace_layout"] as? [String: Any] {
+            layoutObj.removeValue(forKey: "brush_shelf_height")
+            rawObj["workspace_layout"] = layoutObj
+        }
         let legacySnapData = try JSONSerialization.data(withJSONObject: rawObj)
         let decodedSnap = try JSONDecoder().decode(MacStudioSnapshot.self, from: legacySnapData)
         XCTAssertNil(decodedSnap.customTextures)
         XCTAssertNil(decodedSnap.activeCustomTextureId)
         XCTAssertNil(decodedSnap.sai2CompactBrushPanel)
+        XCTAssertNil(decodedSnap.brushShelfTabs)
+        XCTAssertNil(decodedSnap.brushShelfSlots)
+        XCTAssertNil(decodedSnap.workspaceLayout.brushShelfHeight)
+        XCTAssertEqual(decodedSnap.workspaceLayout.resolvedBrushShelfHeight, 128)
         XCTAssertNil(decodedSnap.colorWheelStyle)
         XCTAssertEqual(decodedSnap.resolvedColorWheelStyle, "sai2_square")
         XCTAssertEqual(decodedSnap.customPresets.first?.id, "legacy-1")
@@ -653,6 +663,56 @@ final class SaveRoutingTests: XCTestCase {
             let exportUrl = tmpDir.appendingPathComponent("roundtrip.saierbrush")
             model.exportBrushPackageToPath(exportUrl.path)
             XCTAssertTrue(FileManager.default.fileExists(atPath: exportUrl.path))
+
+            // 3. Verify brush shelf height & sparse slot roundtrip.
+            model.setBrushShelfHeight(196.0)
+            XCTAssertLessThan(abs(model.snapshot.workspaceLayout.resolvedBrushShelfHeight - 196.0), 0.1)
+            model.moveBrushShelfSlot(tab: "classic", fromSlot: 0, toSlot: 9)
+            let movedClassic = try XCTUnwrap(model.snapshot.brushShelfSlots?["classic"])
+            XCTAssertNil(movedClassic[0])
+            model.insertBrushShelfBlankSlot(tab: "classic", slot: 1)
+            let insertedClassic = try XCTUnwrap(model.snapshot.brushShelfSlots?["classic"])
+            XCTAssertNil(insertedClassic[1])
+            model.compactBrushShelfTab("classic")
+            model.resetBrushShelfTab("classic")
+            model.saveCustomBrushPresetAtSlot(6)
+            let customSlots = try XCTUnwrap(model.snapshot.brushShelfSlots?["custom"])
+            XCTAssertEqual(customSlots.count, 7)
+            XCTAssertEqual(customSlots[6], model.snapshot.activeCustomPresetId)
+
+            // 4. Verify dynamic brush shelf tabs & quick-add FFI roundtrip.
+            let defaultTabCount = model.snapshot.brushShelfTabs?.count ?? 0
+            model.createBrushShelfTab("My Favs")
+            let createdTabs = try XCTUnwrap(model.snapshot.brushShelfTabs)
+            XCTAssertEqual(createdTabs.count, defaultTabCount + 1)
+            let newTab = try XCTUnwrap(createdTabs.last)
+            XCTAssertEqual(newTab.name, "My Favs")
+
+            model.renameBrushShelfTab(newTab.id, name: "Favorites")
+            XCTAssertEqual(model.snapshot.brushShelfTabs?.first(where: { $0.id == newTab.id })?.name, "Favorites")
+
+            model.reorderBrushShelfTab(newTab.id, delta: -1)
+            XCTAssertEqual(model.snapshot.brushShelfTabs?[createdTabs.count - 2].id, newTab.id)
+
+            model.addBrushToShelfTab(tab: newTab.id, brushRef: "builtin:sai_gpen", slot: nil)
+            let activeCustomId = try XCTUnwrap(model.snapshot.activeCustomPresetId)
+            model.addBrushToShelfTab(tab: newTab.id, brushRef: "custom:\(activeCustomId)", slot: 2)
+            let favSlots = try XCTUnwrap(model.snapshot.brushShelfSlots?[newTab.id])
+            XCTAssertEqual(favSlots[0], "builtin:sai_gpen")
+            XCTAssertEqual(favSlots[2], "custom:\(activeCustomId)")
+
+            model.removeBrushFromShelfTab(tab: newTab.id, slot: 0)
+            XCTAssertNil(model.snapshot.brushShelfSlots?[newTab.id]?[0])
+            XCTAssertTrue(model.snapshot.customPresets.contains(where: { $0.id == activeCustomId }))
+
+            model.deleteBrushShelfTab(newTab.id)
+            XCTAssertFalse(model.snapshot.brushShelfTabs?.contains(where: { $0.id == newTab.id }) ?? false)
+
+            model.renameBrushShelfTab("classic", name: "Renamed Classic")
+            model.resetAllBrushShelfTabs()
+            XCTAssertEqual(model.snapshot.brushShelfTabs?.first?.id, "classic")
+            XCTAssertNotEqual(model.snapshot.brushShelfTabs?.first?.name, "Renamed Classic")
+            XCTAssertTrue(model.snapshot.customPresets.contains(where: { $0.id == activeCustomId }))
         }
     }
 

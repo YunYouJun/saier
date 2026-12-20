@@ -230,6 +230,13 @@ pub struct MacCustomTextureItem {
     pub name: String,
 }
 
+/// Customizable brush shelf tab entry.
+#[derive(Clone, Debug, Serialize)]
+pub struct MacBrushShelfTab {
+    pub id: String,
+    pub name: String,
+}
+
 /// Saved custom brush preset summary.
 #[derive(Clone, Debug, Serialize)]
 pub struct MacCustomBrushPreset {
@@ -368,6 +375,7 @@ pub struct MacWorkspaceLayout {
     pub active_custom_workspace: Option<String>,
     pub custom_workspaces: Vec<String>,
     pub tool_strip_side: String,
+    pub show_tool_strip: bool,
     pub show_left_dock: bool,
     pub show_right_dock: bool,
     pub left_dock_width: f32,
@@ -576,6 +584,8 @@ pub struct MacStudioSnapshot {
     pub active_custom_preset_id: Option<String>,
     #[serde(default)]
     pub sai2_compact_brush_panel: bool,
+    #[serde(default)]
+    pub brush_shelf_tabs: Vec<MacBrushShelfTab>,
     #[serde(default)]
     pub brush_shelf_slots: BTreeMap<String, Vec<Option<String>>>,
     pub color_wheel_style: String,
@@ -933,6 +943,33 @@ pub enum MacStudioCommand {
     SaveCustomBrushPreset,
     SaveCustomBrushPresetAtSlot {
         slot: usize,
+        #[serde(default)]
+        tab: Option<String>,
+    },
+    CreateBrushShelfTab {
+        name: String,
+    },
+    RenameBrushShelfTab {
+        tab: String,
+        name: String,
+    },
+    DeleteBrushShelfTab {
+        tab: String,
+    },
+    ReorderBrushShelfTab {
+        tab: String,
+        delta: i32,
+    },
+    ResetAllBrushShelfTabs,
+    AddBrushToShelfTab {
+        tab: String,
+        brush_ref: String,
+        #[serde(default)]
+        slot: Option<usize>,
+    },
+    RemoveBrushFromShelfTab {
+        tab: String,
+        slot: usize,
     },
     SetBrushShelfHeight {
         height: f32,
@@ -1023,6 +1060,9 @@ pub enum MacStudioCommand {
     ToggleTransparentColor,
     AddUserSwatch {
         rgba: [f32; 4],
+    },
+    RemoveUserSwatch {
+        index: usize,
     },
     Undo,
     Redo,
@@ -1792,6 +1832,9 @@ pub enum MacStudioCommand {
     SetToolStripSide {
         side: String,
     },
+    SetShowToolStrip {
+        enabled: bool,
+    },
     PanToDocPoint {
         x: f32,
         y: f32,
@@ -2268,6 +2311,14 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         active_builtin_preset_id: vm.active_builtin_preset_id,
         active_custom_preset_id: vm.active_custom_preset_id,
         sai2_compact_brush_panel: vm.sai2_compact_brush_panel,
+        brush_shelf_tabs: vm
+            .brush_shelf_tabs
+            .into_iter()
+            .map(|t| MacBrushShelfTab {
+                id: t.id,
+                name: t.name,
+            })
+            .collect(),
         brush_shelf_slots: vm.brush_shelf_slots,
         color_wheel_style: vm.color_wheel_style.as_str().to_owned(),
         pressure_curve_points: vm.global_pressure_curve.points,
@@ -2509,6 +2560,7 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
             active_custom_workspace: vm.active_custom_workspace.clone(),
             custom_workspaces: vm.custom_workspaces.clone(),
             tool_strip_side: vm.workspace_layout.tool_strip_side.as_str().to_owned(),
+            show_tool_strip: vm.workspace_layout.show_tool_strip,
             show_left_dock: vm.show_left_dock,
             show_right_dock: vm.show_right_dock,
             left_dock_width: vm.workspace_layout.left_dock_width,
@@ -2894,8 +2946,31 @@ pub fn apply_mac_command(
             StudioAction::SetSmudgeSampleAllLayers(enabled)
         }
         MacStudioCommand::SaveCustomBrushPreset => StudioAction::SaveCustomBrushPreset,
-        MacStudioCommand::SaveCustomBrushPresetAtSlot { slot } => {
-            StudioAction::SaveCustomBrushPresetAtSlot { slot }
+        MacStudioCommand::SaveCustomBrushPresetAtSlot { slot, tab } => {
+            StudioAction::SaveCustomBrushPresetAtSlot { slot, tab }
+        }
+        MacStudioCommand::CreateBrushShelfTab { name } => {
+            StudioAction::CreateBrushShelfTab { name }
+        }
+        MacStudioCommand::RenameBrushShelfTab { tab, name } => {
+            StudioAction::RenameBrushShelfTab { tab, name }
+        }
+        MacStudioCommand::DeleteBrushShelfTab { tab } => StudioAction::DeleteBrushShelfTab { tab },
+        MacStudioCommand::ReorderBrushShelfTab { tab, delta } => {
+            StudioAction::ReorderBrushShelfTab { tab, delta }
+        }
+        MacStudioCommand::ResetAllBrushShelfTabs => StudioAction::ResetAllBrushShelfTabs,
+        MacStudioCommand::AddBrushToShelfTab {
+            tab,
+            brush_ref,
+            slot,
+        } => StudioAction::AddBrushToShelfTab {
+            tab,
+            brush_ref,
+            slot,
+        },
+        MacStudioCommand::RemoveBrushFromShelfTab { tab, slot } => {
+            StudioAction::RemoveBrushFromShelfTab { tab, slot }
         }
         MacStudioCommand::SetBrushShelfHeight { height } => {
             StudioAction::SetBrushShelfHeight(height)
@@ -2980,6 +3055,7 @@ pub fn apply_mac_command(
         MacStudioCommand::SwapColors => StudioAction::SwapColors,
         MacStudioCommand::ToggleTransparentColor => StudioAction::ToggleTransparentColor,
         MacStudioCommand::AddUserSwatch { rgba } => StudioAction::AddUserSwatch(rgba),
+        MacStudioCommand::RemoveUserSwatch { index } => StudioAction::RemoveUserSwatch(index),
         MacStudioCommand::Undo => StudioAction::Undo,
         MacStudioCommand::Redo => StudioAction::Redo,
         MacStudioCommand::ResetView => StudioAction::ResetView,
@@ -4034,6 +4110,7 @@ pub fn apply_mac_command(
             };
             StudioAction::SetToolStripSide(s)
         }
+        MacStudioCommand::SetShowToolStrip { enabled } => StudioAction::SetShowToolStrip(enabled),
         MacStudioCommand::PanToDocPoint { x, y } => StudioAction::PanToDocPoint(x, y),
         MacStudioCommand::TogglePanelSide { panel } => {
             let Some(p) = StudioPanelId::from_str(&panel) else {
@@ -5751,6 +5828,88 @@ mod tests {
     }
 
     #[test]
+    fn show_tool_strip_defaults_toggle_and_custom_workspaces_roundtrip() {
+        let mut ctrl = test_controller();
+        assert!(!build_snapshot(&ctrl, 1).workspace_layout.show_tool_strip);
+
+        for (preset, expected) in [
+            ("sai2_classic", false),
+            ("sai2_dual_left", false),
+            ("csp_dual_left", true),
+            ("left_handed", true),
+            ("minimal_focus", true),
+        ] {
+            let cmd: NativeStudioCommand = serde_json::from_value(
+                serde_json::json!({ "type": "set_workspace_preset", "preset": preset }),
+            )
+            .unwrap();
+            assert!(apply_mac_command(&mut ctrl, cmd, 1280.0, 720.0));
+            assert_eq!(
+                build_snapshot(&ctrl, 1).workspace_layout.show_tool_strip,
+                expected,
+                "preset {preset} show_tool_strip mismatch"
+            );
+        }
+
+        let cmd_classic: NativeStudioCommand = serde_json::from_value(
+            serde_json::json!({ "type": "set_workspace_preset", "preset": "sai2_classic" }),
+        )
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, cmd_classic, 1280.0, 720.0));
+        assert!(!build_snapshot(&ctrl, 1).workspace_layout.show_tool_strip);
+
+        let show_cmd: NativeStudioCommand = serde_json::from_value(
+            serde_json::json!({ "type": "set_show_tool_strip", "enabled": true }),
+        )
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, show_cmd, 1280.0, 720.0));
+        let side_right_cmd: NativeStudioCommand = serde_json::from_value(
+            serde_json::json!({ "type": "set_tool_strip_side", "side": "right" }),
+        )
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, side_right_cmd, 1280.0, 720.0));
+        let save_a: NativeStudioCommand = serde_json::from_value(
+            serde_json::json!({ "type": "save_custom_workspace", "name": "RightRail" }),
+        )
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, save_a, 1280.0, 720.0));
+
+        let hide_cmd: NativeStudioCommand = serde_json::from_value(
+            serde_json::json!({ "type": "set_show_tool_strip", "enabled": false }),
+        )
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, hide_cmd, 1280.0, 720.0));
+        let side_left_cmd: NativeStudioCommand = serde_json::from_value(
+            serde_json::json!({ "type": "set_tool_strip_side", "side": "left" }),
+        )
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, side_left_cmd, 1280.0, 720.0));
+        let save_b: NativeStudioCommand = serde_json::from_value(
+            serde_json::json!({ "type": "save_custom_workspace", "name": "CleanSai2" }),
+        )
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, save_b, 1280.0, 720.0));
+
+        let apply_a: NativeStudioCommand = serde_json::from_value(
+            serde_json::json!({ "type": "apply_custom_workspace", "name": "RightRail" }),
+        )
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, apply_a, 1280.0, 720.0));
+        let snap_a = build_snapshot(&ctrl, 1).workspace_layout;
+        assert!(snap_a.show_tool_strip);
+        assert_eq!(snap_a.tool_strip_side, "right");
+
+        let apply_b: NativeStudioCommand = serde_json::from_value(
+            serde_json::json!({ "type": "apply_custom_workspace", "name": "CleanSai2" }),
+        )
+        .unwrap();
+        assert!(apply_mac_command(&mut ctrl, apply_b, 1280.0, 720.0));
+        let snap_b = build_snapshot(&ctrl, 1).workspace_layout;
+        assert!(!snap_b.show_tool_strip);
+        assert_eq!(snap_b.tool_strip_side, "left");
+    }
+
+    #[test]
     fn plugin_lifecycle_parameterized_run_theme_and_component_roundtrip() {
         let _env_lock = crate::tests::FFI_ENV_LOCK
             .lock()
@@ -6261,5 +6420,26 @@ mod tests {
             main_cs_src.contains("RunPluginAction") && main_cs_src.contains("PluginActionDialog"),
             "MainWindow.xaml.cs must wire PluginActionsMenu to RunPluginAction and PluginActionDialog"
         );
+    }
+
+    #[test]
+    fn user_swatch_commands_deserialize_and_map() {
+        let mut ctrl = test_controller();
+        let initial_len = build_snapshot(&ctrl, 1).user_swatches.len();
+
+        let add: MacStudioCommand =
+            serde_json::from_str(r#"{"type":"add_user_swatch","rgba":[0.2,0.4,0.8,1.0]}"#)
+                .expect("deserialize add_user_swatch");
+        assert!(apply_mac_command(&mut ctrl, add, 800.0, 600.0));
+        let after_add = build_snapshot(&ctrl, 2).user_swatches;
+        assert_eq!(after_add.len(), initial_len + 1);
+        assert_eq!(after_add[initial_len], [0.2, 0.4, 0.8, 1.0]);
+
+        let remove_json = format!(r#"{{"type":"remove_user_swatch","index":{}}}"#, initial_len);
+        let remove: MacStudioCommand =
+            serde_json::from_str(&remove_json).expect("deserialize remove_user_swatch");
+        assert!(apply_mac_command(&mut ctrl, remove, 800.0, 600.0));
+        let after_remove = build_snapshot(&ctrl, 3).user_swatches;
+        assert_eq!(after_remove.len(), initial_len);
     }
 }

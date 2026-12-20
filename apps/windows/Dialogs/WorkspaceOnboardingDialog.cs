@@ -18,7 +18,7 @@ internal static class WorkspaceOnboardingDialog
     private static readonly (string Id, string Title, string Subtitle, bool Badge)[] LayoutOptions =
     [
         ("sai2_dual_left", "SAI2 现代双左列", "最左导航/图层 · 内左色轮/工具/笔刷 · 右侧全画布", true),
-        ("sai2_classic", "经典三栏工作台", "左工具/色轮/笔刷 · 中间画布 · 右导航/图层", false),
+        ("sai2_classic", "经典三栏工作台", "左色轮/内联工具/笔刷 · 中间画布 · 右导航/图层", false),
         ("left_handed", "左手画师镜像", "面板移至右侧 · 右侧执笔操作更顺手", false),
         ("minimal_focus", "极简专注画布", "隐藏两侧停靠栏 · 最大化纯净绘图区域", false),
     ];
@@ -360,20 +360,16 @@ internal static class WorkspaceOnboardingDialog
         }
         else if (presetId == "sai2_classic")
         {
-            body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12) });
-            body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(42) });
+            body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(46) });
             body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(42) });
+            body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(44) });
 
-            var rail = new Border { CornerRadius = new CornerRadius(2), Background = panelBrush, Opacity = 0.85 };
             var left = BuildStackedBlocks(panelBrush, accent, false);
             var canvas = new Border { CornerRadius = new CornerRadius(2), Background = canvasPaper, Margin = new Thickness(8, 4, 8, 4) };
             var right = BuildStackedBlocks(panelBrush, accent, true);
-            Grid.SetColumn(rail, 0);
-            Grid.SetColumn(left, 1);
-            Grid.SetColumn(canvas, 2);
-            Grid.SetColumn(right, 3);
-            body.Children.Add(rail);
+            Grid.SetColumn(left, 0);
+            Grid.SetColumn(canvas, 1);
+            Grid.SetColumn(right, 2);
             body.Children.Add(left);
             body.Children.Add(canvas);
             body.Children.Add(right);

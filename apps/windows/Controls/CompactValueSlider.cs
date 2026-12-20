@@ -15,7 +15,7 @@ namespace SaierWin.Controls;
 public sealed class CompactValueSlider : Grid
 {
     private readonly Border _well;
-    private readonly Grid _fillHost;
+    private readonly Canvas _fillHost;
     private readonly Border _fillBar;
     private readonly Border _edgeLine;
     private readonly TextBlock _labelText;
@@ -35,6 +35,9 @@ public sealed class CompactValueSlider : Grid
     private bool _dragging;
     private bool _hovered;
     private bool _editing;
+    private double _lastFillHostW = -1.0;
+    private double _lastFillHostH = -1.0;
+    private double _lastFillW = -1.0;
 
     public string Label
     {
@@ -147,21 +150,25 @@ public sealed class CompactValueSlider : Grid
 
         var inner = new Grid();
 
-        _fillHost = new Grid { Clip = new RectangleGeometry() };
+        _fillHost = new Canvas
+        {
+            Clip = new RectangleGeometry(),
+            IsHitTestVisible = false,
+        };
         _fillBar = new Border
         {
-            HorizontalAlignment = HorizontalAlignment.Left,
-            VerticalAlignment = VerticalAlignment.Stretch,
             CornerRadius = new CornerRadius(3, 0, 0, 3),
             Opacity = 0.14,
+            IsHitTestVisible = false,
+            Visibility = Visibility.Collapsed,
         };
         _edgeLine = new Border
         {
             Height = 2,
-            HorizontalAlignment = HorizontalAlignment.Left,
-            VerticalAlignment = VerticalAlignment.Bottom,
             CornerRadius = new CornerRadius(0, 1, 0, 3),
             Opacity = 0.72,
+            IsHitTestVisible = false,
+            Visibility = Visibility.Collapsed,
         };
         _fillHost.Children.Add(_fillBar);
         _fillHost.Children.Add(_edgeLine);
@@ -214,7 +221,7 @@ public sealed class CompactValueSlider : Grid
         _well.Child = inner;
         Children.Add(_well);
 
-        SizeChanged += (_, _) => UpdateVisuals();
+        _fillHost.SizeChanged += (_, _) => UpdateFillGeometry();
         ActualThemeChanged += (_, _) => ApplyThemeBrushes();
         PointerEntered += (_, _) => { _hovered = true; ApplyFillEmphasis(); };
         PointerExited += (_, _) => { _hovered = false; ApplyFillEmphasis(); };
@@ -308,23 +315,62 @@ public sealed class CompactValueSlider : Grid
 
     private void UpdateVisuals()
     {
-        _valueText.Text = FormatValue();
-        double w = Math.Max(0.0, ActualWidth - 2.0);
-        double h = Math.Max(0.0, ActualHeight - 2.0);
-        if (_fillHost.Clip is RectangleGeometry clip)
+        string formatted = FormatValue();
+        if (_valueText.Text != formatted)
+        {
+            _valueText.Text = formatted;
+        }
+        UpdateFillGeometry();
+    }
+
+    private void UpdateFillGeometry()
+    {
+        double w = Math.Max(0.0, _fillHost.ActualWidth);
+        double h = Math.Max(0.0, _fillHost.ActualHeight);
+        if (w <= 0.0 || h <= 0.0)
+        {
+            if (_fillBar.Visibility != Visibility.Collapsed) _fillBar.Visibility = Visibility.Collapsed;
+            if (_edgeLine.Visibility != Visibility.Collapsed) _edgeLine.Visibility = Visibility.Collapsed;
+            _lastFillHostW = w;
+            _lastFillHostH = h;
+            _lastFillW = -1.0;
+            return;
+        }
+
+        bool sizeChanged = Math.Abs(w - _lastFillHostW) > 1e-3 || Math.Abs(h - _lastFillHostH) > 1e-3;
+        if (sizeChanged && _fillHost.Clip is RectangleGeometry clip)
         {
             clip.Rect = new Windows.Foundation.Rect(0, 0, w, h);
         }
+
         double norm = ValueToNormalized(_value);
         double fillW = Math.Clamp(w * norm, 0.0, w);
+        bool fillChanged = Math.Abs(fillW - _lastFillW) > 1e-3;
+        if (!sizeChanged && !fillChanged)
+        {
+            return;
+        }
+
+        _lastFillHostW = w;
+        _lastFillHostH = h;
+        _lastFillW = fillW;
+
+        Canvas.SetLeft(_fillBar, 0);
+        Canvas.SetTop(_fillBar, 0);
         _fillBar.Width = fillW;
+        _fillBar.Height = h;
+        _fillBar.Visibility = fillW > 0.1 ? Visibility.Visible : Visibility.Collapsed;
+
+        Canvas.SetLeft(_edgeLine, 0);
+        Canvas.SetTop(_edgeLine, Math.Max(0.0, h - 2.0));
         _edgeLine.Width = fillW;
         _edgeLine.Visibility = fillW >= 2.0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void SetFromPointerX(double x)
     {
-        double usableW = Math.Max(1.0, ActualWidth - 4.0);
+        double hostW = _fillHost.ActualWidth > 1.0 ? _fillHost.ActualWidth : Math.Max(1.0, ActualWidth - 2.0);
+        double usableW = Math.Max(1.0, hostW - 2.0);
         double norm = Math.Clamp((x - 2.0) / usableW, 0.0, 1.0);
         double next = NormalizedToValue(norm);
         if (Math.Abs(next - _value) > 1e-6)

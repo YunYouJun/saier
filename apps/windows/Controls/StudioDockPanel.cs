@@ -1,3 +1,4 @@
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
@@ -16,13 +17,14 @@ public sealed class StudioDockPanel : Grid
 {
     private readonly Border _chromeBorder;
     private readonly Grid _rootGrid;
-    private readonly Grid _headerBar;
+    private readonly CursorSurface _headerBar;
     private readonly TextBlock _titleText;
     private readonly FontIcon _collapseIcon;
     private readonly FontIcon _floatIcon;
     private readonly Button _floatButton;
+    private readonly ScrollViewer _bodyScroll;
     private readonly Border _bodyHost;
-    private readonly Border _resizeGrip;
+    private readonly CursorSurface _resizeGrip;
 
     private string _panelId = "";
     private string _title = "";
@@ -31,6 +33,7 @@ public sealed class StudioDockPanel : Grid
 
     private bool _headerPressed;
     private bool _dragging;
+    private UIElement? _dragCaptureHost;
     private Point _dragPressWorkspacePos;
     private Point _dragOffsetInPanel;
     private UIElement? _dragCoordSpace;
@@ -92,6 +95,7 @@ public sealed class StudioDockPanel : Grid
             _rootGrid.RowDefinitions[1].Height = value
                 ? new GridLength(1, GridUnitType.Star)
                 : GridLength.Auto;
+            UpdateBodyScrollMode();
         }
     }
 
@@ -121,8 +125,9 @@ public sealed class StudioDockPanel : Grid
         _rootGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
         // Slim 26px header bar
-        _headerBar = new Grid
+        _headerBar = new CursorSurface
         {
+            CursorShape = InputSystemCursorShape.SizeAll,
             Padding = new Thickness(7, 0, 3, 0),
             Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0)),
         };
@@ -175,36 +180,52 @@ public sealed class StudioDockPanel : Grid
         moreBtn.Flyout = BuildPanelMenu();
         actionStack.Children.Add(moreBtn);
 
-        Grid.SetColumn(actionStack, 1);
-        _headerBar.Children.Add(actionStack);
+        var actionHost = new CursorSurface
+        {
+            CursorShape = InputSystemCursorShape.Arrow,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        actionHost.Children.Add(actionStack);
+        Grid.SetColumn(actionHost, 1);
+        _headerBar.Children.Add(actionHost);
 
         Grid.SetRow(_headerBar, 0);
         _rootGrid.Children.Add(_headerBar);
 
         _bodyHost = new Border { Padding = new Thickness(6, 2, 6, 6) };
-        Grid.SetRow(_bodyHost, 1);
-        _rootGrid.Children.Add(_bodyHost);
+        _bodyScroll = new ScrollViewer
+        {
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            HorizontalScrollMode = ScrollMode.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollMode = ScrollMode.Disabled,
+            Content = _bodyHost,
+        };
+        Grid.SetRow(_bodyScroll, 1);
+        _rootGrid.Children.Add(_bodyScroll);
 
         // Bottom-right resize grip (visible only when floating and expanded)
-        _resizeGrip = new Border
+        _resizeGrip = new CursorSurface
         {
+            CursorShape = InputSystemCursorShape.SizeNorthwestSoutheast,
             Width = 14,
             Height = 14,
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Bottom,
             Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0)),
             Visibility = Visibility.Collapsed,
-            Child = new FontIcon
-            {
-                Glyph = "\uE74B",
-                FontSize = 7,
-                Opacity = 0.42,
-                HorizontalAlignment = HorizontalAlignment.Right,
-                VerticalAlignment = VerticalAlignment.Bottom,
-                Margin = new Thickness(0, 0, 2, 2),
-                RenderTransform = new RotateTransform { Angle = -45, CenterX = 3.5, CenterY = 3.5 },
-            },
         };
+        _resizeGrip.Children.Add(new FontIcon
+        {
+            Glyph = "\uE74B",
+            FontSize = 7,
+            Opacity = 0.42,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(0, 0, 2, 2),
+            IsHitTestVisible = false,
+            RenderTransform = new RotateTransform { Angle = -45, CenterX = 3.5, CenterY = 3.5 },
+        });
         Grid.SetRow(_resizeGrip, 1);
         _rootGrid.Children.Add(_resizeGrip);
 
@@ -213,10 +234,6 @@ public sealed class StudioDockPanel : Grid
         // Wire interactions
         PointerPressed += (_, _) => Activated?.Invoke(this);
         _headerBar.PointerPressed += OnHeaderPointerPressed;
-        _headerBar.PointerMoved += OnHeaderPointerMoved;
-        _headerBar.PointerReleased += OnHeaderPointerReleased;
-        _headerBar.PointerCanceled += OnHeaderPointerReleased;
-        _headerBar.PointerCaptureLost += OnHeaderPointerReleased;
         _headerBar.DoubleTapped += (_, _) => CollapseToggled?.Invoke(this);
 
         _resizeGrip.PointerPressed += OnResizePointerPressed;
@@ -276,14 +293,23 @@ public sealed class StudioDockPanel : Grid
         return menu;
     }
 
+    private void UpdateBodyScrollMode()
+    {
+        if (_bodyScroll is null) return;
+        bool enableScroll = _isFloating && !BodyFillsHeight && !_isCollapsed;
+        _bodyScroll.VerticalScrollBarVisibility = enableScroll ? ScrollBarVisibility.Auto : ScrollBarVisibility.Disabled;
+        _bodyScroll.VerticalScrollMode = enableScroll ? ScrollMode.Auto : ScrollMode.Disabled;
+    }
+
     private void ApplyChromeState()
     {
-        _bodyHost.Visibility = _isCollapsed ? Visibility.Collapsed : Visibility.Visible;
+        _bodyScroll.Visibility = _isCollapsed ? Visibility.Collapsed : Visibility.Visible;
         _collapseIcon.Glyph = _isCollapsed ? "\uE70D" : "\uE70E";
         _floatIcon.Glyph = _isFloating ? "\uE89F" : "\uE8A7";
         ToolTipService.SetToolTip(_floatButton, _isFloating ? "停靠回侧栏" : "弹出为浮窗");
         _resizeGrip.Visibility = _isFloating && !_isCollapsed ? Visibility.Visible : Visibility.Collapsed;
         _chromeBorder.CornerRadius = new CornerRadius(_isFloating ? 8 : 6);
+        UpdateBodyScrollMode();
         ApplyThemeBrushes();
     }
 
@@ -313,6 +339,41 @@ public sealed class StudioDockPanel : Grid
         }
     }
 
+    private void AttachDragCaptureHost(UIElement captureHost)
+    {
+        DetachDragCaptureHost(pointer: null);
+        _dragCaptureHost = captureHost;
+        captureHost.PointerMoved += OnHeaderPointerMoved;
+        captureHost.PointerReleased += OnHeaderPointerReleased;
+        captureHost.PointerCanceled += OnHeaderPointerReleased;
+        captureHost.PointerCaptureLost += OnHeaderPointerReleased;
+    }
+
+    private void DetachDragCaptureHost(Pointer? pointer)
+    {
+        var host = _dragCaptureHost;
+        if (host is null)
+        {
+            return;
+        }
+        _dragCaptureHost = null;
+        host.PointerMoved -= OnHeaderPointerMoved;
+        host.PointerReleased -= OnHeaderPointerReleased;
+        host.PointerCanceled -= OnHeaderPointerReleased;
+        host.PointerCaptureLost -= OnHeaderPointerReleased;
+        if (pointer is not null)
+        {
+            try
+            {
+                host.ReleasePointerCapture(pointer);
+            }
+            catch
+            {
+                // Capture may already have been released.
+            }
+        }
+    }
+
     private void OnHeaderPointerPressed(object sender, PointerRoutedEventArgs e)
     {
         var pt = e.GetCurrentPoint(_dragCoordSpace ?? _headerBar);
@@ -327,11 +388,17 @@ public sealed class StudioDockPanel : Grid
         }
 
         Activated?.Invoke(this);
+        UIElement captureHost = _dragCoordSpace ?? _headerBar;
+        AttachDragCaptureHost(captureHost);
+        if (!captureHost.CapturePointer(e.Pointer))
+        {
+            DetachDragCaptureHost(pointer: null);
+            return;
+        }
         _headerPressed = true;
         _dragging = false;
         _dragPressWorkspacePos = pt.Position;
         _dragOffsetInPanel = e.GetCurrentPoint(this).Position;
-        _headerBar.CapturePointer(e.Pointer);
         e.Handled = true;
     }
 
@@ -352,6 +419,7 @@ public sealed class StudioDockPanel : Grid
                 return;
             }
             _dragging = true;
+            // Capture lives on WorkspaceGrid, which never leaves the visual tree during reparenting.
             DragStarted?.Invoke(this, pos, _dragOffsetInPanel);
         }
         DragMoved?.Invoke(this, pos);
@@ -368,7 +436,7 @@ public sealed class StudioDockPanel : Grid
         Point pos = e.GetCurrentPoint(_dragCoordSpace ?? _headerBar).Position;
         _headerPressed = false;
         _dragging = false;
-        _headerBar.ReleasePointerCapture(e.Pointer);
+        DetachDragCaptureHost(e.Pointer);
         if (wasDragging)
         {
             DragCompleted?.Invoke(this, pos);

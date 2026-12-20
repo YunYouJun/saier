@@ -118,6 +118,11 @@ internal sealed class StudioSnapshot
     [JsonPropertyName("split_preview")] public SplitPreviewDto SplitPreview { get; set; } = new();
     [JsonPropertyName("workspace_layout")] public WorkspaceLayoutDto WorkspaceLayout { get; set; } = new();
     [JsonPropertyName("plugins")] public List<PluginDto> Plugins { get; set; } = [];
+    [JsonPropertyName("plugin_errors")] public List<PluginLoadErrorDto> PluginErrors { get; set; } = [];
+    [JsonPropertyName("plugins_dir")] public string PluginsDir { get; set; } = "";
+    [JsonPropertyName("components")] public List<ComponentDto> Components { get; set; } = [];
+    [JsonPropertyName("components_dir")] public string ComponentsDir { get; set; } = "";
+    [JsonPropertyName("available_themes")] public List<ThemeItemDto> AvailableThemes { get; set; } = [];
     [JsonPropertyName("update")] public UpdateDto Update { get; set; } = new();
 }
 
@@ -258,10 +263,33 @@ internal sealed class WorkspaceLayoutDto
     [JsonPropertyName("panels")] public List<PanelStateDto> Panels { get; set; } = [];
 }
 
+internal sealed class PluginParamOptionDto
+{
+    [JsonPropertyName("value")] public string Value { get; set; } = "";
+    [JsonPropertyName("label")] public string Label { get; set; } = "";
+}
+
+internal sealed class PluginParamDto
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("label")] public string Label { get; set; } = "";
+    [JsonPropertyName("description")] public string Description { get; set; } = "";
+    [JsonPropertyName("kind")] public string Kind { get; set; } = "number";
+    [JsonPropertyName("min")] public double? Min { get; set; }
+    [JsonPropertyName("max")] public double? Max { get; set; }
+    [JsonPropertyName("step")] public double? Step { get; set; }
+    [JsonPropertyName("unit")] public string? Unit { get; set; }
+    [JsonPropertyName("options")] public List<PluginParamOptionDto> Options { get; set; } = [];
+    [JsonPropertyName("default_value")] public object? DefaultValue { get; set; }
+}
+
 internal sealed class PluginActionDto
 {
     [JsonPropertyName("id")] public string Id { get; set; } = "";
     [JsonPropertyName("label")] public string Label { get; set; } = "";
+    [JsonPropertyName("description")] public string Description { get; set; } = "";
+    [JsonPropertyName("category")] public string? Category { get; set; }
+    [JsonPropertyName("params")] public List<PluginParamDto> Params { get; set; } = [];
 }
 
 internal sealed class PluginDto
@@ -269,8 +297,45 @@ internal sealed class PluginDto
     [JsonPropertyName("id")] public string Id { get; set; } = "";
     [JsonPropertyName("name")] public string Name { get; set; } = "";
     [JsonPropertyName("version")] public string Version { get; set; } = "";
+    [JsonPropertyName("author")] public string Author { get; set; } = "";
+    [JsonPropertyName("description")] public string Description { get; set; } = "";
+    [JsonPropertyName("capabilities")] public List<string> Capabilities { get; set; } = [];
     [JsonPropertyName("enabled")] public bool Enabled { get; set; }
+    [JsonPropertyName("source")] public string Source { get; set; } = "builtin";
+    [JsonPropertyName("install_path")] public string? InstallPath { get; set; }
+    [JsonPropertyName("sha256")] public string? Sha256 { get; set; }
+    [JsonPropertyName("theme_ids")] public List<string> ThemeIds { get; set; } = [];
+    [JsonPropertyName("brush_count")] public int BrushCount { get; set; }
+    [JsonPropertyName("texture_count")] public int TextureCount { get; set; }
     [JsonPropertyName("actions")] public List<PluginActionDto> Actions { get; set; } = [];
+}
+
+internal sealed class PluginLoadErrorDto
+{
+    [JsonPropertyName("path")] public string Path { get; set; } = "";
+    [JsonPropertyName("message")] public string Message { get; set; } = "";
+}
+
+internal sealed class ComponentDto
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("description")] public string Description { get; set; } = "";
+    [JsonPropertyName("state")] public string State { get; set; } = "not_installed";
+    [JsonPropertyName("version")] public string? Version { get; set; }
+    [JsonPropertyName("previous_version")] public string? PreviousVersion { get; set; }
+    [JsonPropertyName("can_rollback")] public bool CanRollback { get; set; }
+    [JsonPropertyName("resolved_path")] public string? ResolvedPath { get; set; }
+    [JsonPropertyName("managed")] public bool Managed { get; set; }
+    [JsonPropertyName("sha256")] public string? Sha256 { get; set; }
+    [JsonPropertyName("error")] public string? Error { get; set; }
+}
+
+internal sealed class ThemeItemDto
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+    [JsonPropertyName("is_dark")] public bool IsDark { get; set; }
 }
 
 internal sealed class UpdateDto

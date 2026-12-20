@@ -15,6 +15,7 @@ desktop = ["dep:sdl3", "dep:egui", "dep:egui-wgpu"]
 base64.workspace = true
 egui = { workspace = true, optional = true }
 egui-wgpu = { workspace = true, optional = true }
+flate2.workspace = true
 png.workspace = true
 pollster.workspace = true
 saier-brush.workspace = true

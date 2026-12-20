@@ -292,6 +292,20 @@ private struct GeneralSettingsTab: View {
                     Text("简体中文").tag("zh-CN")
                     Text("English").tag("en-US")
                 }
+
+                if !snap.availableThemes.isEmpty {
+                    Picker(
+                        L10n.pick(isZh, "工作室皮肤", "Studio Theme Skin"),
+                        selection: Binding(
+                            get: { snap.activeThemeId },
+                            set: { registry.selectThemeAll($0) }
+                        )
+                    ) {
+                        ForEach(snap.availableThemes) { theme in
+                            Text(theme.name).tag(theme.id)
+                        }
+                    }
+                }
             }
 
             Section(L10n.pick(isZh, "快捷键方案", "Keyboard Shortcuts")) {
@@ -860,7 +874,6 @@ private struct ExtensionsAndUpdatesSettingsTab: View {
 
     var body: some View {
         let isZh = model.isZh
-        let snap = model.snapshot
         let upd = registry.currentUpdateState
 
         Form {
@@ -899,61 +912,7 @@ private struct ExtensionsAndUpdatesSettingsTab: View {
                 }
             }
 
-            Section(L10n.pick(isZh, "内置扩展与线稿动作", "Built-in Extensions & Actions")) {
-                if snap.plugins.isEmpty {
-                    Text(L10n.pick(isZh, "暂无可用扩展", "No extensions registered"))
-                        .font(MacTypography.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(snap.plugins) { plugin in
-                        VStack(alignment: .leading, spacing: MacSpacing.xs) {
-                            HStack(alignment: .center, spacing: MacSpacing.sm) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: MacSpacing.xs) {
-                                        Text(plugin.name)
-                                            .font(MacTypography.controlStrong)
-                                        Text("v\(plugin.version)")
-                                            .font(MacTypography.monoCode)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    if !plugin.description.isEmpty {
-                                        Text(plugin.description)
-                                            .font(MacTypography.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                Spacer(minLength: 8)
-                                Toggle(
-                                    plugin.name,
-                                    isOn: Binding(
-                                        get: { plugin.enabled },
-                                        set: { _ in model.togglePluginEnabled(plugin.id) }
-                                    )
-                                )
-                                .labelsHidden()
-                                .toggleStyle(.switch)
-                                .accessibilityLabel(plugin.name)
-                            }
-
-                            if !plugin.actions.isEmpty {
-                                HStack(spacing: MacSpacing.xs) {
-                                    ForEach(plugin.actions) { action in
-                                        Button(action.label) {
-                                            model.runPluginAction(pluginId: plugin.id, actionId: action.id)
-                                        }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.small)
-                                        .disabled(!plugin.enabled)
-                                        .help(action.description)
-                                    }
-                                }
-                                .padding(.top, 2)
-                            }
-                        }
-                        .padding(.vertical, 2)
-                    }
-                }
-            }
+            ExtensionsAndComponentsSettingsSection(registry: registry, model: model)
         }
         .formStyle(.grouped)
     }

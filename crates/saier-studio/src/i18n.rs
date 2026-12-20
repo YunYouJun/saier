@@ -352,6 +352,7 @@ pub fn plugin_name(locale: Locale, plugin_id: &str, fallback: &str) -> String {
     match (locale, plugin_id) {
         (Locale::En, "sai2_line_extract") => "SAI2 Line Art Extractor".to_owned(),
         (Locale::En, "saier_studio_pack") => "Watercolor & Atelier Pack".to_owned(),
+        (Locale::En, "saier_workflow_macros") => "Illustration Macros & Finishing".to_owned(),
         _ => fallback.to_owned(),
     }
 }
@@ -364,6 +365,9 @@ pub fn plugin_description(locale: Locale, plugin_id: &str, fallback: &str) -> St
         }
         (Locale::En, "saier_studio_pack") => {
             "Adds Cold Press / Charcoal paper presets and the Warm Atelier theme skin".to_owned()
+        }
+        (Locale::En, "saier_workflow_macros") => {
+            "One-click lineart/base/shadow layer stack macro, cinematic finishing, and manga screentone".to_owned()
         }
         _ => fallback.to_owned(),
     }
@@ -385,6 +389,13 @@ pub fn plugin_action_label(
             "Cold Press Watercolor".to_owned()
         }
         (Locale::En, "saier_studio_pack", "preset_charcoal_sketch") => "Charcoal Sketch".to_owned(),
+        (Locale::En, "saier_workflow_macros", "setup_lineart_color_stack") => {
+            "Lineart + Base + Shadow Stack".to_owned()
+        }
+        (Locale::En, "saier_workflow_macros", "cinematic_finishing") => {
+            "Cinematic Finishing".to_owned()
+        }
+        (Locale::En, "saier_workflow_macros", "manga_screentone") => "Manga Screentone".to_owned(),
         _ => fallback.to_owned(),
     }
 }
@@ -408,6 +419,30 @@ pub fn plugin_action_description(
         }
         (Locale::En, "saier_studio_pack", "preset_charcoal_sketch") => {
             "Selects Pencil + Charcoal Grain texture (72%)".to_owned()
+        }
+        (Locale::En, "saier_workflow_macros", "setup_lineart_color_stack") => {
+            "Creates Base Color, clipped Multiply Shadow, and Multiply Lineart layers in one undo step".to_owned()
+        }
+        (Locale::En, "saier_workflow_macros", "cinematic_finishing") => {
+            "Applies tunable chromatic aberration, film grain, and contrast in one undo step".to_owned()
+        }
+        (Locale::En, "saier_workflow_macros", "manga_screentone") => {
+            "Converts the active raster layer into angled halftone screentone dots".to_owned()
+        }
+        _ => fallback.to_owned(),
+    }
+}
+
+#[must_use]
+pub fn component_description(locale: Locale, component_id: &str, fallback: &str) -> String {
+    match (locale, component_id) {
+        (Locale::En, "ffmpeg") => {
+            "Optional H.264/HEVC timelapse video encoder (falls back to OS encoder when removed)"
+                .to_owned()
+        }
+        (Locale::En, "blender") => {
+            "Optional external 3D clay & camera live bridge engine (on-demand, keeps app lightweight)"
+                .to_owned()
         }
         _ => fallback.to_owned(),
     }

@@ -147,12 +147,13 @@ fn theme_spec_keymap_presets_and_plugins_work_end_to_end() {
         .available_themes
         .iter()
         .any(|(id, _, _)| id == "saier_atelier_warm"));
-    assert_eq!(vm.plugins.len(), 2);
+    assert_eq!(vm.plugins.len(), 3);
 
     ctrl.apply_action(
         StudioAction::RunPluginAction {
             plugin_id: "saier_studio_pack".to_owned(),
             action_id: "preset_cold_press_watercolor".to_owned(),
+            params: serde_json::Value::Object(Default::default()),
         },
         1440.0,
         900.0,
@@ -175,6 +176,7 @@ fn theme_spec_keymap_presets_and_plugins_work_end_to_end() {
         StudioAction::RunPluginAction {
             plugin_id: "sai2_line_extract".to_owned(),
             action_id: "luminance_to_alpha".to_owned(),
+            params: serde_json::Value::Object(Default::default()),
         },
         1440.0,
         900.0,

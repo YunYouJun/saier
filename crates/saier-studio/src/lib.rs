@@ -12,6 +12,7 @@ pub const APP_IDENTIFIER: &str = "fun.yunle.saier";
 pub mod ai_cleanup;
 pub mod blender_runtime;
 pub mod bridge;
+pub mod components;
 pub mod controller;
 pub use controller::CloudSnapshotExport;
 pub mod cursor;

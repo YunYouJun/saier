@@ -964,6 +964,7 @@ pub(crate) fn render_menu_bar(
                                         actions.push(StudioAction::RunPluginAction {
                                             plugin_id: manifest.id.clone(),
                                             action_id: act.id.clone(),
+                                            params: serde_json::Value::Object(Default::default()),
                                         });
                                     }
                                 }

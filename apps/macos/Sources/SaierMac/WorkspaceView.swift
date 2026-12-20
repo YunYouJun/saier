@@ -588,6 +588,19 @@ struct WorkspaceView: View {
 
                         Divider()
 
+                        Picker(
+                            L10n.pick(isZh, "工具栏位置", "Tool Rail Side"),
+                            selection: Binding(
+                                get: { layout.toolStripSide },
+                                set: { model.setToolStripSide($0) }
+                            )
+                        ) {
+                            Text(L10n.pick(isZh, "左侧", "Left")).tag("left")
+                            Text(L10n.pick(isZh, "右侧", "Right")).tag("right")
+                        }
+
+                        Divider()
+
                         Section(L10n.pick(isZh, "面板", "Panels")) {
                             ForEach(StudioPanelID.allCases) { panelId in
                                 let st = model.panelState(panelId)
@@ -657,6 +670,15 @@ struct WorkspaceView: View {
         }
         .sheet(isPresented: $model.showOperationAssistant, onDismiss: model.finishOperationAssistant) {
             OperationAssistantView(model: model)
+        }
+        .sheet(item: $model.pendingPluginAction) { pending in
+            PluginActionParameterSheet(model: model, pending: pending)
+        }
+        .sheet(isPresented: $model.showWelcomeHubSheet) {
+            WelcomeHubSheet(model: model)
+        }
+        .sheet(isPresented: $model.showShortcutsSheet) {
+            ShortcutsReferenceSheet(registry: registry, model: model)
         }
         .sheet(
             isPresented: Binding(

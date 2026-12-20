@@ -132,6 +132,11 @@ private struct WorkspaceCommands: Commands {
             }
             .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "k", key: "k", modifiers: [.command], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "快捷键速查…", "Keyboard Shortcuts Reference…")) {
+                model?.showShortcutsSheet = true
+            }
+            .disabled(model == nil)
         }
     }
 
@@ -184,18 +189,27 @@ private struct WorkspaceCommands: Commands {
             }
             .disabled(model == nil)
 
+            Button(L10n.pick(isZh, "欢迎中心与最近画稿…", "Welcome Hub & Recent Artworks…")) {
+                model?.showWelcomeHubSheet = true
+            }
+            .disabled(model == nil)
+
             Menu(L10n.pick(isZh, "打开最近使用的项目", "Open Recent")) {
                 if snap.recentArtworks.isEmpty {
                     Text(L10n.pick(isZh, "暂无最近项目", "No Recent Items"))
                 } else {
                     ForEach(snap.recentArtworks) { entry in
                         Button {
-                            model?.openRecentArtwork(path: entry.path)
+                            if entry.exists {
+                                model?.openRecentArtwork(path: entry.path)
+                            } else {
+                                model?.relocateRecentArtworkPanel(entry: entry)
+                            }
                         } label: {
-                            let suffix = entry.exists ? "" : (isZh ? " (已移动)" : " (Missing)")
+                            let suffix = entry.exists ? "" : (isZh ? " (重新定位…)" : " (Relocate…)")
                             Text("\(entry.title) [\(entry.formatBadge)]\(suffix)")
                         }
-                        .disabled(!entry.exists || model == nil)
+                        .disabled(model == nil)
                     }
                     Divider()
                     Button(L10n.pick(isZh, "清理失效记录", "Prune Missing Items")) {
@@ -563,11 +577,23 @@ private struct WorkspaceCommands: Commands {
             if !snap.plugins.isEmpty {
                 Divider()
                 Menu(L10n.pick(isZh, "扩展与线稿动作", "Plugin Actions")) {
+                    Button(L10n.pick(isZh, "安装扩展 (.saierext)…", "Install Extension (.saierext)…")) {
+                        model?.installPluginPanel()
+                    }
+                    .disabled(model == nil)
+
+                    Button(L10n.pick(isZh, "重新加载扩展", "Reload Extensions")) {
+                        registry.reloadPluginsAll()
+                    }
+                    .disabled(model == nil)
+
+                    Divider()
+
                     ForEach(snap.plugins) { plugin in
                         Section(plugin.name) {
                             ForEach(plugin.actions) { action in
-                                Button(action.label) {
-                                    model?.runPluginAction(pluginId: plugin.id, actionId: action.id)
+                                Button(action.hasParameters ? "\(action.label)…" : action.label) {
+                                    model?.triggerPluginAction(plugin: plugin, action: action)
                                 }
                                 .disabled(model == nil || !plugin.enabled)
                             }
@@ -811,6 +837,19 @@ private struct WorkspaceCommands: Commands {
 
                 Button(L10n.pick(isZh, "保存当前工作区…", "Save Current Workspace…")) {
                     model?.showSaveWorkspaceSheet = true
+                }
+
+                Divider()
+
+                Picker(
+                    L10n.pick(isZh, "工具栏位置", "Tool Rail Side"),
+                    selection: Binding(
+                        get: { layout.toolStripSide },
+                        set: { model?.setToolStripSide($0) }
+                    )
+                ) {
+                    Text(L10n.pick(isZh, "左侧", "Left")).tag("left")
+                    Text(L10n.pick(isZh, "右侧", "Right")).tag("right")
                 }
 
                 Button(L10n.pick(isZh, "重置工作区布局", "Reset Workspace Layout")) {

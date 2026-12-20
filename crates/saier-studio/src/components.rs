@@ -154,7 +154,7 @@ impl ComponentManager {
     }
 
     #[must_use]
-    pub fn is_busy(&self) -> bool {
+    pub const fn is_busy(&self) -> bool {
         self.worker.is_some()
     }
 
@@ -647,6 +647,27 @@ impl ComponentManager {
     }
 }
 
+/// Resolves the managed active entry path for `component_id` under `<components_dir()>`
+/// without spawning subprocesses or constructing a full [`ComponentManager`].
+#[must_use]
+pub fn managed_component_entry_path(component_id: &str) -> Option<PathBuf> {
+    managed_component_entry_path_at(&components_dir(), component_id)
+}
+
+#[must_use]
+pub(crate) fn managed_component_entry_path_at(
+    root_dir: &Path,
+    component_id: &str,
+) -> Option<PathBuf> {
+    let reg = load_registry(root_dir);
+    let slot = reg.entries.get(component_id)?.active.as_ref()?;
+    let p = root_dir
+        .join(component_id)
+        .join("current")
+        .join(&slot.entry_name);
+    p.is_file().then_some(p)
+}
+
 fn default_entry_name(component_id: &str, source_path: &Path) -> String {
     match component_id {
         COMPONENT_ID_FFMPEG => {
@@ -918,6 +939,42 @@ mod tests {
             fs::read(mgr.managed_entry_path(COMPONENT_ID_FFMPEG).unwrap()).unwrap(),
             payload
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn managed_component_entry_path_tracks_install_rollback_and_uninstall() {
+        let root = temp_dir("entry-lookup");
+        let comp_root = root.join("components");
+        let v1_file = root.join("blender-v1");
+        let v2_file = root.join("blender-v2");
+        fs::write(&v1_file, b"blender-v1").unwrap();
+        fs::write(&v2_file, b"blender-v2").unwrap();
+        let v1_sha = sha256_hex(b"blender-v1");
+        let v2_sha = sha256_hex(b"blender-v2");
+
+        assert!(managed_component_entry_path_at(&comp_root, COMPONENT_ID_BLENDER).is_none());
+
+        let mut mgr = ComponentManager::new_at(comp_root.clone());
+        mgr.install_from_local_path(COMPONENT_ID_BLENDER, &v1_file, "4.5.0", Some(&v1_sha))
+            .unwrap();
+        let p1 = managed_component_entry_path_at(&comp_root, COMPONENT_ID_BLENDER)
+            .expect("v1 blender entry should resolve");
+        assert_eq!(fs::read(&p1).unwrap(), b"blender-v1");
+
+        mgr.install_from_local_path(COMPONENT_ID_BLENDER, &v2_file, "4.5.1", Some(&v2_sha))
+            .unwrap();
+        let p2 = managed_component_entry_path_at(&comp_root, COMPONENT_ID_BLENDER)
+            .expect("v2 blender entry should resolve");
+        assert_eq!(fs::read(&p2).unwrap(), b"blender-v2");
+
+        mgr.rollback(COMPONENT_ID_BLENDER).unwrap();
+        let p_rb = managed_component_entry_path_at(&comp_root, COMPONENT_ID_BLENDER)
+            .expect("rolled-back v1 blender entry should resolve");
+        assert_eq!(fs::read(&p_rb).unwrap(), b"blender-v1");
+
+        mgr.uninstall(COMPONENT_ID_BLENDER).unwrap();
+        assert!(managed_component_entry_path_at(&comp_root, COMPONENT_ID_BLENDER).is_none());
         let _ = fs::remove_dir_all(&root);
     }
 }

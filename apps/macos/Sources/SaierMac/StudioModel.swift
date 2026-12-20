@@ -2201,6 +2201,7 @@ final class StudioModel {
             || snapshot.proposalInkingAnimProgress != nil
             || snapshot.blenderBridge.running
             || snapshot.blenderBridge.installInProgress
+            || snapshot.components.contains(where: { $0.state == "installing" })
             || snapshot.update.isBusy else { return }
         if saier_studio_poll_background(handle) {
             syncFromEngine(force: true)

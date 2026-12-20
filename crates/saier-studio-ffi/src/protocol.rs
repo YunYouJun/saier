@@ -4817,8 +4817,34 @@ pub fn str_to_vector_erase_mode(name: &str) -> Option<VectorEraseMode> {
 mod tests {
     use super::*;
 
-    fn test_controller() -> StudioController {
-        StudioController::new_with_locale(Locale::En)
+    struct LockedTestController {
+        // Declared before `_env_lock` so `StudioController::drop` runs while holding the lock.
+        ctrl: StudioController,
+        _env_lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl std::ops::Deref for LockedTestController {
+        type Target = StudioController;
+
+        fn deref(&self) -> &Self::Target {
+            &self.ctrl
+        }
+    }
+
+    impl std::ops::DerefMut for LockedTestController {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.ctrl
+        }
+    }
+
+    fn test_controller() -> LockedTestController {
+        let env_lock = crate::tests::FFI_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        LockedTestController {
+            ctrl: StudioController::new_with_locale(Locale::En),
+            _env_lock: env_lock,
+        }
     }
 
     #[test]
@@ -5645,10 +5671,27 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let prev = std::env::var_os("SAIER_APP_DATA_DIR");
+        struct AppDataRestoreGuard {
+            root: std::path::PathBuf,
+            prev: Option<std::ffi::OsString>,
+        }
+        impl Drop for AppDataRestoreGuard {
+            fn drop(&mut self) {
+                if let Some(p) = self.prev.take() {
+                    std::env::set_var("SAIER_APP_DATA_DIR", p);
+                } else {
+                    std::env::remove_var("SAIER_APP_DATA_DIR");
+                }
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+        let _app_data_guard = AppDataRestoreGuard {
+            root: root.clone(),
+            prev: std::env::var_os("SAIER_APP_DATA_DIR"),
+        };
         std::env::set_var("SAIER_APP_DATA_DIR", &root);
 
-        let mut ctrl = test_controller();
+        let mut ctrl = StudioController::new_with_locale(Locale::En);
         let starter_path = root.join("starter.saierext");
 
         // 1. Export starter .saierext & install
@@ -5753,13 +5796,6 @@ mod tests {
         }))
         .unwrap();
         assert!(apply_mac_command(&mut ctrl, rm_comp, 1280.0, 720.0));
-
-        if let Some(p) = prev {
-            std::env::set_var("SAIER_APP_DATA_DIR", p);
-        } else {
-            std::env::remove_var("SAIER_APP_DATA_DIR");
-        }
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

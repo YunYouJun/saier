@@ -3521,6 +3521,7 @@ mod tests {
 
     #[test]
     fn ffi_cloud_snapshot_export_and_open_round_trip() {
+        let _env_guard = FFI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _env = IsolatedAppDataDirGuard::enter("cloud_snapshot");
         let tmp_dir = std::env::temp_dir().join(format!("saier_ffi_cloud_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp_dir);

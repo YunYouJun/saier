@@ -113,11 +113,15 @@ use crate::plugin::{
     PluginLoadError, PluginManifest, PluginRecordInfo, PluginRegistry,
 };
 use crate::prefs::{
-    autosave_dir, autosave_project_path, default_local_library_dir, plugins_dir,
-    recent_paths_equal, recent_thumbnail_key, recent_thumbnails_dir, themes_dir, updates_cache_dir,
-    ColorWheelStyle, CustomWorkspacePreset, DockSide, FloatingPanelRect, PenButtonAction,
-    RecentArtworkEntry, SplitViewMode, StudioPanelId, StudioPreferences, StylusBackendPref,
-    WindowGeometryPrefs, WorkspaceLayout, WorkspacePreset,
+    autosave_dir, autosave_project_path, builtin_brush_tab_preset_ids, compact_brush_slots,
+    default_local_library_dir, insert_blank_brush_slot, is_valid_brush_shelf_tab,
+    move_brush_shelf_slot, place_preset_in_brush_slot, plugins_dir, recent_paths_equal,
+    recent_thumbnail_key, recent_thumbnails_dir, remove_blank_brush_slot, resolve_brush_tab_slots,
+    themes_dir, trim_trailing_empty_brush_slots, updates_cache_dir, ColorWheelStyle,
+    CustomWorkspacePreset, DockSide, FloatingPanelRect, PenButtonAction, RecentArtworkEntry,
+    SplitViewMode, StudioPanelId, StudioPreferences, StylusBackendPref, WindowGeometryPrefs,
+    WorkspaceLayout, WorkspacePreset, BRUSH_SHELF_HEIGHT_MAX, BRUSH_SHELF_HEIGHT_MIN,
+    BRUSH_SHELF_MAX_SLOTS, BRUSH_SHELF_TABS, BRUSH_SHELF_TAB_CUSTOM,
 };
 use crate::rulers::{
     apply_ruler_handle_drag, build_ruler_guide_rays_doc, compute_ruler_handles_doc,
@@ -682,6 +686,7 @@ pub struct StudioViewModel {
     pub active_custom_preset_id: Option<String>,
     pub active_builtin_preset_id: Option<String>,
     pub sai2_compact_brush_panel: bool,
+    pub brush_shelf_slots: BTreeMap<String, Vec<Option<String>>>,
     pub color_wheel_style: ColorWheelStyle,
     pub tool_icons: Vec<(ActiveTool, String)>,
     pub active_brush_icon: String,
@@ -940,6 +945,18 @@ pub struct AnimationViewModel {
     pub onion_skin_opacity: f32,
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StudioMemoryStats {
+    pub active_canvas_cpu_bytes: u64,
+    pub active_canvas_compressed_bytes: u64,
+    pub active_canvas_disk_bytes: u64,
+    pub active_canvas_tiles: u64,
+    pub all_canvases_cpu_bytes: u64,
+    pub all_canvases_compressed_bytes: u64,
+    pub all_canvases_disk_bytes: u64,
+    pub all_canvases_tiles: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DocumentTabView {
     pub head_commit_id: Option<u64>,
@@ -1038,6 +1055,25 @@ pub enum StudioAction {
     PreviewImpastoLighting(ImpastoLighting),
     SetImpastoLighting(ImpastoLighting),
     SaveCustomBrushPreset,
+    SaveCustomBrushPresetAtSlot {
+        slot: usize,
+    },
+    SetBrushShelfHeight(f32),
+    MoveBrushShelfSlot {
+        tab: String,
+        from_slot: usize,
+        to_slot: usize,
+    },
+    InsertBrushShelfBlankSlot {
+        tab: String,
+        slot: usize,
+    },
+    RemoveBrushShelfBlankSlot {
+        tab: String,
+        slot: usize,
+    },
+    CompactBrushShelfTab(String),
+    ResetBrushShelfTab(String),
     SelectCustomBrushPreset(String),
     DeleteCustomBrushPreset(String),
     DuplicateCustomBrushPreset(String),
@@ -4070,6 +4106,7 @@ pub struct StudioController {
     active_custom_preset_id: Option<String>,
     active_builtin_preset_id: Option<String>,
     sai2_compact_brush_panel: bool,
+    brush_shelf_slots: BTreeMap<String, Vec<Option<String>>>,
     color_wheel_style: ColorWheelStyle,
     tool_profiles: HashMap<ActiveTool, ToolBrushProfile>,
     tool_icons: HashMap<ActiveTool, String>,
@@ -4613,6 +4650,7 @@ impl StudioController {
             active_custom_preset_id: None,
             active_builtin_preset_id: None,
             sai2_compact_brush_panel: false,
+            brush_shelf_slots: BTreeMap::new(),
             color_wheel_style: ColorWheelStyle::default(),
             tool_profiles: ActiveTool::ALL
                 .iter()
@@ -4982,6 +5020,36 @@ impl StudioController {
     #[must_use]
     pub fn tile_pool_stats(&self) -> TilePoolStats {
         self.router.store().tile_pool_stats()
+    }
+
+    /// Returns aggregated tile memory statistics for the active canvas and all open tabs.
+    #[must_use]
+    pub fn memory_stats(&self) -> StudioMemoryStats {
+        let active = self.router.store().tile_pool_stats();
+        let mut all_cpu = active.cpu_resident_bytes as u64;
+        let mut all_compressed = active.compressed_bytes as u64;
+        let mut all_disk = active.evicted_disk_bytes as u64;
+        let mut all_tiles = active.total_tiles as u64;
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            if idx == self.active_tab_index {
+                continue;
+            }
+            let st = tab.store.tile_pool_stats();
+            all_cpu = all_cpu.saturating_add(st.cpu_resident_bytes as u64);
+            all_compressed = all_compressed.saturating_add(st.compressed_bytes as u64);
+            all_disk = all_disk.saturating_add(st.evicted_disk_bytes as u64);
+            all_tiles = all_tiles.saturating_add(st.total_tiles as u64);
+        }
+        StudioMemoryStats {
+            active_canvas_cpu_bytes: active.cpu_resident_bytes as u64,
+            active_canvas_compressed_bytes: active.compressed_bytes as u64,
+            active_canvas_disk_bytes: active.evicted_disk_bytes as u64,
+            active_canvas_tiles: active.total_tiles as u64,
+            all_canvases_cpu_bytes: all_cpu,
+            all_canvases_compressed_bytes: all_compressed,
+            all_canvases_disk_bytes: all_disk,
+            all_canvases_tiles: all_tiles,
+        }
     }
 
     /// Configures memory & disk spill limits for historical tile eviction.
@@ -9104,6 +9172,7 @@ impl StudioController {
             active_custom_preset_id: self.active_custom_preset_id.clone(),
             active_builtin_preset_id: self.active_builtin_preset_id.clone(),
             sai2_compact_brush_panel: self.sai2_compact_brush_panel,
+            brush_shelf_slots: self.resolved_brush_shelf_slots(),
             color_wheel_style: self.color_wheel_style,
             tool_icons,
             active_brush_icon,
@@ -9878,23 +9947,111 @@ impl StudioController {
                 self.set_impasto_lighting(lighting);
             }
             StudioAction::SaveCustomBrushPreset => {
-                let idx = self.custom_presets.len() + 1;
-                let stamp = self.lww_clock.tick();
-                let mut preset = self.authored_brush_preset();
-                preset.id = self.next_unique_custom_brush_id(stamp.updated_at_ms);
-                preset.name = format!("{} #{idx}", loc.pick("自定义笔刷", "Custom Brush"));
-                preset.icon = Some(self.active_brush_icon_id());
-                preset.sort_order = self.next_custom_brush_sort_order();
-                self.active_custom_preset_id = Some(preset.id.clone());
-                self.custom_presets.push(preset.clone());
-                let brush_id = preset.id.clone();
-                self.record_brush_preset_in_library(&preset, stamp);
-                self.persist_sync_domain(SyncDomain::Brushes, Some(&brush_id));
+                let preset = self.save_new_custom_brush_preset(loc);
                 self.status_message = format!(
                     "{}: {}",
                     loc.pick("已保存自定义笔刷", "Saved custom brush"),
                     preset.name
                 );
+            }
+            StudioAction::SaveCustomBrushPresetAtSlot { slot } => {
+                let preset = self.save_new_custom_brush_preset(loc);
+                let mut valid_ids = self.valid_brush_ids_for_tab(BRUSH_SHELF_TAB_CUSTOM);
+                valid_ids.retain(|id| id != &preset.id);
+                let mut slots = resolve_brush_tab_slots(
+                    self.brush_shelf_slots
+                        .get(BRUSH_SHELF_TAB_CUSTOM)
+                        .map(Vec::as_slice),
+                    &valid_ids,
+                );
+                place_preset_in_brush_slot(&mut slots, preset.id.clone(), slot);
+                self.brush_shelf_slots
+                    .insert(BRUSH_SHELF_TAB_CUSTOM.to_owned(), slots);
+                self.save_user_preferences();
+                self.status_message = format!(
+                    "{}: {}",
+                    loc.pick("已保存自定义笔刷", "Saved custom brush"),
+                    preset.name
+                );
+            }
+            StudioAction::SetBrushShelfHeight(height) => {
+                if height.is_finite() {
+                    let clamped = height.clamp(BRUSH_SHELF_HEIGHT_MIN, BRUSH_SHELF_HEIGHT_MAX);
+                    if (self.workspace_layout.brush_shelf_height - clamped).abs() > 0.5 {
+                        self.workspace_layout.brush_shelf_height = clamped;
+                        self.save_user_preferences();
+                    }
+                }
+            }
+            StudioAction::MoveBrushShelfSlot {
+                tab,
+                from_slot,
+                to_slot,
+            } => {
+                if is_valid_brush_shelf_tab(&tab) {
+                    let valid_ids = self.valid_brush_ids_for_tab(&tab);
+                    let mut slots = resolve_brush_tab_slots(
+                        self.brush_shelf_slots.get(&tab).map(Vec::as_slice),
+                        &valid_ids,
+                    );
+                    if move_brush_shelf_slot(&mut slots, from_slot, to_slot) {
+                        self.brush_shelf_slots.insert(tab, slots);
+                        self.save_user_preferences();
+                        self.status_message = loc
+                            .pick("已调整笔刷格位", "Moved brush slot")
+                            .to_owned();
+                    }
+                }
+            }
+            StudioAction::InsertBrushShelfBlankSlot { tab, slot } => {
+                if is_valid_brush_shelf_tab(&tab) {
+                    let valid_ids = self.valid_brush_ids_for_tab(&tab);
+                    let mut slots = resolve_brush_tab_slots(
+                        self.brush_shelf_slots.get(&tab).map(Vec::as_slice),
+                        &valid_ids,
+                    );
+                    if insert_blank_brush_slot(&mut slots, slot) {
+                        self.brush_shelf_slots.insert(tab, slots);
+                        self.save_user_preferences();
+                    }
+                }
+            }
+            StudioAction::RemoveBrushShelfBlankSlot { tab, slot } => {
+                if is_valid_brush_shelf_tab(&tab) {
+                    let valid_ids = self.valid_brush_ids_for_tab(&tab);
+                    let mut slots = resolve_brush_tab_slots(
+                        self.brush_shelf_slots.get(&tab).map(Vec::as_slice),
+                        &valid_ids,
+                    );
+                    if remove_blank_brush_slot(&mut slots, slot) {
+                        self.brush_shelf_slots.insert(tab, slots);
+                        self.save_user_preferences();
+                    }
+                }
+            }
+            StudioAction::CompactBrushShelfTab(tab) => {
+                if is_valid_brush_shelf_tab(&tab) {
+                    let valid_ids = self.valid_brush_ids_for_tab(&tab);
+                    let mut slots = resolve_brush_tab_slots(
+                        self.brush_shelf_slots.get(&tab).map(Vec::as_slice),
+                        &valid_ids,
+                    );
+                    if compact_brush_slots(&mut slots) {
+                        self.brush_shelf_slots.insert(tab, slots);
+                        self.save_user_preferences();
+                        self.status_message = loc
+                            .pick("已紧缩笔刷空位", "Compacted brush shelf gaps")
+                            .to_owned();
+                    }
+                }
+            }
+            StudioAction::ResetBrushShelfTab(tab) => {
+                if is_valid_brush_shelf_tab(&tab) && self.brush_shelf_slots.remove(&tab).is_some() {
+                    self.save_user_preferences();
+                    self.status_message = loc
+                        .pick("已重置笔刷排列", "Reset brush shelf layout")
+                        .to_owned();
+                }
             }
             StudioAction::SelectCustomBrushPreset(id) => {
                 if let Some(preset) = self.custom_presets.iter().find(|p| p.id == id).cloned() {
@@ -9913,6 +10070,19 @@ impl StudioController {
                     self.active_custom_preset_id = None;
                 }
                 if self.custom_presets.len() < before_len {
+                    if let Some(slots) = self.brush_shelf_slots.get_mut(BRUSH_SHELF_TAB_CUSTOM) {
+                        let mut changed = false;
+                        for entry in slots.iter_mut() {
+                            if entry.as_deref() == Some(id.as_str()) {
+                                *entry = None;
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            trim_trailing_empty_brush_slots(slots);
+                            self.save_user_preferences();
+                        }
+                    }
                     self.renumber_and_record_sort_orders();
                     let stamp = self.lww_clock.tick();
                     self.library_state.record_brush_delete(&id, stamp);
@@ -9997,6 +10167,45 @@ impl StudioController {
                                     self.custom_presets[slot] = reordered;
                                 }
                                 self.renumber_and_record_sort_orders();
+                                if let Some(saved_slots) =
+                                    self.brush_shelf_slots.get(BRUSH_SHELF_TAB_CUSTOM).cloned()
+                                {
+                                    let valid_ids =
+                                        self.valid_brush_ids_for_tab(BRUSH_SHELF_TAB_CUSTOM);
+                                    let mut resolved = resolve_brush_tab_slots(
+                                        Some(saved_slots.as_slice()),
+                                        &valid_ids,
+                                    );
+                                    let occupied_in_group: Vec<usize> = resolved
+                                        .iter()
+                                        .enumerate()
+                                        .filter_map(|(slot_idx, entry)| {
+                                            let eid = entry.as_deref()?;
+                                            self.custom_presets
+                                                .iter()
+                                                .find(|p| p.id == eid && p.group == target_group)
+                                                .map(|_| slot_idx)
+                                        })
+                                        .collect();
+                                    if let Some(pos) = occupied_in_group
+                                        .iter()
+                                        .position(|&s| resolved[s].as_deref() == Some(id.as_str()))
+                                    {
+                                        let next_pos = (pos as isize + delta as isize)
+                                            .clamp(0, (occupied_in_group.len() - 1) as isize)
+                                            as usize;
+                                        if next_pos != pos {
+                                            resolved.swap(
+                                                occupied_in_group[pos],
+                                                occupied_in_group[next_pos],
+                                            );
+                                            trim_trailing_empty_brush_slots(&mut resolved);
+                                            self.brush_shelf_slots
+                                                .insert(BRUSH_SHELF_TAB_CUSTOM.to_owned(), resolved);
+                                            self.save_user_preferences();
+                                        }
+                                    }
+                                }
                                 self.persist_sync_domain(SyncDomain::Brushes, Some(&id));
                                 self.status_message = loc
                                     .pick("已调整笔刷排序", "Reordered custom brush")
@@ -30773,6 +30982,20 @@ impl StudioController {
         self.stylus_runtime_info = StylusRuntimeInfo::for_current_platform(self.stylus_backend);
         crate::stylus_backend::apply_sdl_stylus_hints(self.stylus_backend);
         self.sai2_compact_brush_panel = prefs.sai2_compact_brush_panel;
+        self.brush_shelf_slots = prefs
+            .brush_shelf_slots
+            .into_iter()
+            .filter_map(|(tab, mut slots)| {
+                if !is_valid_brush_shelf_tab(&tab) {
+                    return None;
+                }
+                if slots.len() > BRUSH_SHELF_MAX_SLOTS {
+                    slots.truncate(BRUSH_SHELF_MAX_SLOTS);
+                }
+                trim_trailing_empty_brush_slots(&mut slots);
+                Some((tab, slots))
+            })
+            .collect();
         self.color_wheel_style = prefs.color_wheel_style;
         self.disabled_plugins = prefs.disabled_plugins.clone();
         self.reload_plugins_and_sync();
@@ -30854,6 +31077,7 @@ impl StudioController {
             pen_button_2: self.pen_button_2,
             stylus_backend: self.stylus_backend,
             sai2_compact_brush_panel: self.sai2_compact_brush_panel,
+            brush_shelf_slots: self.brush_shelf_slots.clone(),
             color_wheel_style: self.color_wheel_style,
             disabled_plugins: self.disabled_plugins.clone(),
             workspace_layout: self.workspace_layout.clone(),
@@ -30884,6 +31108,46 @@ impl StudioController {
             .strip_prefix("dev-")
             .unwrap_or(&self.device_id);
         &trimmed[..trimmed.len().min(6)]
+    }
+
+    fn valid_brush_ids_for_tab(&self, tab: &str) -> Vec<String> {
+        if tab == BRUSH_SHELF_TAB_CUSTOM {
+            self.custom_presets.iter().map(|p| p.id.clone()).collect()
+        } else {
+            builtin_brush_tab_preset_ids(tab)
+                .iter()
+                .map(|&id| id.to_owned())
+                .collect()
+        }
+    }
+
+    fn resolved_brush_shelf_slots(&self) -> BTreeMap<String, Vec<Option<String>>> {
+        let mut resolved = BTreeMap::new();
+        for &tab in BRUSH_SHELF_TABS {
+            let valid_ids = self.valid_brush_ids_for_tab(tab);
+            let slots = resolve_brush_tab_slots(
+                self.brush_shelf_slots.get(tab).map(Vec::as_slice),
+                &valid_ids,
+            );
+            resolved.insert(tab.to_owned(), slots);
+        }
+        resolved
+    }
+
+    fn save_new_custom_brush_preset(&mut self, loc: Locale) -> BrushPreset {
+        let idx = self.custom_presets.len() + 1;
+        let stamp = self.lww_clock.tick();
+        let mut preset = self.authored_brush_preset();
+        preset.id = self.next_unique_custom_brush_id(stamp.updated_at_ms);
+        preset.name = format!("{} #{idx}", loc.pick("自定义笔刷", "Custom Brush"));
+        preset.icon = Some(self.active_brush_icon_id());
+        preset.sort_order = self.next_custom_brush_sort_order();
+        self.active_custom_preset_id = Some(preset.id.clone());
+        self.custom_presets.push(preset.clone());
+        let brush_id = preset.id.clone();
+        self.record_brush_preset_in_library(&preset, stamp);
+        self.persist_sync_domain(SyncDomain::Brushes, Some(&brush_id));
+        preset
     }
 
     fn record_brush_preset_in_library(

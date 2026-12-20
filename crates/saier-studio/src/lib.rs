@@ -15,7 +15,7 @@ pub mod blender_runtime;
 pub mod bridge;
 pub mod components;
 pub mod controller;
-pub use controller::CloudSnapshotExport;
+pub use controller::{CloudSnapshotExport, StudioMemoryStats};
 pub mod cursor;
 pub mod diagnostics;
 pub mod display_metrics;

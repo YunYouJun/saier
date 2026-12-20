@@ -24,6 +24,11 @@
                     <SolidColorBrush x:Key="StudioTileActiveBg" Color="#222563EB" />
                     <SolidColorBrush x:Key="StudioTileActiveBorder" Color="#B82563EB" />
                     <SolidColorBrush x:Key="StudioSegmentTrackBg" Color="#FFE2E4EA" />
+                    <SolidColorBrush x:Key="StudioWarningBrush" Color="#FFD97706" />
+                    <SolidColorBrush x:Key="StudioDangerBrush" Color="#FFDC2626" />
+                    <SolidColorBrush x:Key="StudioSuccessBrush" Color="#FF16A34A" />
+                    <SolidColorBrush x:Key="StudioMeterTrackBrush" Color="#FFD8DBE2" />
+                    <SolidColorBrush x:Key="StudioMeterNormalBrush" Color="#FF64748B" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Dark">
                     <SolidColorBrush x:Key="StudioChromeBg" Color="#FF202227" />
@@ -40,6 +45,11 @@
                     <SolidColorBrush x:Key="StudioTileActiveBg" Color="#333B82F6" />
                     <SolidColorBrush x:Key="StudioTileActiveBorder" Color="#CC60A5FA" />
                     <SolidColorBrush x:Key="StudioSegmentTrackBg" Color="#FF14161A" />
+                    <SolidColorBrush x:Key="StudioWarningBrush" Color="#FFFBBF24" />
+                    <SolidColorBrush x:Key="StudioDangerBrush" Color="#FFF87171" />
+                    <SolidColorBrush x:Key="StudioSuccessBrush" Color="#FF4ADE80" />
+                    <SolidColorBrush x:Key="StudioMeterTrackBrush" Color="#FF2E323B" />
+                    <SolidColorBrush x:Key="StudioMeterNormalBrush" Color="#FF94A3B8" />
                 </ResourceDictionary>
             </ResourceDictionary.ThemeDictionaries>
 

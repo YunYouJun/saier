@@ -262,6 +262,8 @@ pub struct WorkspaceLayout {
     pub left_split_ratio: f32,
     #[serde(default = "default_right_split_ratio")]
     pub right_split_ratio: f32,
+    #[serde(default = "default_brush_shelf_height")]
+    pub brush_shelf_height: f32,
     #[serde(default)]
     pub floating_rects: BTreeMap<StudioPanelId, FloatingPanelRect>,
     #[serde(default)]
@@ -292,6 +294,245 @@ const fn default_left_split_ratio() -> f32 {
 
 const fn default_right_split_ratio() -> f32 {
     0.28
+}
+
+/// Minimum user-resizable height of the scrollable brush shelf grid (logical px).
+pub const BRUSH_SHELF_HEIGHT_MIN: f32 = 76.0;
+/// Maximum user-resizable height of the scrollable brush shelf grid (logical px).
+pub const BRUSH_SHELF_HEIGHT_MAX: f32 = 420.0;
+/// Default height of the scrollable brush shelf grid (logical px).
+pub const BRUSH_SHELF_HEIGHT_DEFAULT: f32 = 128.0;
+/// Maximum number of sparse slots retained per brush shelf tab.
+pub const BRUSH_SHELF_MAX_SLOTS: usize = 256;
+/// Canonical brush shelf tab identifier for custom presets.
+pub const BRUSH_SHELF_TAB_CUSTOM: &str = "custom";
+/// Canonical ordered list of all brush shelf tab identifiers.
+pub const BRUSH_SHELF_TABS: &[&str] = &[
+    "classic",
+    "sketch",
+    "watercolor",
+    "impasto",
+    "effects",
+    BRUSH_SHELF_TAB_CUSTOM,
+];
+
+const BRUSH_SHELF_MIN_CELL_W: f32 = 58.0;
+const BRUSH_SHELF_GAP: f32 = 3.0;
+
+const fn default_brush_shelf_height() -> f32 {
+    BRUSH_SHELF_HEIGHT_DEFAULT
+}
+
+/// Returns `true` when `tab` is one of the canonical brush shelf tab keys.
+#[must_use]
+pub fn is_valid_brush_shelf_tab(tab: &str) -> bool {
+    BRUSH_SHELF_TABS.contains(&tab)
+}
+
+/// Returns the canonical built-in preset IDs belonging to `tab`.
+#[must_use]
+pub fn builtin_brush_tab_preset_ids(tab: &str) -> &'static [&'static str] {
+    match tab {
+        "classic" => &[
+            "sai_gpen",
+            "sai2_pencil",
+            "sai2_watercolor",
+            "sai_watercolor_blend",
+            "sai2_marker",
+            "sai2_airbrush",
+            "sai2_blur",
+            "binary_pen",
+        ],
+        "sketch" => &["sketch_pencil", "sai_gpen", "charcoal", "crayon"],
+        "watercolor" => &[
+            "sai2_watercolor",
+            "sai_watercolor_blend",
+            "watercolor",
+            "pigment_watercolor",
+            "wet_watercolor",
+        ],
+        "impasto" => &[
+            "square_gouache",
+            "pigment_oil",
+            "impasto_oil",
+            "palette_knife",
+            "bristle",
+            "flat_bristle",
+        ],
+        "effects" => &["dry_ink_brush", "dual_chalk", "foliage_dynamics"],
+        _ => &[],
+    }
+}
+
+/// Computes the adaptive column count (`2..=6`) for a brush shelf of `avail_width` logical px.
+#[must_use]
+pub fn compute_brush_grid_columns(avail_width: f32) -> usize {
+    if !avail_width.is_finite() || avail_width <= 0.0 {
+        return 2;
+    }
+    let raw = ((avail_width + BRUSH_SHELF_GAP) / (BRUSH_SHELF_MIN_CELL_W + BRUSH_SHELF_GAP)).floor();
+    (raw as isize).clamp(2, 6) as usize
+}
+
+/// Computes the number of grid cells (including trailing empty rows) to render in the brush shelf.
+#[must_use]
+pub fn compute_brush_display_slot_count(
+    resolved_len: usize,
+    cols: usize,
+    shelf_height: f32,
+    cell_height: f32,
+    row_gap: f32,
+) -> usize {
+    let cols = cols.max(1);
+    let occupied_rows = if resolved_len == 0 {
+        1
+    } else {
+        resolved_len.div_ceil(cols)
+    };
+    let step = (cell_height + row_gap).max(1.0);
+    let visible_rows = if shelf_height.is_finite() && shelf_height > 0.0 {
+        ((shelf_height + row_gap) / step).ceil().max(1.0) as usize
+    } else {
+        1
+    };
+    let total_rows = (occupied_rows + 1).max(visible_rows).max(3);
+    total_rows.saturating_mul(cols).min(BRUSH_SHELF_MAX_SLOTS)
+}
+
+/// Removes trailing `None` entries from a sparse brush slot list.
+pub fn trim_trailing_empty_brush_slots(slots: &mut Vec<Option<String>>) {
+    while slots.last().is_some_and(Option::is_none) {
+        slots.pop();
+    }
+}
+
+/// Resolves a saved sparse slot list against the currently valid preset IDs for a tab.
+///
+/// Internal `None` slots are preserved as intentional gaps. Unseen valid IDs are appended
+/// after the trimmed saved slots (capped at [`BRUSH_SHELF_MAX_SLOTS`]).
+#[must_use]
+pub fn resolve_brush_tab_slots(
+    saved: Option<&[Option<String>]>,
+    valid_ids: &[String],
+) -> Vec<Option<String>> {
+    let Some(saved) = saved else {
+        return valid_ids
+            .iter()
+            .take(BRUSH_SHELF_MAX_SLOTS)
+            .cloned()
+            .map(Some)
+            .collect();
+    };
+
+    let mut valid_set = std::collections::BTreeSet::new();
+    for id in valid_ids {
+        valid_set.insert(id.as_str());
+    }
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut resolved = Vec::with_capacity(saved.len().min(BRUSH_SHELF_MAX_SLOTS));
+    for slot in saved.iter().take(BRUSH_SHELF_MAX_SLOTS) {
+        match slot {
+            Some(id) if valid_set.contains(id.as_str()) && seen.insert(id.as_str()) => {
+                resolved.push(Some(id.clone()));
+            }
+            _ => resolved.push(None),
+        }
+    }
+    trim_trailing_empty_brush_slots(&mut resolved);
+
+    for id in valid_ids {
+        if resolved.len() >= BRUSH_SHELF_MAX_SLOTS {
+            break;
+        }
+        if seen.insert(id.as_str()) {
+            resolved.push(Some(id.clone()));
+        }
+    }
+    resolved
+}
+
+/// Moves an occupied brush slot to `to_slot` (leaving `None` behind) or swaps two occupied slots.
+pub fn move_brush_shelf_slot(
+    slots: &mut Vec<Option<String>>,
+    from_slot: usize,
+    to_slot: usize,
+) -> bool {
+    if from_slot >= slots.len()
+        || to_slot >= BRUSH_SHELF_MAX_SLOTS
+        || from_slot == to_slot
+        || slots[from_slot].is_none()
+    {
+        return false;
+    }
+    if to_slot >= slots.len() {
+        slots.resize(to_slot + 1, None);
+    }
+    slots.swap(from_slot, to_slot);
+    trim_trailing_empty_brush_slots(slots);
+    true
+}
+
+/// Inserts an empty slot (`None`) at `at_slot`, shifting subsequent entries down by one.
+pub fn insert_blank_brush_slot(slots: &mut Vec<Option<String>>, at_slot: usize) -> bool {
+    if at_slot >= BRUSH_SHELF_MAX_SLOTS {
+        return false;
+    }
+    if at_slot >= slots.len() {
+        return false;
+    }
+    slots.insert(at_slot, None);
+    if slots.len() > BRUSH_SHELF_MAX_SLOTS {
+        slots.truncate(BRUSH_SHELF_MAX_SLOTS);
+    }
+    trim_trailing_empty_brush_slots(slots);
+    true
+}
+
+/// Removes an empty slot (`None`) at `at_slot`, shifting subsequent entries up by one.
+pub fn remove_blank_brush_slot(slots: &mut Vec<Option<String>>, at_slot: usize) -> bool {
+    if at_slot >= slots.len() || slots[at_slot].is_some() {
+        return false;
+    }
+    slots.remove(at_slot);
+    trim_trailing_empty_brush_slots(slots);
+    true
+}
+
+/// Places `preset_id` into `target_slot`. If `target_slot` is occupied, appends the displaced ID
+/// at the end (or first free slot if at capacity).
+pub fn place_preset_in_brush_slot(
+    slots: &mut Vec<Option<String>>,
+    preset_id: String,
+    target_slot: usize,
+) -> bool {
+    if target_slot >= BRUSH_SHELF_MAX_SLOTS {
+        return false;
+    }
+    slots.retain(|entry| entry.as_deref() != Some(preset_id.as_str()));
+    if target_slot >= slots.len() {
+        slots.resize(target_slot + 1, None);
+    }
+    let displaced = slots[target_slot].replace(preset_id);
+    if let Some(prev) = displaced {
+        if slots.len() < BRUSH_SHELF_MAX_SLOTS {
+            slots.push(Some(prev));
+        } else if let Some(empty) = slots.iter_mut().find(|entry| entry.is_none()) {
+            *empty = Some(prev);
+        }
+    }
+    trim_trailing_empty_brush_slots(slots);
+    true
+}
+
+/// Removes all internal empty (`None`) slots while preserving relative order of occupied slots.
+pub fn compact_brush_slots(slots: &mut Vec<Option<String>>) -> bool {
+    let had_gap = slots.iter().any(Option::is_none);
+    if !had_gap {
+        return false;
+    }
+    slots.retain(Option::is_some);
+    true
 }
 
 impl Default for WorkspaceLayout {
@@ -330,6 +571,7 @@ impl WorkspaceLayout {
             right_dock_width: default_right_dock_width(),
             left_split_ratio: default_left_split_ratio(),
             right_split_ratio: default_right_split_ratio(),
+            brush_shelf_height: default_brush_shelf_height(),
             floating_rects: BTreeMap::new(),
             split_view: SplitViewMode::Off,
             split_grayscale: false,
@@ -412,6 +654,12 @@ impl WorkspaceLayout {
             self.right_split_ratio.clamp(0.16, 0.78)
         } else {
             default_right_split_ratio()
+        };
+        self.brush_shelf_height = if self.brush_shelf_height.is_finite() {
+            self.brush_shelf_height
+                .clamp(BRUSH_SHELF_HEIGHT_MIN, BRUSH_SHELF_HEIGHT_MAX)
+        } else {
+            default_brush_shelf_height()
         };
         self
     }
@@ -864,6 +1112,8 @@ pub struct StudioPreferences {
     #[serde(default)]
     pub sai2_compact_brush_panel: bool,
     #[serde(default)]
+    pub brush_shelf_slots: BTreeMap<String, Vec<Option<String>>>,
+    #[serde(default)]
     pub color_wheel_style: ColorWheelStyle,
     #[serde(default)]
     pub disabled_plugins: Vec<String>,
@@ -902,6 +1152,7 @@ impl Default for StudioPreferences {
             library_migrated: false,
             stylus_backend: StylusBackendPref::Auto,
             sai2_compact_brush_panel: false,
+            brush_shelf_slots: BTreeMap::new(),
             color_wheel_style: ColorWheelStyle::default(),
             disabled_plugins: Vec::new(),
             ai_assist: AiAssistPrefs::default(),

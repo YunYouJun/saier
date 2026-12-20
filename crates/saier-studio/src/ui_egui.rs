@@ -11811,20 +11811,17 @@ fn render_document_tabs_bar(
                         actions.push(StudioAction::OpenWelcomeHub);
                     }
                     for tab in &vm.tabs {
-                        let label = if tab.dirty {
-                            format!("{} ●", tab.title)
-                        } else {
-                            tab.title.clone()
-                        };
                         tab_frame(p, tab.active).show(ui, |ui| {
                             ui.horizontal_centered(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 ui.spacing_mut().interact_size.y = 15.0;
                                 if ui
                                     .add(
-                                        egui::Label::new(RichText::new(label).size(11.5).color(
-                                            if tab.active { p.accent } else { p.text_primary },
-                                        ))
+                                        egui::Label::new(
+                                            RichText::new(&tab.title).size(11.5).color(
+                                                if tab.active { p.accent } else { p.text_primary },
+                                            ),
+                                        )
                                         .extend()
                                         .selectable(false)
                                         .sense(egui::Sense::click()),
@@ -11832,6 +11829,14 @@ fn render_document_tabs_bar(
                                     .clicked()
                                 {
                                     actions.push(StudioAction::SwitchDocumentTab(tab.index));
+                                }
+                                if tab.dirty {
+                                    let (dot_rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(6.0, 6.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter()
+                                        .circle_filled(dot_rect.center(), 3.0, p.warning);
                                 }
                                 if vm.tabs.len() > 1
                                     && ui

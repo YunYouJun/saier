@@ -3520,6 +3520,114 @@ mod tests {
     }
 
     #[test]
+    fn brush_shelf_slots_and_height_roundtrip() {
+        let _env = test_env_guard();
+        let run_cmd = |handle: *mut SaierStudioHandle, json: &str| -> bool {
+            let cstr = std::ffi::CString::new(json).unwrap();
+            unsafe { saier_studio_dispatch_command_json(handle, cstr.as_ptr()) }
+        };
+        let read_snapshot = |handle: *mut SaierStudioHandle| -> serde_json::Value {
+            unsafe {
+                let ptr = saier_studio_copy_state_json(handle);
+                let val = serde_json::from_str(CStr::from_ptr(ptr).to_str().unwrap()).unwrap();
+                saier_studio_free_string(ptr);
+                val
+            }
+        };
+
+        unsafe {
+            let handle = saier_studio_create();
+
+            // 1. Height resize (clamped)
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_brush_shelf_height","height":214.0}"#
+            ));
+            let s1 = read_snapshot(handle);
+            assert!((s1["workspace_layout"]["brush_shelf_height"].as_f64().unwrap() - 214.0).abs() < 1e-3);
+
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_brush_shelf_height","height":999.0}"#
+            ));
+            let s1b = read_snapshot(handle);
+            assert!((s1b["workspace_layout"]["brush_shelf_height"].as_f64().unwrap() - 420.0).abs() < 1e-3);
+
+            // 2. Move built-in slot to an empty slot -> leaves null gap
+            let initial_classic = s1["brush_shelf_slots"]["classic"].as_array().unwrap().clone();
+            let first_id = initial_classic[0].as_str().unwrap().to_owned();
+            let second_id = initial_classic[1].as_str().unwrap().to_owned();
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"move_brush_shelf_slot","tab":"classic","from_slot":0,"to_slot":10}"#
+            ));
+            let s2 = read_snapshot(handle);
+            let slots2 = s2["brush_shelf_slots"]["classic"].as_array().unwrap();
+            assert!(slots2[0].is_null());
+            assert_eq!(slots2[10].as_str(), Some(first_id.as_str()));
+
+            // 3. Swap two occupied slots
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"move_brush_shelf_slot","tab":"classic","from_slot":1,"to_slot":10}"#
+            ));
+            let s3 = read_snapshot(handle);
+            let slots3 = s3["brush_shelf_slots"]["classic"].as_array().unwrap();
+            assert_eq!(slots3[1].as_str(), Some(first_id.as_str()));
+            assert_eq!(slots3[10].as_str(), Some(second_id.as_str()));
+
+            // 4. Insert and remove blank slot
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"insert_brush_shelf_blank_slot","tab":"classic","slot":1}"#
+            ));
+            let s4 = read_snapshot(handle);
+            let slots4 = s4["brush_shelf_slots"]["classic"].as_array().unwrap();
+            assert!(slots4[1].is_null());
+            assert_eq!(slots4[2].as_str(), Some(first_id.as_str()));
+
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"remove_brush_shelf_blank_slot","tab":"classic","slot":1}"#
+            ));
+            let s5 = read_snapshot(handle);
+            let slots5 = s5["brush_shelf_slots"]["classic"].as_array().unwrap();
+            assert_eq!(slots5[1].as_str(), Some(first_id.as_str()));
+
+            // 5. Compact gaps and reset tab
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"compact_brush_shelf_tab","tab":"classic"}"#
+            ));
+            let s6 = read_snapshot(handle);
+            let slots6 = s6["brush_shelf_slots"]["classic"].as_array().unwrap();
+            assert!(slots6.iter().all(|v| !v.is_null()));
+
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"reset_brush_shelf_tab","tab":"classic"}"#
+            ));
+            let s7 = read_snapshot(handle);
+            assert_eq!(s7["brush_shelf_slots"]["classic"].as_array().unwrap()[0].as_str(), Some(first_id.as_str()));
+
+            // 6. Save custom brush directly into a specific sparse slot
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"save_custom_brush_preset_at_slot","slot":5}"#
+            ));
+            let s8 = read_snapshot(handle);
+            let custom_id = s8["active_custom_preset_id"].as_str().unwrap().to_owned();
+            let custom_slots = s8["brush_shelf_slots"]["custom"].as_array().unwrap();
+            assert_eq!(custom_slots.len(), 6);
+            assert!(custom_slots[0].is_null());
+            assert_eq!(custom_slots[5].as_str(), Some(custom_id.as_str()));
+
+            run_cmd(handle, r#"{"type":"discard_owned_autosaves"}"#);
+            saier_studio_destroy(handle);
+        }
+    }
+
+    #[test]
     fn ffi_cloud_snapshot_export_and_open_round_trip() {
         let _env_guard = FFI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _env = IsolatedAppDataDirGuard::enter("cloud_snapshot");
@@ -3593,5 +3701,181 @@ mod tests {
             saier_studio_destroy(handle);
         }
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn brush_shelf_slots_and_height_roundtrip() {
+        let _env = test_env_guard();
+        let run_cmd = |handle: *mut SaierStudioHandle, json: &str| -> bool {
+            let cstr = std::ffi::CString::new(json).unwrap();
+            unsafe { saier_studio_dispatch_command_json(handle, cstr.as_ptr()) }
+        };
+        let read_snapshot = |handle: *mut SaierStudioHandle| -> serde_json::Value {
+            unsafe {
+                let ptr = saier_studio_copy_state_json(handle);
+                let val = serde_json::from_str(CStr::from_ptr(ptr).to_str().unwrap()).unwrap();
+                saier_studio_free_string(ptr);
+                val
+            }
+        };
+
+        unsafe {
+            let handle = saier_studio_create();
+
+            // 1. Height resize (clamped)
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_brush_shelf_height","height":214.0}"#
+            ));
+            let s1 = read_snapshot(handle);
+            assert!((s1["workspace_layout"]["brush_shelf_height"].as_f64().unwrap() - 214.0).abs() < 1e-3);
+
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"set_brush_shelf_height","height":999.0}"#
+            ));
+            let s1b = read_snapshot(handle);
+            assert!((s1b["workspace_layout"]["brush_shelf_height"].as_f64().unwrap() - 420.0).abs() < 1e-3);
+
+            // 2. Move built-in slot to an empty slot -> leaves null gap
+            let initial_classic = s1["brush_shelf_slots"]["classic"].as_array().unwrap().clone();
+            let first_id = initial_classic[0].as_str().unwrap().to_owned();
+            let second_id = initial_classic[1].as_str().unwrap().to_owned();
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"move_brush_shelf_slot","tab":"classic","from_slot":0,"to_slot":10}"#
+            ));
+            let s2 = read_snapshot(handle);
+            let slots2 = s2["brush_shelf_slots"]["classic"].as_array().unwrap();
+            assert!(slots2[0].is_null());
+            assert_eq!(slots2[10].as_str(), Some(first_id.as_str()));
+
+            // 3. Swap two occupied slots
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"move_brush_shelf_slot","tab":"classic","from_slot":1,"to_slot":10}"#
+            ));
+            let s3 = read_snapshot(handle);
+            let slots3 = s3["brush_shelf_slots"]["classic"].as_array().unwrap();
+            assert_eq!(slots3[1].as_str(), Some(first_id.as_str()));
+            assert_eq!(slots3[10].as_str(), Some(second_id.as_str()));
+
+            // 4. Insert and remove blank slot
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"insert_brush_shelf_blank_slot","tab":"classic","slot":1}"#
+            ));
+            let s4 = read_snapshot(handle);
+            let slots4 = s4["brush_shelf_slots"]["classic"].as_array().unwrap();
+            assert!(slots4[1].is_null());
+            assert_eq!(slots4[2].as_str(), Some(first_id.as_str()));
+
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"remove_brush_shelf_blank_slot","tab":"classic","slot":1}"#
+            ));
+            let s5 = read_snapshot(handle);
+            let slots5 = s5["brush_shelf_slots"]["classic"].as_array().unwrap();
+            assert_eq!(slots5[1].as_str(), Some(first_id.as_str()));
+
+            // 5. Compact gaps and reset tab
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"compact_brush_shelf_tab","tab":"classic"}"#
+            ));
+            let s6 = read_snapshot(handle);
+            let slots6 = s6["brush_shelf_slots"]["classic"].as_array().unwrap();
+            assert!(slots6.iter().all(|v| !v.is_null()));
+
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"reset_brush_shelf_tab","tab":"classic"}"#
+            ));
+            let s7 = read_snapshot(handle);
+            assert_eq!(s7["brush_shelf_slots"]["classic"].as_array().unwrap()[0].as_str(), Some(first_id.as_str()));
+
+            // 6. Save custom brush directly into a specific sparse slot
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"save_custom_brush_preset_at_slot","slot":5}"#
+            ));
+            let s8 = read_snapshot(handle);
+            let custom_id = s8["active_custom_preset_id"].as_str().unwrap().to_owned();
+            let custom_slots = s8["brush_shelf_slots"]["custom"].as_array().unwrap();
+            assert_eq!(custom_slots.len(), 6);
+            assert!(custom_slots[0].is_null());
+            assert_eq!(custom_slots[5].as_str(), Some(custom_id.as_str()));
+
+            run_cmd(handle, r#"{"type":"discard_owned_autosaves"}"#);
+            saier_studio_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn ffi_snapshot_exposes_memory_stats_and_tracks_stroke_tiles() {
+        let _env_guard = FFI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _data_guard = IsolatedAppDataDirGuard::enter("memory_stats");
+        std::env::set_var("SAIER_DISABLE_PREFS", "1");
+
+        let handle = saier_studio_create();
+        assert!(!handle.is_null());
+
+        unsafe {
+            unsafe fn run_cmd(h: *mut SaierStudioHandle, json: &str) -> bool {
+                let c = CString::new(json).unwrap();
+                unsafe { saier_studio_dispatch_command_json(h, c.as_ptr()) }
+            }
+            unsafe fn read_snapshot(h: *const SaierStudioHandle) -> serde_json::Value {
+                let ptr = unsafe { saier_studio_copy_state_json(h) };
+                assert!(!ptr.is_null());
+                let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+                unsafe { saier_studio_free_string(ptr) };
+                serde_json::from_str(&s).unwrap()
+            }
+
+            let before = read_snapshot(handle);
+            let m0 = before["memory_stats"]
+                .as_object()
+                .expect("snapshot must include memory_stats object");
+            for key in [
+                "active_canvas_cpu_bytes",
+                "active_canvas_compressed_bytes",
+                "active_canvas_disk_bytes",
+                "active_canvas_tiles",
+                "all_canvases_cpu_bytes",
+                "all_canvases_compressed_bytes",
+                "all_canvases_disk_bytes",
+                "all_canvases_tiles",
+            ] {
+                assert!(m0.contains_key(key), "missing memory_stats.{key}");
+            }
+            let cpu_before = m0["active_canvas_cpu_bytes"].as_u64().unwrap();
+            let all_cpu_before = m0["all_canvases_cpu_bytes"].as_u64().unwrap();
+
+            saier_studio_pointer_event(handle, 0, 120.0, 120.0, 0.8, 0.0, 0.0, 0.0, 0, 0);
+            saier_studio_pointer_event(handle, 1, 220.0, 220.0, 0.8, 0.0, 0.0, 0.0, 0, 0);
+            saier_studio_pointer_event(handle, 2, 220.0, 220.0, 0.0, 0.0, 0.0, 0.0, 0, 0);
+
+            let after = read_snapshot(handle);
+            let m1 = after["memory_stats"].as_object().unwrap();
+            let cpu_after = m1["active_canvas_cpu_bytes"].as_u64().unwrap();
+            let all_cpu_after = m1["all_canvases_cpu_bytes"].as_u64().unwrap();
+            let tiles_after = m1["active_canvas_tiles"].as_u64().unwrap();
+            assert!(
+                cpu_after > 0 && cpu_after >= cpu_before,
+                "expected active_canvas_cpu_bytes > 0 after stroke, got before={cpu_before} after={cpu_after}"
+            );
+            assert!(
+                all_cpu_after >= cpu_after && all_cpu_after >= all_cpu_before,
+                "expected all_canvases_cpu_bytes >= active_canvas_cpu_bytes, got {all_cpu_after} vs {cpu_after}"
+            );
+            assert!(
+                tiles_after > 0,
+                "expected active_canvas_tiles > 0 after stroke"
+            );
+
+            assert!(run_cmd(handle, r#"{"type":"discard_owned_autosaves"}"#));
+            saier_studio_destroy(handle);
+        }
     }
 }

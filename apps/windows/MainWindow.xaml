@@ -498,13 +498,13 @@
                                         <!-- Slim icon-only mode switcher + style cycle button -->
                                         <Grid Height="24">
                                             <StackPanel Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
-                                                <ToggleButton x:Name="ColorTabWheel" Width="26" Height="22" Padding="0" IsChecked="True" Tag="wheel" Click="OnColorTabClick" ToolTipService.ToolTip="色轮" BorderThickness="0">
+                                                <ToggleButton x:Name="ColorTabWheel" Style="{StaticResource StudioSoftToggleStyle}" Width="26" Height="22" Padding="0" IsChecked="True" Tag="wheel" Click="OnColorTabClick" ToolTipService.ToolTip="色轮">
                                                     <FontIcon Glyph="&#xE790;" FontSize="11" />
                                                 </ToggleButton>
-                                                <ToggleButton x:Name="ColorTabSliders" Width="26" Height="22" Padding="0" Tag="sliders" Click="OnColorTabClick" ToolTipService.ToolTip="HSV / RGB 滑块" BorderThickness="0">
+                                                <ToggleButton x:Name="ColorTabSliders" Style="{StaticResource StudioSoftToggleStyle}" Width="26" Height="22" Padding="0" Tag="sliders" Click="OnColorTabClick" ToolTipService.ToolTip="HSV / RGB 滑块">
                                                     <FontIcon Glyph="&#xE9E9;" FontSize="11" />
                                                 </ToggleButton>
-                                                <ToggleButton x:Name="ColorTabSwatches" Width="26" Height="22" Padding="0" Tag="swatches" Click="OnColorTabClick" ToolTipService.ToolTip="经典与收藏色板" BorderThickness="0">
+                                                <ToggleButton x:Name="ColorTabSwatches" Style="{StaticResource StudioSoftToggleStyle}" Width="26" Height="22" Padding="0" Tag="swatches" Click="OnColorTabClick" ToolTipService.ToolTip="经典与收藏色板">
                                                     <FontIcon Glyph="&#xF0E2;" FontSize="11" />
                                                 </ToggleButton>
                                             </StackPanel>
@@ -1135,8 +1135,8 @@
                         <Button x:Name="ZoomTextButton" Content="100%" FontSize="11.5" Padding="10,4" Background="Transparent" BorderThickness="0" Click="OnActualPixelsClick" ToolTipService.ToolTip="实际像素 (Ctrl+1)" />
                         <Button x:Name="RotationTextButton" Content="0°" Visibility="Collapsed" FontSize="11" Padding="7,4" Background="Transparent" BorderThickness="0" Click="OnResetRotationClick" ToolTipService.ToolTip="角度归零 (R)" />
                         <Button Content="适应" FontSize="11.5" Padding="8,4" Background="Transparent" BorderThickness="0" Click="OnFitCanvasClick" ToolTipService.ToolTip="适应窗口 (Ctrl+0)" />
-                        <ToggleButton x:Name="FlipHButton" Content="翻转" FontSize="11.5" Padding="8,4" Background="Transparent" BorderThickness="0" Click="OnFlipHClick" ToolTipService.ToolTip="水平翻转 (H)" />
-                        <ToggleButton x:Name="TimelapseRecButton" Content="录制" FontSize="11.5" Padding="8,4" Background="Transparent" BorderThickness="0" Click="OnToggleTimelapseClick" ToolTipService.ToolTip="切换延时摄影录制" />
+                        <ToggleButton x:Name="FlipHButton" Style="{StaticResource StudioSoftToggleStyle}" Content="翻转" FontSize="11.5" Padding="8,4" CornerRadius="12" Click="OnFlipHClick" ToolTipService.ToolTip="水平翻转 (H)" />
+                        <ToggleButton x:Name="TimelapseRecButton" Style="{StaticResource StudioSoftToggleStyle}" Content="录制" FontSize="11.5" Padding="8,4" CornerRadius="12" Click="OnToggleTimelapseClick" ToolTipService.ToolTip="切换延时摄影录制" />
                     </StackPanel>
                 </Border>
             </controls:CanvasCursorHost>
@@ -1172,7 +1172,7 @@
                                         <TextBlock x:Name="NavigatorMetaText" Text="1024×1024" FontSize="10" FontFamily="Consolas" Opacity="0.66" HorizontalAlignment="Right" />
                                         <Border
                                             x:Name="NavigatorPreviewBorder"
-                                            Background="#FF16181C"
+                                            Background="{ThemeResource StudioWellBg}"
                                             BorderBrush="{ThemeResource StudioBorderBrush}"
                                             BorderThickness="1"
                                             CornerRadius="5"
@@ -1196,7 +1196,7 @@
                                             <Button Grid.Column="0" Content="-" Width="26" Height="22" Padding="0" FontSize="11" Click="OnNavZoomOutClick" ToolTipService.ToolTip="缩小视图" />
                                             <Button Grid.Column="1" x:Name="NavZoomButton" Content="100%" Height="22" Padding="4,0" FontSize="10.5" FontFamily="Consolas" HorizontalAlignment="Stretch" Click="OnFitCanvasClick" ToolTipService.ToolTip="居中复位 (Ctrl+0)" />
                                             <Button Grid.Column="2" Content="+" Width="26" Height="22" Padding="0" FontSize="11" Click="OnNavZoomInClick" ToolTipService.ToolTip="放大视图" />
-                                            <ToggleButton Grid.Column="3" x:Name="NavFlipButton" Width="26" Height="22" Padding="0" Click="OnFlipHClick" ToolTipService.ToolTip="水平镜像 (H)">
+                                            <ToggleButton Grid.Column="3" x:Name="NavFlipButton" Style="{StaticResource StudioSoftToggleStyle}" Width="26" Height="22" Padding="0" Click="OnFlipHClick" ToolTipService.ToolTip="水平镜像 (H)">
                                                 <FontIcon Glyph="&#xE8AB;" FontSize="10" />
                                             </ToggleButton>
                                         </Grid>
@@ -1242,16 +1242,16 @@
                                     </Grid.RowDefinitions>
 
                                     <StackPanel Grid.Row="0" Orientation="Horizontal" Spacing="0">
-                                        <Button Width="21" Height="22" Padding="0" Click="OnAddLayerClick" ToolTipService.ToolTip="新建栅格层" Background="Transparent" BorderThickness="0">
+                                        <Button x:Name="AddLayerBtn" Width="22" Height="22" Padding="0" Click="OnAddLayerClick" ToolTipService.ToolTip="新建栅格层" Background="Transparent" BorderThickness="0">
                                             <FontIcon Glyph="&#xE710;" FontSize="10" />
                                         </Button>
-                                        <Button Width="21" Height="22" Padding="0" Click="OnAddVectorLayerClick" ToolTipService.ToolTip="新建矢量层" Background="Transparent" BorderThickness="0">
+                                        <Button x:Name="AddVectorLayerBtn" Width="22" Height="22" Padding="0" Click="OnAddVectorLayerClick" ToolTipService.ToolTip="新建矢量层" Background="Transparent" BorderThickness="0">
                                             <FontIcon Glyph="&#xEC4E;" FontSize="10" />
                                         </Button>
-                                        <Button Width="21" Height="22" Padding="0" Click="OnAddGroupLayerClick" ToolTipService.ToolTip="新建图层组" Background="Transparent" BorderThickness="0">
+                                        <Button x:Name="AddGroupLayerBtn" Width="22" Height="22" Padding="0" Click="OnAddGroupLayerClick" ToolTipService.ToolTip="新建图层组" Background="Transparent" BorderThickness="0">
                                             <FontIcon Glyph="&#xE8B7;" FontSize="10" />
                                         </Button>
-                                        <Button Width="21" Height="22" Padding="0" Click="OnDuplicateLayerClick" ToolTipService.ToolTip="复制图层" Background="Transparent" BorderThickness="0">
+                                        <Button x:Name="DupLayerBtn" Width="22" Height="22" Padding="0" Click="OnDuplicateLayerClick" ToolTipService.ToolTip="复制图层" Background="Transparent" BorderThickness="0">
                                             <FontIcon Glyph="&#xE8C8;" FontSize="10" />
                                         </Button>
                                         <Button Width="21" Height="22" Padding="0" Click="OnMoveLayerUpClick" ToolTipService.ToolTip="上移" Background="Transparent" BorderThickness="0">
@@ -1260,10 +1260,10 @@
                                         <Button Width="21" Height="22" Padding="0" Click="OnMoveLayerDownClick" ToolTipService.ToolTip="下移" Background="Transparent" BorderThickness="0">
                                             <FontIcon Glyph="&#xE70D;" FontSize="9" />
                                         </Button>
-                                        <Button Width="21" Height="22" Padding="0" Click="OnMergeDownClick" ToolTipService.ToolTip="向下合并" Background="Transparent" BorderThickness="0">
+                                        <Button x:Name="MergeDownBtn" Width="22" Height="22" Padding="0" Click="OnMergeDownClick" ToolTipService.ToolTip="向下合并" Background="Transparent" BorderThickness="0">
                                             <FontIcon Glyph="&#xE8AB;" FontSize="10" />
                                         </Button>
-                                        <Button Width="21" Height="22" Padding="0" Click="OnDeleteLayerClick" ToolTipService.ToolTip="删除" Background="Transparent" BorderThickness="0">
+                                        <Button x:Name="DeleteLayerBtn" Width="22" Height="22" Padding="0" Click="OnDeleteLayerClick" ToolTipService.ToolTip="删除" Background="Transparent" BorderThickness="0">
                                             <FontIcon Glyph="&#xE74D;" FontSize="10" />
                                         </Button>
                                     </StackPanel>

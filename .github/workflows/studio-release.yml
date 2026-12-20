@@ -210,7 +210,7 @@ jobs:
     permissions:
       actions: read
       contents: read
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 95
     steps:
       - name: Checkout
@@ -222,6 +222,11 @@ jobs:
           toolchain: 1.100.1
           targets: x86_64-pc-windows-msvc
           components: rustfmt, clippy
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
@@ -235,29 +240,33 @@ jobs:
             choco install nsis -y --no-progress
           }
 
-      - name: Check Windows desktop before packaging
+      - name: Check Windows engine and FFI before packaging
         shell: pwsh
-        run: ./scripts/test-windows-studio.ps1
+        run: |
+          cargo test -p saier-storage --test storage_tests
+          cargo test -p saier-timelapse --tests
+          cargo test -p saier-studio-ffi
+          cargo test -p saier-studio --lib
 
-      - name: Build Windows Studio and export the NSIS uninstaller
+      - name: Build self-contained WinUI 3 Studio and export signing inputs
         shell: pwsh
         env:
           SAIER_STUDIO_VERSION: ${{ needs.release-version.outputs.version }}
-        run: ./scripts/bundle-windows-studio.ps1 -Release -Installer -PrepareSigning -Version $env:SAIER_STUDIO_VERSION
+        run: ./scripts/bundle-windows-native.ps1 -Release -SelfContained -CanonicalName -Installer -PrepareSigning -Version $env:SAIER_STUDIO_VERSION
 
-      - name: Sign Studio and its uninstaller
+      - name: Sign Saier-owned WinUI 3 binaries and uninstaller
         if: needs.release-version.outputs.sign_windows == 'true'
         uses: ./.github/actions/sign-windows
         with:
           batch: desktop
-          files: dist/signing/desktop/*.exe
+          files: dist/signing/desktop/*
           token: ${{ secrets.SIGNPATH_API_TOKEN }}
 
-      - name: Package the prepared Windows binaries
+      - name: Package the prepared self-contained Windows WinUI 3 bundles
         shell: pwsh
         env:
           SAIER_STUDIO_VERSION: ${{ needs.release-version.outputs.version }}
-        run: ./scripts/bundle-windows-studio.ps1 -Release -NoBuild -Zip -Installer -UsePreparedBinaries -Version $env:SAIER_STUDIO_VERSION
+        run: ./scripts/bundle-windows-native.ps1 -Release -NoBuild -SelfContained -CanonicalName -Zip -Installer -UsePreparedBinaries -Version $env:SAIER_STUDIO_VERSION
 
       - name: Sign the final NSIS installer
         if: needs.release-version.outputs.sign_windows == 'true'
@@ -268,12 +277,13 @@ jobs:
           token: ${{ secrets.SIGNPATH_API_TOKEN }}
 
       # The installer changes HKCU file associations. Only run on disposable hosted VMs.
-      - name: Install, launch and compare both Windows packages
+      - name: Install, verify FFI version and compare both Windows packages
         if: runner.environment == 'github-hosted'
         shell: python
         env:
           RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
         run: |
+          import ctypes
           import filecmp
           import json
           import os
@@ -291,13 +301,13 @@ jobs:
               installed = Path(tmp) / "installed"
               with zipfile.ZipFile(dist / "Saier-Studio-windows-x86_64.zip") as archive:
                   archive.extractall(portable)
-              subprocess.run([setup, "/S", f"/D={installed}"], check=True, timeout=90)
+              subprocess.run([setup, "/S", f"/D={installed}"], check=True, timeout=120)
               try:
                   def registered(key, name=""):
                       with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Software\\Classes\\" + key) as handle:
                           return winreg.QueryValueEx(handle, name)[0]
 
-                  expected = f'"{installed / "saier-studio.exe"}" "%1"'
+                  expected = f'"{installed / "SaierWin.exe"}" "%1"'
                   for extension, kind in ((".saier", "Project"), (".saierbrush", "BrushPackage"),
                                           (".saierbrushes", "BrushPackage"), (".psd", "Psd"), (".sai2", "Sai2")):
                       prog_id = "SaierStudio." + kind
@@ -307,40 +317,71 @@ jobs:
                           raise RuntimeError(f"Incorrect file association for {extension}")
                       if registered(prog_id + r"\shell\open\command") != expected:
                           raise RuntimeError(f"Incorrect open command for {extension}")
-                  for name in ("saier-studio.exe", "SDL3.dll", "AppIcon.ico", "README.txt"):
+
+                  for name in (
+                      "SaierWin.exe",
+                      "SaierWin.dll",
+                      "saier_studio_ffi.dll",
+                      "AppIcon.ico",
+                      "README.txt",
+                      "coreclr.dll",
+                      "Microsoft.WindowsAppRuntime.dll",
+                  ):
                       if not (portable / name).stat().st_size or not filecmp.cmp(
                           portable / name, installed / name, shallow=False
                       ):
                           raise RuntimeError(f"Empty or mismatched file: {name}")
-                  for name in ("saier-studio.exe", "Uninstall.exe"):
+
+                  for name in ("SaierWin.exe", "SaierWin.dll", "saier_studio_ffi.dll", "Uninstall.exe"):
                       if not filecmp.cmp(dist / "signing" / "desktop" / name, installed / name, shallow=False):
                           raise RuntimeError(f"Installer changed the prepared {name}")
+
                   for folder in (portable, installed):
-                      result = subprocess.run(
-                          [folder / "saier-studio.exe", "mcp-stdio", "--width", "128", "--height", "128"],
-                          cwd=folder, input=b'{"jsonrpc":"2.0","id":1,"method":"initialize"}\n',
-                          stdout=subprocess.PIPE, check=True, timeout=30,
-                      )
-                      actual = json.loads(result.stdout)["result"]["serverInfo"]["version"]
+                      ffi = ctypes.CDLL(str(folder / "saier_studio_ffi.dll"))
+                      ffi.saier_studio_create.restype = ctypes.c_void_p
+                      ffi.saier_studio_copy_state_json.argtypes = [ctypes.c_void_p]
+                      ffi.saier_studio_copy_state_json.restype = ctypes.c_void_p
+                      ffi.saier_studio_free_string.argtypes = [ctypes.c_void_p]
+                      ffi.saier_studio_destroy.argtypes = [ctypes.c_void_p]
+                      handle = ffi.saier_studio_create()
+                      if not handle:
+                          raise RuntimeError(f"{folder.name}: saier_studio_create returned NULL")
+                      try:
+                          ptr = ffi.saier_studio_copy_state_json(handle)
+                          if not ptr:
+                              raise RuntimeError(f"{folder.name}: saier_studio_copy_state_json returned NULL")
+                          try:
+                              raw = ctypes.cast(ptr, ctypes.c_char_p).value.decode("utf-8")
+                          finally:
+                              ffi.saier_studio_free_string(ptr)
+                      finally:
+                          ffi.saier_studio_destroy(handle)
+                      actual = json.loads(raw)["update"]["current_version"]
                       if actual != version:
                           raise RuntimeError(f"Expected {version}, got {actual}")
-                      print(f"{folder.name}: Saier Studio {actual} initialized")
-              finally:
-                  subprocess.run([installed / "Uninstall.exe", "/S", f"_?={installed}"], check=True, timeout=90)
-              if (installed / "saier-studio.exe").exists():
-                  raise RuntimeError("Uninstall left the installed executable behind")
+                      print(f"{folder.name}: Saier Studio WinUI FFI {actual} initialized")
 
-      - name: Record Windows x64 Studio size metrics
+                  sentinel = installed / "user-preserve-test.saier"
+                  sentinel.write_bytes(b"saier-user-data")
+              finally:
+                  subprocess.run([installed / "Uninstall.exe", "/S", f"_?={installed}"], check=True, timeout=120)
+
+              if (installed / "SaierWin.exe").exists() or (installed / "saier_studio_ffi.dll").exists():
+                  raise RuntimeError("Uninstall left packaged binaries behind")
+              if not (installed / "user-preserve-test.saier").exists():
+                  raise RuntimeError("Uninstall deleted user .saier project file!")
+
+      - name: Record Windows x64 WinUI 3 Studio size metrics
         shell: pwsh
         run: |
           $lines = @(
-            '### Windows x64 (`saier-studio.exe`) Size Metrics'
+            '### Windows x64 (`SaierWin.exe` · WinUI 3 Self-Contained) Size Metrics'
             ''
             '| Artifact | Size |'
             '| :--- | ---: |'
           )
           foreach ($path in @(
-            'target\release\saier-studio.exe',
+            'target\release\saier_studio_ffi.dll',
             'dist\Saier-Studio-windows-x86_64.zip',
             'dist\Saier-Studio-windows-x86_64-setup.exe'
           )) {
@@ -571,7 +612,7 @@ jobs:
             '' \
             '- **Official Homepage**: https://www.yunle.fun/apps/saier' \
             '- **macOS (`arm64`, SwiftUI + Metal)**: `Saier-Native-macos-arm64.dmg` / `.zip` (`Saier.app`, macOS 15+)' \
-            '- **Windows (`x86_64`)**: `Saier-Studio-windows-x86_64-setup.exe` (NSIS installer with `.saier` / `.saierbrush` / `.psd` / `.sai2` associations) & `Saier-Studio-windows-x86_64.zip` (portable `saier-studio.exe` + `SDL3.dll`)' \
+            '- **Windows (`x86_64`, WinUI 3 + DX12, Self-Contained)**: `Saier-Studio-windows-x86_64-setup.exe` (NSIS installer with `.saier` / `.saierbrush` / `.psd` / `.sai2` associations) & `Saier-Studio-windows-x86_64.zip` (portable self-contained `SaierWin.exe` + `saier_studio_ffi.dll` — no separate .NET installation required)' \
             '- **Headless CLI / MCP Server**: `saier-studio-cli-*`' \
             '- **Blender 5.2 Bridge Extension**: `saier-studio-blender-bridge.zip`' \
             "- **Release Manifest**: \`https://github.com/${REPO}/releases/download/${TAG}/studio-latest.json\` (attached below)" \
@@ -580,7 +621,7 @@ jobs:
             '' \
             "$MACOS_LAUNCH_NOTE" \
             "- $WINDOWS_NOTE [Code signing policy](https://github.com/YunYouJun/saier/blob/main/CODE_SIGNING.md)" \
-            '- **Windows**: Verify the download against `SHA256SUMS.txt`. For portable use, extract the entire archive and keep `saier-studio.exe` and `SDL3.dll` in the same folder.')"
+            '- **Windows**: Verify the download against `SHA256SUMS.txt`. For portable use, extract the entire archive and keep `SaierWin.exe`, `saier_studio_ffi.dll`, and all runtime files in the same folder.')"
           IS_PRERELEASE="$(node scripts/publish-release-github.ts is-prerelease --tag "$TAG")"
           PRERELEASE_FLAG=()
           if [[ "$IS_PRERELEASE" == "true" ]]; then

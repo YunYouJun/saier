@@ -25,6 +25,17 @@ internal static class BrushCatalog
         (128f, 9.0),
     ];
 
+    /// <summary>
+    /// Classic 4×5 SAI2 progressive brush size dot matrix (20 sizes from 1 px to 400 px).
+    /// </summary>
+    public static readonly (float DiameterPx, double DotRadius)[] Sai2SizeMatrix =
+    [
+        (1f, 1.2), (2f, 1.5), (3f, 1.8), (4f, 2.1), (5f, 2.4),
+        (6f, 2.7), (8f, 3.0), (10f, 3.4), (12f, 3.7), (16f, 4.1),
+        (20f, 4.5), (25f, 4.9), (30f, 5.3), (40f, 5.7), (50f, 6.1),
+        (60f, 6.4), (80f, 6.7), (100f, 7.0), (200f, 7.3), (400f, 7.6),
+    ];
+
     public static readonly BuiltinBrushGroup[] Groups =
     [
         new("classic", "经典", "SAI2 经典 8 笔",

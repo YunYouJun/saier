@@ -1625,6 +1625,8 @@ pub enum StudioAction {
         panel: StudioPanelId,
         side: DockSide,
     },
+    DockPanelToLeftOuter(StudioPanelId),
+    SetLeftOuterDockWidth(f32),
     TogglePanelCollapsed(StudioPanelId),
     SetPanelFloating {
         panel: StudioPanelId,
@@ -5085,6 +5087,11 @@ impl StudioController {
         };
         if self.show_left_dock {
             left_inset += self.workspace_layout.left_dock_width;
+            if self.workspace_layout.left_dual_columns
+                && !self.workspace_layout.left_outer_panels.is_empty()
+            {
+                left_inset += self.workspace_layout.left_outer_dock_width;
+            }
         }
         if self.show_right_dock {
             right_inset += self.workspace_layout.right_dock_width;
@@ -13372,6 +13379,9 @@ impl StudioController {
                     loc.pick("工作区布局", "Workspace"),
                     match preset {
                         WorkspacePreset::Sai2Classic => loc.pick("SAI2 经典", "SAI2 Classic"),
+                        WorkspacePreset::Sai2DualLeft => {
+                            loc.pick("SAI2 现代双左列", "SAI2 Dual Left")
+                        }
                         WorkspacePreset::CspDualLeft => loc.pick("CSP 左双栏", "CSP Dual Left"),
                         WorkspacePreset::LeftHanded => loc.pick("左手模式", "Left-Handed"),
                         WorkspacePreset::MinimalFocus => loc.pick("极简专注", "Minimal Focus"),
@@ -13409,6 +13419,20 @@ impl StudioController {
                     DockSide::Right => self.show_right_dock = true,
                 }
                 self.save_user_preferences_if_loaded();
+            }
+            StudioAction::DockPanelToLeftOuter(panel) => {
+                self.workspace_layout.dock_panel_left_outer(panel);
+                self.show_left_dock = true;
+                self.save_user_preferences_if_loaded();
+            }
+            StudioAction::SetLeftOuterDockWidth(width) => {
+                if width.is_finite() {
+                    let clamped = width.clamp(160.0, 320.0);
+                    if (self.workspace_layout.left_outer_dock_width - clamped).abs() > 0.5 {
+                        self.workspace_layout.left_outer_dock_width = clamped;
+                        self.save_user_preferences_if_loaded();
+                    }
+                }
             }
             StudioAction::TogglePanelCollapsed(panel) => {
                 self.workspace_layout.toggle_collapsed(panel);

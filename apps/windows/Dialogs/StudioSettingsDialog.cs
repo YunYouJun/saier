@@ -11,8 +11,10 @@ namespace SaierWin.Dialogs;
 /// </summary>
 internal static class StudioSettingsDialog
 {
-    public static async Task ShowAsync(Window owner, XamlRoot xamlRoot, StudioSnapshot snap, StudioSession session)
+    public static async Task ShowAsync(Window owner, XamlRoot xamlRoot, StudioSnapshot snap, StudioSession session, Func<bool>? isSystemLight = null)
     {
+        ContentDialog? dialog = null;
+        bool openGuide = false;
         var pivot = new Pivot { MinWidth = 520, MinHeight = 360 };
 
         // Tab 1: Brush, Pressure & Keymap
@@ -23,8 +25,13 @@ internal static class StudioSettingsDialog
             v => session.SetKeymapPreset(v)));
         inputPanel.Children.Add(MakeComboRow("数位板后端", ["auto", "windows_ink", "wintab"], snap.StylusBackend,
             v => session.SetStylusBackend(v)));
-        inputPanel.Children.Add(MakeComboRow("工作区布局", ["sai2_classic", "csp_dual_left", "left_handed", "minimal_focus"], snap.WorkspaceLayout.Preset,
+        inputPanel.Children.Add(MakeComboRow("工作区布局", ["sai2_dual_left", "sai2_classic", "csp_dual_left", "left_handed", "minimal_focus"], snap.WorkspaceLayout.Preset,
             v => session.SetWorkspacePreset(v)));
+        if (isSystemLight is not null)
+        {
+            inputPanel.Children.Add(MakeComboRow("外观主题", ["system", "light", "dark"], string.IsNullOrEmpty(snap.ThemeMode) ? "system" : snap.ThemeMode,
+                v => session.SetThemeMode(v, isSystemLight())));
+        }
         var brushIo = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 6, 0, 0) };
         var impBtn = new Button { Content = "导入笔刷包…" };
         impBtn.Click += async (_, _) =>
@@ -43,6 +50,16 @@ internal static class StudioSettingsDialog
         brushIo.Children.Add(impBtn);
         brushIo.Children.Add(expBtn);
         brushIo.Children.Add(resetWs);
+        if (isSystemLight is not null)
+        {
+            var guideBtn = new Button { Content = "初始布局引导…" };
+            guideBtn.Click += (_, _) =>
+            {
+                openGuide = true;
+                dialog?.Hide();
+            };
+            brushIo.Children.Add(guideBtn);
+        }
         inputPanel.Children.Add(brushIo);
         pivot.Items.Add(new PivotItem { Header = "压感与布局", Content = inputPanel });
 
@@ -119,6 +136,9 @@ internal static class StudioSettingsDialog
         // Tab 5: Plugins & Updates
         var puPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 8, 0, 0) };
         puPanel.Children.Add(new TextBlock { Text = $"当前版本：v{snap.Update.CurrentVersion}  ·  状态：{snap.Update.Status}{(snap.Update.LatestVersion is not null ? $"（最新 {snap.Update.LatestVersion}）" : "")}" });
+        var autoCheckSw = new ToggleSwitch { Header = "启动时自动检查更新", IsOn = snap.Update.AutoCheckUpdates };
+        autoCheckSw.Toggled += (_, _) => session.SetAutoCheckUpdates(autoCheckSw.IsOn);
+        puPanel.Children.Add(autoCheckSw);
         var uBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         var chkBtn = new Button { Content = "检查更新" };
         chkBtn.Click += (_, _) => session.CheckForUpdates();
@@ -194,7 +214,7 @@ internal static class StudioSettingsDialog
         }
         pivot.Items.Add(new PivotItem { Header = "插件与更新", Content = puPanel });
 
-        var dialog = new ContentDialog
+        dialog = new ContentDialog
         {
             XamlRoot = xamlRoot,
             Title = "工作室设置与扩展",
@@ -202,6 +222,10 @@ internal static class StudioSettingsDialog
             CloseButtonText = "关闭",
         };
         await dialog.ShowAsync();
+        if (openGuide && isSystemLight is not null)
+        {
+            await WorkspaceOnboardingDialog.ShowAsync(owner, xamlRoot, snap, session, isSystemLight);
+        }
     }
 
     private static Grid MakeComboRow(string label, string[] options, string current, Action<string> onSelect)

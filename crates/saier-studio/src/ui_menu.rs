@@ -1305,6 +1305,10 @@ pub(crate) fn render_menu_bar(
                         ui.set_min_width(195.0);
                         for (preset, label) in [
                             (
+                                WorkspacePreset::Sai2DualLeft,
+                                loc.pick("SAI2 现代双左列", "SAI2 Dual Left"),
+                            ),
+                            (
                                 WorkspacePreset::Sai2Classic,
                                 loc.pick("SAI2 经典双侧", "SAI2 Classic"),
                             ),

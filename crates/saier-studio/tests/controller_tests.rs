@@ -8529,6 +8529,9 @@ fn workspace_layout_legacy_json_floating_panels_and_custom_workspaces() {
     assert!(!legacy.is_floating(StudioPanelId::ColorWheel));
     assert!(!legacy.is_hidden(StudioPanelId::Layers));
     assert!((legacy.left_dock_width - 256.0).abs() < 1e-3);
+    assert!((legacy.left_outer_dock_width - 192.0).abs() < 1e-3);
+    assert!(!legacy.left_dual_columns);
+    assert!(legacy.left_outer_panels.is_empty());
     assert!((legacy.right_dock_width - 276.0).abs() < 1e-3);
     assert!((legacy.left_split_ratio - 0.42).abs() < 1e-3);
     assert!((legacy.right_split_ratio - 0.28).abs() < 1e-3);
@@ -8658,6 +8661,72 @@ fn workspace_layout_legacy_json_floating_panels_and_custom_workspaces() {
     ctrl.apply_action(StudioAction::ResetWorkspaceLayout, 1440.0, 900.0);
     let vm5 = ctrl.view_model();
     assert_eq!(vm5.active_custom_workspace, None);
+
+    // 4. SAI2 Dual-Left preset + outer-left docking + width clamping.
+    ctrl.apply_action(
+        StudioAction::SetWorkspacePreset(WorkspacePreset::Sai2DualLeft),
+        1440.0,
+        900.0,
+    );
+    let vm_dual = ctrl.view_model();
+    assert_eq!(
+        vm_dual.workspace_layout.preset,
+        WorkspacePreset::Sai2DualLeft
+    );
+    assert!(vm_dual.show_left_dock);
+    assert!(!vm_dual.show_right_dock);
+    assert!(vm_dual.workspace_layout.left_dual_columns);
+    assert_eq!(
+        vm_dual.workspace_layout.left_outer_panels,
+        vec![StudioPanelId::Navigator, StudioPanelId::Layers]
+    );
+    assert!(vm_dual
+        .workspace_layout
+        .is_left_outer(StudioPanelId::Navigator));
+    assert!(vm_dual
+        .workspace_layout
+        .is_left_outer(StudioPanelId::Layers));
+    assert!(!vm_dual
+        .workspace_layout
+        .is_left_outer(StudioPanelId::ColorWheel));
+    assert!(!vm_dual
+        .workspace_layout
+        .is_left_outer(StudioPanelId::BrushProps));
+    assert_eq!(
+        vm_dual
+            .workspace_layout
+            .panel_side(StudioPanelId::ColorWheel),
+        DockSide::Left
+    );
+
+    // Move ColorWheel to outer-left, then move Navigator back to inner-left.
+    ctrl.apply_action(
+        StudioAction::DockPanelToLeftOuter(StudioPanelId::ColorWheel),
+        1440.0,
+        900.0,
+    );
+    assert!(ctrl
+        .view_model()
+        .workspace_layout
+        .is_left_outer(StudioPanelId::ColorWheel));
+    ctrl.apply_action(
+        StudioAction::DockPanelToSide {
+            panel: StudioPanelId::Navigator,
+            side: DockSide::Left,
+        },
+        1440.0,
+        900.0,
+    );
+    assert!(!ctrl
+        .view_model()
+        .workspace_layout
+        .is_left_outer(StudioPanelId::Navigator));
+
+    // Clamp outer-left dock width to 160..=320.
+    ctrl.apply_action(StudioAction::SetLeftOuterDockWidth(100.0), 1440.0, 900.0);
+    assert!((ctrl.view_model().workspace_layout.left_outer_dock_width - 160.0).abs() < 1e-3);
+    ctrl.apply_action(StudioAction::SetLeftOuterDockWidth(500.0), 1440.0, 900.0);
+    assert!((ctrl.view_model().workspace_layout.left_outer_dock_width - 320.0).abs() < 1e-3);
     assert!(vm5.show_left_dock);
     assert!(vm5.show_right_dock);
     assert!((vm5.workspace_layout.left_dock_width - 256.0).abs() < 1e-3);

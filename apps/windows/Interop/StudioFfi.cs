@@ -211,6 +211,49 @@ internal static partial class StudioFfi
     [LibraryImport(LibName)]
     internal static partial void saier_studio_free_string(nint ptr);
 
+    [LibraryImport(LibName)]
+    internal static partial float saier_studio_get_brush_cursor_radius_px(nint handle);
+
+    [LibraryImport(LibName)]
+    internal static partial ulong saier_studio_get_selection_overlay_revision(nint handle);
+
+    [LibraryImport(LibName)]
+    internal static partial nint saier_studio_copy_selection_overlay_json(nint handle);
+
+    [LibraryImport(LibName)]
+    internal static partial void saier_studio_draw_straight_line_to(
+        nint handle,
+        float sx,
+        float sy,
+        float pressure,
+        double timestampMs);
+
+    [LibraryImport(LibName)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static unsafe partial bool saier_studio_sample_color_at(
+        nint handle,
+        float sx,
+        float sy,
+        float* outRgba4);
+
+    [LibraryImport(LibName)]
+    internal static partial void saier_studio_set_eyedropper_loupe(
+        nint handle,
+        [MarshalAs(UnmanagedType.U1)] bool active,
+        float sx,
+        float sy,
+        float r,
+        float g,
+        float b,
+        float a);
+
+    [LibraryImport(LibName)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool saier_studio_hit_test_ruler_handle(
+        nint handle,
+        float sx,
+        float sy);
+
     internal static bool AttachSwapChainPanel(
         nint handle,
         SwapChainPanel panel,
@@ -262,6 +305,23 @@ internal static partial class StudioFfi
     internal static string? CopyStateJson(nint handle)
     {
         nint ptr = saier_studio_copy_state_json(handle);
+        if (ptr == 0)
+        {
+            return null;
+        }
+        try
+        {
+            return Marshal.PtrToStringUTF8(ptr);
+        }
+        finally
+        {
+            saier_studio_free_string(ptr);
+        }
+    }
+
+    internal static string? CopySelectionOverlayJson(nint handle)
+    {
+        nint ptr = saier_studio_copy_selection_overlay_json(handle);
         if (ptr == 0)
         {
             return null;

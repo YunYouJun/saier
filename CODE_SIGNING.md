@@ -25,13 +25,13 @@ Get-AuthenticodeSignature .\Saier-Studio-windows-x86_64-setup.exe |
   Format-List Status, SignerCertificate, TimeStamperCertificate
 ```
 
-For a release advertised as signed, expect a valid signature, the announced publisher and a timestamp. Stop if these checks fail. For portable downloads, verify the ZIP before extraction and inspect `saier-studio.exe` after extraction.
+For a release advertised as signed, expect a valid signature, the announced publisher and a timestamp. Stop if these checks fail. For portable downloads, verify the ZIP before extraction and inspect `SaierWin.exe` and `saier_studio_ffi.dll` after extraction. (Historical 0.4.0 and earlier legacy egui packages shipped `saier-studio.exe`.)
 
 ## Planned Windows signing service
 
 Saier has prepared a SignPath integration. The maintainer has yet to submit the Foundation application. If approved, the credit for releases using this service will be “Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)”.
 
-The planned signing scope includes the Studio executable, CLI, NSIS installer and uninstaller built from this repository. The portable ZIP contains the same desktop executable as the installer. The upstream SDL3 DLL is distributed separately inside the packages and excluded from our signing requests.
+The planned signing scope includes the Saier-owned Windows binaries built from this repository: `SaierWin.exe`, `SaierWin.dll`, `saier_studio_ffi.dll`, the headless CLI (`saier-studio.exe`), the NSIS installer (`Saier-Studio-windows-x86_64-setup.exe`), and `Uninstall.exe`. The portable ZIP contains the same self-contained desktop binaries as the installer. Microsoft-signed `.NET` and Windows App SDK runtime DLLs are excluded from our signing requests.
 
 The repository owner [YunYouJun](https://github.com/YunYouJun) maintains the project and is the proposed reviewer and signing approver. The [Foundation requirements](https://signpath.org/terms.html) include multi-factor authentication, review of outside contributions and manual approval of each signing request.
 

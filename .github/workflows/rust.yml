@@ -7,12 +7,15 @@ on:
     paths:
       - 'crates/**'
       - 'apps/macos/**'
+      - 'apps/windows/**'
       - 'schemas/**'
       - scripts/bundle-macos-native.sh
       - scripts/macos-document-types.plist
+      - scripts/bundle-windows-native.ps1
       - scripts/bundle-windows-studio.ps1
       - scripts/test-windows-studio.ps1
       - scripts/windows-installer.nsi
+      - scripts/windows-winui-installer.nsi
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
@@ -24,12 +27,15 @@ on:
     paths:
       - 'crates/**'
       - 'apps/macos/**'
+      - 'apps/windows/**'
       - 'schemas/**'
       - scripts/bundle-macos-native.sh
       - scripts/macos-document-types.plist
+      - scripts/bundle-windows-native.ps1
       - scripts/bundle-windows-studio.ps1
       - scripts/test-windows-studio.ps1
       - scripts/windows-installer.nsi
+      - scripts/windows-winui-installer.nsi
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml

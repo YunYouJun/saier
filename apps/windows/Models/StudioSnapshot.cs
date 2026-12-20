@@ -22,19 +22,48 @@ internal sealed class StudioSnapshot
     [JsonPropertyName("brush_hardness")] public float BrushHardness { get; set; } = 0.85f;
     [JsonPropertyName("brush_roundness")] public float BrushRoundness { get; set; } = 1f;
     [JsonPropertyName("brush_rotation")] public float BrushRotation { get; set; }
+    [JsonPropertyName("brush_angle_follow")] public bool BrushAngleFollow { get; set; }
     [JsonPropertyName("brush_scatter")] public float BrushScatter { get; set; }
     [JsonPropertyName("brush_size_jitter")] public float BrushSizeJitter { get; set; }
+    [JsonPropertyName("brush_angle_jitter")] public float BrushAngleJitter { get; set; }
     [JsonPropertyName("brush_min_size")] public float BrushMinSize { get; set; }
+    [JsonPropertyName("brush_min_density")] public float BrushMinDensity { get; set; }
     [JsonPropertyName("brush_texture")] public string BrushTexture { get; set; } = "none";
     [JsonPropertyName("brush_texture_strength")] public float BrushTextureStrength { get; set; }
     [JsonPropertyName("brush_blending")] public float BrushBlending { get; set; }
     [JsonPropertyName("brush_keep_opacity")] public bool BrushKeepOpacity { get; set; }
     [JsonPropertyName("brush_pigment_mix")] public float BrushPigmentMix { get; set; }
+    [JsonPropertyName("brush_color_mix_space")] public string BrushColorMixSpace { get; set; } = "linear";
     [JsonPropertyName("brush_water_amount")] public float BrushWaterAmount { get; set; }
     [JsonPropertyName("brush_water_diffusion")] public float BrushWaterDiffusion { get; set; }
     [JsonPropertyName("brush_granulation")] public float BrushGranulation { get; set; }
     [JsonPropertyName("brush_backrun_strength")] public float BrushBackrunStrength { get; set; }
     [JsonPropertyName("brush_impasto_depth")] public float BrushImpastoDepth { get; set; }
+    [JsonPropertyName("brush_impasto_gloss")] public float BrushImpastoGloss { get; set; }
+    [JsonPropertyName("brush_hue_jitter")] public float BrushHueJitter { get; set; }
+    [JsonPropertyName("brush_saturation_jitter")] public float BrushSaturationJitter { get; set; }
+    [JsonPropertyName("brush_lightness_jitter")] public float BrushLightnessJitter { get; set; }
+    [JsonPropertyName("brush_fg_bg_jitter")] public float BrushFgBgJitter { get; set; }
+    [JsonPropertyName("brush_color_pressure_shift")] public float BrushColorPressureShift { get; set; }
+    [JsonPropertyName("brush_color_velocity_shift")] public float BrushColorVelocityShift { get; set; }
+    [JsonPropertyName("brush_dual_tip_id")] public string? BrushDualTipId { get; set; }
+    [JsonPropertyName("brush_dual_tip_scale")] public float BrushDualTipScale { get; set; } = 1f;
+    [JsonPropertyName("brush_dual_tip_scatter")] public float BrushDualTipScatter { get; set; }
+    [JsonPropertyName("brush_dual_tip_rotation")] public float BrushDualTipRotation { get; set; }
+    [JsonPropertyName("brush_dual_tip_strength")] public float BrushDualTipStrength { get; set; }
+    [JsonPropertyName("brush_dual_tip_blend")] public string BrushDualTipBlend { get; set; } = "multiply";
+    [JsonPropertyName("brush_tilt_size")] public float BrushTiltSize { get; set; }
+    [JsonPropertyName("brush_tilt_roundness")] public float BrushTiltRoundness { get; set; }
+    [JsonPropertyName("brush_tilt_angle_follow")] public float BrushTiltAngleFollow { get; set; }
+    [JsonPropertyName("brush_tilt_scatter")] public float BrushTiltScatter { get; set; }
+    [JsonPropertyName("brush_tilt_texture_density")] public float BrushTiltTextureDensity { get; set; }
+    [JsonPropertyName("active_tip_id")] public string ActiveTipId { get; set; } = "";
+    [JsonPropertyName("custom_tips")] public List<CustomTipItemDto> CustomTips { get; set; } = [];
+    [JsonPropertyName("impasto_lighting_enabled")] public bool ImpastoLightingEnabled { get; set; }
+    [JsonPropertyName("impasto_lighting_azimuth_deg")] public float ImpastoLightingAzimuthDeg { get; set; } = 45f;
+    [JsonPropertyName("impasto_lighting_elevation_deg")] public float ImpastoLightingElevationDeg { get; set; } = 45f;
+    [JsonPropertyName("impasto_lighting_strength")] public float ImpastoLightingStrength { get; set; } = 0.5f;
+    [JsonPropertyName("impasto_lighting_specular")] public float ImpastoLightingSpecular { get; set; } = 0.35f;
     [JsonPropertyName("watercolor_dilution")] public float WatercolorDilution { get; set; }
     [JsonPropertyName("watercolor_wet_edge")] public float WatercolorWetEdge { get; set; }
     [JsonPropertyName("has_dryable_wet_media")] public bool HasDryableWetMedia { get; set; }
@@ -55,6 +84,7 @@ internal sealed class StudioSnapshot
     [JsonPropertyName("color")] public float[] Color { get; set; } = [0.1f, 0.1f, 0.12f, 1f];
     [JsonPropertyName("secondary_color")] public float[] SecondaryColor { get; set; } = [1f, 1f, 1f, 1f];
     [JsonPropertyName("transparent_erase_mode")] public bool TransparentEraseMode { get; set; }
+    [JsonPropertyName("recent_colors")] public List<float[]> RecentColors { get; set; } = [];
     [JsonPropertyName("user_swatches")] public List<float[]> UserSwatches { get; set; } = [];
     [JsonPropertyName("color_wheel_style")] public string ColorWheelStyle { get; set; } = "sai2_square";
     [JsonPropertyName("document_gamut")] public string DocumentGamut { get; set; } = "srgb";
@@ -68,6 +98,9 @@ internal sealed class StudioSnapshot
     [JsonPropertyName("flip_h")] public bool FlipH { get; set; }
     [JsonPropertyName("show_grid")] public bool ShowGrid { get; set; }
     [JsonPropertyName("dark_theme")] public bool DarkTheme { get; set; }
+    [JsonPropertyName("theme_mode")] public string ThemeMode { get; set; } = "system";
+    [JsonPropertyName("onboarding_completed")] public bool OnboardingCompleted { get; set; }
+    [JsonPropertyName("show_welcome_on_startup")] public bool ShowWelcomeOnStartup { get; set; } = true;
     [JsonPropertyName("cursor_doc_pos")] public float[]? CursorDocPos { get; set; }
     [JsonPropertyName("status_message")] public string StatusMessage { get; set; } = "";
     [JsonPropertyName("fps")] public double Fps { get; set; }
@@ -77,11 +110,43 @@ internal sealed class StudioSnapshot
     [JsonPropertyName("has_clipboard")] public bool HasClipboard { get; set; }
     [JsonPropertyName("has_selection")] public bool HasSelection { get; set; }
     [JsonPropertyName("free_transform_active")] public bool FreeTransformActive { get; set; }
-    [JsonPropertyName("transform_mode")] public string TransformMode { get; set; } = "scale";
+    [JsonPropertyName("transform_mode")] public string TransformMode { get; set; } = "scale_rotate";
+    [JsonPropertyName("transform_corners_screen")] public List<float[]>? TransformCornersScreen { get; set; }
+    [JsonPropertyName("transform_rotate_knob_screen")] public float[]? TransformRotateKnobScreen { get; set; }
+    [JsonPropertyName("transform_mesh_points_screen")] public List<float[]> TransformMeshPointsScreen { get; set; } = [];
+    [JsonPropertyName("transform_mesh_cols")] public int TransformMeshCols { get; set; } = 4;
+    [JsonPropertyName("transform_mesh_rows")] public int TransformMeshRows { get; set; } = 4;
     [JsonPropertyName("transform_summary")] public string? TransformSummary { get; set; }
     [JsonPropertyName("symmetry_mode")] public string SymmetryMode { get; set; } = "off";
     [JsonPropertyName("symmetry_radial_count")] public byte SymmetryRadialCount { get; set; } = 6;
+    [JsonPropertyName("symmetry_axis_screen")] public float[] SymmetryAxisScreen { get; set; } = [];
     [JsonPropertyName("ruler_mode")] public string RulerMode { get; set; } = "off";
+    [JsonPropertyName("straight_line_preview_screen")] public List<float[]>? StraightLinePreviewScreen { get; set; }
+    [JsonPropertyName("gradient_preview_screen")] public List<float[]>? GradientPreviewScreen { get; set; }
+    [JsonPropertyName("gradient_radial")] public bool GradientRadial { get; set; }
+    [JsonPropertyName("gradient_to_transparent")] public bool GradientToTransparent { get; set; }
+    [JsonPropertyName("eyedropper_loupe_pos")] public float[]? EyedropperLoupePos { get; set; }
+    [JsonPropertyName("eyedropper_loupe_color")] public float[]? EyedropperLoupeColor { get; set; }
+    [JsonPropertyName("eyedropper_compare_color")] public float[]? EyedropperCompareColor { get; set; }
+    [JsonPropertyName("vector_control_points_screen")] public List<float[]> VectorControlPointsScreen { get; set; } = [];
+    [JsonPropertyName("vector_curve_preview_screen")] public List<float[]> VectorCurvePreviewScreen { get; set; } = [];
+    [JsonPropertyName("has_active_vector_curve")] public bool HasActiveVectorCurve { get; set; }
+    [JsonPropertyName("fill_tolerance")] public float FillTolerance { get; set; } = 0.2f;
+    [JsonPropertyName("fill_close_gap_px")] public uint FillCloseGapPx { get; set; }
+    [JsonPropertyName("fill_expand_px")] public int FillExpandPx { get; set; }
+    [JsonPropertyName("fill_sample_mode")] public string FillSampleMode { get; set; } = "all_visible";
+    [JsonPropertyName("wand_tolerance")] public float WandTolerance { get; set; } = 0.2f;
+    [JsonPropertyName("wand_close_gap_px")] public uint WandCloseGapPx { get; set; }
+    [JsonPropertyName("wand_contiguous")] public bool WandContiguous { get; set; } = true;
+    [JsonPropertyName("wand_sample_mode")] public string WandSampleMode { get; set; } = "all_visible";
+    [JsonPropertyName("liquify_mode")] public string LiquifyMode { get; set; } = "push";
+    [JsonPropertyName("liquify_strength")] public float LiquifyStrength { get; set; } = 0.5f;
+    [JsonPropertyName("system_fonts")] public List<string> SystemFonts { get; set; } = [];
+    [JsonPropertyName("ruler_layers")] public List<RulerLayerOverlayDto> RulerLayers { get; set; } = [];
+    [JsonPropertyName("ruler_drag_active")] public bool RulerDragActive { get; set; }
+    [JsonPropertyName("ruler_handle_hovered")] public bool RulerHandleHovered { get; set; }
+    [JsonPropertyName("focused_ruler_layer_id")] public ulong? FocusedRulerLayerId { get; set; }
+    [JsonPropertyName("text_edit_overlay")] public TextEditOverlayDto? TextEditOverlay { get; set; }
 
     [JsonPropertyName("active_layer_id")] public ulong? ActiveLayerId { get; set; }
     [JsonPropertyName("thumbnails_rev")] public ulong ThumbnailsRev { get; set; }
@@ -109,6 +174,7 @@ internal sealed class StudioSnapshot
     [JsonPropertyName("ai_line_style")] public string AiLineStyle { get; set; } = "clean_ink";
     [JsonPropertyName("ai_privacy_acknowledged")] public bool AiPrivacyAcknowledged { get; set; }
     [JsonPropertyName("ai_cleanup_running")] public bool AiCleanupRunning { get; set; }
+    [JsonPropertyName("ai_cleanup_roi_screen")] public List<float[]>? AiCleanupRoiScreen { get; set; }
     [JsonPropertyName("ai_cleanup_status_text")] public string? AiCleanupStatusText { get; set; }
     [JsonPropertyName("ai_cleanup_error")] public string? AiCleanupError { get; set; }
 
@@ -257,6 +323,9 @@ internal sealed class WorkspaceLayoutDto
     [JsonPropertyName("show_left_dock")] public bool ShowLeftDock { get; set; } = true;
     [JsonPropertyName("show_right_dock")] public bool ShowRightDock { get; set; } = true;
     [JsonPropertyName("left_dock_width")] public float LeftDockWidth { get; set; } = 256f;
+    [JsonPropertyName("left_outer_dock_width")] public float LeftOuterDockWidth { get; set; } = 192f;
+    [JsonPropertyName("left_dual_columns")] public bool LeftDualColumns { get; set; }
+    [JsonPropertyName("left_outer_panels")] public List<string> LeftOuterPanels { get; set; } = [];
     [JsonPropertyName("right_dock_width")] public float RightDockWidth { get; set; } = 268f;
     [JsonPropertyName("left_split_ratio")] public float LeftSplitRatio { get; set; } = 0.42f;
     [JsonPropertyName("right_split_ratio")] public float RightSplitRatio { get; set; } = 0.28f;
@@ -346,4 +415,81 @@ internal sealed class UpdateDto
     [JsonPropertyName("latest_version")] public string? LatestVersion { get; set; }
     [JsonPropertyName("show_banner")] public bool ShowBanner { get; set; }
     [JsonPropertyName("error")] public string? Error { get; set; }
+}
+
+internal sealed class CustomTipItemDto
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+}
+
+internal sealed class RulerHandleOverlayDto
+{
+    [JsonPropertyName("kind")] public string Kind { get; set; } = "";
+    [JsonPropertyName("pos_screen")] public float[] PosScreen { get; set; } = [];
+    [JsonPropertyName("label")] public string Label { get; set; } = "";
+    [JsonPropertyName("hovered")] public bool Hovered { get; set; }
+    [JsonPropertyName("active")] public bool Active { get; set; }
+}
+
+internal sealed class RulerLayerOverlayDto
+{
+    [JsonPropertyName("id")] public ulong Id { get; set; }
+    [JsonPropertyName("visible")] public bool Visible { get; set; }
+    [JsonPropertyName("is_active")] public bool IsActive { get; set; }
+    [JsonPropertyName("is_focused")] public bool IsFocused { get; set; }
+    [JsonPropertyName("locked")] public bool Locked { get; set; }
+    [JsonPropertyName("kind")] public string Kind { get; set; } = "";
+    [JsonPropertyName("angle_rad")] public float AngleRad { get; set; }
+    [JsonPropertyName("grid_density")] public byte GridDensity { get; set; } = 8;
+    [JsonPropertyName("origin_screen")] public float[] OriginScreen { get; set; } = [];
+    [JsonPropertyName("radii_screen")] public float[] RadiiScreen { get; set; } = [];
+    [JsonPropertyName("vp_a_screen")] public float[] VpAScreen { get; set; } = [];
+    [JsonPropertyName("vp_b_screen")] public float[] VpBScreen { get; set; } = [];
+    [JsonPropertyName("vp_c_screen")] public float[] VpCScreen { get; set; } = [];
+    [JsonPropertyName("horizon_screen")] public List<float[]>? HorizonScreen { get; set; }
+    [JsonPropertyName("rays_screen")] public List<float[]> RaysScreen { get; set; } = [];
+    [JsonPropertyName("handles")] public List<RulerHandleOverlayDto> Handles { get; set; } = [];
+    [JsonPropertyName("guide_color")] public float[] GuideColor { get; set; } = [];
+    [JsonPropertyName("guide_opacity")] public float GuideOpacity { get; set; } = 0.8f;
+}
+
+internal sealed class TextEditOverlayDto
+{
+    [JsonPropertyName("layer_id")] public ulong LayerId { get; set; }
+    [JsonPropertyName("box_corners_screen")] public List<float[]> BoxCornersScreen { get; set; } = [];
+    [JsonPropertyName("rotate_knob_screen")] public float[] RotateKnobScreen { get; set; } = [];
+    [JsonPropertyName("caret_screen")] public List<float[]> CaretScreen { get; set; } = [];
+    [JsonPropertyName("selection_quads_screen")] public List<List<float[]>> SelectionQuadsScreen { get; set; } = [];
+    [JsonPropertyName("preedit_quads_screen")] public List<List<float[]>> PreeditQuadsScreen { get; set; } = [];
+    [JsonPropertyName("ime_rect_screen")] public float[] ImeRectScreen { get; set; } = [];
+    [JsonPropertyName("has_preedit")] public bool HasPreedit { get; set; }
+    [JsonPropertyName("has_selection")] public bool HasSelection { get; set; }
+    [JsonPropertyName("selected_text")] public string? SelectedText { get; set; }
+    [JsonPropertyName("text")] public string Text { get; set; } = "";
+    [JsonPropertyName("font_family")] public string FontFamily { get; set; } = "";
+    [JsonPropertyName("font_size")] public float FontSize { get; set; } = 48f;
+    [JsonPropertyName("font_weight")] public ushort FontWeight { get; set; } = 400;
+    [JsonPropertyName("italic")] public bool Italic { get; set; }
+    [JsonPropertyName("align")] public string Align { get; set; } = "left";
+    [JsonPropertyName("vertical")] public bool Vertical { get; set; }
+    [JsonPropertyName("letter_spacing")] public float LetterSpacing { get; set; }
+    [JsonPropertyName("line_height")] public float LineHeight { get; set; } = 1.25f;
+    [JsonPropertyName("outline_width")] public float OutlineWidth { get; set; }
+    [JsonPropertyName("rotation_deg")] public float RotationDeg { get; set; }
+    [JsonPropertyName("flip_x")] public bool FlipX { get; set; }
+    [JsonPropertyName("flip_y")] public bool FlipY { get; set; }
+}
+
+internal sealed class SelectionOverlayDto
+{
+    [JsonPropertyName("overlay_revision")] public ulong OverlayRevision { get; set; }
+    [JsonPropertyName("has_selection")] public bool HasSelection { get; set; }
+    [JsonPropertyName("selection_drag_active")] public bool SelectionDragActive { get; set; }
+    [JsonPropertyName("selection_loops_screen")] public List<List<float[]>> SelectionLoopsScreen { get; set; } = [];
+    [JsonPropertyName("active_rect_preview_screen")] public List<float[]>? ActiveRectPreviewScreen { get; set; }
+    [JsonPropertyName("active_lasso_preview_screen")] public List<float[]> ActiveLassoPreviewScreen { get; set; } = [];
+    [JsonPropertyName("active_selection_preview_closed")] public bool ActiveSelectionPreviewClosed { get; set; }
+    [JsonPropertyName("active_lasso_fill_mode")] public bool ActiveLassoFillMode { get; set; }
+    [JsonPropertyName("stabilizer_guide_screen")] public List<float[]>? StabilizerGuideScreen { get; set; }
 }

@@ -1,11 +1,11 @@
-name: Sign Windows executables
-description: Submit only Saier-owned EXEs and check every returned signature before packaging.
+name: Sign Windows binaries
+description: Submit only Saier-owned EXEs/DLLs (SaierWin.exe, SaierWin.dll, saier_studio_ffi.dll, Uninstall.exe, setup.exe, CLI) and check every returned signature before packaging.
 inputs:
   batch:
     description: Unique signing batch within this run
     required: true
   files:
-    description: Root-level EXE path or wildcard
+    description: Root-level PE path or wildcard
     required: true
   token:
     description: SignPath submitter token

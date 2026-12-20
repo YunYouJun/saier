@@ -12,7 +12,7 @@ namespace SaierWin.Dialogs;
 /// </summary>
 internal static class WelcomeHubDialog
 {
-    public static async Task ShowAsync(Window owner, XamlRoot xamlRoot, StudioSnapshot snapshot, StudioSession session)
+    public static async Task ShowAsync(Window owner, XamlRoot xamlRoot, StudioSnapshot snapshot, StudioSession session, Func<bool>? isSystemLight = null)
     {
         ContentDialog? dialog = null;
         var root = new StackPanel { Spacing = 12, MinWidth = 560, MaxWidth = 640 };
@@ -175,12 +175,18 @@ internal static class WelcomeHubDialog
             Title = "欢迎使用 · 云绘 Saier Studio",
             Content = root,
             PrimaryButtonText = "打开工程…",
+            SecondaryButtonText = "布局与外观引导…",
             CloseButtonText = "继续当前画布",
         };
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+        var result = await dialog.ShowAsync();
+        if (result == ContentDialogResult.Primary)
         {
             string? path = await FileDialogService.PickOpenFileAsync(owner, ".saier", ".psd", ".sai2", ".png");
             if (path is not null) session.OpenProject(path);
+        }
+        else if (result == ContentDialogResult.Secondary && isSystemLight is not null)
+        {
+            await WorkspaceOnboardingDialog.ShowAsync(owner, xamlRoot, snapshot, session, isSystemLight);
         }
     }
 }

@@ -2363,6 +2363,10 @@ mod macos_impl {
             b.add_submenu_to_parent(window_menu, loc.pick("工作区布局预设", "Workspace Layout"));
         for (preset, label) in [
             (
+                WorkspacePreset::Sai2DualLeft,
+                loc.pick("SAI2 现代双左列", "SAI2 Dual Left"),
+            ),
+            (
                 WorkspacePreset::Sai2Classic,
                 loc.pick("SAI2 经典双侧", "SAI2 Classic"),
             ),

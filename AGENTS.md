@@ -62,7 +62,6 @@ pnpm studio:win:desktop         # build FFI & launch native Windows WinUI 3 + DX
 pnpm studio:win:native          # alias of studio:win:desktop
 pnpm studio:win:native:bundle   # package self-contained WinUI 3 portable .zip and NSIS setup.exe
 pnpm studio:win:native:release  # build release self-contained WinUI 3 portable .zip and NSIS setup.exe
-pnpm studio:win:legacy-egui     # launch legacy Windows SDL3 + wgpu + egui studio
 pnpm studio:win:bundle          # alias of studio:win:native:bundle
 pnpm studio:win:release         # alias of studio:win:native:release
 ```

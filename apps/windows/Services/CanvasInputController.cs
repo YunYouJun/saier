@@ -8,11 +8,9 @@ namespace SaierWin.Services;
 
 /// <summary>
 /// Translates WinUI 3 mouse / Windows Ink pointer packets (from either the 240Hz off-thread
-/// <see cref="IndependentCanvasInputService"/> or XAML fallback events) into chronological,
-/// pressure-mapped engine input plus SAI2 signature canvas gestures:
-/// Space+Drag (pan), Space+Alt+Drag (rotate), Space+Ctrl+Drag (scrubby zoom),
-/// Ctrl+Alt+Drag (live brush resize), Right-Click / Barrel / Alt+Click (eyedropper loupe),
-/// Shift+Click (straight line), and ruler handle hit-testing.
+/// <see cref="IndependentCanvasInputService"/>, Wintab packets, or XAML fallback events) into
+/// chronological, pressure-mapped engine input with strict per-stroke pointer ownership and
+/// unified cancellation.
 /// </summary>
 internal sealed class CanvasInputController
 {
@@ -26,6 +24,7 @@ internal sealed class CanvasInputController
     private bool _isResizingBrush;
     private bool _isEyedropperLoupe;
     private bool _isDrawing;
+    private uint? _activePointerId;
 
     private double _lastX;
     private double _lastY;
@@ -56,7 +55,7 @@ internal sealed class CanvasInputController
 
     public Func<float>? GetBrushRadius { get; set; }
     public Func<string>? GetActiveTool { get; set; }
-    public Func<bool>? IsExternalTabletInContact { get; set; }
+    public Func<bool>? IsWintabActive { get; set; }
     public Action<float>? OnLiveBrushRadiusDrag { get; set; }
     public Action<double, double, bool>? OnCursorMoved { get; set; }
     public Action? OnCursorLeft { get; set; }
@@ -70,54 +69,70 @@ internal sealed class CanvasInputController
         _session = session;
     }
 
-    public void ProcessPacket(CanvasPointerPacket packet)
+    public void ProcessWintabPacket(CanvasPointerPacket packet)
     {
-        if (!_session.HasValidHandle || IsExternalTabletInContact?.Invoke() == true)
+        if (!_session.HasValidHandle)
         {
             return;
         }
+        DispatchOwnedPacket(packet);
+    }
 
-        switch (packet.Kind)
+    public void ProcessPacket(CanvasPointerPacket packet)
+    {
+        if (!_session.HasValidHandle)
         {
-            case CanvasPointerKind.Pressed:
-                HandlePressed(packet.Current, packet.KeyModifiers);
-                break;
-            case CanvasPointerKind.Moved:
-                HandleMoved(packet.Current, packet.History, packet.KeyModifiers);
-                break;
-            case CanvasPointerKind.Released:
-                HandleReleased(packet.KeyModifiers);
-                break;
-            case CanvasPointerKind.Exited:
-                HandlePointerExited();
-                break;
-            case CanvasPointerKind.WheelChanged:
-                HandleWheel(packet.Current);
-                break;
+            return;
         }
+        // Single per-stroke ownership: when Wintab is active, suppress Windows pen packets and
+        // any non-Wintab press/move/release while Wintab owns the active interaction.
+        if (IsWintabActive?.Invoke() == true && (packet.Current.IsPen || _activePointerId == 0x7FFF_0001u))
+        {
+            return;
+        }
+        DispatchOwnedPacket(packet);
     }
 
     public void HandlePointerPressed(PointerRoutedEventArgs e)
     {
-        if (!_session.HasValidHandle || IsExternalTabletInContact?.Invoke() == true)
+        if (!_session.HasValidHandle)
         {
             return;
         }
-
-        _panel.CapturePointer(e.Pointer);
         var pt = e.GetCurrentPoint(_panel);
-        HandlePressed(ToSample(pt), e.KeyModifiers);
+        var sample = ToSample(pt);
+        if (IsWintabActive?.Invoke() == true && (sample.IsPen || _activePointerId == 0x7FFF_0001u))
+        {
+            return;
+        }
+        if (_activePointerId is not null)
+        {
+            return;
+        }
+        if (!_panel.CapturePointer(e.Pointer))
+        {
+            return;
+        }
+        HandlePressed(pt.PointerId, sample, e.KeyModifiers);
         e.Handled = true;
     }
 
     public void HandlePointerMoved(PointerRoutedEventArgs e)
     {
-        if (!_session.HasValidHandle || IsExternalTabletInContact?.Invoke() == true)
+        if (!_session.HasValidHandle)
         {
             return;
         }
-
-        var cur = ToSample(e.GetCurrentPoint(_panel));
+        var pt = e.GetCurrentPoint(_panel);
+        var cur = ToSample(pt);
+        if (IsWintabActive?.Invoke() == true && (cur.IsPen || _activePointerId == 0x7FFF_0001u))
+        {
+            return;
+        }
+        if (_activePointerId is uint ownerId && ownerId != pt.PointerId)
+        {
+            return;
+        }
         CanvasPointerSample[]? history = null;
         if (_isDrawing)
         {
@@ -128,7 +143,7 @@ internal sealed class CanvasInputController
                 history[i] = ToSample(pts[pts.Count - 1 - i]);
             }
         }
-        if (HandleMoved(cur, history, e.KeyModifiers))
+        if (HandleMoved(pt.PointerId, cur, history, e.KeyModifiers))
         {
             e.Handled = true;
         }
@@ -140,7 +155,11 @@ internal sealed class CanvasInputController
         {
             return;
         }
-
+        var pt = e.GetCurrentPoint(_panel);
+        if (_activePointerId is uint ownerId && ownerId != pt.PointerId)
+        {
+            return;
+        }
         HandleReleased(e.KeyModifiers);
         _panel.ReleasePointerCapture(e.Pointer);
         e.Handled = true;
@@ -148,7 +167,7 @@ internal sealed class CanvasInputController
 
     public void HandlePointerExited()
     {
-        if (_session.HasValidHandle && !_isDrawing && !_isEyedropperLoupe)
+        if (_session.HasValidHandle && _activePointerId is null && !_isDrawing && !_isEyedropperLoupe)
         {
             _session.PointerLeave();
             OnCursorLeft?.Invoke();
@@ -158,7 +177,7 @@ internal sealed class CanvasInputController
 
     public void HandlePointerWheelChanged(PointerRoutedEventArgs e)
     {
-        if (!_session.HasValidHandle || IsExternalTabletInContact?.Invoke() == true)
+        if (!_session.HasValidHandle)
         {
             return;
         }
@@ -167,6 +186,69 @@ internal sealed class CanvasInputController
         if (HandleWheel(sample))
         {
             e.Handled = true;
+        }
+    }
+
+    public void CancelActiveInteraction()
+    {
+        if (_isResizingBrush)
+        {
+            OnBrushResizeHudChanged?.Invoke(_resizeAnchorX, _resizeAnchorY, GetBrushRadius?.Invoke() ?? _resizeStartRadius, false);
+        }
+        if (_isEyedropperLoupe)
+        {
+            _session.SetEyedropperLoupe(false, 0f, 0f, 0f, 0f, 0f, 0f);
+        }
+        if (_isDrawing)
+        {
+            _session.PointerEnd();
+        }
+        _activePointerId = null;
+        _isPanning = false;
+        _isRotating = false;
+        _isScrubbyZooming = false;
+        _isResizingBrush = false;
+        _isEyedropperLoupe = false;
+        _isDrawing = false;
+        _spaceHeld = false;
+        _session.SetModifiers(false, false, false, false);
+        OnCursorShapeChanged?.Invoke(InputSystemCursorShape.Cross);
+    }
+
+    private void DispatchOwnedPacket(CanvasPointerPacket packet)
+    {
+        switch (packet.Kind)
+        {
+            case CanvasPointerKind.Pressed:
+                if (_activePointerId is null)
+                {
+                    HandlePressed(packet.PointerId, packet.Current, packet.KeyModifiers);
+                }
+                break;
+            case CanvasPointerKind.Moved:
+                if (_activePointerId is null || _activePointerId == packet.PointerId)
+                {
+                    HandleMoved(packet.PointerId, packet.Current, packet.History, packet.KeyModifiers);
+                }
+                break;
+            case CanvasPointerKind.Released:
+                if (_activePointerId is null || _activePointerId == packet.PointerId)
+                {
+                    HandleReleased(packet.KeyModifiers);
+                }
+                break;
+            case CanvasPointerKind.Canceled:
+                if (_activePointerId is null || _activePointerId == packet.PointerId)
+                {
+                    CancelActiveInteraction();
+                }
+                break;
+            case CanvasPointerKind.Exited:
+                HandlePointerExited();
+                break;
+            case CanvasPointerKind.WheelChanged:
+                HandleWheel(packet.Current);
+                break;
         }
     }
 
@@ -191,7 +273,7 @@ internal sealed class CanvasInputController
         }
     }
 
-    private void HandlePressed(CanvasPointerSample pt, VirtualKeyModifiers keyMods)
+    private void HandlePressed(uint pointerId, CanvasPointerSample pt, VirtualKeyModifiers keyMods)
     {
         OnCanvasFocused?.Invoke();
 
@@ -201,6 +283,7 @@ internal sealed class CanvasInputController
         // SAI2 Space + Alt + Drag = Rotate canvas
         if (_spaceHeld && alt && (pt.IsLeftPressed || pt.IsPen))
         {
+            _activePointerId = pointerId;
             _isRotating = true;
             _lastX = pt.X;
             _lastY = pt.Y;
@@ -211,6 +294,7 @@ internal sealed class CanvasInputController
         // SAI2 Space + Ctrl + Drag = Scrubby zoom around press point
         if (_spaceHeld && ctrl && (pt.IsLeftPressed || pt.IsPen))
         {
+            _activePointerId = pointerId;
             _isScrubbyZooming = true;
             _lastX = pt.X;
             _zoomAnchorX = (float)pt.X;
@@ -222,6 +306,7 @@ internal sealed class CanvasInputController
         // Space or Middle mouse = Pan canvas
         if (_spaceHeld || pt.IsMiddlePressed)
         {
+            _activePointerId = pointerId;
             _isPanning = true;
             _lastX = pt.X;
             _lastY = pt.Y;
@@ -232,6 +317,7 @@ internal sealed class CanvasInputController
         // SAI2 Ctrl + Alt + Horizontal Drag = Live brush size resize
         if (ctrl && alt && (pt.IsLeftPressed || pt.IsPen))
         {
+            _activePointerId = pointerId;
             _isResizingBrush = true;
             _resizeStartX = pt.X;
             _resizeAnchorX = pt.X;
@@ -252,6 +338,7 @@ internal sealed class CanvasInputController
         bool altEyedropper = alt && !ctrl && !_spaceHeld && (pt.IsLeftPressed || pt.IsPen) && BrushFamilyTools.Contains(activeTool);
         if (rightOrBarrel || altEyedropper || activeTool == "eyedropper")
         {
+            _activePointerId = pointerId;
             _isEyedropperLoupe = true;
             SampleEyedropper(pt.X, pt.Y);
             OnCursorMoved?.Invoke(pt.X, pt.Y, false);
@@ -270,6 +357,7 @@ internal sealed class CanvasInputController
                 return;
             }
 
+            _activePointerId = pointerId;
             _isDrawing = true;
             ApplyTilt(pt);
             float pressure = _session.MapPenPressure(pt.Pressure);
@@ -278,7 +366,7 @@ internal sealed class CanvasInputController
         }
     }
 
-    private bool HandleMoved(CanvasPointerSample cur, CanvasPointerSample[]? history, VirtualKeyModifiers keyMods)
+    private bool HandleMoved(uint pointerId, CanvasPointerSample cur, CanvasPointerSample[]? history, VirtualKeyModifiers keyMods)
     {
         var (shift, alt, ctrl) = ReadModifiers(keyMods);
 
@@ -360,11 +448,7 @@ internal sealed class CanvasInputController
         }
 
         _session.PointerHover((float)cur.X, (float)cur.Y);
-        if (_spaceHeld)
-        {
-            OnCursorShapeChanged?.Invoke(InputSystemCursorShape.Hand);
-        }
-        else if (_session.HitTestRulerHandle((float)cur.X, (float)cur.Y))
+        if (_spaceHeld || _session.HitTestRulerHandle((float)cur.X, (float)cur.Y))
         {
             OnCursorShapeChanged?.Invoke(InputSystemCursorShape.Hand);
         }
@@ -379,6 +463,7 @@ internal sealed class CanvasInputController
     private void HandleReleased(VirtualKeyModifiers keyMods)
     {
         bool wasResizing = _isResizingBrush;
+        _activePointerId = null;
         _isPanning = false;
         _isRotating = false;
         _isScrubbyZooming = false;

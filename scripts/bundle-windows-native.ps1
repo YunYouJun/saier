@@ -5,6 +5,7 @@ param(
     [switch]$Zip,
     [switch]$Installer,
     [switch]$SelfContained,
+    [switch]$Offline,
     [switch]$CanonicalName,
     [switch]$PrepareSigning,
     [switch]$UsePreparedBinaries,
@@ -61,8 +62,11 @@ try {
         if ($SelfContained) {
             $dotnetArgs += '-p:SelfContained=true'
         }
-        $localNuget = Join-Path $env:USERPROFILE '.nuget\packages'
-        if ((Test-Path (Join-Path $localNuget 'microsoft.windowsappsdk')) -and (Test-Path (Join-Path $localNuget 'microsoft.windows.sdk.buildtools'))) {
+        if ($Offline) {
+            $localNuget = Join-Path $env:USERPROFILE '.nuget\packages'
+            if (-not (Test-Path $localNuget)) {
+                throw "Offline NuGet cache not found at $localNuget"
+            }
             $dotnetArgs += @('--source', $localNuget)
         }
         Write-Host "Building SaierWin WinUI 3 ($Config, SelfContained=$SelfContained)..."

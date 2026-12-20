@@ -12,6 +12,7 @@ internal enum CanvasPointerKind
     Pressed,
     Moved,
     Released,
+    Canceled,
     Exited,
     WheelChanged,
 }
@@ -46,7 +47,7 @@ internal readonly struct CanvasPointerPacket
 /// Hosts a 240Hz+ off-UI-thread <see cref="InputPointerSource"/> via
 /// <see cref="SwapChainPanel.CreateCoreIndependentInputSource"/> on a dedicated dispatcher thread,
 /// queuing chronological intermediate samples for coalesced UI/engine draining.
-/// Falls back silently to standard XAML pointer events if creation fails.
+/// Uses generation-guarded async startup (no disposed-event timeout race) and caches cursor objects.
 /// </summary>
 internal sealed class IndependentCanvasInputService : IDisposable
 {
@@ -57,7 +58,11 @@ internal sealed class IndependentCanvasInputService : IDisposable
 
     private DispatcherQueueController? _inputController;
     private InputPointerSource? _source;
+    private InputSystemCursor? _ownedCursor;
+    private InputSystemCursorShape? _lastCursorShape;
+    private bool _hasCursorShape;
     private int _drainScheduled;
+    private int _generation;
     private bool _disposed;
 
     public bool IsActive { get; private set; }
@@ -72,69 +77,103 @@ internal sealed class IndependentCanvasInputService : IDisposable
         _onPacketsReady = onPacketsReady;
     }
 
-    public bool Start()
+    public Task<bool> StartAsync()
     {
-        if (IsActive || _disposed)
+        if (IsActive)
         {
-            return IsActive;
+            return Task.FromResult(true);
         }
+        if (_disposed)
+        {
+            return Task.FromResult(false);
+        }
+
+        int gen = Interlocked.Increment(ref _generation);
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         try
         {
-            _inputController = DispatcherQueueController.CreateOnDedicatedThread();
-            using var ready = new ManualResetEventSlim(false);
-            bool ok = false;
+            var controller = DispatcherQueueController.CreateOnDedicatedThread();
+            _inputController = controller;
 
-            _inputController.DispatcherQueue.TryEnqueue(() =>
+            bool enqueued = controller.DispatcherQueue.TryEnqueue(() =>
             {
+                InputPointerSource? created = null;
                 try
                 {
+                    if (_disposed || Volatile.Read(ref _generation) != gen)
+                    {
+                        tcs.TrySetResult(false);
+                        return;
+                    }
+
                     var kinds =
                         InputPointerSourceDeviceKinds.Pen |
                         InputPointerSourceDeviceKinds.Mouse |
                         InputPointerSourceDeviceKinds.Touch;
-                    _source = _panel.CreateCoreIndependentInputSource(kinds);
-                    _source.PointerPressed += OnPointerPressed;
-                    _source.PointerMoved += OnPointerMoved;
-                    _source.PointerReleased += OnPointerReleased;
-                    _source.PointerCaptureLost += OnPointerReleased;
-                    _source.PointerExited += OnPointerExited;
-                    _source.PointerWheelChanged += OnPointerWheelChanged;
-                    ok = true;
+                    created = _panel.CreateCoreIndependentInputSource(kinds);
+
+                    if (_disposed || Volatile.Read(ref _generation) != gen)
+                    {
+                        tcs.TrySetResult(false);
+                        return;
+                    }
+
+                    created.PointerPressed += OnPointerPressed;
+                    created.PointerMoved += OnPointerMoved;
+                    created.PointerReleased += OnPointerReleased;
+                    created.PointerCaptureLost += OnPointerCaptureLost;
+                    created.PointerExited += OnPointerExited;
+                    created.PointerWheelChanged += OnPointerWheelChanged;
+                    _source = created;
+                    IsActive = true;
+                    tcs.TrySetResult(true);
                 }
                 catch
                 {
-                    ok = false;
-                }
-                finally
-                {
-                    ready.Set();
+                    if (created is not null)
+                    {
+                        DetachHandlers(created);
+                    }
+                    IsActive = false;
+                    tcs.TrySetResult(false);
                 }
             });
 
-            ready.Wait(TimeSpan.FromSeconds(2));
-            IsActive = ok;
-            if (!ok)
+            if (!enqueued)
             {
                 CleanupController();
+                tcs.TrySetResult(false);
             }
-            return IsActive;
         }
         catch
         {
             CleanupController();
             IsActive = false;
-            return false;
+            tcs.TrySetResult(false);
         }
+
+        return tcs.Task;
     }
 
     public bool TryDequeue(out CanvasPointerPacket packet) => _queue.TryDequeue(out packet);
 
     public void SetCursorShape(InputSystemCursorShape? shape)
     {
+        if (!IsActive || _disposed)
+        {
+            return;
+        }
+        if (_hasCursorShape && _lastCursorShape == shape)
+        {
+            return;
+        }
+        _hasCursorShape = true;
+        _lastCursorShape = shape;
+
         var controller = _inputController;
         var source = _source;
-        if (!IsActive || controller is null || source is null)
+        if (controller is null || source is null)
         {
             return;
         }
@@ -142,7 +181,14 @@ internal sealed class IndependentCanvasInputService : IDisposable
         {
             try
             {
-                source.Cursor = shape is { } s ? InputSystemCursor.Create(s) : null;
+                if (_disposed)
+                {
+                    return;
+                }
+                var oldCursor = _ownedCursor;
+                _ownedCursor = shape is { } s ? InputSystemCursor.Create(s) : null;
+                source.Cursor = _ownedCursor;
+                oldCursor?.Dispose();
             }
             catch
             {
@@ -241,6 +287,18 @@ internal sealed class IndependentCanvasInputService : IDisposable
         args.Handled = true;
     }
 
+    private void OnPointerCaptureLost(InputPointerSource sender, PointerEventArgs args)
+    {
+        Enqueue(new CanvasPointerPacket
+        {
+            Kind = CanvasPointerKind.Canceled,
+            PointerId = args.CurrentPoint.PointerId,
+            KeyModifiers = args.KeyModifiers,
+            Current = ExtractSample(args.CurrentPoint),
+        });
+        args.Handled = true;
+    }
+
     private void OnPointerExited(InputPointerSource sender, PointerEventArgs args)
     {
         Enqueue(new CanvasPointerPacket
@@ -262,6 +320,16 @@ internal sealed class IndependentCanvasInputService : IDisposable
             Current = ExtractSample(args.CurrentPoint),
         });
         args.Handled = true;
+    }
+
+    private void DetachHandlers(InputPointerSource source)
+    {
+        source.PointerPressed -= OnPointerPressed;
+        source.PointerMoved -= OnPointerMoved;
+        source.PointerReleased -= OnPointerReleased;
+        source.PointerCaptureLost -= OnPointerCaptureLost;
+        source.PointerExited -= OnPointerExited;
+        source.PointerWheelChanged -= OnPointerWheelChanged;
     }
 
     private void CleanupController()
@@ -288,21 +356,28 @@ internal sealed class IndependentCanvasInputService : IDisposable
             return;
         }
         _disposed = true;
+        Interlocked.Increment(ref _generation);
         IsActive = false;
 
         var source = _source;
         var controller = _inputController;
-        if (source is not null && controller is not null)
+        var cursor = _ownedCursor;
+        _ownedCursor = null;
+        if (controller is not null)
         {
             controller.DispatcherQueue.TryEnqueue(() =>
             {
-                source.PointerPressed -= OnPointerPressed;
-                source.PointerMoved -= OnPointerMoved;
-                source.PointerReleased -= OnPointerReleased;
-                source.PointerCaptureLost -= OnPointerReleased;
-                source.PointerExited -= OnPointerExited;
-                source.PointerWheelChanged -= OnPointerWheelChanged;
+                if (source is not null)
+                {
+                    DetachHandlers(source);
+                    try { source.Cursor = null; } catch { /* ignore */ }
+                }
+                cursor?.Dispose();
             });
+        }
+        else
+        {
+            cursor?.Dispose();
         }
         CleanupController();
     }

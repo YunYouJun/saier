@@ -12,9 +12,7 @@ on:
       - scripts/bundle-macos-native.sh
       - scripts/macos-document-types.plist
       - scripts/bundle-windows-native.ps1
-      - scripts/bundle-windows-studio.ps1
       - scripts/test-windows-studio.ps1
-      - scripts/windows-installer.nsi
       - scripts/windows-winui-installer.nsi
       - Cargo.toml
       - Cargo.lock
@@ -32,9 +30,7 @@ on:
       - scripts/bundle-macos-native.sh
       - scripts/macos-document-types.plist
       - scripts/bundle-windows-native.ps1
-      - scripts/bundle-windows-studio.ps1
       - scripts/test-windows-studio.ps1
-      - scripts/windows-installer.nsi
       - scripts/windows-winui-installer.nsi
       - Cargo.toml
       - Cargo.lock
@@ -210,5 +206,11 @@ jobs:
       - name: Build saier-studio-ffi and SaierWin (WinUI 3 Release)
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo build -p saier-studio-ffi --release
           dotnet build apps/windows/SaierWin.csproj -c Release -p:Platform=x64
+          $ffiOut = 'apps/windows/bin/x64/Release/net10.0-windows10.0.19041.0/win-x64/saier_studio_ffi.dll'
+          if (-not (Test-Path -LiteralPath $ffiOut -PathType Leaf)) {
+            throw "Expected saier_studio_ffi.dll in WinUI Release output: $ffiOut"
+          }

@@ -50,9 +50,13 @@ public partial class App : Application
             _instanceMutex = new Mutex(initiallyOwned: true, SingleInstanceMutexName, out bool isPrimary);
             if (!isPrimary)
             {
-                ForwardToPrimaryInstance(startupPaths);
-                Environment.Exit(0);
-                return;
+                if (ForwardToPrimaryInstance(startupPaths))
+                {
+                    Environment.Exit(0);
+                    return;
+                }
+                // Primary pipe was unavailable after retries; fall through and open standalone
+                // so the user's double-clicked file is never silently dropped.
             }
         }
         catch
@@ -95,30 +99,43 @@ public partial class App : Application
         }
     }
 
-    private static void ForwardToPrimaryInstance(string[] paths)
+    private static bool ForwardToPrimaryInstance(string[] paths)
     {
-        try
+        for (int attempt = 0; attempt < 10; attempt++)
         {
-            using var client = new NamedPipeClientStream(".", OpenFilePipeName, PipeDirection.Out);
-            client.Connect(800);
-            using var writer = new StreamWriter(client, new UTF8Encoding(false), leaveOpen: false);
-            if (paths.Length == 0)
+            try
             {
-                writer.WriteLine(ActivateSentinel);
-            }
-            else
-            {
-                foreach (string p in paths)
+                using var client = new NamedPipeClientStream(".", OpenFilePipeName, PipeDirection.Out);
+                client.Connect(500);
+                using var writer = new StreamWriter(client, new UTF8Encoding(false), leaveOpen: false);
+                if (paths.Length == 0)
                 {
-                    writer.WriteLine(p);
+                    writer.WriteLine(ActivateSentinel);
                 }
+                else
+                {
+                    foreach (string p in paths)
+                    {
+                        writer.WriteLine(p);
+                    }
+                }
+                writer.Flush();
+                return true;
             }
-            writer.Flush();
+            catch (TimeoutException)
+            {
+                // Primary instance may still be initializing its pipe listener during cold start.
+            }
+            catch (IOException)
+            {
+                Thread.Sleep(200);
+            }
+            catch
+            {
+                return false;
+            }
         }
-        catch
-        {
-            // Primary instance may be exiting; ignore forwarding error.
-        }
+        return false;
     }
 
     private async Task ListenForExternalLaunchesAsync(CancellationToken ct)

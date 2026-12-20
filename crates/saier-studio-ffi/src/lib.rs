@@ -1706,7 +1706,7 @@ pub unsafe extern "C" fn saier_studio_export_cloud_snapshot_json(
 mod tests {
     use super::*;
 
-    static FFI_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static FFI_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     struct IsolatedAppDataDirGuard {
         dir: std::path::PathBuf,

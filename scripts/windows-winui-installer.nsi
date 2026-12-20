@@ -89,6 +89,9 @@ LangString PsdTypeDesc ${LANG_ENGLISH} "Adobe Photoshop Document (Saier)"
 LangString Sai2TypeDesc ${LANG_SIMPCHINESE} "PaintTool SAI2 工程 (用云绘打开)"
 LangString Sai2TypeDesc ${LANG_ENGLISH} "PaintTool SAI2 Project (Saier)"
 
+LangString AppLockedAbort ${LANG_SIMPCHINESE} "云绘 (SaierWin.exe 或 saier_studio_ffi.dll) 仍在运行，无法安全更新。请先退出云绘后重试。"
+LangString AppLockedAbort ${LANG_ENGLISH} "Saier Studio (SaierWin.exe or saier_studio_ffi.dll) is still running and cannot be updated safely. Please close Saier Studio and try again."
+
 Function .onInit
   IfSilent done
   !insertmacro MUI_LANGDLL_DISPLAY
@@ -105,21 +108,33 @@ Section "MainApplication" SecMain
   SectionIn RO
   SetOutPath "$INSTDIR"
 
-  ; Wait briefly if SaierWin.exe is still closing after triggering an in-app update
-  IfFileExists "$INSTDIR\SaierWin.exe" 0 wait_exe_done
-    StrCpy $0 0
-    wait_exe_loop:
+  ; Wait up to 5s (25x200ms) for both SaierWin.exe and saier_studio_ffi.dll to unlock after an in-app update
+  StrCpy $0 0
+  wait_unlock_loop:
+    IfFileExists "$INSTDIR\SaierWin.exe" 0 wait_check_dll
       ClearErrors
       FileOpen $1 "$INSTDIR\SaierWin.exe" a
-      IfErrors wait_exe_retry wait_exe_unlocked
-    wait_exe_retry:
-      IntOp $0 $0 + 1
-      IntCmp $0 15 wait_exe_done
-      Sleep 200
-      Goto wait_exe_loop
-    wait_exe_unlocked:
+      IfErrors wait_unlock_retry
       FileClose $1
-  wait_exe_done:
+    wait_check_dll:
+    IfFileExists "$INSTDIR\saier_studio_ffi.dll" 0 wait_unlock_ok
+      ClearErrors
+      FileOpen $1 "$INSTDIR\saier_studio_ffi.dll" a
+      IfErrors wait_unlock_retry
+      FileClose $1
+    Goto wait_unlock_ok
+    wait_unlock_retry:
+      IntOp $0 $0 + 1
+      IntCmp $0 25 wait_locked_abort wait_unlock_sleep wait_locked_abort
+    wait_unlock_sleep:
+      Sleep 200
+      Goto wait_unlock_loop
+  wait_locked_abort:
+    SetErrorLevel 1
+    IfSilent +2
+      MessageBox MB_ICONSTOP|MB_OK "$(AppLockedAbort)"
+    Abort "$(AppLockedAbort)"
+  wait_unlock_ok:
 
   ; Clean obsolete legacy egui binaries while preserving any user project files (*.saier)
   Delete "$INSTDIR\saier-studio.exe"

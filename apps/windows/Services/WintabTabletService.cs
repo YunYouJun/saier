@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Windows.System;
 
 namespace SaierWin.Services;
 
@@ -7,12 +8,18 @@ namespace SaierWin.Services;
 /// 1) Always suppresses Windows Ink press-and-hold ring, tap ripples, barrel feedback, and flicks
 ///    on the main HWND via <c>MicrosoftTabletPenServiceProperty</c>.
 /// 2) When the user explicitly selects the legacy <c>wintab</c> backend, dynamically loads
-///    <c>wintab32.dll</c> from System32 and polls packet history safely without conflicting with
-///    Windows Ink independent input.
+///    <c>wintab32.dll</c> from System32, maps output space explicitly to virtual-desktop physical
+///    pixels (handling multi-monitor origins and inverted Y), reads device-specific pressure caps
+///    and button masks, and emits unified <see cref="CanvasPointerPacket"/> structs.
 /// </summary>
 internal sealed class WintabTabletService : IDisposable
 {
     private const uint LoadLibrarySearchSystem32 = 0x0000_0800;
+
+    private const int SmXVirtualScreen = 76;
+    private const int SmYVirtualScreen = 77;
+    private const int SmCxVirtualScreen = 78;
+    private const int SmCyVirtualScreen = 79;
 
     private static readonly nuint TabletFeedbackMask =
         0x0000_0001u | // TABLET_DISABLE_PRESSANDHOLD
@@ -27,7 +34,6 @@ internal sealed class WintabTabletService : IDisposable
     private const uint WtiDevices = 100;
     private const uint DvcNPressure = 15;
     private const uint CxoSystem = 0x0001;
-    private const uint CxoMessages = 0x0004;
 
     private const uint PkStatus = 0x0002;
     private const uint PkTime = 0x0004;
@@ -37,6 +43,7 @@ internal sealed class WintabTabletService : IDisposable
     private const uint PkNormalPressure = 0x0400;
     private const uint PktDataMask = PkStatus | PkTime | PkButtons | PkX | PkY | PkNormalPressure;
     private const uint TpsInvert = 0x0010;
+    private const uint WintabPointerId = 0x7FFF_0001u;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct WtAxis
@@ -111,6 +118,9 @@ internal sealed class WintabTabletService : IDisposable
     private delegate nint WtOpenWDelegate(nint hwnd, ref LogContextW ctx, int enable);
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int WtGetWDelegate(nint hctx, ref LogContextW ctx);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int WtCloseDelegate(nint hctx);
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -131,6 +141,9 @@ internal sealed class WintabTabletService : IDisposable
     [DllImport("user32.dll")]
     private static extern bool ScreenToClient(nint hwnd, ref WinPoint lpPoint);
 
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int nIndex);
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern nint LoadLibraryExW(string lpFileName, nint hFile, uint dwFlags);
 
@@ -144,6 +157,7 @@ internal sealed class WintabTabletService : IDisposable
     private bool _propInstalled;
     private nint _module;
     private nint _hctx;
+    private LogContextW _activeCtx;
     private WtCloseDelegate? _wtClose;
     private WtPacketsGetDelegate? _wtPacketsGet;
     private WtOverlapDelegate? _wtOverlap;
@@ -151,7 +165,6 @@ internal sealed class WintabTabletService : IDisposable
     private int _pressureMax = 1024;
     private string _activePref = "auto";
     private bool _inContact;
-    private bool _lastEraser;
     private readonly WintabPacket[] _packetBuffer = new WintabPacket[64];
 
     public bool IsWintabActive => _hctx != 0;
@@ -185,12 +198,10 @@ internal sealed class WintabTabletService : IDisposable
     }
 
     public void PollAndDispatch(
-        StudioSession session,
         Func<double, double, (bool Inside, double X, double Y)> clientPxToCanvasDip,
-        Action<bool> applyEraserEnd,
-        Action<double, double, bool> onCursorMoved)
+        Action<CanvasPointerPacket> dispatchPacket)
     {
-        if (_hctx == 0 || _wtPacketsGet is null || !session.HasValidHandle)
+        if (_hctx == 0 || _wtPacketsGet is null)
         {
             return;
         }
@@ -208,49 +219,117 @@ internal sealed class WintabTabletService : IDisposable
             return;
         }
 
+        int vLeft = GetSystemMetrics(SmXVirtualScreen);
+        int vTop = GetSystemMetrics(SmYVirtualScreen);
+        int vWidth = Math.Max(1, GetSystemMetrics(SmCxVirtualScreen));
+        int vHeight = Math.Max(1, GetSystemMetrics(SmCyVirtualScreen));
+
         for (int i = 0; i < count; i++)
         {
             var pkt = _packetBuffer[i];
-            var clientPt = new WinPoint { X = pkt.PkX, Y = pkt.PkY };
+            var (screenX, screenY) = MapPacketToScreenPixels(pkt.PkX, pkt.PkY, vLeft, vTop, vWidth, vHeight);
+            var clientPt = new WinPoint { X = screenX, Y = screenY };
             ScreenToClient(_hwnd, ref clientPt);
             var (inside, cx, cy) = clientPxToCanvasDip(clientPt.X, clientPt.Y);
 
             bool isEraser = (pkt.PkStatus & TpsInvert) != 0;
-            if (isEraser != _lastEraser)
-            {
-                _lastEraser = isEraser;
-                applyEraserEnd(isEraser);
-            }
-
+            bool tipButton = (pkt.PkButtons & 0x01u) != 0;
+            bool barrelButton = (pkt.PkButtons & 0x06u) != 0;
             float span = Math.Max(1f, _pressureMax - _pressureMin);
             float normPressure = Math.Clamp((pkt.PkNormalPressure - _pressureMin) / span, 0f, 1f);
-            bool tipDown = pkt.PkNormalPressure > (uint)Math.Max(0, _pressureMin);
+            bool contactNow = tipButton || barrelButton || pkt.PkNormalPressure > (uint)Math.Max(0, _pressureMin);
 
-            if (tipDown && !_inContact && inside)
+            var sample = new CanvasPointerSample
             {
+                X = cx,
+                Y = cy,
+                Pressure = normPressure,
+                TimestampMs = pkt.PkTime,
+                IsPen = true,
+                IsEraser = isEraser,
+                IsBarrelPressed = barrelButton,
+                IsLeftPressed = tipButton || (!barrelButton && contactNow),
+                IsRightPressed = barrelButton,
+            };
+
+            if (contactNow && !_inContact)
+            {
+                if (!inside)
+                {
+                    continue;
+                }
                 _inContact = true;
-                float mapped = session.MapPenPressure(normPressure);
-                session.PointerBegin((float)cx, (float)cy, mapped, pkt.PkTime);
-                onCursorMoved(cx, cy, true);
+                dispatchPacket(new CanvasPointerPacket
+                {
+                    Kind = CanvasPointerKind.Pressed,
+                    PointerId = WintabPointerId,
+                    KeyModifiers = VirtualKeyModifiers.None,
+                    Current = sample,
+                });
             }
-            else if (tipDown && _inContact)
+            else if (contactNow && _inContact)
             {
-                float mapped = session.MapPenPressure(normPressure);
-                session.PointerMove((float)cx, (float)cy, mapped, pkt.PkTime);
-                onCursorMoved(cx, cy, true);
+                dispatchPacket(new CanvasPointerPacket
+                {
+                    Kind = CanvasPointerKind.Moved,
+                    PointerId = WintabPointerId,
+                    KeyModifiers = VirtualKeyModifiers.None,
+                    Current = sample,
+                });
             }
-            else if (!tipDown && _inContact)
+            else if (!contactNow && _inContact)
             {
                 _inContact = false;
-                session.PointerEnd();
-                onCursorMoved(cx, cy, false);
+                dispatchPacket(new CanvasPointerPacket
+                {
+                    Kind = CanvasPointerKind.Released,
+                    PointerId = WintabPointerId,
+                    KeyModifiers = VirtualKeyModifiers.None,
+                    Current = sample,
+                });
             }
             else if (inside)
             {
-                session.PointerHover((float)cx, (float)cy);
-                onCursorMoved(cx, cy, false);
+                dispatchPacket(new CanvasPointerPacket
+                {
+                    Kind = CanvasPointerKind.Moved,
+                    PointerId = WintabPointerId,
+                    KeyModifiers = VirtualKeyModifiers.None,
+                    Current = sample,
+                });
             }
         }
+    }
+
+    private (int ScreenX, int ScreenY) MapPacketToScreenPixels(
+        int pkX, int pkY, int vLeft, int vTop, int vWidth, int vHeight)
+    {
+        int outOrgX = _activeCtx.LcOutOrgX;
+        int outOrgY = _activeCtx.LcOutOrgY;
+        int outExtX = _activeCtx.LcOutExtX;
+        int outExtY = _activeCtx.LcOutExtY;
+
+        if (outExtX == 0 || outExtY == 0)
+        {
+            return (pkX, pkY);
+        }
+
+        int sysOrgX = _activeCtx.LcSysExtX != 0 ? _activeCtx.LcSysOrgX : vLeft;
+        int sysOrgY = _activeCtx.LcSysExtY != 0 ? _activeCtx.LcSysOrgY : vTop;
+        int sysExtX = _activeCtx.LcSysExtX != 0 ? _activeCtx.LcSysExtX : vWidth;
+        int sysExtY = _activeCtx.LcSysExtY != 0 ? _activeCtx.LcSysExtY : vHeight;
+
+        double nx = outExtX > 0
+            ? (double)(pkX - outOrgX) / outExtX
+            : 1.0 - (double)(pkX - outOrgX) / Math.Abs(outExtX);
+        // Wintab with negative LcOutExtY uses top-down Y; positive LcOutExtY is bottom-up.
+        double ny = outExtY < 0
+            ? (double)(pkY - outOrgY) / Math.Abs(outExtY)
+            : 1.0 - (double)(pkY - outOrgY) / outExtY;
+
+        int sx = (int)Math.Round(sysOrgX + Math.Clamp(nx, -0.5, 1.5) * sysExtX);
+        int sy = (int)Math.Round(sysOrgY + Math.Clamp(ny, -0.5, 1.5) * sysExtY);
+        return (sx, sy);
     }
 
     public void OnWindowActivated(bool active)
@@ -258,6 +337,10 @@ internal sealed class WintabTabletService : IDisposable
         if (active && _hctx != 0)
         {
             _wtOverlap?.Invoke(_hctx, 1);
+        }
+        else if (!active)
+        {
+            _inContact = false;
         }
     }
 
@@ -277,6 +360,7 @@ internal sealed class WintabTabletService : IDisposable
 
             var pInfo = GetProcAddress(_module, "WTInfoW");
             var pOpen = GetProcAddress(_module, "WTOpenW");
+            var pGetCtx = GetProcAddress(_module, "WTGetW");
             var pClose = GetProcAddress(_module, "WTClose");
             var pGet = GetProcAddress(_module, "WTPacketsGet");
             var pQSet = GetProcAddress(_module, "WTQueueSizeSet");
@@ -289,6 +373,7 @@ internal sealed class WintabTabletService : IDisposable
 
             var wtInfo = Marshal.GetDelegateForFunctionPointer<WtInfoWDelegate>(pInfo);
             var wtOpen = Marshal.GetDelegateForFunctionPointer<WtOpenWDelegate>(pOpen);
+            var wtGetCtx = pGetCtx != 0 ? Marshal.GetDelegateForFunctionPointer<WtGetWDelegate>(pGetCtx) : null;
             _wtClose = Marshal.GetDelegateForFunctionPointer<WtCloseDelegate>(pClose);
             _wtPacketsGet = Marshal.GetDelegateForFunctionPointer<WtPacketsGetDelegate>(pGet);
             _wtOverlap = pOverlap != 0 ? Marshal.GetDelegateForFunctionPointer<WtOverlapDelegate>(pOverlap) : null;
@@ -301,25 +386,61 @@ internal sealed class WintabTabletService : IDisposable
                     CloseWintab();
                     return;
                 }
+            }
+
+            // Explicitly configure top-down Y and virtual-screen mapping matching windows_tablet.rs.
+            ctx.LcOptions |= CxoSystem;
+            ctx.LcPktData = PktDataMask;
+            ctx.LcPktMode = 0;
+            ctx.LcMoveMask = PktDataMask;
+            ctx.LcBtnDnMask = uint.MaxValue;
+            ctx.LcBtnUpMask = uint.MaxValue;
+            ctx.LcSysMode = 0;
+            ctx.LcSysOrgX = GetSystemMetrics(SmXVirtualScreen);
+            ctx.LcSysOrgY = GetSystemMetrics(SmYVirtualScreen);
+            ctx.LcSysExtX = Math.Max(1, GetSystemMetrics(SmCxVirtualScreen));
+            ctx.LcSysExtY = Math.Max(1, GetSystemMetrics(SmCyVirtualScreen));
+            if (ctx.LcInExtX != 0 && ctx.LcInExtY != 0)
+            {
+                int signX = ctx.LcOutExtX < 0 ? -1 : 1;
+                ctx.LcOutOrgX = 0;
+                ctx.LcOutOrgY = 0;
+                ctx.LcOutExtX = Math.Max(1, Math.Abs(ctx.LcInExtX)) * signX;
+                ctx.LcOutExtY = -Math.Max(1, Math.Abs(ctx.LcInExtY));
+            }
+            else if (ctx.LcOutExtY > 0)
+            {
+                ctx.LcOutExtY = -ctx.LcOutExtY;
+            }
+
+            // Query pressure range from the actual device assigned to this context.
+            unsafe
+            {
                 WtAxis pressureAxis = default;
-                if (wtInfo(WtiDevices, DvcNPressure, (nint)(&pressureAxis)) != 0 && pressureAxis.Max > pressureAxis.Min)
+                uint devCat = WtiDevices + ctx.LcDevice;
+                if (wtInfo(devCat, DvcNPressure, (nint)(&pressureAxis)) != 0 && pressureAxis.Max > pressureAxis.Min)
                 {
                     _pressureMin = pressureAxis.Min;
                     _pressureMax = pressureAxis.Max;
                 }
             }
 
-            ctx.LcOptions |= CxoSystem;
-            ctx.LcOptions &= ~CxoMessages;
-            ctx.LcPktData = PktDataMask;
-            ctx.LcPktMode = 0;
-            ctx.LcMoveMask = PktDataMask;
-
             _hctx = wtOpen(_hwnd, ref ctx, 1);
             if (_hctx == 0)
             {
                 CloseWintab();
                 return;
+            }
+
+            // Read back the driver's effective live LogContextW so coordinate mapping matches reality.
+            LogContextW liveCtx = ctx;
+            if (wtGetCtx is not null && wtGetCtx(_hctx, ref liveCtx) != 0)
+            {
+                _activeCtx = liveCtx;
+            }
+            else
+            {
+                _activeCtx = ctx;
             }
 
             if (pQSet != 0)
@@ -338,7 +459,7 @@ internal sealed class WintabTabletService : IDisposable
     private void CloseWintab()
     {
         _inContact = false;
-        _lastEraser = false;
+        _activeCtx = default;
         if (_hctx != 0)
         {
             try { _wtClose?.Invoke(_hctx); } catch { /* ignore */ }

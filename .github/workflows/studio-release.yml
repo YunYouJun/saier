@@ -341,6 +341,9 @@ jobs:
                       if not filecmp.cmp(dist / "signing" / "desktop" / name, installed / name, shallow=False):
                           raise RuntimeError(f"Installer changed the prepared {name}")
 
+                  if b"PerMonitorV2" not in (installed / "SaierWin.exe").read_bytes():
+                      raise RuntimeError("SaierWin.exe is missing embedded PerMonitorV2 DPI manifest")
+
                   probe_code = textwrap.dedent("""
                       import ctypes, json, sys
                       from pathlib import Path

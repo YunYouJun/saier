@@ -210,6 +210,12 @@ struct NativeLayerOutlineView: NSViewRepresentable {
                                     onToggleVisible: { [weak self] id, visible in
                                         self?.actions.onToggleVisible(id, visible)
                                     },
+                                    onToggleMultiSelect: { [weak self] id in
+                                        self?.actions.onToggleMultiSelect(id)
+                                    },
+                                    onToggleLocked: { [weak self] id, locked in
+                                        self?.actions.onToggleLocked(id, locked)
+                                    },
                                     onToggleGroupCollapsed: { [weak self] id in
                                         self?.actions.onToggleGroupCollapsed(id)
                                     },
@@ -337,6 +343,12 @@ struct NativeLayerOutlineView: NSViewRepresentable {
                 preserveRenameField: false,
                 onToggleVisible: { [weak self] id, visible in
                     self?.actions.onToggleVisible(id, visible)
+                },
+                onToggleMultiSelect: { [weak self] id in
+                    self?.actions.onToggleMultiSelect(id)
+                },
+                onToggleLocked: { [weak self] id, locked in
+                    self?.actions.onToggleLocked(id, locked)
                 },
                 onToggleGroupCollapsed: { [weak self] id in
                     self?.actions.onToggleGroupCollapsed(id)
@@ -740,6 +752,7 @@ private final class LayerTableCellView: NSTableCellView, NSTextFieldDelegate {
     private let contentStack = NSStackView()
     private let indentSpacer = NSView()
     private var indentWidthConstraint: NSLayoutConstraint!
+    private let indentGuideView = NSView()
     private let disclosureButton = NSButton()
     private let clippingIcon = NSImageView()
     private let thumbnailView = LayerThumbnailView()
@@ -752,17 +765,28 @@ private final class LayerTableCellView: NSTableCellView, NSTextFieldDelegate {
     private let wetBadge = NSImageView()
     private let impastoBadge = NSImageView()
     private let detailField = NSTextField(labelWithString: "")
+    private let toggleStack = NSStackView()
     private let visibilityButton = NSButton()
+    private let targetToggleButton = NSButton()
 
     private var layerId: UInt64 = 0
     private var layerVisible: Bool = true
+    private var layerLocked: Bool = false
     private var layerIsActive: Bool = false
+    private var layerIsSelected: Bool = false
+    private var layerIsGroup: Bool = false
+    private var layerBlendMode: String = "normal"
+    private var layerOpacity: Float = 1.0
+    private var layerKind: String = ""
+    private var layerIsZh: Bool = true
     private var layerEditingMask: Bool = false
     private var layerOriginalName: String = ""
     private(set) var isRenaming: Bool = false
     private var cancellingRename: Bool = false
 
     private var onToggleVisible: ((UInt64, Bool) -> Void)?
+    private var onToggleMultiSelect: ((UInt64) -> Void)?
+    private var onToggleLocked: ((UInt64, Bool) -> Void)?
     private var onToggleGroupCollapsed: ((UInt64) -> Void)?
     private var onCommitRename: ((UInt64, String) -> Void)?
     private var onCancelRename: ((UInt64) -> Void)?
@@ -785,6 +809,18 @@ private final class LayerTableCellView: NSTableCellView, NSTextFieldDelegate {
         indentSpacer.translatesAutoresizingMaskIntoConstraints = false
         indentWidthConstraint = indentSpacer.widthAnchor.constraint(equalToConstant: 0)
         indentWidthConstraint.isActive = true
+
+        indentGuideView.translatesAutoresizingMaskIntoConstraints = false
+        indentGuideView.wantsLayer = true
+        indentGuideView.layer?.cornerRadius = 0.75
+        indentGuideView.isHidden = true
+        NSLayoutConstraint.activate([
+            indentGuideView.widthAnchor.constraint(equalToConstant: 1.5),
+            indentGuideView.heightAnchor.constraint(equalToConstant: 28),
+        ])
+
+        wantsLayer = true
+        layer?.cornerRadius = 5
 
         disclosureButton.translatesAutoresizingMaskIntoConstraints = false
         disclosureButton.isBordered = false
@@ -868,33 +904,56 @@ private final class LayerTableCellView: NSTableCellView, NSTextFieldDelegate {
         visibilityButton.bezelStyle = .inline
         visibilityButton.imagePosition = .imageOnly
         visibilityButton.focusRingType = .none
+        visibilityButton.wantsLayer = true
+        visibilityButton.layer?.cornerRadius = 3
+        visibilityButton.layer?.borderWidth = 0.75
         visibilityButton.target = self
         visibilityButton.action = #selector(handleVisibilityClick)
         NSLayoutConstraint.activate([
-            visibilityButton.widthAnchor.constraint(equalToConstant: 24),
-            visibilityButton.heightAnchor.constraint(equalToConstant: 24),
+            visibilityButton.widthAnchor.constraint(equalToConstant: 18),
+            visibilityButton.heightAnchor.constraint(equalToConstant: 17),
         ])
+
+        targetToggleButton.translatesAutoresizingMaskIntoConstraints = false
+        targetToggleButton.isBordered = false
+        targetToggleButton.bezelStyle = .inline
+        targetToggleButton.imagePosition = .imageOnly
+        targetToggleButton.focusRingType = .none
+        targetToggleButton.wantsLayer = true
+        targetToggleButton.layer?.cornerRadius = 3
+        targetToggleButton.layer?.borderWidth = 0.75
+        targetToggleButton.target = self
+        targetToggleButton.action = #selector(handleTargetToggleClick)
+        NSLayoutConstraint.activate([
+            targetToggleButton.widthAnchor.constraint(equalToConstant: 18),
+            targetToggleButton.heightAnchor.constraint(equalToConstant: 17),
+        ])
+
+        toggleStack.orientation = .vertical
+        toggleStack.alignment = .centerX
+        toggleStack.spacing = 2
+        toggleStack.translatesAutoresizingMaskIntoConstraints = false
+        toggleStack.addArrangedSubview(visibilityButton)
+        toggleStack.addArrangedSubview(targetToggleButton)
 
         contentStack.orientation = .horizontal
         contentStack.alignment = .centerY
-        contentStack.spacing = 7
+        contentStack.spacing = 6
         contentStack.translatesAutoresizingMaskIntoConstraints = false
         contentStack.addArrangedSubview(indentSpacer)
+        contentStack.addArrangedSubview(indentGuideView)
+        contentStack.addArrangedSubview(toggleStack)
         contentStack.addArrangedSubview(disclosureButton)
         contentStack.addArrangedSubview(clippingIcon)
         contentStack.addArrangedSubview(thumbnailView)
         contentStack.addArrangedSubview(textColumn)
 
         addSubview(contentStack)
-        addSubview(visibilityButton)
 
         NSLayoutConstraint.activate([
             contentStack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
             contentStack.centerYAnchor.constraint(equalTo: centerYAnchor),
-            contentStack.trailingAnchor.constraint(equalTo: visibilityButton.leadingAnchor, constant: -4),
-
-            visibilityButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
-            visibilityButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            contentStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
         ])
     }
 
@@ -914,7 +973,12 @@ private final class LayerTableCellView: NSTableCellView, NSTextFieldDelegate {
     }
 
     func isControlHit(at pointInCell: NSPoint) -> Bool {
-        if visibilityButton.frame.insetBy(dx: -3, dy: -3).contains(pointInCell) {
+        let visRect = visibilityButton.convert(visibilityButton.bounds, to: self)
+        if visRect.insetBy(dx: -3, dy: -2).contains(pointInCell) {
+            return true
+        }
+        let tgtRect = targetToggleButton.convert(targetToggleButton.bounds, to: self)
+        if tgtRect.insetBy(dx: -3, dy: -2).contains(pointInCell) {
             return true
         }
         if !disclosureButton.isHidden {
@@ -933,16 +997,27 @@ private final class LayerTableCellView: NSTableCellView, NSTextFieldDelegate {
         isZh: Bool,
         preserveRenameField: Bool,
         onToggleVisible: @escaping (UInt64, Bool) -> Void,
+        onToggleMultiSelect: @escaping (UInt64) -> Void,
+        onToggleLocked: @escaping (UInt64, Bool) -> Void,
         onToggleGroupCollapsed: @escaping (UInt64) -> Void,
         onCommitRename: @escaping (UInt64, String) -> Void,
         onCancelRename: @escaping (UInt64) -> Void
     ) {
         layerId = layer.id
         layerVisible = layer.visible
+        layerLocked = layer.locked
         layerIsActive = layer.isActive
+        layerIsSelected = layer.isSelected
+        layerIsGroup = layer.isGroup
+        layerBlendMode = layer.blendMode
+        layerOpacity = layer.opacity
+        layerKind = layer.kind
+        layerIsZh = isZh
         layerEditingMask = layer.editingMask
         layerOriginalName = layer.name
         self.onToggleVisible = onToggleVisible
+        self.onToggleMultiSelect = onToggleMultiSelect
+        self.onToggleLocked = onToggleLocked
         self.onToggleGroupCollapsed = onToggleGroupCollapsed
         self.onCommitRename = onCommitRename
         self.onCancelRename = onCancelRename
@@ -950,6 +1025,7 @@ private final class LayerTableCellView: NSTableCellView, NSTextFieldDelegate {
         let indent = CGFloat(layer.depth) * 14.0
         indentWidthConstraint.constant = indent
         indentSpacer.isHidden = (layer.depth == 0)
+        indentGuideView.isHidden = (layer.depth == 0)
 
         if layer.isGroup {
             disclosureButton.isHidden = false
@@ -984,7 +1060,7 @@ private final class LayerTableCellView: NSTableCellView, NSTextFieldDelegate {
                 nameField.stringValue = layer.name
             }
         }
-        nameField.font = layer.isActive ? Self.activeNameFont : Self.regularNameFont
+        nameField.font = (layer.isActive || layer.isGroup) ? Self.activeNameFont : Self.regularNameFont
         nameField.toolTip = layer.name
 
         lockBadge.isHidden = !layer.lockAlpha
@@ -1000,21 +1076,49 @@ private final class LayerTableCellView: NSTableCellView, NSTextFieldDelegate {
         impastoBadge.toolTip = L10n.pick(isZh, "含厚涂浮雕", "Impasto")
 
         let pct = Int((layer.opacity * 100.0).rounded())
-        let detailText = "\(pct)% · \(layer.kind)"
+        let detailText = "\(Self.localizedBlendMode(layer.blendMode, isZh: isZh)) · \(pct)% · \(layer.kind)"
         if detailField.stringValue != detailText {
             detailField.stringValue = detailText
         }
 
-        let eyeSymbol = layer.visible ? "eye" : "eye.slash"
-        visibilityButton.image = NSImage(systemSymbolName: eyeSymbol, accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 11.5, weight: .regular))
+        visibilityButton.image = layer.visible
+            ? NSImage(systemSymbolName: "eye", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 9.5, weight: .regular))
+            : nil
         visibilityButton.toolTip = layer.visible
             ? L10n.pick(isZh, "隐藏图层", "Hide Layer")
             : L10n.pick(isZh, "显示图层", "Show Layer")
         visibilityButton.setAccessibilityLabel(visibilityButton.toolTip)
 
-        // Subtly dim hidden layers while keeping the eye toggle crisp and easy to re-enable.
-        contentStack.alphaValue = layer.visible ? 1.0 : 0.48
+        let targetSymbol: String? = if layer.locked {
+            "lock.fill"
+        } else if layer.isActive {
+            "pencil"
+        } else if layer.isSelected {
+            "checkmark"
+        } else {
+            nil
+        }
+        targetToggleButton.image = targetSymbol.flatMap {
+            NSImage(systemSymbolName: $0, accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 9.0, weight: .medium))
+        }
+        targetToggleButton.toolTip = if layer.locked {
+            L10n.pick(isZh, "已锁定 · 点击解锁", "Locked · Click to unlock")
+        } else if layer.isActive {
+            L10n.pick(isZh, "当前编辑图层（点击切换多选）", "Active edit layer (click to toggle multi-select)")
+        } else if layer.isSelected {
+            L10n.pick(isZh, "已多选 · 点击取消", "Multi-selected · Click to remove")
+        } else {
+            L10n.pick(isZh, "点击加入多选图层", "Click to add to multi-selection")
+        }
+        targetToggleButton.setAccessibilityLabel(targetToggleButton.toolTip)
+
+        // Subtly dim hidden row content while keeping the dual icon toggles crisp and accessible.
+        let dimAlpha: CGFloat = layer.visible ? 1.0 : 0.48
+        thumbnailView.alphaValue = dimAlpha
+        textColumn.alphaValue = dimAlpha
+        contentStack.alphaValue = 1.0
 
         setAccessibilityElement(false)
         nameField.setAccessibilityLabel(layer.name)
@@ -1023,16 +1127,66 @@ private final class LayerTableCellView: NSTableCellView, NSTextFieldDelegate {
         applyAppearanceForBackgroundStyle()
     }
 
+    private static func localizedBlendMode(_ mode: String, isZh: Bool) -> String {
+        switch mode {
+        case "normal": return isZh ? "正常" : "Normal"
+        case "multiply": return isZh ? "正片叠底" : "Multiply"
+        case "screen": return isZh ? "滤色" : "Screen"
+        case "overlay": return isZh ? "叠加" : "Overlay"
+        case "add_glow": return isZh ? "发光" : "Add (Glow)"
+        case "darken": return isZh ? "变暗" : "Darken"
+        case "lighten": return isZh ? "变亮" : "Lighten"
+        default: return mode
+        }
+    }
+
     private func applyAppearanceForBackgroundStyle() {
         let emphasized = (backgroundStyle == .emphasized)
+        layer?.backgroundColor = (layerIsGroup && !emphasized)
+            ? NSColor.quaternaryLabelColor.withAlphaComponent(0.18).cgColor
+            : NSColor.clear.cgColor
+        indentGuideView.layer?.backgroundColor = emphasized
+            ? NSColor.white.withAlphaComponent(0.35).cgColor
+            : NSColor.separatorColor.withAlphaComponent(0.75).cgColor
+
         if !isRenaming {
             nameField.textColor = emphasized ? .white : .labelColor
         } else {
             nameField.textColor = .labelColor
         }
-        detailField.textColor = emphasized
-            ? NSColor.white.withAlphaComponent(0.80)
+
+        let mutedColor = emphasized
+            ? NSColor.white.withAlphaComponent(0.78)
             : .secondaryLabelColor
+        let blendColor: NSColor = if layerBlendMode != "normal" {
+            emphasized ? NSColor.white.withAlphaComponent(0.95) : .systemPurple
+        } else {
+            mutedColor
+        }
+        let opacityColor: NSColor = if layerOpacity < 0.995 {
+            emphasized ? NSColor.white.withAlphaComponent(0.95) : .systemTeal
+        } else {
+            mutedColor
+        }
+        let pct = Int((layerOpacity * 100.0).rounded())
+        let detailAttr = NSMutableAttributedString()
+        detailAttr.append(NSAttributedString(
+            string: Self.localizedBlendMode(layerBlendMode, isZh: layerIsZh),
+            attributes: [.font: Self.detailFont, .foregroundColor: blendColor]
+        ))
+        detailAttr.append(NSAttributedString(
+            string: " · ",
+            attributes: [.font: Self.detailFont, .foregroundColor: mutedColor]
+        ))
+        detailAttr.append(NSAttributedString(
+            string: "\(pct)%",
+            attributes: [.font: Self.detailFont, .foregroundColor: opacityColor]
+        ))
+        detailAttr.append(NSAttributedString(
+            string: " · \(layerKind)",
+            attributes: [.font: Self.detailFont, .foregroundColor: mutedColor]
+        ))
+        detailField.attributedStringValue = detailAttr
         disclosureButton.contentTintColor = emphasized
             ? NSColor.white.withAlphaComponent(0.85)
             : .secondaryLabelColor
@@ -1049,11 +1203,26 @@ private final class LayerTableCellView: NSTableCellView, NSTextFieldDelegate {
         impastoBadge.contentTintColor = emphasized
             ? NSColor.white.withAlphaComponent(0.85)
             : .secondaryLabelColor
+        let boxBorder = emphasized
+            ? NSColor.white.withAlphaComponent(0.38).cgColor
+            : NSColor.separatorColor.withAlphaComponent(0.85).cgColor
+        let boxBg = emphasized
+            ? NSColor.white.withAlphaComponent(0.14).cgColor
+            : NSColor.controlBackgroundColor.withAlphaComponent(0.8).cgColor
+        visibilityButton.layer?.borderColor = boxBorder
+        visibilityButton.layer?.backgroundColor = boxBg
+        targetToggleButton.layer?.borderColor = boxBorder
+        targetToggleButton.layer?.backgroundColor = (layerIsActive || layerIsSelected) && !layerLocked && !emphasized
+            ? NSColor.controlAccentColor.withAlphaComponent(0.18).cgColor
+            : boxBg
         visibilityButton.contentTintColor = emphasized
-            ? NSColor.white.withAlphaComponent(layerVisible ? 0.92 : 0.58)
+            ? NSColor.white.withAlphaComponent(layerVisible ? 0.94 : 0.58)
             : (layerVisible
-                ? NSColor.labelColor.withAlphaComponent(0.75)
+                ? NSColor.labelColor.withAlphaComponent(0.82)
                 : NSColor.secondaryLabelColor.withAlphaComponent(0.42))
+        targetToggleButton.contentTintColor = emphasized
+            ? NSColor.white.withAlphaComponent(0.94)
+            : (layerLocked ? NSColor.labelColor.withAlphaComponent(0.82) : NSColor.controlAccentColor)
         thumbnailView.updateAppearanceColors(emphasized: emphasized)
     }
 
@@ -1131,6 +1300,14 @@ private final class LayerTableCellView: NSTableCellView, NSTextFieldDelegate {
 
     @objc private func handleVisibilityClick() {
         onToggleVisible?(layerId, !layerVisible)
+    }
+
+    @objc private func handleTargetToggleClick() {
+        if layerLocked {
+            onToggleLocked?(layerId, false)
+        } else {
+            onToggleMultiSelect?(layerId)
+        }
     }
 
     @objc private func handleDisclosureClick() {

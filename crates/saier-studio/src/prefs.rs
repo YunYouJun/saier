@@ -216,6 +216,8 @@ pub struct WorkspaceLayout {
     pub preset: WorkspacePreset,
     #[serde(default)]
     pub tool_strip_side: DockSide,
+    #[serde(default = "default_show_tool_strip")]
+    pub show_tool_strip: bool,
     #[serde(default)]
     pub color_side: DockSide,
     #[serde(default)]
@@ -276,6 +278,10 @@ const fn default_dock_right() -> DockSide {
     DockSide::Right
 }
 
+const fn default_show_tool_strip() -> bool {
+    false
+}
+
 const fn default_left_dock_width() -> f32 {
     256.0
 }
@@ -304,9 +310,11 @@ pub const BRUSH_SHELF_HEIGHT_MAX: f32 = 420.0;
 pub const BRUSH_SHELF_HEIGHT_DEFAULT: f32 = 128.0;
 /// Maximum number of sparse slots retained per brush shelf tab.
 pub const BRUSH_SHELF_MAX_SLOTS: usize = 256;
+/// Maximum number of brush shelf tabs allowed in the bar.
+pub const BRUSH_SHELF_MAX_TABS: usize = 16;
 /// Canonical brush shelf tab identifier for custom presets.
 pub const BRUSH_SHELF_TAB_CUSTOM: &str = "custom";
-/// Canonical ordered list of all brush shelf tab identifiers.
+/// Canonical ordered list of all default brush shelf tab identifiers.
 pub const BRUSH_SHELF_TABS: &[&str] = &[
     "classic",
     "sketch",
@@ -315,6 +323,87 @@ pub const BRUSH_SHELF_TABS: &[&str] = &[
     "effects",
     BRUSH_SHELF_TAB_CUSTOM,
 ];
+
+/// Persistent descriptor for a customizable brush shelf tab.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrushShelfTabSpec {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin_key: Option<String>,
+}
+
+/// Parsed reference stored inside a mixed brush shelf slot.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum BrushSlotRef<'a> {
+    Builtin(&'a str),
+    Custom(&'a str),
+}
+
+/// Returns the default ordered set of brush shelf tabs.
+#[must_use]
+pub fn default_brush_shelf_tabs() -> Vec<BrushShelfTabSpec> {
+    BRUSH_SHELF_TABS
+        .iter()
+        .map(|&id| BrushShelfTabSpec {
+            id: id.to_owned(),
+            name: String::new(),
+            builtin_key: Some(id.to_owned()),
+        })
+        .collect()
+}
+
+/// Returns the localized default display label for a built-in brush shelf tab key.
+#[must_use]
+pub fn default_brush_tab_label(key: &str, loc: Locale) -> &'static str {
+    match key {
+        "classic" => loc.pick("经典", "Classic"),
+        "sketch" => loc.pick("线稿", "Sketch"),
+        "watercolor" => loc.pick("水彩", "Water"),
+        "impasto" => loc.pick("厚涂", "Paint"),
+        "effects" => loc.pick("特效", "FX"),
+        BRUSH_SHELF_TAB_CUSTOM => loc.pick("自定", "Custom"),
+        _ => loc.pick("标签", "Tab"),
+    }
+}
+
+/// Returns `true` when `id` is a known built-in preset ID across any built-in brush shelf tab.
+#[must_use]
+pub fn is_known_builtin_brush_id(id: &str) -> bool {
+    BRUSH_SHELF_TABS
+        .iter()
+        .filter(|&&tab| tab != BRUSH_SHELF_TAB_CUSTOM)
+        .any(|&tab| builtin_brush_tab_preset_ids(tab).contains(&id))
+}
+
+/// Parses a slot entry string into a [`BrushSlotRef`].
+///
+/// Explicit `"builtin:<id>"` and `"custom:<id>"` prefixes are always honored; unprefixed
+/// legacy strings are interpreted based on `tab_id` and known built-in IDs.
+#[must_use]
+pub fn parse_brush_slot_ref<'a>(tab_id: &str, raw: &'a str) -> BrushSlotRef<'a> {
+    if let Some(id) = raw.strip_prefix("builtin:") {
+        BrushSlotRef::Builtin(id)
+    } else if let Some(id) = raw.strip_prefix("custom:") {
+        BrushSlotRef::Custom(id)
+    } else if tab_id == BRUSH_SHELF_TAB_CUSTOM {
+        BrushSlotRef::Custom(raw)
+    } else if is_known_builtin_brush_id(raw) {
+        BrushSlotRef::Builtin(raw)
+    } else {
+        BrushSlotRef::Custom(raw)
+    }
+}
+
+/// Returns the canonical prefixed key (`"builtin:<id>"` or `"custom:<id>"`) for deduplication.
+#[must_use]
+pub fn canonical_brush_ref_key(tab_id: &str, raw: &str) -> String {
+    match parse_brush_slot_ref(tab_id, raw) {
+        BrushSlotRef::Builtin(id) => format!("builtin:{id}"),
+        BrushSlotRef::Custom(id) => format!("custom:{id}"),
+    }
+}
 
 const BRUSH_SHELF_MIN_CELL_W: f32 = 58.0;
 const BRUSH_SHELF_GAP: f32 = 3.0;
@@ -370,7 +459,8 @@ pub fn compute_brush_grid_columns(avail_width: f32) -> usize {
     if !avail_width.is_finite() || avail_width <= 0.0 {
         return 2;
     }
-    let raw = ((avail_width + BRUSH_SHELF_GAP) / (BRUSH_SHELF_MIN_CELL_W + BRUSH_SHELF_GAP)).floor();
+    let raw =
+        ((avail_width + BRUSH_SHELF_GAP) / (BRUSH_SHELF_MIN_CELL_W + BRUSH_SHELF_GAP)).floor();
     (raw as isize).clamp(2, 6) as usize
 }
 
@@ -509,7 +599,11 @@ pub fn place_preset_in_brush_slot(
     if target_slot >= BRUSH_SHELF_MAX_SLOTS {
         return false;
     }
-    slots.retain(|entry| entry.as_deref() != Some(preset_id.as_str()));
+    for entry in slots.iter_mut() {
+        if entry.as_deref() == Some(preset_id.as_str()) {
+            *entry = None;
+        }
+    }
     if target_slot >= slots.len() {
         slots.resize(target_slot + 1, None);
     }
@@ -535,6 +629,126 @@ pub fn compact_brush_slots(slots: &mut Vec<Option<String>>) -> bool {
     true
 }
 
+/// Resolves a sparse slot list for a mixed tab that may contain both built-in and custom brushes.
+#[must_use]
+pub fn resolve_mixed_brush_tab_slots(
+    tab_id: &str,
+    saved: Option<&[Option<String>]>,
+    default_ids: &[String],
+    valid_custom_ids: &std::collections::BTreeSet<&str>,
+    auto_append_missing: bool,
+) -> Vec<Option<String>> {
+    let Some(saved) = saved else {
+        return default_ids
+            .iter()
+            .take(BRUSH_SHELF_MAX_SLOTS)
+            .cloned()
+            .map(Some)
+            .collect();
+    };
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut resolved = Vec::with_capacity(saved.len().min(BRUSH_SHELF_MAX_SLOTS));
+    for slot in saved.iter().take(BRUSH_SHELF_MAX_SLOTS) {
+        match slot {
+            Some(raw) => {
+                let parsed = parse_brush_slot_ref(tab_id, raw);
+                let is_valid = match parsed {
+                    BrushSlotRef::Builtin(id) => is_known_builtin_brush_id(id),
+                    BrushSlotRef::Custom(id) => valid_custom_ids.contains(id),
+                };
+                if is_valid {
+                    let key = canonical_brush_ref_key(tab_id, raw);
+                    if seen.insert(key) {
+                        resolved.push(Some(raw.clone()));
+                    } else {
+                        resolved.push(None);
+                    }
+                } else {
+                    resolved.push(None);
+                }
+            }
+            None => resolved.push(None),
+        }
+    }
+    trim_trailing_empty_brush_slots(&mut resolved);
+
+    if auto_append_missing {
+        for raw in default_ids {
+            if resolved.len() >= BRUSH_SHELF_MAX_SLOTS {
+                break;
+            }
+            let key = canonical_brush_ref_key(tab_id, raw);
+            if seen.insert(key) {
+                resolved.push(Some(raw.clone()));
+            }
+        }
+    }
+    resolved
+}
+
+/// Adds or places a brush reference (`"builtin:<id>"`, `"custom:<id>"`, or raw ID) into `slots`.
+///
+/// When `target_slot` is `Some(idx)`, any existing duplicate is cleared in-place to `None`
+/// (preserving neighbor positions) and displaced occupants are appended at the end.
+/// When `target_slot` is `None`, appends if not already present.
+pub fn add_brush_ref_to_slots(
+    tab_id: &str,
+    slots: &mut Vec<Option<String>>,
+    brush_ref: String,
+    target_slot: Option<usize>,
+) -> bool {
+    let target_key = canonical_brush_ref_key(tab_id, &brush_ref);
+    match target_slot {
+        Some(idx) => {
+            if idx >= BRUSH_SHELF_MAX_SLOTS {
+                return false;
+            }
+            for entry in slots.iter_mut() {
+                if let Some(existing) = entry.as_deref() {
+                    if canonical_brush_ref_key(tab_id, existing) == target_key {
+                        *entry = None;
+                    }
+                }
+            }
+            if idx >= slots.len() {
+                slots.resize(idx + 1, None);
+            }
+            let displaced = slots[idx].replace(brush_ref);
+            if let Some(prev) = displaced {
+                if slots.len() < BRUSH_SHELF_MAX_SLOTS {
+                    slots.push(Some(prev));
+                } else if let Some(empty) = slots.iter_mut().find(|e| e.is_none()) {
+                    *empty = Some(prev);
+                }
+            }
+            trim_trailing_empty_brush_slots(slots);
+            true
+        }
+        None => {
+            let exists = slots
+                .iter()
+                .flatten()
+                .any(|existing| canonical_brush_ref_key(tab_id, existing) == target_key);
+            if exists || slots.len() >= BRUSH_SHELF_MAX_SLOTS {
+                return false;
+            }
+            slots.push(Some(brush_ref));
+            true
+        }
+    }
+}
+
+/// Clears the occupied brush at `slot` (leaving an intentional blank gap) and trims trailing gaps.
+pub fn remove_brush_from_slots(slots: &mut Vec<Option<String>>, slot: usize) -> bool {
+    if slot >= slots.len() || slots[slot].is_none() {
+        return false;
+    }
+    slots[slot] = None;
+    trim_trailing_empty_brush_slots(slots);
+    true
+}
+
 impl Default for WorkspaceLayout {
     fn default() -> Self {
         Self::from_preset(WorkspacePreset::Sai2Classic).0
@@ -548,6 +762,7 @@ impl WorkspaceLayout {
         let base = Self {
             preset,
             tool_strip_side: DockSide::Left,
+            show_tool_strip: false,
             color_side: DockSide::Left,
             brush_side: DockSide::Left,
             navigator_side: DockSide::Right,
@@ -598,6 +813,7 @@ impl WorkspaceLayout {
             ),
             WorkspacePreset::CspDualLeft => (
                 Self {
+                    show_tool_strip: true,
                     layers_side: DockSide::Left,
                     ..base
                 },
@@ -607,6 +823,7 @@ impl WorkspaceLayout {
             WorkspacePreset::LeftHanded => (
                 Self {
                     tool_strip_side: DockSide::Right,
+                    show_tool_strip: true,
                     color_side: DockSide::Right,
                     brush_side: DockSide::Right,
                     navigator_side: DockSide::Left,
@@ -616,7 +833,14 @@ impl WorkspaceLayout {
                 true,
                 true,
             ),
-            WorkspacePreset::MinimalFocus => (base, false, false),
+            WorkspacePreset::MinimalFocus => (
+                Self {
+                    show_tool_strip: true,
+                    ..base
+                },
+                false,
+                false,
+            ),
         }
     }
 
@@ -1112,6 +1336,8 @@ pub struct StudioPreferences {
     #[serde(default)]
     pub sai2_compact_brush_panel: bool,
     #[serde(default)]
+    pub brush_shelf_tabs: Option<Vec<BrushShelfTabSpec>>,
+    #[serde(default)]
     pub brush_shelf_slots: BTreeMap<String, Vec<Option<String>>>,
     #[serde(default)]
     pub color_wheel_style: ColorWheelStyle,
@@ -1152,6 +1378,7 @@ impl Default for StudioPreferences {
             library_migrated: false,
             stylus_backend: StylusBackendPref::Auto,
             sai2_compact_brush_panel: false,
+            brush_shelf_tabs: None,
             brush_shelf_slots: BTreeMap::new(),
             color_wheel_style: ColorWheelStyle::default(),
             disabled_plugins: Vec::new(),
@@ -1411,4 +1638,240 @@ pub(crate) fn atomic_write_bytes_locked(
     guard.armed = false;
     sync_parent_dir_best_effort(dest_parent);
     Ok(())
+}
+
+#[cfg(test)]
+mod brush_shelf_tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_columns_and_display_slot_counts() {
+        assert_eq!(compute_brush_grid_columns(-10.0), 2);
+        assert_eq!(compute_brush_grid_columns(115.0), 2);
+        assert_eq!(compute_brush_grid_columns(180.0), 3);
+        assert_eq!(compute_brush_grid_columns(216.0), 3);
+        assert_eq!(compute_brush_grid_columns(241.0), 4);
+        assert_eq!(compute_brush_grid_columns(302.0), 5);
+        assert_eq!(compute_brush_grid_columns(363.0), 6);
+        assert_eq!(compute_brush_grid_columns(900.0), 6);
+
+        // 0 occupied -> at least 3 rows
+        assert_eq!(compute_brush_display_slot_count(0, 3, 128.0, 44.0, 3.0), 9);
+        // 8 occupied in 3 cols -> 3 occupied rows + 1 trailing empty row = 4 rows * 3 = 12
+        assert_eq!(compute_brush_display_slot_count(8, 3, 128.0, 44.0, 3.0), 12);
+        // Large shelf height forces enough empty rows to fill viewport
+        assert_eq!(compute_brush_display_slot_count(2, 4, 240.0, 44.0, 3.0), 24);
+    }
+
+    #[test]
+    fn sparse_slot_resolution_and_operations() {
+        let valid = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+
+        // Default (no saved layout)
+        assert_eq!(
+            resolve_brush_tab_slots(None, &valid),
+            vec![
+                Some("a".to_owned()),
+                Some("b".to_owned()),
+                Some("c".to_owned())
+            ]
+        );
+
+        // Preserves internal gaps, clears stale/dup IDs, appends unseen IDs
+        let saved = vec![
+            Some("b".to_owned()),
+            None,
+            Some("stale".to_owned()),
+            Some("b".to_owned()),
+            Some("a".to_owned()),
+            None,
+            None,
+        ];
+        assert_eq!(
+            resolve_brush_tab_slots(Some(&saved), &valid),
+            vec![
+                Some("b".to_owned()),
+                None,
+                None,
+                None,
+                Some("a".to_owned()),
+                Some("c".to_owned()),
+            ]
+        );
+
+        // Move to empty slot leaves gap; swap occupied swaps in place
+        let mut slots = resolve_brush_tab_slots(None, &valid);
+        assert!(move_brush_shelf_slot(&mut slots, 0, 5));
+        assert_eq!(
+            slots,
+            vec![
+                None,
+                Some("b".to_owned()),
+                Some("c".to_owned()),
+                None,
+                None,
+                Some("a".to_owned()),
+            ]
+        );
+        assert!(move_brush_shelf_slot(&mut slots, 1, 5));
+        assert_eq!(slots[1].as_deref(), Some("a"));
+        assert_eq!(slots[5].as_deref(), Some("b"));
+
+        // Insert & remove blank slot
+        assert!(insert_blank_brush_slot(&mut slots, 1));
+        assert_eq!(slots[1], None);
+        assert_eq!(slots[2].as_deref(), Some("a"));
+        assert!(remove_blank_brush_slot(&mut slots, 1));
+        assert_eq!(slots[1].as_deref(), Some("a"));
+        assert!(!remove_blank_brush_slot(&mut slots, 1));
+
+        // Place preset in-place does not shift neighboring slots
+        assert!(place_preset_in_brush_slot(&mut slots, "a".to_owned(), 0));
+        assert_eq!(slots[0].as_deref(), Some("a"));
+        assert_eq!(slots[1], None);
+        assert_eq!(slots[2].as_deref(), Some("c"));
+
+        // Compact removes all internal None gaps
+        assert!(compact_brush_slots(&mut slots));
+        assert_eq!(
+            slots,
+            vec![
+                Some("a".to_owned()),
+                Some("c".to_owned()),
+                Some("b".to_owned()),
+            ]
+        );
+        assert!(!compact_brush_slots(&mut slots));
+    }
+
+    #[test]
+    fn preferences_legacy_and_roundtrip_brush_shelf() {
+        let legacy: StudioPreferences = serde_json::from_str("{}").unwrap();
+        assert!(
+            (legacy.workspace_layout.brush_shelf_height - BRUSH_SHELF_HEIGHT_DEFAULT).abs() < 1e-3
+        );
+        assert!(legacy.brush_shelf_slots.is_empty());
+
+        let mut prefs = StudioPreferences::default();
+        prefs.workspace_layout.brush_shelf_height = 999.0;
+        assert!(
+            (prefs
+                .workspace_layout
+                .clone()
+                .sanitized()
+                .brush_shelf_height
+                - BRUSH_SHELF_HEIGHT_MAX)
+                .abs()
+                < 1e-3
+        );
+        prefs.workspace_layout.brush_shelf_height = 200.0;
+        prefs.brush_shelf_slots.insert(
+            "classic".to_owned(),
+            vec![
+                Some("sai_gpen".to_owned()),
+                None,
+                Some("binary_pen".to_owned()),
+            ],
+        );
+        let json = serde_json::to_string(&prefs).unwrap();
+        let loaded: StudioPreferences = serde_json::from_str(&json).unwrap();
+        assert!((loaded.workspace_layout.brush_shelf_height - 200.0).abs() < 1e-3);
+        assert_eq!(
+            loaded.brush_shelf_slots.get("classic"),
+            Some(&vec![
+                Some("sai_gpen".to_owned()),
+                None,
+                Some("binary_pen".to_owned())
+            ])
+        );
+        assert!(legacy.brush_shelf_tabs.is_none());
+    }
+
+    #[test]
+    fn mixed_brush_slot_refs_and_helpers() {
+        assert_eq!(
+            parse_brush_slot_ref("custom", "abc-123"),
+            BrushSlotRef::Custom("abc-123")
+        );
+        assert_eq!(
+            parse_brush_slot_ref("classic", "sai_gpen"),
+            BrushSlotRef::Builtin("sai_gpen")
+        );
+        assert_eq!(
+            parse_brush_slot_ref("tab-7", "builtin:sai_gpen"),
+            BrushSlotRef::Builtin("sai_gpen")
+        );
+        assert_eq!(
+            parse_brush_slot_ref("classic", "custom:abc-123"),
+            BrushSlotRef::Custom("abc-123")
+        );
+        assert_eq!(
+            parse_brush_slot_ref("tab-7", "unknown-custom-id"),
+            BrushSlotRef::Custom("unknown-custom-id")
+        );
+        assert_eq!(
+            canonical_brush_ref_key("classic", "sai_gpen"),
+            "builtin:sai_gpen"
+        );
+        assert_eq!(
+            canonical_brush_ref_key("custom", "abc-123"),
+            "custom:abc-123"
+        );
+
+        let valid_custom: std::collections::BTreeSet<&str> = ["c1", "c2"].into_iter().collect();
+        let saved = vec![
+            Some("builtin:sai_gpen".to_owned()),
+            None,
+            Some("custom:c1".to_owned()),
+            Some("custom:missing".to_owned()),
+            Some("builtin:nonexistent".to_owned()),
+        ];
+        let resolved =
+            resolve_mixed_brush_tab_slots("tab-7", Some(&saved), &[], &valid_custom, false);
+        assert_eq!(
+            resolved,
+            vec![
+                Some("builtin:sai_gpen".to_owned()),
+                None,
+                Some("custom:c1".to_owned()),
+            ]
+        );
+
+        let mut slots = vec![Some("builtin:sai_gpen".to_owned()), None];
+        // Append preserves intentional blank gaps and pushes at the end
+        assert!(add_brush_ref_to_slots(
+            "tab-7",
+            &mut slots,
+            "custom:c1".to_owned(),
+            None
+        ));
+        assert_eq!(slots[1], None);
+        assert_eq!(slots[2].as_deref(), Some("custom:c1"));
+        // Duplicate append is a no-op
+        assert!(!add_brush_ref_to_slots(
+            "tab-7",
+            &mut slots,
+            "custom:c1".to_owned(),
+            None
+        ));
+        // Explicit placement at blank slot
+        assert!(add_brush_ref_to_slots(
+            "tab-7",
+            &mut slots,
+            "builtin:binary_pen".to_owned(),
+            Some(4)
+        ));
+        assert_eq!(slots[1], None);
+        assert_eq!(slots[3], None);
+        assert_eq!(slots[4].as_deref(), Some("builtin:binary_pen"));
+
+        // Remove leaves blank and trims trailing Nones
+        assert!(remove_brush_from_slots(&mut slots, 2));
+        assert_eq!(slots[2], None);
+        assert!(remove_brush_from_slots(&mut slots, 4));
+        assert_eq!(slots, vec![Some("builtin:sai_gpen".to_owned())]);
+        assert!(!remove_brush_from_slots(&mut slots, 5));
+        assert!(remove_brush_from_slots(&mut slots, 0));
+        assert!(slots.is_empty());
+    }
 }

@@ -74,6 +74,8 @@ internal sealed class StudioSnapshot
     [JsonPropertyName("custom_textures")] public List<CustomTextureItemDto> CustomTextures { get; set; } = [];
     [JsonPropertyName("active_custom_texture_id")] public string? ActiveCustomTextureId { get; set; }
     [JsonPropertyName("sai2_compact_brush_panel")] public bool Sai2CompactBrushPanel { get; set; }
+    [JsonPropertyName("brush_shelf_tabs")] public List<BrushShelfTabDto> BrushShelfTabs { get; set; } = [];
+    [JsonPropertyName("brush_shelf_slots")] public Dictionary<string, List<string?>> BrushShelfSlots { get; set; } = [];
     [JsonPropertyName("lasso_fill_feather_px")] public float LassoFillFeatherPx { get; set; }
     [JsonPropertyName("stabilizer_level")] public byte StabilizerLevel { get; set; }
     [JsonPropertyName("stabilizer_label")] public string StabilizerLabel { get; set; } = "0";
@@ -268,6 +270,12 @@ internal sealed class CustomTextureItemDto
     [JsonPropertyName("name")] public string Name { get; set; } = "";
 }
 
+internal sealed class BrushShelfTabDto
+{
+    [JsonPropertyName("id")] public string Id { get; set; } = "";
+    [JsonPropertyName("name")] public string Name { get; set; } = "";
+}
+
 internal sealed class CustomBrushPresetDto
 {
     [JsonPropertyName("id")] public string Id { get; set; } = "";
@@ -340,6 +348,7 @@ internal sealed class WorkspaceLayoutDto
     [JsonPropertyName("active_custom_workspace")] public string? ActiveCustomWorkspace { get; set; }
     [JsonPropertyName("custom_workspaces")] public List<string> CustomWorkspaces { get; set; } = [];
     [JsonPropertyName("tool_strip_side")] public string ToolStripSide { get; set; } = "left";
+    [JsonPropertyName("show_tool_strip")] public bool ShowToolStrip { get; set; }
     [JsonPropertyName("show_left_dock")] public bool ShowLeftDock { get; set; } = true;
     [JsonPropertyName("show_right_dock")] public bool ShowRightDock { get; set; } = true;
     [JsonPropertyName("left_dock_width")] public float LeftDockWidth { get; set; } = 256f;
@@ -349,6 +358,7 @@ internal sealed class WorkspaceLayoutDto
     [JsonPropertyName("right_dock_width")] public float RightDockWidth { get; set; } = 268f;
     [JsonPropertyName("left_split_ratio")] public float LeftSplitRatio { get; set; } = 0.42f;
     [JsonPropertyName("right_split_ratio")] public float RightSplitRatio { get; set; } = 0.28f;
+    [JsonPropertyName("brush_shelf_height")] public float BrushShelfHeight { get; set; } = 128f;
     [JsonPropertyName("panels")] public List<PanelStateDto> Panels { get; set; } = [];
 }
 

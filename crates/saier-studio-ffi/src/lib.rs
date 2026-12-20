@@ -3620,17 +3620,34 @@ mod tests {
                 r#"{"type":"set_brush_shelf_height","height":214.0}"#
             ));
             let s1 = read_snapshot(handle);
-            assert!((s1["workspace_layout"]["brush_shelf_height"].as_f64().unwrap() - 214.0).abs() < 1e-3);
+            assert!(
+                (s1["workspace_layout"]["brush_shelf_height"]
+                    .as_f64()
+                    .unwrap()
+                    - 214.0)
+                    .abs()
+                    < 1e-3
+            );
 
             assert!(run_cmd(
                 handle,
                 r#"{"type":"set_brush_shelf_height","height":999.0}"#
             ));
             let s1b = read_snapshot(handle);
-            assert!((s1b["workspace_layout"]["brush_shelf_height"].as_f64().unwrap() - 420.0).abs() < 1e-3);
+            assert!(
+                (s1b["workspace_layout"]["brush_shelf_height"]
+                    .as_f64()
+                    .unwrap()
+                    - 420.0)
+                    .abs()
+                    < 1e-3
+            );
 
             // 2. Move built-in slot to an empty slot -> leaves null gap
-            let initial_classic = s1["brush_shelf_slots"]["classic"].as_array().unwrap().clone();
+            let initial_classic = s1["brush_shelf_slots"]["classic"]
+                .as_array()
+                .unwrap()
+                .clone();
             let first_id = initial_classic[0].as_str().unwrap().to_owned();
             let second_id = initial_classic[1].as_str().unwrap().to_owned();
             assert!(run_cmd(
@@ -3684,7 +3701,10 @@ mod tests {
                 r#"{"type":"reset_brush_shelf_tab","tab":"classic"}"#
             ));
             let s7 = read_snapshot(handle);
-            assert_eq!(s7["brush_shelf_slots"]["classic"].as_array().unwrap()[0].as_str(), Some(first_id.as_str()));
+            assert_eq!(
+                s7["brush_shelf_slots"]["classic"].as_array().unwrap()[0].as_str(),
+                Some(first_id.as_str())
+            );
 
             // 6. Save custom brush directly into a specific sparse slot
             assert!(run_cmd(
@@ -3697,6 +3717,90 @@ mod tests {
             assert_eq!(custom_slots.len(), 6);
             assert!(custom_slots[0].is_null());
             assert_eq!(custom_slots[5].as_str(), Some(custom_id.as_str()));
+
+            // 7. Create, rename, reorder custom tabs & quick-add built-in + custom brushes
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"create_brush_shelf_tab","name":"Binary"}"#
+            ));
+            let s9 = read_snapshot(handle);
+            let tabs9 = s9["brush_shelf_tabs"].as_array().unwrap();
+            assert_eq!(tabs9.len(), 7);
+            let new_tab_id = tabs9.last().unwrap()["id"].as_str().unwrap().to_owned();
+            assert_eq!(tabs9.last().unwrap()["name"].as_str(), Some("Binary"));
+
+            assert!(run_cmd(
+                handle,
+                &format!(
+                    r#"{{"type":"rename_brush_shelf_tab","tab":"{new_tab_id}","name":"二值"}}"#
+                )
+            ));
+            assert!(run_cmd(
+                handle,
+                &format!(r#"{{"type":"reorder_brush_shelf_tab","tab":"{new_tab_id}","delta":-1}}"#)
+            ));
+            let s10 = read_snapshot(handle);
+            let tabs10 = s10["brush_shelf_tabs"].as_array().unwrap();
+            assert_eq!(tabs10[5]["id"].as_str(), Some(new_tab_id.as_str()));
+            assert_eq!(tabs10[5]["name"].as_str(), Some("二值"));
+
+            // Quick-add built-in (append) and custom (explicit slot 3)
+            assert!(run_cmd(
+                handle,
+                &format!(
+                    r#"{{"type":"add_brush_to_shelf_tab","tab":"{new_tab_id}","brush_ref":"builtin:binary_pen"}}"#
+                )
+            ));
+            assert!(run_cmd(
+                handle,
+                &format!(
+                    r#"{{"type":"add_brush_to_shelf_tab","tab":"{new_tab_id}","brush_ref":"custom:{custom_id}","slot":3}}"#
+                )
+            ));
+            let s11 = read_snapshot(handle);
+            let mixed_slots = s11["brush_shelf_slots"][&new_tab_id].as_array().unwrap();
+            assert_eq!(mixed_slots[0].as_str(), Some("builtin:binary_pen"));
+            assert!(mixed_slots[1].is_null());
+            assert_eq!(
+                mixed_slots[3].as_str(),
+                Some(format!("custom:{custom_id}").as_str())
+            );
+
+            // Remove from tab leaves blank gap without deleting preset
+            assert!(run_cmd(
+                handle,
+                &format!(
+                    r#"{{"type":"remove_brush_from_shelf_tab","tab":"{new_tab_id}","slot":0}}"#
+                )
+            ));
+            let s12 = read_snapshot(handle);
+            assert!(s12["brush_shelf_slots"][&new_tab_id][0].is_null());
+            assert_eq!(s12["custom_presets"].as_array().unwrap().len(), 1);
+
+            // Delete tab and reset all tabs back to defaults
+            assert!(run_cmd(
+                handle,
+                &format!(r#"{{"type":"delete_brush_shelf_tab","tab":"{new_tab_id}"}}"#)
+            ));
+            assert_eq!(
+                read_snapshot(handle)["brush_shelf_tabs"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                6
+            );
+            assert!(run_cmd(
+                handle,
+                r#"{"type":"rename_brush_shelf_tab","tab":"classic","name":"基本"}"#
+            ));
+            assert_eq!(
+                read_snapshot(handle)["brush_shelf_tabs"][0]["name"].as_str(),
+                Some("基本")
+            );
+            assert!(run_cmd(handle, r#"{"type":"reset_all_brush_shelf_tabs"}"#));
+            let s13 = read_snapshot(handle);
+            assert_eq!(s13["brush_shelf_tabs"].as_array().unwrap().len(), 6);
+            assert_eq!(s13["custom_presets"].as_array().unwrap().len(), 1);
 
             run_cmd(handle, r#"{"type":"discard_owned_autosaves"}"#);
             saier_studio_destroy(handle);

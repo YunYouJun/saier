@@ -393,6 +393,11 @@ struct MacCustomTextureItem: Identifiable, Codable, Equatable, Sendable {
     let name: String
 }
 
+struct MacBrushShelfTab: Identifiable, Codable, Equatable, Sendable {
+    let id: String
+    let name: String
+}
+
 struct MacCustomBrushPreset: Identifiable, Codable, Equatable, Sendable {
     let id: String
     let name: String
@@ -590,7 +595,12 @@ struct MacWorkspaceLayout: Codable, Equatable, Sendable {
     var rightDockWidth: Float
     var leftSplitRatio: Float
     var rightSplitRatio: Float
+    var brushShelfHeight: Float? = 128
     var panels: [MacPanelState]
+
+    var resolvedBrushShelfHeight: Float {
+        brushShelfHeight ?? 128
+    }
 
     enum CodingKeys: String, CodingKey {
         case preset
@@ -603,6 +613,7 @@ struct MacWorkspaceLayout: Codable, Equatable, Sendable {
         case rightDockWidth = "right_dock_width"
         case leftSplitRatio = "left_split_ratio"
         case rightSplitRatio = "right_split_ratio"
+        case brushShelfHeight = "brush_shelf_height"
         case panels
     }
 
@@ -617,6 +628,7 @@ struct MacWorkspaceLayout: Codable, Equatable, Sendable {
         rightDockWidth: 276,
         leftSplitRatio: 0.42,
         rightSplitRatio: 0.28,
+        brushShelfHeight: 128,
         panels: [
             MacPanelState(id: StudioPanelID.colorWheel.rawValue, side: "left", collapsed: false, floating: false, hidden: false, floatingRect: nil),
             MacPanelState(id: StudioPanelID.brushProps.rawValue, side: "left", collapsed: false, floating: false, hidden: false, floatingRect: nil),
@@ -1047,6 +1059,8 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     var customPresets: [MacCustomBrushPreset] = []
     var activeCustomPresetId: String? = nil
     var sai2CompactBrushPanel: Bool? = nil
+    var brushShelfTabs: [MacBrushShelfTab]? = nil
+    var brushShelfSlots: [String: [String?]]? = nil
     var colorWheelStyle: String? = nil
     var pressureCurvePoints: [[Float]] = [[0, 0], [0.33, 0.33], [0.67, 0.67], [1, 1]]
     var keymapPreset: String = "saier"
@@ -1358,6 +1372,8 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
         case customPresets = "custom_presets"
         case activeCustomPresetId = "active_custom_preset_id"
         case sai2CompactBrushPanel = "sai2_compact_brush_panel"
+        case brushShelfTabs = "brush_shelf_tabs"
+        case brushShelfSlots = "brush_shelf_slots"
         case colorWheelStyle = "color_wheel_style"
         case pressureCurvePoints = "pressure_curve_points"
         case keymapPreset = "keymap_preset"
@@ -2880,6 +2896,9 @@ final class StudioModel {
     func splitSelectedVectorStroke() { dispatch(["type": "split_selected_vector_stroke"]) }
     func joinSelectedVectorStrokes() { dispatch(["type": "join_selected_vector_strokes"]) }
     func setLayerLocked(_ id: UInt64, locked: Bool) { dispatch(["type": "set_layer_locked", "id": id, "locked": locked]) }
+    func selectLayerMulti(_ id: UInt64, additive: Bool, range: Bool) {
+        dispatch(["type": "select_layer_multi", "id": id, "additive": additive, "range": range])
+    }
     func setLayerSelectionSource(_ id: UInt64, selectionSource: Bool) { dispatch(["type": "set_layer_selection_source", "id": id, "selection_source": selectionSource]) }
     func setLayerPaperTexture(_ id: UInt64, kind: String?, strength: Float, scale: Float? = nil) {
         var cmd: [String: Any] = ["type": "set_layer_paper_texture", "id": id, "strength": strength]
@@ -4723,6 +4742,77 @@ final class StudioModel {
     }
     func reorderCustomBrushPreset(_ id: String, delta: Int32) {
         dispatch(["type": "reorder_custom_brush_preset", "id": id, "delta": Int(delta)])
+    }
+    func setBrushShelfHeight(_ height: Float) {
+        dispatch(["type": "set_brush_shelf_height", "height": height])
+    }
+    func moveBrushShelfSlot(tab: String, fromSlot: Int, toSlot: Int) {
+        dispatch([
+            "type": "move_brush_shelf_slot",
+            "tab": tab,
+            "from_slot": fromSlot,
+            "to_slot": toSlot,
+        ])
+    }
+    func insertBrushShelfBlankSlot(tab: String, slot: Int) {
+        dispatch([
+            "type": "insert_brush_shelf_blank_slot",
+            "tab": tab,
+            "slot": slot,
+        ])
+    }
+    func removeBrushShelfBlankSlot(tab: String, slot: Int) {
+        dispatch([
+            "type": "remove_brush_shelf_blank_slot",
+            "tab": tab,
+            "slot": slot,
+        ])
+    }
+    func compactBrushShelfTab(_ tab: String) {
+        dispatch(["type": "compact_brush_shelf_tab", "tab": tab])
+    }
+    func resetBrushShelfTab(_ tab: String) {
+        dispatch(["type": "reset_brush_shelf_tab", "tab": tab])
+    }
+    func saveCustomBrushPresetAtSlot(_ slot: Int, tab: String? = nil) {
+        var payload: [String: Any] = ["type": "save_custom_brush_preset_at_slot", "slot": slot]
+        if let tab {
+            payload["tab"] = tab
+        }
+        dispatch(payload)
+    }
+    func createBrushShelfTab(_ name: String) {
+        dispatch(["type": "create_brush_shelf_tab", "name": name])
+    }
+    func renameBrushShelfTab(_ tab: String, name: String) {
+        dispatch(["type": "rename_brush_shelf_tab", "tab": tab, "name": name])
+    }
+    func deleteBrushShelfTab(_ tab: String) {
+        dispatch(["type": "delete_brush_shelf_tab", "tab": tab])
+    }
+    func reorderBrushShelfTab(_ tab: String, delta: Int32) {
+        dispatch(["type": "reorder_brush_shelf_tab", "tab": tab, "delta": Int(delta)])
+    }
+    func resetAllBrushShelfTabs() {
+        dispatch(["type": "reset_all_brush_shelf_tabs"])
+    }
+    func addBrushToShelfTab(tab: String, brushRef: String, slot: Int? = nil) {
+        var payload: [String: Any] = [
+            "type": "add_brush_to_shelf_tab",
+            "tab": tab,
+            "brush_ref": brushRef,
+        ]
+        if let slot {
+            payload["slot"] = slot
+        }
+        dispatch(payload)
+    }
+    func removeBrushFromShelfTab(tab: String, slot: Int) {
+        dispatch([
+            "type": "remove_brush_from_shelf_tab",
+            "tab": tab,
+            "slot": slot,
+        ])
     }
     func resetActiveBrushToDefault() { dispatch(["type": "reset_active_brush_to_default"]) }
     func selectCustomBrushTexture(_ id: String?) {

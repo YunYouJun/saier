@@ -18631,3 +18631,321 @@ fn watercolor_mix_modes_visual_comparison() {
         "SAI2 sRGB saturated mix ({srgb_sat:?}) should be darker/softer than Linear ({lin_sat:?})"
     );
 }
+
+#[test]
+fn brush_shelf_actions_and_delete_preserves_blank_slot() {
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(StudioAction::SetBrushShelfHeight(210.0), 800.0, 600.0);
+    assert!((ctrl.view_model().workspace_layout.brush_shelf_height - 210.0).abs() < 1e-3);
+
+    ctrl.apply_action(StudioAction::SetBrushShelfHeight(12.0), 800.0, 600.0);
+    assert!((ctrl.view_model().workspace_layout.brush_shelf_height - 76.0).abs() < 1e-3);
+
+    // Move first built-in classic brush to slot 9 leaving slot 0 blank
+    let classic0 = ctrl.view_model().brush_shelf_slots["classic"][0]
+        .clone()
+        .unwrap();
+    let classic1 = ctrl.view_model().brush_shelf_slots["classic"][1]
+        .clone()
+        .unwrap();
+    ctrl.apply_action(
+        StudioAction::MoveBrushShelfSlot {
+            tab: "classic".to_owned(),
+            from_slot: 0,
+            to_slot: 9,
+        },
+        800.0,
+        600.0,
+    );
+    let vm = ctrl.view_model();
+    assert_eq!(vm.brush_shelf_slots["classic"][0], None);
+    assert_eq!(
+        vm.brush_shelf_slots["classic"][9].as_deref(),
+        Some(classic0.as_str())
+    );
+
+    // Swap slot 1 and slot 9
+    ctrl.apply_action(
+        StudioAction::MoveBrushShelfSlot {
+            tab: "classic".to_owned(),
+            from_slot: 1,
+            to_slot: 9,
+        },
+        800.0,
+        600.0,
+    );
+    let vm = ctrl.view_model();
+    assert_eq!(
+        vm.brush_shelf_slots["classic"][1].as_deref(),
+        Some(classic0.as_str())
+    );
+    assert_eq!(
+        vm.brush_shelf_slots["classic"][9].as_deref(),
+        Some(classic1.as_str())
+    );
+
+    // Insert & remove blank slot
+    ctrl.apply_action(
+        StudioAction::InsertBrushShelfBlankSlot {
+            tab: "classic".to_owned(),
+            slot: 1,
+        },
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl.view_model().brush_shelf_slots["classic"][1], None);
+    assert_eq!(
+        ctrl.view_model().brush_shelf_slots["classic"][2].as_deref(),
+        Some(classic0.as_str())
+    );
+    ctrl.apply_action(
+        StudioAction::RemoveBrushShelfBlankSlot {
+            tab: "classic".to_owned(),
+            slot: 1,
+        },
+        800.0,
+        600.0,
+    );
+    assert_eq!(
+        ctrl.view_model().brush_shelf_slots["classic"][1].as_deref(),
+        Some(classic0.as_str())
+    );
+
+    // Compact & reset
+    ctrl.apply_action(
+        StudioAction::CompactBrushShelfTab("classic".to_owned()),
+        800.0,
+        600.0,
+    );
+    assert!(ctrl.view_model().brush_shelf_slots["classic"]
+        .iter()
+        .all(Option::is_some));
+    ctrl.apply_action(
+        StudioAction::ResetBrushShelfTab("classic".to_owned()),
+        800.0,
+        600.0,
+    );
+    assert_eq!(
+        ctrl.view_model().brush_shelf_slots["classic"][0].as_deref(),
+        Some(classic0.as_str())
+    );
+
+    // Save custom presets at specific slots and confirm deleting leaves a blank slot
+    ctrl.apply_action(
+        StudioAction::SaveCustomBrushPresetAtSlot { slot: 2, tab: None },
+        800.0,
+        600.0,
+    );
+    let id_a = ctrl.view_model().active_custom_preset_id.clone().unwrap();
+    ctrl.apply_action(
+        StudioAction::SaveCustomBrushPresetAtSlot { slot: 5, tab: None },
+        800.0,
+        600.0,
+    );
+    let id_b = ctrl.view_model().active_custom_preset_id.clone().unwrap();
+    let custom_slots = &ctrl.view_model().brush_shelf_slots["custom"];
+    assert_eq!(custom_slots[0], None);
+    assert_eq!(custom_slots[1], None);
+    assert_eq!(custom_slots[2].as_deref(), Some(id_a.as_str()));
+    assert_eq!(custom_slots[5].as_deref(), Some(id_b.as_str()));
+
+    ctrl.apply_action(StudioAction::DeleteCustomBrushPreset(id_a), 800.0, 600.0);
+    let after_del = &ctrl.view_model().brush_shelf_slots["custom"];
+    assert_eq!(after_del[2], None);
+    assert_eq!(after_del[5].as_deref(), Some(id_b.as_str()));
+}
+
+#[test]
+fn brush_shelf_dynamic_tabs_quick_add_delete_and_reset_all() {
+    let mut ctrl = StudioController::new();
+    let initial_tabs = ctrl.view_model().brush_shelf_tabs.clone();
+    assert_eq!(initial_tabs.len(), 6);
+
+    // Create a custom tab
+    ctrl.apply_action(
+        StudioAction::CreateBrushShelfTab {
+            name: "Favorites".to_owned(),
+        },
+        800.0,
+        600.0,
+    );
+    let tabs_after_create = ctrl.view_model().brush_shelf_tabs.clone();
+    assert_eq!(tabs_after_create.len(), 7);
+    let fav_id = tabs_after_create.last().unwrap().id.clone();
+    assert_eq!(tabs_after_create.last().unwrap().name, "Favorites");
+
+    // Rename & reorder
+    ctrl.apply_action(
+        StudioAction::RenameBrushShelfTab {
+            tab: fav_id.clone(),
+            name: "Lineart Favs".to_owned(),
+        },
+        800.0,
+        600.0,
+    );
+    assert_eq!(
+        ctrl.view_model()
+            .brush_shelf_tabs
+            .iter()
+            .find(|t| t.id == fav_id)
+            .unwrap()
+            .name,
+        "Lineart Favs"
+    );
+    ctrl.apply_action(
+        StudioAction::ReorderBrushShelfTab {
+            tab: fav_id.clone(),
+            delta: -1,
+        },
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl.view_model().brush_shelf_tabs[5].id, fav_id);
+
+    // Save a custom preset directly into the custom tab at slot 2
+    ctrl.apply_action(
+        StudioAction::SaveCustomBrushPresetAtSlot {
+            slot: 2,
+            tab: Some(fav_id.clone()),
+        },
+        800.0,
+        600.0,
+    );
+    let custom_id = ctrl.view_model().active_custom_preset_id.clone().unwrap();
+    let custom_ref = format!("custom:{custom_id}");
+    assert_eq!(
+        ctrl.view_model().brush_shelf_slots[&fav_id][2].as_deref(),
+        Some(custom_ref.as_str())
+    );
+
+    // Quick-add a built-in brush (append preserves intentional blank gaps and pushes at end)
+    ctrl.apply_action(
+        StudioAction::AddBrushToShelfTab {
+            tab: fav_id.clone(),
+            brush_ref: "builtin:sai_gpen".to_owned(),
+            slot: None,
+        },
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl.view_model().brush_shelf_slots[&fav_id][0], None);
+    assert_eq!(
+        ctrl.view_model().brush_shelf_slots[&fav_id][3].as_deref(),
+        Some("builtin:sai_gpen")
+    );
+
+    // Also add the custom preset to classic tab to verify cross-tab deletion cleanup
+    ctrl.apply_action(
+        StudioAction::AddBrushToShelfTab {
+            tab: "classic".to_owned(),
+            brush_ref: custom_ref.clone(),
+            slot: Some(12),
+        },
+        800.0,
+        600.0,
+    );
+    assert_eq!(
+        ctrl.view_model().brush_shelf_slots["classic"][12].as_deref(),
+        Some(custom_ref.as_str())
+    );
+
+    // Removing from tab leaves a blank slot (and trims trailing blanks) while preserving the preset itself
+    ctrl.apply_action(
+        StudioAction::RemoveBrushFromShelfTab {
+            tab: fav_id.clone(),
+            slot: 3,
+        },
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl.view_model().brush_shelf_slots[&fav_id].len(), 3);
+    assert_eq!(
+        ctrl.view_model().brush_shelf_slots[&fav_id][2].as_deref(),
+        Some(custom_ref.as_str())
+    );
+    assert!(ctrl
+        .view_model()
+        .custom_presets
+        .iter()
+        .any(|p| p.id == custom_id));
+
+    // Delete tab preserves custom presets
+    ctrl.apply_action(
+        StudioAction::DeleteBrushShelfTab {
+            tab: fav_id.clone(),
+        },
+        800.0,
+        600.0,
+    );
+    assert!(!ctrl
+        .view_model()
+        .brush_shelf_tabs
+        .iter()
+        .any(|t| t.id == fav_id));
+    assert!(ctrl
+        .view_model()
+        .custom_presets
+        .iter()
+        .any(|p| p.id == custom_id));
+
+    // Last-tab delete guard (>= 1 tab always remains)
+    while ctrl.view_model().brush_shelf_tabs.len() > 1 {
+        let drop_id = ctrl
+            .view_model()
+            .brush_shelf_tabs
+            .last()
+            .unwrap()
+            .id
+            .clone();
+        ctrl.apply_action(
+            StudioAction::DeleteBrushShelfTab { tab: drop_id },
+            800.0,
+            600.0,
+        );
+    }
+    let sole_id = ctrl.view_model().brush_shelf_tabs[0].id.clone();
+    ctrl.apply_action(
+        StudioAction::DeleteBrushShelfTab { tab: sole_id },
+        800.0,
+        600.0,
+    );
+    assert_eq!(ctrl.view_model().brush_shelf_tabs.len(), 1);
+
+    // Deleting a custom preset clears references across all remaining tabs
+    ctrl.apply_action(StudioAction::ResetAllBrushShelfTabs, 800.0, 600.0);
+    assert_eq!(ctrl.view_model().brush_shelf_tabs.len(), 6);
+    assert!(ctrl
+        .view_model()
+        .custom_presets
+        .iter()
+        .any(|p| p.id == custom_id));
+    ctrl.apply_action(
+        StudioAction::AddBrushToShelfTab {
+            tab: "classic".to_owned(),
+            brush_ref: custom_ref.clone(),
+            slot: Some(10),
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(
+        StudioAction::AddBrushToShelfTab {
+            tab: "sketch".to_owned(),
+            brush_ref: custom_ref.clone(),
+            slot: Some(6),
+        },
+        800.0,
+        600.0,
+    );
+    ctrl.apply_action(
+        StudioAction::DeleteCustomBrushPreset(custom_id.clone()),
+        800.0,
+        600.0,
+    );
+    assert!(ctrl.view_model().brush_shelf_slots["classic"]
+        .iter()
+        .all(|s| s.as_deref() != Some(custom_ref.as_str())));
+    assert!(ctrl.view_model().brush_shelf_slots["sketch"]
+        .iter()
+        .all(|s| s.as_deref() != Some(custom_ref.as_str())));
+}

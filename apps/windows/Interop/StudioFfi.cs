@@ -260,8 +260,12 @@ internal static partial class StudioFfi
         uint pixelW,
         uint pixelH,
         float logicalW,
-        float logicalH)
+        float logicalH,
+        float scaleX,
+        float scaleY,
+        out SwapChainPanelDpiProxy? dpiProxy)
     {
+        dpiProxy = null;
         if (handle == 0 || pixelW == 0 || pixelH == 0)
         {
             return false;
@@ -274,6 +278,7 @@ internal static partial class StudioFfi
         }
 
         nint panelNative = 0;
+        SwapChainPanelDpiProxy? proxy = null;
         try
         {
             Guid iid = SwapChainPanelNativeIid;
@@ -283,17 +288,28 @@ internal static partial class StudioFfi
                 return false;
             }
 
+            proxy = new SwapChainPanelDpiProxy(panelNative, scaleX, scaleY);
+
             // wgpu-hal calls AddRef via `to_owned()`, so releasing our temporary refs below is safe.
-            return saier_studio_attach_swapchain_panel(
+            bool attached = saier_studio_attach_swapchain_panel(
                 handle,
-                panelNative,
+                proxy.NativePtr,
                 pixelW,
                 pixelH,
                 logicalW,
                 logicalH);
+            if (attached)
+            {
+                dpiProxy = proxy;
+            }
+            return attached;
         }
         finally
         {
+            if (proxy is not null)
+            {
+                Marshal.Release(proxy.NativePtr);
+            }
             if (panelNative != 0)
             {
                 Marshal.Release(panelNative);

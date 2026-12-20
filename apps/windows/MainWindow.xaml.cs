@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.IO;
+using Microsoft.UI;
 using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -237,6 +238,9 @@ public sealed partial class MainWindow : Window
     private readonly List<(float DiameterPx, ToggleButton Button, Microsoft.UI.Xaml.Shapes.Ellipse Dot)> _quickSizeButtons = [];
     private readonly List<(float DiameterPx, ToggleButton Button, Microsoft.UI.Xaml.Shapes.Ellipse Dot, TextBlock Label)> _sizeMatrixButtons = [];
     private readonly Dictionary<string, ToggleButton> _inlineToolButtons = [];
+    private Button? _inlineVectorButton;
+    private string _lastInlineBrushTool = "pen";
+    private string? _lastInlineBrushCustomPresetId;
     private readonly UISettings _uiSettings = new();
     private readonly string[] _startupPaths;
 
@@ -248,19 +252,30 @@ public sealed partial class MainWindow : Window
     private bool _closingPromptOpen;
     private bool _onboardingDialogShown;
     private bool _useSizeMatrix = true;
-    private bool? _standaloneToolRailOverride;
     private StudioSnapshot? _snapshot;
     private ulong _lastNavigatorRev;
     private ulong _lastThumbnailsRev;
     private ulong _lastRefRev;
     private ulong _lastSplitRev;
-    private int _lastUserSwatchesCount = -1;
-    private string _lastRecentColorsSignature = "";
+    private string? _lastUserSwatchesSignature = null;
+    private string? _lastRecentColorsSignature = null;
     private string? _lastDualTipsSignature;
     private string _lastSystemFontsSignature = "";
     private string _activeInfoBarKind = "";
     private bool _isDraggingLayer;
     private string _activeBrushShelfTab = "classic";
+    private int _brushShelfCols = 3;
+    private int _brushShelfVisibleRows = 3;
+    private bool _brushShelfRebuildQueued;
+    private string _draggingBrushShelfTab = "";
+    private int _draggingBrushShelfFromSlot = -1;
+    private string _draggingBrushShelfRef = "";
+    private bool _selectNewestBrushTabOnNextSync;
+    private HashSet<string> _knownBrushTabIds = [];
+    private string _lastBrushShelfTabsSignature = "";
+    private bool _draggingBrushShelfResize;
+    private double _brushShelfResizeStartY;
+    private double _brushShelfResizeStartHeight;
     private string? _lastSyncedBuiltinPreset;
     private string? _lastSyncedCustomPreset;
     private string _lastBrushShelfSignature = "";
@@ -270,6 +285,7 @@ public sealed partial class MainWindow : Window
     private string _lastLayoutSignature = "";
     private string _lastCustomWorkspacesSignature = "";
     private string _lastPluginsMenuSignature = "";
+    private string _lastQuickLayoutSignature = "";
     private float _currentBrushRadius = 8f;
     private float _currentBrushRoundness = 1f;
     private float _currentBrushRotDeg;
@@ -320,6 +336,9 @@ public sealed partial class MainWindow : Window
     private Point _splitDragStart;
     private Point _splitStartTranslate;
 
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(nint hwnd);
+
     public MainWindow(string[]? startupPaths = null)
     {
         _startupPaths = startupPaths ?? [];
@@ -338,7 +357,18 @@ public sealed partial class MainWindow : Window
 
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(TitleDragArea);
-        AppWindow.Resize(new SizeInt32(1420, 880));
+        nint hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        uint windowDpi = GetDpiForWindow(hwnd);
+        double dpiScale = windowDpi >= 96 ? windowDpi / 96.0 : 1.0;
+        int targetW = (int)Math.Round(1420.0 * dpiScale);
+        int targetH = (int)Math.Round(880.0 * dpiScale);
+        var workArea = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Primary)?.WorkArea;
+        if (workArea is { Width: > 0, Height: > 0 } wa)
+        {
+            targetW = Math.Min(targetW, Math.Max(960, wa.Width - 40));
+            targetH = Math.Min(targetH, Math.Max(640, wa.Height - 40));
+        }
+        AppWindow.Resize(new SizeInt32(targetW, targetH));
         string iconPath = Path.Combine(AppContext.BaseDirectory, "AppIcon.ico");
         if (File.Exists(iconPath))
         {
@@ -364,7 +394,6 @@ public sealed partial class MainWindow : Window
             UpdateMemoryStatusDisplay();
         };
 
-        nint hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         _wintabService = new WintabTabletService(hwnd);
 
         _session = new StudioSession();
@@ -563,6 +592,9 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private static bool IsInlineBrushFamilyTool(string tool) => tool is
+        "pen" or "pencil" or "marker" or "watercolor" or "airbrush" or "blur" or "binary_pen";
+
     private void PopulateInlineToolGrid()
     {
         InlineToolGrid.Children.Clear();
@@ -570,36 +602,34 @@ public sealed partial class MainWindow : Window
         InlineToolGrid.RowDefinitions.Clear();
         _inlineToolButtons.Clear();
 
-        (string Tag, string Tip)[] tools =
+        (string Tag, string IconKey, string Tip, int Col, int Row)[] tools =
         [
-            // Row 0: Drawing & Painting
-            ("pen", "钢笔 / 画笔 (B)"),
-            ("pencil", "铅笔 (P)"),
-            ("watercolor", "水彩"),
-            ("airbrush", "喷枪"),
-            ("smudge", "涂抹 / 混色"),
-            ("blur", "模糊"),
-            ("binary_pen", "二值笔 (像素无抗锯齿)"),
-            ("eraser", "橡皮 (E)"),
-            // Row 1: Selection & Utility
-            ("select_rect", "矩形选区 (M)"),
-            ("select_ellipse", "椭圆选区"),
-            ("select_lasso", "套索选区 (L)"),
-            ("magic_wand", "魔棒 (W)"),
-            ("selection_pen", "选区笔"),
-            ("flood_fill", "油漆桶 (G)"),
-            ("eyedropper", "吸管 (I)"),
-            ("text", "文字 (T)"),
+            // Row 0: Paint / Modify / Fill / Sample (8)
+            ("brush", "pen", "画笔 (B) · 切回上次使用的笔刷", 0, 0),
+            ("eraser", "eraser", "橡皮 (E)", 1, 0),
+            ("smudge", "smudge", "涂抹 / 混色", 2, 0),
+            ("liquify", "liquify", "液化", 3, 0),
+            ("flood_fill", "flood_fill", "油漆桶 (G)", 4, 0),
+            ("lasso_fill", "lasso_fill", "套索填充", 5, 0),
+            ("gradient", "gradient", "渐变", 6, 0),
+            ("eyedropper", "eyedropper", "吸管 (I)", 7, 0),
+            // Row 1: Selection / Object (7 + vector flyout button at col 7)
+            ("select_rect", "select_rect", "矩形选区 (M)", 0, 1),
+            ("select_ellipse", "select_ellipse", "椭圆选区", 1, 1),
+            ("select_lasso", "select_lasso", "套索选区 (L)", 2, 1),
+            ("magic_wand", "magic_wand", "魔棒 (W)", 3, 1),
+            ("selection_pen", "selection_pen", "选区笔", 4, 1),
+            ("selection_eraser", "selection_eraser", "选区擦", 5, 1),
+            ("text", "text", "文字 (T)", 6, 1),
         ];
 
         var softStyle = Application.Current.Resources.TryGetValue("StudioSoftToggleStyle", out object? st) && st is Style s ? s : null;
         const int cols = 8;
         for (int c = 0; c < cols; c++) InlineToolGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        for (int r = 0; r < 2; r++) InlineToolGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(27) });
+        for (int r = 0; r < 2; r++) InlineToolGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(26) });
 
-        for (int i = 0; i < tools.Length; i++)
+        foreach (var (tag, iconKey, tip, col, row) in tools)
         {
-            var (tag, tip) = tools[i];
             var btn = new ToggleButton
             {
                 Tag = tag,
@@ -610,15 +640,50 @@ public sealed partial class MainWindow : Window
                 MinHeight = 0,
                 Padding = new Thickness(0),
                 CornerRadius = new CornerRadius(4),
-                Content = StudioIcons.CreateToolIcon(tag, 13.5),
+                Content = StudioIcons.CreateToolIcon(iconKey, 13.5),
             };
             ToolTipService.SetToolTip(btn, tip);
             btn.Click += OnToolClick;
-            Grid.SetColumn(btn, i % cols);
-            Grid.SetRow(btn, i / cols);
+            Grid.SetColumn(btn, col);
+            Grid.SetRow(btn, row);
             InlineToolGrid.Children.Add(btn);
             _inlineToolButtons[tag] = btn;
         }
+
+        // Row 1 Col 7: Vector tools flyout button
+        var vectorFlyout = new MenuFlyout();
+        (string Tag, string Text)[] vectorItems =
+        [
+            ("vector_curve", "矢量曲线"),
+            ("vector_line", "矢量直线"),
+            ("vector_edit", "控制点编辑"),
+            ("vector_pressure", "矢量压感调整"),
+            ("vector_eraser", "矢量交点橡皮"),
+        ];
+        for (int i = 0; i < vectorItems.Length; i++)
+        {
+            if (i == 4) vectorFlyout.Items.Add(new MenuFlyoutSeparator());
+            var item = new MenuFlyoutItem { Text = vectorItems[i].Text, Tag = vectorItems[i].Tag };
+            item.Click += OnToolMenuClick;
+            vectorFlyout.Items.Add(item);
+        }
+        _inlineVectorButton = new Button
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch,
+            MinWidth = 0,
+            MinHeight = 0,
+            Padding = new Thickness(0),
+            CornerRadius = new CornerRadius(4),
+            Background = new SolidColorBrush(Colors.Transparent),
+            BorderThickness = new Thickness(0),
+            Content = StudioIcons.CreateToolIcon("vector", 13.5),
+            Flyout = vectorFlyout,
+        };
+        ToolTipService.SetToolTip(_inlineVectorButton, "矢量线稿工具");
+        Grid.SetColumn(_inlineVectorButton, 7);
+        Grid.SetRow(_inlineVectorButton, 1);
+        InlineToolGrid.Children.Add(_inlineVectorButton);
     }
 
     private void PopulateBrushSizeMatrix()
@@ -767,14 +832,35 @@ public sealed partial class MainWindow : Window
             panel.DragCompleted += OnPanelDragCompleted;
             panel.ResizeCompleted += OnPanelResizeCompleted;
             panel.CollapseToggled += p => _session.TogglePanelCollapsed(p.PanelId);
-            panel.FloatToggled += p => _session.TogglePanelFloating(p.PanelId);
+            panel.FloatToggled += p =>
+            {
+                string id = p.PanelId;
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    _lastLayoutSignature = "";
+                    _session.TogglePanelFloating(id);
+                });
+            };
             panel.DockSideRequested += (p, side) =>
             {
-                _lastLayoutSignature = "";
-                if (side == "left_outer") _session.DockPanelToLeftOuter(p.PanelId);
-                else _session.DockPanelToSide(p.PanelId, side);
+                string id = p.PanelId;
+                string targetSide = side;
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    _lastLayoutSignature = "";
+                    if (targetSide == "left_outer") _session.DockPanelToLeftOuter(id);
+                    else _session.DockPanelToSide(id, targetSide);
+                });
             };
-            panel.HideRequested += p => _session.SetPanelHidden(p.PanelId, true);
+            panel.HideRequested += p =>
+            {
+                string id = p.PanelId;
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    _lastLayoutSignature = "";
+                    _session.SetPanelHidden(id, true);
+                });
+            };
         }
     }
 
@@ -796,56 +882,112 @@ public sealed partial class MainWindow : Window
 
     private void RebuildUserSwatches(List<float[]> swatches)
     {
+        QuickUserSwatchesGrid.Children.Clear();
+        QuickUserSwatchesGrid.ColumnDefinitions.Clear();
+        QuickUserSwatchesGrid.RowDefinitions.Clear();
+
         UserSwatchesGrid.Children.Clear();
         UserSwatchesGrid.ColumnDefinitions.Clear();
         UserSwatchesGrid.RowDefinitions.Clear();
-        if (swatches.Count == 0) return;
+
+        bool hasSwatches = swatches.Count > 0;
+        QuickUserSwatchesGrid.Visibility = hasSwatches ? Visibility.Visible : Visibility.Collapsed;
+        QuickUserSwatchesEmptyButton.Visibility = hasSwatches ? Visibility.Collapsed : Visibility.Visible;
+        UserSwatchesGrid.Visibility = hasSwatches ? Visibility.Visible : Visibility.Collapsed;
+        UserSwatchesEmptyButton.Visibility = hasSwatches ? Visibility.Collapsed : Visibility.Visible;
+        if (!hasSwatches) return;
+
+        const int quickCols = 8;
+        int quickRows = (swatches.Count + quickCols - 1) / quickCols;
+        for (int c = 0; c < quickCols; c++) QuickUserSwatchesGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        for (int r = 0; r < quickRows; r++) QuickUserSwatchesGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(18) });
+
         const int cols = 6;
         int rows = (swatches.Count + cols - 1) / cols;
         for (int c = 0; c < cols; c++) UserSwatchesGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         for (int r = 0; r < rows; r++) UserSwatchesGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(24) });
+
         for (int i = 0; i < swatches.Count; i++)
         {
             float[] rgba = swatches[i];
             if (rgba.Length < 3) continue;
             var color = FloatRgbToColor(rgba[0], rgba[1], rgba[2]);
-            var btn = CreateSwatchButton(color);
+
+            var quickBtn = CreateSwatchButton(color, removableUserSwatchIndex: i);
+            Grid.SetRow(quickBtn, i / quickCols);
+            Grid.SetColumn(quickBtn, i % quickCols);
+            QuickUserSwatchesGrid.Children.Add(quickBtn);
+
+            var btn = CreateSwatchButton(color, removableUserSwatchIndex: i);
             Grid.SetRow(btn, i / cols);
             Grid.SetColumn(btn, i % cols);
             UserSwatchesGrid.Children.Add(btn);
         }
     }
 
-    private Button CreateSwatchButton(Color c)
+    private Button CreateSwatchButton(Color c, int? removableUserSwatchIndex = null)
     {
         var btn = new Button
         {
+            Style = Application.Current.Resources["StudioSwatchButtonStyle"] as Style,
             HorizontalAlignment = HorizontalAlignment.Stretch,
             VerticalAlignment = VerticalAlignment.Stretch,
             Padding = new Thickness(0),
             CornerRadius = new CornerRadius(4),
             Background = new SolidColorBrush(c),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(48, 0, 0, 0)),
             BorderThickness = new Thickness(1),
         };
-        ToolTipService.SetToolTip(btn, $"#{c.R:X2}{c.G:X2}{c.B:X2}");
+        string hex = $"#{c.R:X2}{c.G:X2}{c.B:X2}";
+        ToolTipService.SetToolTip(
+            btn,
+            removableUserSwatchIndex.HasValue
+                ? $"{hex} · 右键管理/删除"
+                : $"{hex} · 右键收藏/设背景色");
         btn.Click += (_, _) => _session.SetColor(c.R / 255f, c.G / 255f, c.B / 255f);
+
+        var menu = new MenuFlyout();
+        var setFgItem = new MenuFlyoutItem { Text = "设为前景色" };
+        setFgItem.Click += (_, _) => _session.SetColor(c.R / 255f, c.G / 255f, c.B / 255f);
+        menu.Items.Add(setFgItem);
+
+        var setBgItem = new MenuFlyoutItem { Text = "设为背景色" };
+        setBgItem.Click += (_, _) => _session.SetSecondaryColor(c.R / 255f, c.G / 255f, c.B / 255f);
+        menu.Items.Add(setBgItem);
+
+        menu.Items.Add(new MenuFlyoutSeparator());
+
+        if (removableUserSwatchIndex is int idx)
+        {
+            var removeItem = new MenuFlyoutItem { Text = "从常用色板删除" };
+            removeItem.Click += (_, _) => _session.RemoveUserSwatch(idx);
+            menu.Items.Add(removeItem);
+        }
+        else
+        {
+            var saveItem = new MenuFlyoutItem { Text = "收藏到常用色板" };
+            saveItem.Click += (_, _) => _session.AddUserSwatch([c.R / 255f, c.G / 255f, c.B / 255f, 1f]);
+            menu.Items.Add(saveItem);
+        }
+
+        btn.ContextFlyout = menu;
         return btn;
     }
 
-    private (uint PixelW, uint PixelH, float LogicalW, float LogicalH) MeasureCanvas()
+    private (uint PixelW, uint PixelH, float LogicalW, float LogicalH, float ScaleX, float ScaleY) MeasureCanvas()
     {
         float lw = (float)Math.Max(1.0, CanvasPanel.ActualWidth);
         float lh = (float)Math.Max(1.0, CanvasPanel.ActualHeight);
-        uint pw = (uint)Math.Max(1.0, Math.Round(lw * CanvasPanel.CompositionScaleX));
-        uint ph = (uint)Math.Max(1.0, Math.Round(lh * CanvasPanel.CompositionScaleY));
-        return (pw, ph, lw, lh);
+        float sx = MathF.Max(0.5f, CanvasPanel.CompositionScaleX);
+        float sy = MathF.Max(0.5f, CanvasPanel.CompositionScaleY);
+        uint pw = (uint)Math.Max(1.0, Math.Round(lw * sx));
+        uint ph = (uint)Math.Max(1.0, Math.Round(lh * sy));
+        return (pw, ph, lw, lh, sx, sy);
     }
 
     private void OnCanvasLoaded(object sender, RoutedEventArgs e)
     {
-        var (pw, ph, lw, lh) = MeasureCanvas();
-        _session.AttachSwapChainPanel(CanvasPanel, pw, ph, lw, lh);
+        var (pw, ph, lw, lh, sx, sy) = MeasureCanvas();
+        _session.AttachSwapChainPanel(CanvasPanel, pw, ph, lw, lh, sx, sy);
         if (_independentInput is null)
         {
             _independentInput = new IndependentCanvasInputService(CanvasPanel, DispatcherQueue, DrainIndependentInput);
@@ -872,9 +1014,9 @@ public sealed partial class MainWindow : Window
 
     private void UpdateCanvasSize()
     {
-        var (pw, ph, lw, lh) = MeasureCanvas();
-        if (_session.IsSurfaceAttached) _session.ResizeViewport(pw, ph, lw, lh);
-        else _session.AttachSwapChainPanel(CanvasPanel, pw, ph, lw, lh);
+        var (pw, ph, lw, lh, sx, sy) = MeasureCanvas();
+        if (_session.IsSurfaceAttached) _session.ResizeViewport(pw, ph, lw, lh, sx, sy);
+        else _session.AttachSwapChainPanel(CanvasPanel, pw, ph, lw, lh, sx, sy);
     }
 
     private static bool ToolShowsBrushRing(string tool) => tool is
@@ -1149,9 +1291,10 @@ public sealed partial class MainWindow : Window
             ToolRailBgChip.Background = bgBrush;
         }
 
-        if (snap.UserSwatches.Count != _lastUserSwatchesCount)
+        string userSig = string.Join(";", snap.UserSwatches.Select(c => c.Length >= 3 ? $"{c[0]:0.000},{c[1]:0.000},{c[2]:0.000}" : ""));
+        if (userSig != _lastUserSwatchesSignature)
         {
-            _lastUserSwatchesCount = snap.UserSwatches.Count;
+            _lastUserSwatchesSignature = userSig;
             RebuildUserSwatches(snap.UserSwatches);
         }
 
@@ -1168,7 +1311,7 @@ public sealed partial class MainWindow : Window
         RecentColorsGrid.Children.Clear();
         RecentColorsGrid.ColumnDefinitions.Clear();
         var items = recent.Where(c => c.Length >= 3).Take(8).ToList();
-        RecentColorsGrid.Visibility = items.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        RecentColorsSection.Visibility = items.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         if (items.Count == 0) return;
         for (int i = 0; i < 8; i++)
         {
@@ -1265,14 +1408,25 @@ public sealed partial class MainWindow : Window
         {
             RightDock.Width = Math.Clamp(layout.RightDockWidth, 220f, 380f);
         }
+        if (!_draggingBrushShelfResize && layout.BrushShelfHeight >= 70f)
+        {
+            BrushShelfScrollViewer.Height = Math.Clamp(layout.BrushShelfHeight, BrushCatalog.ShelfHeightMin, BrushCatalog.ShelfHeightMax);
+        }
 
         // Update menu checkmarks
         DockMenuLeft.IsChecked = layout.ShowLeftDock;
         DockMenuRight.IsChecked = layout.ShowRightDock;
-        ToolRailSideMenuItem.IsChecked = string.Equals(layout.ToolStripSide, "right", StringComparison.OrdinalIgnoreCase);
-        bool showStandaloneRail = _standaloneToolRailOverride ?? !layout.LeftDualColumns;
-        ShowStandaloneToolRailMenuItem.IsChecked = showStandaloneRail;
+        bool railRight = string.Equals(layout.ToolStripSide, "right", StringComparison.OrdinalIgnoreCase);
+        ToolRailSideMenuItem.IsChecked = railRight;
+        ShowStandaloneToolRailMenuItem.IsChecked = layout.ShowToolStrip;
         DeleteCustomWorkspaceItem.IsEnabled = !string.IsNullOrEmpty(layout.ActiveCustomWorkspace);
+
+        bool noCustomActive = string.IsNullOrEmpty(layout.ActiveCustomWorkspace);
+        PresetMenuSai2DualLeft.IsChecked = noCustomActive && string.Equals(layout.Preset, "sai2_dual_left", StringComparison.OrdinalIgnoreCase);
+        PresetMenuSai2Classic.IsChecked = noCustomActive && string.Equals(layout.Preset, "sai2_classic", StringComparison.OrdinalIgnoreCase);
+        PresetMenuCspDualLeft.IsChecked = noCustomActive && string.Equals(layout.Preset, "csp_dual_left", StringComparison.OrdinalIgnoreCase);
+        PresetMenuLeftHanded.IsChecked = noCustomActive && string.Equals(layout.Preset, "left_handed", StringComparison.OrdinalIgnoreCase);
+        PresetMenuMinimalFocus.IsChecked = noCustomActive && string.Equals(layout.Preset, "minimal_focus", StringComparison.OrdinalIgnoreCase);
 
         foreach (var p in layout.Panels)
         {
@@ -1309,10 +1463,84 @@ public sealed partial class MainWindow : Window
             }
         }
 
+        // Update title-bar quick layout switcher flyout
+        string qlSig = $"{layout.Preset}|{cwSig}|{layout.ShowToolStrip}|{layout.ToolStripSide}";
+        if (qlSig != _lastQuickLayoutSignature)
+        {
+            _lastQuickLayoutSignature = qlSig;
+            QuickLayoutFlyout.Items.Clear();
+            (string Id, string Label)[] presets =
+            [
+                ("sai2_dual_left", "SAI2 现代双左列 (推荐)"),
+                ("sai2_classic", "经典三栏工作台"),
+                ("csp_dual_left", "CSP 左双栏"),
+                ("left_handed", "左手画师镜像"),
+                ("minimal_focus", "极简专注画布"),
+            ];
+            foreach (var (id, label) in presets)
+            {
+                var pItem = new ToggleMenuFlyoutItem
+                {
+                    Text = label,
+                    Tag = id,
+                    IsChecked = noCustomActive && string.Equals(layout.Preset, id, StringComparison.OrdinalIgnoreCase),
+                };
+                pItem.Click += OnWorkspacePresetClick;
+                QuickLayoutFlyout.Items.Add(pItem);
+            }
+            if (layout.CustomWorkspaces.Count > 0)
+            {
+                QuickLayoutFlyout.Items.Add(new MenuFlyoutSeparator());
+                foreach (string name in layout.CustomWorkspaces)
+                {
+                    string captured = name;
+                    var cItem = new ToggleMenuFlyoutItem
+                    {
+                        Text = name,
+                        IsChecked = layout.ActiveCustomWorkspace == name,
+                    };
+                    cItem.Click += (_, _) => _session.ApplyCustomWorkspace(captured);
+                    QuickLayoutFlyout.Items.Add(cItem);
+                }
+            }
+            QuickLayoutFlyout.Items.Add(new MenuFlyoutSeparator());
+            var toggleRailItem = new ToggleMenuFlyoutItem
+            {
+                Text = "显示独立工具条",
+                IsChecked = layout.ShowToolStrip,
+            };
+            toggleRailItem.Click += OnToggleStandaloneToolRailClick;
+            QuickLayoutFlyout.Items.Add(toggleRailItem);
+
+            var railSideItem = new ToggleMenuFlyoutItem
+            {
+                Text = "工具条靠右",
+                IsChecked = railRight,
+            };
+            railSideItem.Click += OnToggleToolRailSideClick;
+            QuickLayoutFlyout.Items.Add(railSideItem);
+
+            QuickLayoutFlyout.Items.Add(new MenuFlyoutSeparator());
+            var saveItem = new MenuFlyoutItem { Text = "保存当前布局…" };
+            saveItem.Click += OnSaveCustomWorkspaceClick;
+            QuickLayoutFlyout.Items.Add(saveItem);
+
+            var deleteItem = new MenuFlyoutItem
+            {
+                Text = "删除当前自定义布局",
+                IsEnabled = !noCustomActive,
+            };
+            deleteItem.Click += OnDeleteCustomWorkspaceClick;
+            QuickLayoutFlyout.Items.Add(deleteItem);
+
+            var resetItem = new MenuFlyoutItem { Text = "重置默认布局" };
+            resetItem.Click += OnResetWorkspaceLayoutClick;
+            QuickLayoutFlyout.Items.Add(resetItem);
+        }
+
         // Compute structural signature to avoid unnecessary reparenting
         string outerSig = string.Join(",", layout.LeftOuterPanels);
-        bool railPref = _standaloneToolRailOverride ?? !layout.LeftDualColumns;
-        string sig = $"{layout.ToolStripSide}|{layout.ShowLeftDock}|{layout.ShowRightDock}|{layout.LeftDualColumns}|{outerSig}|{railPref}|{_focusMode}|" +
+        string sig = $"{layout.ToolStripSide}|{layout.ShowToolStrip}|{layout.ShowLeftDock}|{layout.ShowRightDock}|{layout.LeftDualColumns}|{outerSig}|{_focusMode}|" +
             string.Join(";", layout.Panels.Select(p => $"{p.Id}:{p.Side}:{p.Floating}:{p.Hidden}:{p.Collapsed}"));
 
         if (sig != _lastLayoutSignature && _draggingPanel is null)
@@ -1345,37 +1573,75 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private static bool ContainerMatchesOrder(Panel container, IReadOnlyList<StudioDockPanel> desired)
+    {
+        if (container.Children.Count != desired.Count)
+        {
+            return false;
+        }
+        for (int i = 0; i < desired.Count; i++)
+        {
+            if (!ReferenceEquals(container.Children[i], desired[i]))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void SyncContainerPanels(Panel container, IReadOnlyList<StudioDockPanel> desired)
+    {
+        if (ContainerMatchesOrder(container, desired))
+        {
+            return;
+        }
+
+        for (int i = container.Children.Count - 1; i >= 0; i--)
+        {
+            if (container.Children[i] is StudioDockPanel existing && !desired.Contains(existing))
+            {
+                DetachFromParent(existing);
+            }
+        }
+
+        // If ordering changed, clear only this container before re-adding in desired order.
+        if (!ContainerMatchesOrder(container, desired))
+        {
+            container.Children.Clear();
+            foreach (var p in desired)
+            {
+                if (p.Parent is not null || VisualTreeHelper.GetParent(p) is not null)
+                {
+                    DetachFromParent(p);
+                }
+                if (!container.Children.Contains(p))
+                {
+                    container.Children.Add(p);
+                }
+            }
+        }
+    }
+
     private void ApplyLayoutStructure(WorkspaceLayoutDto layout)
     {
-        // Tool rail side & Dual-Left inline tool fallback
+        // Tool rail side & inline tool matrix fallback
         bool railRight = string.Equals(layout.ToolStripSide, "right", StringComparison.OrdinalIgnoreCase);
-        bool showStandaloneRail = !_focusMode && (_standaloneToolRailOverride ?? !layout.LeftDualColumns);
+        bool showStandaloneRail = !_focusMode && layout.ShowToolStrip;
         ToolRail.Visibility = showStandaloneRail ? Visibility.Visible : Visibility.Collapsed;
         Grid.SetColumn(ToolRail, railRight ? 8 : 0);
         ToolRail.BorderThickness = railRight ? new Thickness(1, 0, 0, 0) : new Thickness(0, 0, 1, 0);
         InlineToolStrip.Visibility = showStandaloneRail ? Visibility.Collapsed : Visibility.Visible;
         CanvasQuickBar.Visibility = _focusMode ? Visibility.Collapsed : Visibility.Visible;
 
-        // Explicitly clear all dock/floating slots so panels are guaranteed detached even before Loaded
-        LeftOuterDockStack.Children.Clear();
-        LeftOuterLayersSlot.Children.Clear();
-        LeftDockStack.Children.Clear();
-        RightDockStack.Children.Clear();
-        LeftLayersSlot.Children.Clear();
-        RightLayersSlot.Children.Clear();
-        for (int i = FloatingOverlayCanvas.Children.Count - 1; i >= 0; i--)
-        {
-            if (FloatingOverlayCanvas.Children[i] is StudioDockPanel)
-            {
-                FloatingOverlayCanvas.Children.RemoveAt(i);
-            }
-        }
-        foreach (var panel in _panels.Values)
-        {
-            panel.Visibility = Visibility.Visible;
-            panel.Width = double.NaN;
-            panel.Height = double.NaN;
-        }
+        var desiredLeftOuter = new List<StudioDockPanel>();
+        var desiredLeftOuterLayers = new List<StudioDockPanel>();
+        var desiredLeft = new List<StudioDockPanel>();
+        var desiredLeftLayers = new List<StudioDockPanel>();
+        var desiredRight = new List<StudioDockPanel>();
+        var desiredRightLayers = new List<StudioDockPanel>();
+        var desiredFloating = new List<(StudioDockPanel Panel, PanelStateDto State)>();
+        var desiredHidden = new List<StudioDockPanel>();
+        var targetContainerByPanel = new Dictionary<StudioDockPanel, Panel>();
 
         int leftOuterDocked = 0;
         int leftDocked = 0;
@@ -1394,19 +1660,14 @@ public sealed partial class MainWindow : Window
 
             if (state.Hidden || (_focusMode && !state.Floating))
             {
-                panel.Visibility = Visibility.Collapsed;
+                desiredHidden.Add(panel);
                 continue;
             }
 
             if (state.Floating)
             {
-                FloatingOverlayCanvas.Children.Add(panel);
-                if (double.IsNaN(Canvas.GetLeft(panel))) Canvas.SetLeft(panel, 310);
-                if (double.IsNaN(Canvas.GetTop(panel))) Canvas.SetTop(panel, 48);
-                panel.Width = state.FloatingRect is { Width: > 0 } fr ? Math.Clamp(fr.Width, 216, 420) : 244;
-                panel.Height = state.Collapsed ? double.NaN : (state.FloatingRect is { Height: > 0 } frh ? Math.Clamp(frh.Height, 180, 720) : 340);
-                panel.BodyFillsHeight = state.Id == "layers" && !state.Collapsed;
-                Canvas.SetZIndex(panel, _nextFloatingZ++);
+                desiredFloating.Add((panel, state));
+                targetContainerByPanel[panel] = FloatingOverlayCanvas;
                 continue;
             }
 
@@ -1415,17 +1676,88 @@ public sealed partial class MainWindow : Window
             if (state.Id == "layers" && !state.Collapsed)
             {
                 panel.BodyFillsHeight = true;
-                if (isRight) { RightLayersSlot.Children.Add(panel); layersOnRight = true; rightDocked++; }
-                else if (isLeftOuter) { LeftOuterLayersSlot.Children.Add(panel); layersOnLeftOuter = true; leftOuterDocked++; }
-                else { LeftLayersSlot.Children.Add(panel); layersOnLeft = true; leftDocked++; }
+                if (isRight) { desiredRightLayers.Add(panel); targetContainerByPanel[panel] = RightLayersSlot; layersOnRight = true; rightDocked++; }
+                else if (isLeftOuter) { desiredLeftOuterLayers.Add(panel); targetContainerByPanel[panel] = LeftOuterLayersSlot; layersOnLeftOuter = true; leftOuterDocked++; }
+                else { desiredLeftLayers.Add(panel); targetContainerByPanel[panel] = LeftLayersSlot; layersOnLeft = true; leftDocked++; }
             }
             else
             {
                 panel.BodyFillsHeight = false;
-                if (isRight) { RightDockStack.Children.Add(panel); rightDocked++; }
-                else if (isLeftOuter) { LeftOuterDockStack.Children.Add(panel); leftOuterDocked++; }
-                else { LeftDockStack.Children.Add(panel); leftDocked++; }
+                if (isRight) { desiredRight.Add(panel); targetContainerByPanel[panel] = RightDockStack; rightDocked++; }
+                else if (isLeftOuter) { desiredLeftOuter.Add(panel); targetContainerByPanel[panel] = LeftOuterDockStack; leftOuterDocked++; }
+                else { desiredLeft.Add(panel); targetContainerByPanel[panel] = LeftDockStack; leftDocked++; }
             }
+        }
+
+        // First pass: detach only hidden panels or panels moving to a different container.
+        foreach (var panel in desiredHidden)
+        {
+            DetachFromParent(panel);
+            panel.Visibility = Visibility.Collapsed;
+        }
+        foreach (var (panel, target) in targetContainerByPanel)
+        {
+            var curParent = (panel.Parent as Panel) ?? (VisualTreeHelper.GetParent(panel) as Panel);
+            if (curParent is not null && !ReferenceEquals(curParent, target))
+            {
+                DetachFromParent(panel);
+            }
+        }
+
+        // Second pass: incrementally sync dock containers.
+        SyncContainerPanels(LeftOuterDockStack, desiredLeftOuter);
+        SyncContainerPanels(LeftOuterLayersSlot, desiredLeftOuterLayers);
+        SyncContainerPanels(LeftDockStack, desiredLeft);
+        SyncContainerPanels(LeftLayersSlot, desiredLeftLayers);
+        SyncContainerPanels(RightDockStack, desiredRight);
+        SyncContainerPanels(RightLayersSlot, desiredRightLayers);
+
+        foreach (var p in desiredLeftOuter.Concat(desiredLeftOuterLayers).Concat(desiredLeft).Concat(desiredLeftLayers).Concat(desiredRight).Concat(desiredRightLayers))
+        {
+            p.Visibility = Visibility.Visible;
+            p.Width = double.NaN;
+            p.Height = double.NaN;
+        }
+
+        // Sync floating panels incrementally without disturbing panels that are already floating.
+        var floatingSet = desiredFloating.Select(x => x.Panel).ToHashSet();
+        for (int i = FloatingOverlayCanvas.Children.Count - 1; i >= 0; i--)
+        {
+            if (FloatingOverlayCanvas.Children[i] is StudioDockPanel existing && !floatingSet.Contains(existing))
+            {
+                FloatingOverlayCanvas.Children.RemoveAt(i);
+            }
+        }
+        int floatIdx = 0;
+        foreach (var (panel, state) in desiredFloating)
+        {
+            if (!FloatingOverlayCanvas.Children.Contains(panel))
+            {
+                if (panel.Parent is not null || VisualTreeHelper.GetParent(panel) is not null)
+                {
+                    DetachFromParent(panel);
+                }
+                if (!FloatingOverlayCanvas.Children.Contains(panel))
+                {
+                    FloatingOverlayCanvas.Children.Add(panel);
+                }
+            }
+            panel.Visibility = Visibility.Visible;
+            if (state.FloatingRect is null)
+            {
+                double curLeft = Canvas.GetLeft(panel);
+                double curTop = Canvas.GetTop(panel);
+                if (double.IsNaN(curLeft) || double.IsNaN(curTop) || (curLeft == 0 && curTop == 0))
+                {
+                    Canvas.SetLeft(panel, 310 + floatIdx * 28);
+                    Canvas.SetTop(panel, 48 + floatIdx * 28);
+                }
+            }
+            panel.Width = state.FloatingRect is { Width: > 0 } fr ? Math.Clamp(fr.Width, 216, 420) : 244;
+            panel.Height = state.Collapsed ? double.NaN : (state.FloatingRect is { Height: > 0 } frh ? Math.Clamp(frh.Height, 180, 720) : 340);
+            panel.BodyFillsHeight = state.Id == "layers" && !state.Collapsed;
+            Canvas.SetZIndex(panel, _nextFloatingZ++);
+            floatIdx++;
         }
 
         // Update dock row heights so layers fills remaining space cleanly and respects split ratios
@@ -1502,6 +1834,14 @@ public sealed partial class MainWindow : Window
 
     private void DetachFromParent(FrameworkElement el)
     {
+        if (el.Parent is Panel directParent)
+        {
+            directParent.Children.Remove(el);
+        }
+        if (VisualTreeHelper.GetParent(el) is Panel visualParent && !ReferenceEquals(visualParent, el.Parent))
+        {
+            visualParent.Children.Remove(el);
+        }
         LeftOuterDockStack.Children.Remove(el);
         LeftOuterLayersSlot.Children.Remove(el);
         LeftDockStack.Children.Remove(el);
@@ -1531,7 +1871,10 @@ public sealed partial class MainWindow : Window
             panel.BodyFillsHeight = panel.PanelId == "layers" && !panel.IsCollapsed;
             panel.Width = Math.Clamp(panel.ActualWidth > 180 ? panel.ActualWidth : 244, 216, 360);
             panel.Height = panel.IsCollapsed ? double.NaN : Math.Clamp(panel.ActualHeight > 120 ? panel.ActualHeight : 320, 180, 620);
-            FloatingOverlayCanvas.Children.Add(panel);
+            if (!FloatingOverlayCanvas.Children.Contains(panel))
+            {
+                FloatingOverlayCanvas.Children.Add(panel);
+            }
             Canvas.SetZIndex(panel, _nextFloatingZ++);
         }
 
@@ -1548,19 +1891,25 @@ public sealed partial class MainWindow : Window
 
     private string ResolveDockDropTarget(double x, double width)
     {
+        double leftRailW = (ToolRail.Visibility == Visibility.Visible && Grid.GetColumn(ToolRail) == 0)
+            ? ToolRail.ActualWidth
+            : 0.0;
+        double rightRailW = (ToolRail.Visibility == Visibility.Visible && Grid.GetColumn(ToolRail) == 8)
+            ? ToolRail.ActualWidth
+            : 0.0;
         bool outerVisible = LeftOuterDock.Visibility == Visibility.Visible;
         if (outerVisible)
         {
-            double outerEdge = LeftOuterDock.ActualWidth + 46.0;
-            if (x <= 46) return "left_outer";
+            double outerEdge = leftRailW + LeftOuterDock.ActualWidth + 44.0;
+            if (x <= leftRailW + 44.0) return "left_outer";
             if (x <= outerEdge) return "left";
         }
         else
         {
-            if (x <= 32) return "left_outer";
-            if (x <= 76) return "left";
+            if (x <= leftRailW + 32.0) return "left_outer";
+            if (x <= leftRailW + 76.0) return "left";
         }
-        if (x >= width - 52) return "right";
+        if (x >= width - rightRailW - 52.0) return "right";
         return "";
     }
 
@@ -1574,16 +1923,23 @@ public sealed partial class MainWindow : Window
 
         double w = Math.Max(1.0, WorkspaceGrid.ActualWidth);
         string target = ResolveDockDropTarget(workspacePos.X, w);
+        string panelId = panel.PanelId;
         if (target == "left_outer")
         {
-            _lastLayoutSignature = "";
-            _session.DockPanelToLeftOuter(panel.PanelId);
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                _lastLayoutSignature = "";
+                _session.DockPanelToLeftOuter(panelId);
+            });
             return;
         }
         if (target is "left" or "right")
         {
-            _lastLayoutSignature = "";
-            _session.DockPanelToSide(panel.PanelId, target);
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                _lastLayoutSignature = "";
+                _session.DockPanelToSide(panelId, target);
+            });
             return;
         }
 
@@ -1592,9 +1948,12 @@ public sealed partial class MainWindow : Window
         float pw = (float)Math.Clamp(double.IsNaN(panel.Width) ? panel.ActualWidth : panel.Width, 216, 420);
         float ph = (float)Math.Clamp(double.IsNaN(panel.Height) ? panel.ActualHeight : panel.Height, 180, 720);
 
-        _lastLayoutSignature = "";
-        _session.SetPanelFloating(panel.PanelId, true);
-        _session.SetFloatingPanelRect(panel.PanelId, x, y, pw, ph);
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            _lastLayoutSignature = "";
+            _session.SetPanelFloating(panelId, true);
+            _session.SetFloatingPanelRect(panelId, x, y, pw, ph);
+        });
     }
 
     private void UpdateDraggedPanelPosition(StudioDockPanel panel, Point workspacePos)
@@ -1609,8 +1968,14 @@ public sealed partial class MainWindow : Window
     {
         double w = WorkspaceGrid.ActualWidth;
         double h = Math.Max(80, WorkspaceGrid.ActualHeight - 16);
+        double leftRailW = (ToolRail.Visibility == Visibility.Visible && Grid.GetColumn(ToolRail) == 0)
+            ? ToolRail.ActualWidth
+            : 0.0;
+        double rightRailW = (ToolRail.Visibility == Visibility.Visible && Grid.GetColumn(ToolRail) == 8)
+            ? ToolRail.ActualWidth
+            : 0.0;
         bool outerVisible = LeftOuterDock.Visibility == Visibility.Visible;
-        double outerX = outerVisible ? LeftOuterDock.ActualWidth : 0.0;
+        double outerX = outerVisible ? leftRailW + LeftOuterDock.ActualWidth : leftRailW;
         string target = ResolveDockDropTarget(workspacePos.X, w);
 
         bool nearLeftOuter = target == "left_outer";
@@ -1621,7 +1986,7 @@ public sealed partial class MainWindow : Window
         if (nearLeftOuter)
         {
             LeftOuterDropHint.Height = h;
-            Canvas.SetLeft(LeftOuterDropHint, 4);
+            Canvas.SetLeft(LeftOuterDropHint, leftRailW + 4);
             Canvas.SetTop(LeftOuterDropHint, 8);
         }
 
@@ -1629,7 +1994,7 @@ public sealed partial class MainWindow : Window
         if (nearLeft)
         {
             LeftDropHint.Height = h;
-            Canvas.SetLeft(LeftDropHint, outerVisible ? outerX + 6 : 36);
+            Canvas.SetLeft(LeftDropHint, outerVisible ? outerX + 6 : leftRailW + 36);
             Canvas.SetTop(LeftDropHint, 8);
         }
 
@@ -1637,7 +2002,7 @@ public sealed partial class MainWindow : Window
         if (nearRight)
         {
             RightDropHint.Height = h;
-            Canvas.SetLeft(RightDropHint, Math.Max(6, w - 46));
+            Canvas.SetLeft(RightDropHint, Math.Max(6, w - rightRailW - 46));
             Canvas.SetTop(RightDropHint, 8);
         }
     }
@@ -1650,21 +2015,29 @@ public sealed partial class MainWindow : Window
     }
 
     // Dock resize splitters
+    private bool IsSplitterDragging(object sender) =>
+        ReferenceEquals(sender, LeftOuterDockSplitter) ? _draggingLeftOuterSplitter :
+        ReferenceEquals(sender, LeftOuterVerticalSplitter) ? _draggingLeftOuterVSplitter :
+        ReferenceEquals(sender, LeftDockSplitter) ? _draggingLeftSplitter :
+        ReferenceEquals(sender, RightDockSplitter) ? _draggingRightSplitter :
+        ReferenceEquals(sender, LeftVerticalSplitter) ? _draggingLeftVSplitter :
+        ReferenceEquals(sender, RightVerticalSplitter) && _draggingRightVSplitter;
+
     private void OnSplitterPointerEntered(object sender, PointerRoutedEventArgs e)
     {
-        if (sender is Border b && Application.Current.Resources.TryGetValue("AccentFillColorDefaultBrush", out object? br) && br is Brush brush)
+        if (sender is Panel p && Application.Current.Resources.TryGetValue("AccentFillColorDefaultBrush", out object? br) && br is Brush brush)
         {
-            b.Background = brush;
-            b.Opacity = 0.45;
+            p.Background = brush;
+            p.Opacity = 0.45;
         }
     }
 
     private void OnSplitterPointerExited(object sender, PointerRoutedEventArgs e)
     {
-        if (!_draggingLeftOuterSplitter && !_draggingLeftSplitter && !_draggingRightSplitter && sender is Border b)
+        if (!IsSplitterDragging(sender) && sender is Panel p)
         {
-            b.Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
-            b.Opacity = 1.0;
+            p.Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
+            p.Opacity = 1.0;
         }
     }
 
@@ -1986,12 +2359,34 @@ public sealed partial class MainWindow : Window
         ToolSelectionEraser.IsChecked = tool == "selection_eraser";
         foreach (var (tag, btn) in _inlineToolButtons)
         {
-            btn.IsChecked = tag == tool;
+            btn.IsChecked = tag == "brush" ? IsInlineBrushFamilyTool(tool) : tag == tool;
+        }
+        bool isVector = tool.StartsWith("vector_", StringComparison.Ordinal);
+        Brush activeBg = isVector
+            ? (LookupStudioBrush("StudioTileActiveBg") ?? new SolidColorBrush(Colors.Transparent))
+            : new SolidColorBrush(Colors.Transparent);
+        Brush activeBorder = isVector
+            ? (LookupStudioBrush("StudioTileActiveBorder") ?? new SolidColorBrush(Colors.Transparent))
+            : new SolidColorBrush(Colors.Transparent);
+        Thickness borderThick = isVector ? new Thickness(1) : new Thickness(0);
+        ToolVectorMenuButton.Background = activeBg;
+        ToolVectorMenuButton.BorderBrush = activeBorder;
+        ToolVectorMenuButton.BorderThickness = borderThick;
+        if (_inlineVectorButton is not null)
+        {
+            _inlineVectorButton.Background = activeBg;
+            _inlineVectorButton.BorderBrush = activeBorder;
+            _inlineVectorButton.BorderThickness = borderThick;
         }
     }
 
     private void SyncBrushControls(StudioSnapshot snap)
     {
+        if (IsInlineBrushFamilyTool(snap.Tool))
+        {
+            _lastInlineBrushTool = snap.Tool;
+            _lastInlineBrushCustomPresetId = snap.ActiveCustomPresetId;
+        }
         _currentBrushRadius = Math.Clamp(snap.BrushRadius, 0.5f, 256f);
         float diameter = Math.Clamp(_currentBrushRadius * 2f, 1f, 512f);
         BrushSizeSlider.Value = diameter;
@@ -2166,24 +2561,57 @@ public sealed partial class MainWindow : Window
             ActiveBrushIconHost.Content = StudioIcons.CreateBrushBadge(iconKey, iconFamily, effectiveDark, 22);
         }
 
-        // Auto-sync shelf tab on external preset change
+        var tabs = ResolveBrushShelfTabs(snap);
+        if (_selectNewestBrushTabOnNextSync)
+        {
+            var created = tabs.FirstOrDefault(t => !_knownBrushTabIds.Contains(t.Id));
+            if (created is not null)
+            {
+                _activeBrushShelfTab = created.Id;
+                _selectNewestBrushTabOnNextSync = false;
+            }
+        }
+        _knownBrushTabIds = tabs.Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
+        if (!tabs.Any(t => t.Id == _activeBrushShelfTab) && tabs.Count > 0)
+        {
+            _activeBrushShelfTab = tabs[0].Id;
+        }
+
+        // Auto-sync shelf tab on external preset change without pulling user away from mixed/custom tabs
         if (snap.ActiveCustomPresetId != _lastSyncedCustomPreset)
         {
             _lastSyncedCustomPreset = snap.ActiveCustomPresetId;
-            if (!string.IsNullOrEmpty(snap.ActiveCustomPresetId)) _activeBrushShelfTab = BrushCatalog.CustomTabKey;
+            if (!string.IsNullOrEmpty(snap.ActiveCustomPresetId) &&
+                !TabContainsPreset(snap, _activeBrushShelfTab, isBuiltin: false, snap.ActiveCustomPresetId))
+            {
+                var target = tabs.FirstOrDefault(t => t.Id == BrushCatalog.CustomTabKey && TabContainsPreset(snap, t.Id, isBuiltin: false, snap.ActiveCustomPresetId))
+                    ?? tabs.FirstOrDefault(t => TabContainsPreset(snap, t.Id, isBuiltin: false, snap.ActiveCustomPresetId));
+                if (target is not null) _activeBrushShelfTab = target.Id;
+            }
         }
         if (snap.ActiveBuiltinPresetId != _lastSyncedBuiltinPreset)
         {
             _lastSyncedBuiltinPreset = snap.ActiveBuiltinPresetId;
-            if (BrushCatalog.FindTabForPreset(snap.ActiveBuiltinPresetId) is { } tab &&
-                (BrushCatalog.FindGroup(_activeBrushShelfTab)?.Presets.Any(p => p.Id == snap.ActiveBuiltinPresetId) != true))
+            if (!string.IsNullOrEmpty(snap.ActiveBuiltinPresetId) &&
+                !TabContainsPreset(snap, _activeBrushShelfTab, isBuiltin: true, snap.ActiveBuiltinPresetId))
             {
-                _activeBrushShelfTab = tab;
+                var target = tabs.FirstOrDefault(t => TabContainsPreset(snap, t.Id, isBuiltin: true, snap.ActiveBuiltinPresetId));
+                if (target is not null) _activeBrushShelfTab = target.Id;
             }
         }
 
-        UpdateBrushShelfTabButtons();
-        string shelfSig = $"{effectiveDark}|{_activeBrushShelfTab}|{snap.ActiveBuiltinPresetId}|{snap.ActiveCustomPresetId}|" +
+        AddBrushShelfTabBtn.IsEnabled = tabs.Count < BrushCatalog.MaxTabs;
+        string tabsSig = $"{effectiveDark}|{_activeBrushShelfTab}|" + string.Join(";", tabs.Select(t => $"{t.Id}:{t.Name}"));
+        if (tabsSig != _lastBrushShelfTabsSignature)
+        {
+            _lastBrushShelfTabsSignature = tabsSig;
+            RebuildBrushShelfTabs(tabs);
+        }
+        string slotSig = snap.BrushShelfSlots.TryGetValue(_activeBrushShelfTab, out var activeSlots)
+            ? string.Join(",", activeSlots.Select(s => s ?? "_"))
+            : "";
+        string shelfSig = $"{effectiveDark}|{_activeBrushShelfTab}|{_brushShelfCols}|{_brushShelfVisibleRows}|{snap.ActiveBuiltinPresetId}|{snap.ActiveCustomPresetId}|{slotSig}|" +
+            string.Join(",", tabs.Select(t => $"{t.Id}:{t.Name}")) + "|" +
             string.Join(";", snap.CustomPresets.Select(p => $"{p.Id}:{p.Name}:{p.Group}:{p.Radius:0.#}:{p.BinaryMode}:{p.SortOrder}"));
         if (shelfSig != _lastBrushShelfSignature)
         {
@@ -2199,73 +2627,406 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void UpdateBrushShelfTabButtons()
+    private static List<BrushShelfTabDto> ResolveBrushShelfTabs(StudioSnapshot snap)
     {
-        ShelfTabClassic.IsChecked = _activeBrushShelfTab == "classic";
-        ShelfTabSketch.IsChecked = _activeBrushShelfTab == "sketch";
-        ShelfTabWatercolor.IsChecked = _activeBrushShelfTab == "watercolor";
-        ShelfTabImpasto.IsChecked = _activeBrushShelfTab == "impasto";
-        ShelfTabEffects.IsChecked = _activeBrushShelfTab == "effects";
-        ShelfTabCustom.IsChecked = _activeBrushShelfTab == BrushCatalog.CustomTabKey;
+        if (snap.BrushShelfTabs is { Count: > 0 }) return snap.BrushShelfTabs;
+        return BrushCatalog.DefaultTabs
+            .Select(t => new BrushShelfTabDto { Id = t.Id, Name = t.Name })
+            .ToList();
+    }
+
+    private static List<string?> ResolveSlotsForTab(StudioSnapshot snap, string tabKey)
+    {
+        if (snap.BrushShelfSlots.TryGetValue(tabKey, out var savedSlots) && savedSlots is not null)
+        {
+            return savedSlots;
+        }
+        if (tabKey == BrushCatalog.CustomTabKey)
+        {
+            return snap.CustomPresets.Select(p => (string?)p.Id).ToList();
+        }
+        if (BrushCatalog.FindGroup(tabKey) is { } grp)
+        {
+            return grp.Presets.Select(p => (string?)p.Id).ToList();
+        }
+        return [];
+    }
+
+    private static bool TabContainsPreset(StudioSnapshot snap, string tabKey, bool isBuiltin, string presetId)
+    {
+        foreach (string? raw in ResolveSlotsForTab(snap, tabKey))
+        {
+            if (raw is null) continue;
+            var (entryIsBuiltin, entryId) = BrushCatalog.ParseBrushSlotRef(tabKey, raw);
+            if (entryIsBuiltin == isBuiltin && entryId == presetId) return true;
+        }
+        return false;
+    }
+
+    private void OnBrushShelfTabsWheelChanged(object sender, PointerRoutedEventArgs e)
+    {
+        int delta = e.GetCurrentPoint(BrushShelfTabsScrollViewer).Properties.MouseWheelDelta;
+        if (delta == 0) return;
+        double target = Math.Max(0.0, BrushShelfTabsScrollViewer.HorizontalOffset - delta * 0.5);
+        BrushShelfTabsScrollViewer.ChangeView(target, null, null, false);
+        e.Handled = true;
+    }
+
+    private void RebuildBrushShelfTabs(List<BrushShelfTabDto> tabs)
+    {
+        BrushShelfTabsPanel.Children.Clear();
+        var softStyle = Application.Current.Resources.TryGetValue("StudioSoftToggleStyle", out object? st) && st is Style s ? s : null;
+        var dropBorder = Application.Current.Resources.TryGetValue("AccentFillColorDefaultBrush", out object? ab) && ab is Brush accentBrush
+            ? accentBrush
+            : LookupStudioBrush("StudioBorderBrush");
+        bool canDelete = tabs.Count > 1;
+
+        for (int i = 0; i < tabs.Count; i++)
+        {
+            var tab = tabs[i];
+            int idx = i;
+            bool active = _activeBrushShelfTab == tab.Id;
+
+            var ctx = new MenuFlyout();
+            var renameItem = new MenuFlyoutItem { Text = "重命名…" };
+            renameItem.Click += async (_, _) =>
+            {
+                string? next = await TextInputDialog.ShowTextAsync(RootGrid.XamlRoot, "重命名笔刷标签页", "标签页名称", tab.Name);
+                if (!string.IsNullOrWhiteSpace(next)) _session.RenameBrushShelfTab(tab.Id, next.Trim());
+            };
+            var leftItem = new MenuFlyoutItem { Text = "左移", IsEnabled = idx > 0 };
+            leftItem.Click += (_, _) => _session.ReorderBrushShelfTab(tab.Id, -1);
+            var rightItem = new MenuFlyoutItem { Text = "右移", IsEnabled = idx + 1 < tabs.Count };
+            rightItem.Click += (_, _) => _session.ReorderBrushShelfTab(tab.Id, 1);
+            var compactItem = new MenuFlyoutItem { Text = "紧缩空位" };
+            compactItem.Click += (_, _) => _session.CompactBrushShelfTab(tab.Id);
+            var resetTabItem = new MenuFlyoutItem { Text = "重置/清空此页" };
+            resetTabItem.Click += (_, _) => _session.ResetBrushShelfTab(tab.Id);
+            var deleteItem = new MenuFlyoutItem { Text = "删除此标签页", IsEnabled = canDelete };
+            deleteItem.Click += (_, _) => _session.DeleteBrushShelfTab(tab.Id);
+            var addTabItem = new MenuFlyoutItem { Text = "新建标签页…", IsEnabled = tabs.Count < BrushCatalog.MaxTabs };
+            addTabItem.Click += OnAddBrushShelfTabClick;
+            var resetAllItem = new MenuFlyoutItem { Text = "恢复默认全部标签页" };
+            resetAllItem.Click += OnResetAllBrushShelfTabsClick;
+
+            ctx.Items.Add(renameItem);
+            ctx.Items.Add(leftItem);
+            ctx.Items.Add(rightItem);
+            ctx.Items.Add(new MenuFlyoutSeparator());
+            ctx.Items.Add(compactItem);
+            ctx.Items.Add(resetTabItem);
+            ctx.Items.Add(new MenuFlyoutSeparator());
+            ctx.Items.Add(addTabItem);
+            ctx.Items.Add(deleteItem);
+            ctx.Items.Add(resetAllItem);
+
+            var btn = new ToggleButton
+            {
+                Style = softStyle,
+                Content = tab.Name,
+                Tag = tab.Id,
+                FontSize = 10.5,
+                Padding = new Thickness(7, 2, 7, 2),
+                CornerRadius = new CornerRadius(4),
+                MinWidth = 0,
+                IsChecked = active,
+                AllowDrop = true,
+                ContextFlyout = ctx,
+            };
+            ToolTipService.SetToolTip(btn, $"{tab.Name} · 右键管理，可拖入笔刷");
+            btn.Click += OnBrushShelfTabClick;
+            btn.DragOver += (_, e) =>
+            {
+                if (!string.IsNullOrEmpty(_draggingBrushShelfRef) && _draggingBrushShelfTab != tab.Id)
+                {
+                    e.AcceptedOperation = DataPackageOperation.Copy;
+                    btn.BorderBrush = dropBorder;
+                    btn.BorderThickness = new Thickness(1.5);
+                }
+                else
+                {
+                    e.AcceptedOperation = DataPackageOperation.None;
+                }
+            };
+            btn.DragLeave += (_, _) =>
+            {
+                btn.BorderBrush = null;
+                btn.BorderThickness = new Thickness(0);
+            };
+            btn.Drop += (_, _) =>
+            {
+                btn.BorderBrush = null;
+                btn.BorderThickness = new Thickness(0);
+                if (!string.IsNullOrEmpty(_draggingBrushShelfRef) && _draggingBrushShelfTab != tab.Id)
+                {
+                    string bref = _draggingBrushShelfRef;
+                    _draggingBrushShelfTab = "";
+                    _draggingBrushShelfFromSlot = -1;
+                    _draggingBrushShelfRef = "";
+                    _session.AddBrushToShelfTab(tab.Id, bref);
+                }
+            };
+            BrushShelfTabsPanel.Children.Add(btn);
+        }
+    }
+
+    private async void OnAddBrushShelfTabClick(object sender, RoutedEventArgs e)
+    {
+        string? name = await TextInputDialog.ShowTextAsync(RootGrid.XamlRoot, "新建笔刷标签页", "标签页名称", "");
+        if (!string.IsNullOrWhiteSpace(name))
+        {
+            _selectNewestBrushTabOnNextSync = true;
+            _session.CreateBrushShelfTab(name.Trim());
+        }
+    }
+
+    private void OnResetAllBrushShelfTabsClick(object sender, RoutedEventArgs e) =>
+        _session.ResetAllBrushShelfTabs();
+
+    private void OnBrushShelfScrollSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        double innerW = Math.Max(0.0, BrushShelfScrollViewer.ActualWidth - 14.0);
+        int cols = BrushCatalog.ComputeAdaptiveColumns(innerW);
+        int visibleRows = Math.Max(1, (int)Math.Ceiling((BrushShelfScrollViewer.ActualHeight + BrushCatalog.GridGap) / (BrushCatalog.CellHeight + BrushCatalog.GridGap)));
+        if (cols != _brushShelfCols || visibleRows != _brushShelfVisibleRows)
+        {
+            _brushShelfCols = cols;
+            _brushShelfVisibleRows = visibleRows;
+            _lastBrushShelfSignature = "";
+            if (!_brushShelfRebuildQueued && _snapshot is not null)
+            {
+                _brushShelfRebuildQueued = true;
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    _brushShelfRebuildQueued = false;
+                    if (_snapshot is not null)
+                    {
+                        bool effectiveDark = _snapshot.ThemeMode == "system" ? !IsSystemLightTheme() : _snapshot.DarkTheme;
+                        RebuildBrushShelf(_snapshot, effectiveDark);
+                    }
+                });
+            }
+        }
+    }
+
+    private void OnBrushShelfResizePointerEntered(object sender, PointerRoutedEventArgs e)
+    {
+        if (Application.Current.Resources.TryGetValue("AccentFillColorDefaultBrush", out object? br) && br is Brush accent)
+        {
+            BrushShelfResizePill.Background = accent;
+            BrushShelfResizePill.Opacity = 0.9;
+        }
+    }
+
+    private void OnBrushShelfResizePointerExited(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_draggingBrushShelfResize)
+        {
+            BrushShelfResizePill.Background = LookupStudioBrush("StudioBorderBrush");
+            BrushShelfResizePill.Opacity = 0.85;
+        }
+    }
+
+    private void OnBrushShelfResizePressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (!BrushShelfResizeHandle.CapturePointer(e.Pointer)) return;
+        _draggingBrushShelfResize = true;
+        _brushShelfResizeStartY = e.GetCurrentPoint(LeftDockGrid).Position.Y;
+        _brushShelfResizeStartHeight = BrushShelfScrollViewer.ActualHeight;
+        e.Handled = true;
+    }
+
+    private void OnBrushShelfResizeMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_draggingBrushShelfResize) return;
+        double dy = e.GetCurrentPoint(LeftDockGrid).Position.Y - _brushShelfResizeStartY;
+        BrushShelfScrollViewer.Height = Math.Clamp(_brushShelfResizeStartHeight + dy, BrushCatalog.ShelfHeightMin, BrushCatalog.ShelfHeightMax);
+        e.Handled = true;
+    }
+
+    private void OnBrushShelfResizeReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_draggingBrushShelfResize) return;
+        _draggingBrushShelfResize = false;
+        BrushShelfResizeHandle.ReleasePointerCapture(e.Pointer);
+        BrushShelfResizePill.Background = LookupStudioBrush("StudioBorderBrush");
+        BrushShelfResizePill.Opacity = 0.85;
+        _session.SetBrushShelfHeight((float)BrushShelfScrollViewer.Height);
+        e.Handled = true;
+    }
+
+    private void OnBrushShelfResizeDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+    {
+        BrushShelfScrollViewer.Height = BrushCatalog.ShelfHeightDefault;
+        _session.SetBrushShelfHeight((float)BrushCatalog.ShelfHeightDefault);
+        e.Handled = true;
     }
 
     private void RebuildBrushShelf(StudioSnapshot snap, bool isDark)
     {
-        bool isCustom = _activeBrushShelfTab == BrushCatalog.CustomTabKey;
-        BrushShelfGrid.Visibility = isCustom ? Visibility.Collapsed : Visibility.Visible;
-        CustomPresetsPanel.Visibility = isCustom ? Visibility.Visible : Visibility.Collapsed;
+        string tabKey = _activeBrushShelfTab;
+        bool isCustom = tabKey == BrushCatalog.CustomTabKey;
+        var resolvedSlots = ResolveSlotsForTab(snap, tabKey);
+        int occupiedCount = 0;
+        foreach (string? raw in resolvedSlots)
+        {
+            if (raw is null) continue;
+            var (entryIsBuiltin, entryId) = BrushCatalog.ParseBrushSlotRef(tabKey, raw);
+            if (entryIsBuiltin ? BrushCatalog.FindById(entryId) is not null : snap.CustomPresets.Any(p => p.Id == entryId))
+            {
+                occupiedCount++;
+            }
+        }
+        BrushShelfGrid.Visibility = Visibility.Visible;
+        if (occupiedCount == 0)
+        {
+            CustomPresetsEmptyHint.Text = isCustom
+                ? "暂无自定义预设。点击上方 + 或右键空格保存，或用 ⋯ 导入笔刷包。"
+                : !BrushCatalog.IsBuiltinTabId(tabKey)
+                    ? "此分类暂无笔刷。右键空格可放入内置/自定义笔刷，或保存当前笔刷至此分类。"
+                    : "此分类当前为空。右键空格可添加笔刷，或重置排列。";
+            CustomPresetsEmptyHint.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            CustomPresetsEmptyHint.Visibility = Visibility.Collapsed;
+        }
 
         var softStyle = Application.Current.Resources.TryGetValue("StudioSoftToggleStyle", out object? st) && st is Style s ? s : null;
         var tileBg = LookupStudioBrush("StudioTileBg");
         var tileBorder = LookupStudioBrush("StudioBorderBrush");
+        var emptyBg = new SolidColorBrush(isDark ? Color.FromArgb(24, 255, 255, 255) : Color.FromArgb(14, 0, 0, 0));
+        var emptyBorder = new SolidColorBrush(isDark ? Color.FromArgb(30, 255, 255, 255) : Color.FromArgb(26, 0, 0, 0));
+        var dropBorder = Application.Current.Resources.TryGetValue("AccentFillColorDefaultBrush", out object? ab) && ab is Brush accentBrush
+            ? accentBrush
+            : tileBorder;
 
-        FrameworkElement BuildTileContent(string iconKey, string family, string title, string subtitle, bool active)
+        int cols = Math.Max(2, _brushShelfCols);
+        double shelfHeight = BrushShelfScrollViewer.Height > 0 ? BrushShelfScrollViewer.Height : BrushCatalog.ShelfHeightDefault;
+        int displaySlots = BrushCatalog.ComputeDisplaySlotCount(resolvedSlots.Count, cols, shelfHeight);
+        int rows = (displaySlots + cols - 1) / cols;
+
+        BrushShelfGrid.Children.Clear();
+        BrushShelfGrid.ColumnDefinitions.Clear();
+        BrushShelfGrid.RowDefinitions.Clear();
+        for (int c = 0; c < cols; c++)
         {
-            var grid = new Grid { ColumnSpacing = 6 };
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-            var badge = StudioIcons.CreateBrushBadge(iconKey, family, isDark, 22);
-            grid.Children.Add(badge);
-
-            var textStack = new StackPanel { Spacing = 0, VerticalAlignment = VerticalAlignment.Center };
-            textStack.Children.Add(new TextBlock
-            {
-                Text = title,
-                FontSize = 11,
-                FontWeight = active ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                LineHeight = 13,
-            });
-            textStack.Children.Add(new TextBlock
-            {
-                Text = subtitle,
-                FontSize = 9.5,
-                Opacity = 0.58,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                LineHeight = 11,
-            });
-            Grid.SetColumn(textStack, 1);
-            grid.Children.Add(textStack);
-            return grid;
+            BrushShelfGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        }
+        for (int r = 0; r < rows; r++)
+        {
+            BrushShelfGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(BrushCatalog.CellHeight) });
         }
 
-        if (!isCustom)
+        FrameworkElement BuildSai2CellContent(string iconKey, string family, string title, bool active)
         {
-            BrushShelfGrid.Children.Clear();
-            BrushShelfGrid.ColumnDefinitions.Clear();
-            BrushShelfGrid.RowDefinitions.Clear();
-            var group = BrushCatalog.FindGroup(_activeBrushShelfTab) ?? BrushCatalog.Groups[0];
-            BrushShelfGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            BrushShelfGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            int rows = (group.Presets.Length + 1) / 2;
-            for (int r = 0; r < rows; r++) BrushShelfGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-            for (int i = 0; i < group.Presets.Length; i++)
+            var cell = new Grid();
+            cell.Children.Add(new TextBlock
             {
-                var entry = group.Presets[i];
-                bool active = snap.ActiveCustomPresetId is null && snap.ActiveBuiltinPresetId == entry.Id;
-                string capturedId = entry.Id;
+                Text = title,
+                FontSize = 10.5,
+                FontWeight = active ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                MaxLines = 1,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(1, 0, 1, 0),
+            });
+            var badge = StudioIcons.CreateBrushBadge(iconKey, family, isDark, 18);
+            badge.HorizontalAlignment = HorizontalAlignment.Right;
+            badge.VerticalAlignment = VerticalAlignment.Bottom;
+            cell.Children.Add(badge);
+            return cell;
+        }
+
+        void AppendLayoutMenuItems(MenuFlyout menu, bool includeInsertBefore, int slotIdx, bool canRemoveBlank)
+        {
+            if (menu.Items.Count > 0) menu.Items.Add(new MenuFlyoutSeparator());
+            if (includeInsertBefore)
+            {
+                var ins = new MenuFlyoutItem { Text = "在此前插入空位" };
+                ins.Click += (_, _) => _session.InsertBrushShelfBlankSlot(tabKey, slotIdx);
+                menu.Items.Add(ins);
+            }
+            if (canRemoveBlank)
+            {
+                var rem = new MenuFlyoutItem { Text = "移除此空位" };
+                rem.Click += (_, _) => _session.RemoveBrushShelfBlankSlot(tabKey, slotIdx);
+                menu.Items.Add(rem);
+            }
+            var compact = new MenuFlyoutItem { Text = "紧缩空位" };
+            compact.Click += (_, _) => _session.CompactBrushShelfTab(tabKey);
+            var reset = new MenuFlyoutItem { Text = "重置排列" };
+            reset.Click += (_, _) => _session.ResetBrushShelfTab(tabKey);
+            menu.Items.Add(compact);
+            menu.Items.Add(reset);
+        }
+
+        void WireDropTarget(FrameworkElement target, int targetSlot, Action<bool> setHighlight)
+        {
+            target.AllowDrop = true;
+            target.DragOver += (_, e) =>
+            {
+                if (_draggingBrushShelfTab == tabKey && _draggingBrushShelfFromSlot >= 0 && _draggingBrushShelfFromSlot != targetSlot)
+                {
+                    e.AcceptedOperation = DataPackageOperation.Move;
+                    setHighlight(true);
+                }
+                else
+                {
+                    e.AcceptedOperation = DataPackageOperation.None;
+                }
+            };
+            target.DragLeave += (_, _) => setHighlight(false);
+            target.Drop += (_, e) =>
+            {
+                setHighlight(false);
+                if (_draggingBrushShelfTab == tabKey && _draggingBrushShelfFromSlot >= 0 && _draggingBrushShelfFromSlot != targetSlot)
+                {
+                    int fromSlot = _draggingBrushShelfFromSlot;
+                    _draggingBrushShelfTab = "";
+                    _draggingBrushShelfFromSlot = -1;
+                    _session.MoveBrushShelfSlot(tabKey, fromSlot, targetSlot);
+                }
+            };
+        }
+
+        for (int slotIdx = 0; slotIdx < displaySlots; slotIdx++)
+        {
+            int capturedSlot = slotIdx;
+            string? slotRaw = slotIdx < resolvedSlots.Count ? resolvedSlots[slotIdx] : null;
+            BuiltinBrushEntry? builtinEntry = null;
+            CustomBrushPresetDto? customEntry = null;
+            if (slotRaw is not null)
+            {
+                var (isBuiltinRef, refId) = BrushCatalog.ParseBrushSlotRef(tabKey, slotRaw);
+                if (isBuiltinRef)
+                    builtinEntry = BrushCatalog.FindById(refId);
+                else
+                    customEntry = snap.CustomPresets.FirstOrDefault(p => p.Id == refId);
+            }
+            var allTabs = ResolveBrushShelfTabs(snap);
+
+            void AppendQuickAddSubmenu(MenuFlyout menu, string brushRef)
+            {
+                var others = allTabs.Where(t => t.Id != tabKey).ToList();
+                if (others.Count == 0) return;
+                var addSub = new MenuFlyoutSubItem { Text = "添加到标签页" };
+                foreach (var targetTab in others)
+                {
+                    var item = new MenuFlyoutItem { Text = targetTab.Name };
+                    string tid = targetTab.Id;
+                    item.Click += (_, _) => _session.AddBrushToShelfTab(tid, brushRef);
+                    addSub.Items.Add(item);
+                }
+                menu.Items.Add(addSub);
+            }
+
+            if (builtinEntry is not null)
+            {
+                bool active = snap.ActiveCustomPresetId is null && snap.ActiveBuiltinPresetId == builtinEntry.Id;
+                string capturedId = builtinEntry.Id;
+                string brushRef = BrushCatalog.FormatBrushRef(true, capturedId);
                 var ctx = new MenuFlyout();
                 var saveItem = new MenuFlyoutItem { Text = "存为自定义预设…" };
                 saveItem.Click += OnSaveBrushPresetClick;
@@ -2273,6 +3034,12 @@ public sealed partial class MainWindow : Window
                 resetItem.Click += OnResetBrushClick;
                 ctx.Items.Add(saveItem);
                 ctx.Items.Add(resetItem);
+                ctx.Items.Add(new MenuFlyoutSeparator());
+                AppendQuickAddSubmenu(ctx, brushRef);
+                var removeFromTab = new MenuFlyoutItem { Text = "从此标签页移出" };
+                removeFromTab.Click += (_, _) => _session.RemoveBrushFromShelfTab(tabKey, capturedSlot);
+                ctx.Items.Add(removeFromTab);
+                AppendLayoutMenuItems(ctx, includeInsertBefore: true, capturedSlot, canRemoveBlank: false);
 
                 var btn = new ToggleButton
                 {
@@ -2280,80 +3047,162 @@ public sealed partial class MainWindow : Window
                     Background = tileBg,
                     BorderBrush = tileBorder,
                     BorderThickness = new Thickness(1),
-                    Content = BuildTileContent(entry.IconKey, entry.Family, entry.Name, entry.Trait, active),
+                    Content = BuildSai2CellContent(builtinEntry.IconKey, builtinEntry.Family, builtinEntry.Name, active),
                     IsChecked = active,
                     HorizontalAlignment = HorizontalAlignment.Stretch,
-                    HorizontalContentAlignment = HorizontalAlignment.Left,
-                    Padding = new Thickness(5, 5, 6, 5),
+                    VerticalAlignment = VerticalAlignment.Stretch,
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                    VerticalContentAlignment = VerticalAlignment.Stretch,
+                    Padding = new Thickness(4, 3, 4, 3),
                     MinWidth = 0,
-                    CornerRadius = new CornerRadius(6),
+                    MinHeight = 0,
+                    CornerRadius = new CornerRadius(5),
                     ContextFlyout = ctx,
+                    CanDrag = true,
                 };
-                ToolTipService.SetToolTip(btn, $"{entry.Name} · {entry.Trait}");
+                ToolTipService.SetToolTip(btn, $"{builtinEntry.Name} · {builtinEntry.Trait}");
                 btn.Click += (_, _) => _session.SelectBuiltinBrushPreset(capturedId);
-                Grid.SetRow(btn, i / 2);
-                Grid.SetColumn(btn, i % 2);
+                btn.DragStarting += (_, e) =>
+                {
+                    _draggingBrushShelfTab = tabKey;
+                    _draggingBrushShelfFromSlot = capturedSlot;
+                    _draggingBrushShelfRef = brushRef;
+                    e.Data.RequestedOperation = DataPackageOperation.Move | DataPackageOperation.Copy;
+                    e.Data.SetText($"saier-brush-slot:{tabKey}:{capturedSlot}:{brushRef}");
+                };
+                btn.DropCompleted += (_, _) =>
+                {
+                    _draggingBrushShelfTab = "";
+                    _draggingBrushShelfFromSlot = -1;
+                    _draggingBrushShelfRef = "";
+                };
+                var normalBorder = tileBorder;
+                WireDropTarget(btn, capturedSlot, hi =>
+                {
+                    btn.BorderBrush = hi ? dropBorder : normalBorder;
+                    btn.BorderThickness = new Thickness(hi ? 1.5 : 1);
+                });
+                Grid.SetRow(btn, slotIdx / cols);
+                Grid.SetColumn(btn, slotIdx % cols);
                 BrushShelfGrid.Children.Add(btn);
             }
-            return;
-        }
-
-        CustomPresetsPanel.Children.Clear();
-        if (snap.CustomPresets.Count == 0)
-        {
-            CustomPresetsPanel.Children.Add(new TextBlock
+            else if (customEntry is not null)
             {
-                Text = "暂无自定义预设。点击上方 + 保存当前笔刷，或用 ⋯ 导入 .saierbrush / .abr / SAI2 目录。",
-                FontSize = 10.5,
-                Opacity = 0.62,
-                TextWrapping = TextWrapping.Wrap,
-            });
-            return;
-        }
+                bool active = snap.ActiveCustomPresetId == customEntry.Id;
+                int pos = snap.CustomPresets.FindIndex(p => p.Id == customEntry.Id);
+                int count = snap.CustomPresets.Count;
+                string brushRef = BrushCatalog.FormatBrushRef(false, customEntry.Id);
+                var (iconKey, family) = StudioIcons.ResolveCustomPresetVisual(customEntry);
+                string meta = $"{Math.Round(customEntry.Radius * 2f)}px{(customEntry.BinaryMode ? " · 二值" : "")}";
+                var ctx = BuildCustomPresetContextMenu(customEntry, pos > 0, pos >= 0 && pos + 1 < count);
+                ctx.Items.Add(new MenuFlyoutSeparator());
+                AppendQuickAddSubmenu(ctx, brushRef);
+                if (!isCustom)
+                {
+                    var removeFromTab = new MenuFlyoutItem { Text = "从此标签页移出" };
+                    removeFromTab.Click += (_, _) => _session.RemoveBrushFromShelfTab(tabKey, capturedSlot);
+                    ctx.Items.Add(removeFromTab);
+                }
+                AppendLayoutMenuItems(ctx, includeInsertBefore: true, capturedSlot, canRemoveBlank: false);
 
-        var grouped = snap.CustomPresets
-            .GroupBy(p => string.IsNullOrWhiteSpace(p.Group) ? "未分组" : p.Group!)
-            .ToList();
-        foreach (var g in grouped)
-        {
-            CustomPresetsPanel.Children.Add(new TextBlock { Text = g.Key, FontSize = 10, Opacity = 0.58, Margin = new Thickness(2, 2, 0, 1) });
-            var items = g.ToList();
-            var groupGrid = new Grid { ColumnSpacing = 4, RowSpacing = 4 };
-            groupGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            groupGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            int rows = (items.Count + 1) / 2;
-            for (int r = 0; r < rows; r++) groupGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-            for (int i = 0; i < items.Count; i++)
-            {
-                var preset = items[i];
-                bool active = snap.ActiveCustomPresetId == preset.Id;
-                int pos = i;
-                int count = items.Count;
-                var (iconKey, family) = StudioIcons.ResolveCustomPresetVisual(preset);
-                string meta = $"{Math.Round(preset.Radius * 2f)}px{(preset.BinaryMode ? " · 二值" : "")}";
                 var btn = new ToggleButton
                 {
                     Style = softStyle,
                     Background = tileBg,
                     BorderBrush = tileBorder,
                     BorderThickness = new Thickness(1),
-                    Content = BuildTileContent(iconKey, family, preset.Name, meta, active),
+                    Content = BuildSai2CellContent(iconKey, family, customEntry.Name, active),
                     IsChecked = active,
                     HorizontalAlignment = HorizontalAlignment.Stretch,
-                    HorizontalContentAlignment = HorizontalAlignment.Left,
-                    Padding = new Thickness(5, 5, 6, 5),
+                    VerticalAlignment = VerticalAlignment.Stretch,
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                    VerticalContentAlignment = VerticalAlignment.Stretch,
+                    Padding = new Thickness(4, 3, 4, 3),
                     MinWidth = 0,
-                    CornerRadius = new CornerRadius(6),
-                    ContextFlyout = BuildCustomPresetContextMenu(preset, pos > 0, pos + 1 < count),
+                    MinHeight = 0,
+                    CornerRadius = new CornerRadius(5),
+                    ContextFlyout = ctx,
+                    CanDrag = true,
                 };
-                ToolTipService.SetToolTip(btn, $"{preset.Name} · {meta}");
-                btn.Click += (_, _) => _session.SelectCustomBrushPreset(preset.Id);
-                Grid.SetRow(btn, i / 2);
-                Grid.SetColumn(btn, i % 2);
-                groupGrid.Children.Add(btn);
+                ToolTipService.SetToolTip(btn, $"{customEntry.Name} · {meta}");
+                btn.Click += (_, _) => _session.SelectCustomBrushPreset(customEntry.Id);
+                btn.DragStarting += (_, e) =>
+                {
+                    _draggingBrushShelfTab = tabKey;
+                    _draggingBrushShelfFromSlot = capturedSlot;
+                    _draggingBrushShelfRef = brushRef;
+                    e.Data.RequestedOperation = DataPackageOperation.Move | DataPackageOperation.Copy;
+                    e.Data.SetText($"saier-brush-slot:{tabKey}:{capturedSlot}:{brushRef}");
+                };
+                btn.DropCompleted += (_, _) =>
+                {
+                    _draggingBrushShelfTab = "";
+                    _draggingBrushShelfFromSlot = -1;
+                    _draggingBrushShelfRef = "";
+                };
+                var normalBorder = tileBorder;
+                WireDropTarget(btn, capturedSlot, hi =>
+                {
+                    btn.BorderBrush = hi ? dropBorder : normalBorder;
+                    btn.BorderThickness = new Thickness(hi ? 1.5 : 1);
+                });
+                Grid.SetRow(btn, slotIdx / cols);
+                Grid.SetColumn(btn, slotIdx % cols);
+                BrushShelfGrid.Children.Add(btn);
             }
-            CustomPresetsPanel.Children.Add(groupGrid);
+            else
+            {
+                var ctx = new MenuFlyout();
+                var placeSub = new MenuFlyoutSubItem { Text = "放入现有笔刷" };
+                foreach (var grp in BrushCatalog.Groups)
+                {
+                    var grpSub = new MenuFlyoutSubItem { Text = grp.Label };
+                    foreach (var entry in grp.Presets)
+                    {
+                        var item = new MenuFlyoutItem { Text = entry.Name };
+                        string bref = BrushCatalog.FormatBrushRef(true, entry.Id);
+                        item.Click += (_, _) => _session.AddBrushToShelfTab(tabKey, bref, capturedSlot);
+                        grpSub.Items.Add(item);
+                    }
+                    placeSub.Items.Add(grpSub);
+                }
+                if (snap.CustomPresets.Count > 0)
+                {
+                    var customSub = new MenuFlyoutSubItem { Text = "自定义预设" };
+                    foreach (var preset in snap.CustomPresets)
+                    {
+                        var item = new MenuFlyoutItem { Text = preset.Name };
+                        string bref = BrushCatalog.FormatBrushRef(false, preset.Id);
+                        item.Click += (_, _) => _session.AddBrushToShelfTab(tabKey, bref, capturedSlot);
+                        customSub.Items.Add(item);
+                    }
+                    placeSub.Items.Add(customSub);
+                }
+                ctx.Items.Add(placeSub);
+
+                var saveHere = new MenuFlyoutItem { Text = "保存当前笔刷至此格" };
+                saveHere.Click += (_, _) => _session.SaveCustomBrushPresetAtSlot(capturedSlot, tabKey);
+                ctx.Items.Add(saveHere);
+                AppendLayoutMenuItems(ctx, includeInsertBefore: false, capturedSlot, canRemoveBlank: slotIdx < resolvedSlots.Count);
+
+                var cell = new Border
+                {
+                    Background = emptyBg,
+                    BorderBrush = emptyBorder,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(5),
+                    ContextFlyout = ctx,
+                };
+                ToolTipService.SetToolTip(cell, "空白格位：可拖入笔刷，或右键放入现有笔刷 / 保存当前笔刷");
+                WireDropTarget(cell, capturedSlot, hi =>
+                {
+                    cell.BorderBrush = hi ? dropBorder : emptyBorder;
+                    cell.BorderThickness = new Thickness(hi ? 1.5 : 1);
+                });
+                Grid.SetRow(cell, slotIdx / cols);
+                Grid.SetColumn(cell, slotIdx % cols);
+                BrushShelfGrid.Children.Add(cell);
+            }
         }
     }
 
@@ -2378,7 +3227,7 @@ public sealed partial class MainWindow : Window
         up.Click += (_, _) => _session.ReorderCustomBrushPreset(preset.Id, -1);
         var down = new MenuFlyoutItem { Text = "下移", IsEnabled = canMoveDown };
         down.Click += (_, _) => _session.ReorderCustomBrushPreset(preset.Id, 1);
-        var del = new MenuFlyoutItem { Text = "删除" };
+        var del = new MenuFlyoutItem { Text = "永久删除预设" };
         del.Click += (_, _) => _session.DeleteCustomBrushPreset(preset.Id);
         menu.Items.Add(rename);
         menu.Items.Add(setGroup);
@@ -3108,6 +3957,7 @@ public sealed partial class MainWindow : Window
     private void ToggleFocusMode()
     {
         _focusMode = !_focusMode;
+        QuickFocusButton.IsChecked = _focusMode;
         if (_snapshot is not null)
         {
             _lastLayoutSignature = "";
@@ -3118,7 +3968,31 @@ public sealed partial class MainWindow : Window
     // Tool, color & brush handlers
     private void OnToolClick(object sender, RoutedEventArgs e)
     {
-        if (sender is ToggleButton btn && btn.Tag is string tool) _session.SelectTool(tool);
+        if (sender is not ToggleButton btn || btn.Tag is not string tool) return;
+        if (tool == "brush")
+        {
+            if (IsInlineBrushFamilyTool(_currentTool))
+            {
+                btn.IsChecked = true;
+                return;
+            }
+            if (!string.IsNullOrEmpty(_lastInlineBrushCustomPresetId) &&
+                _snapshot?.CustomPresets.Any(p => p.Id == _lastInlineBrushCustomPresetId) == true)
+            {
+                _session.SelectCustomBrushPreset(_lastInlineBrushCustomPresetId);
+            }
+            else
+            {
+                _session.SelectTool(_lastInlineBrushTool);
+            }
+            return;
+        }
+        if (tool == _currentTool)
+        {
+            btn.IsChecked = true;
+            return;
+        }
+        _session.SelectTool(tool);
     }
 
     private void OnToolMenuClick(object sender, RoutedEventArgs e)
@@ -3130,10 +4004,11 @@ public sealed partial class MainWindow : Window
     {
         if (sender is not ToggleButton btn || btn.Tag is not string tab) return;
         _activeBrushShelfTab = tab;
-        UpdateBrushShelfTabButtons();
         if (_snapshot is not null)
         {
             bool effectiveDark = _snapshot.ThemeMode == "system" ? !IsSystemLightTheme() : _snapshot.DarkTheme;
+            RebuildBrushShelfTabs(ResolveBrushShelfTabs(_snapshot));
+            _lastBrushShelfTabsSignature = "";
             _lastBrushShelfSignature = "";
             RebuildBrushShelf(_snapshot, effectiveDark);
         }
@@ -3180,10 +4055,8 @@ public sealed partial class MainWindow : Window
 
     private void OnToggleStandaloneToolRailClick(object sender, RoutedEventArgs e)
     {
-        bool current = _standaloneToolRailOverride ?? !(_snapshot?.WorkspaceLayout.LeftDualColumns ?? false);
-        _standaloneToolRailOverride = !current;
-        _lastLayoutSignature = "";
-        if (_snapshot is not null) SyncWorkspaceLayout(_snapshot.WorkspaceLayout);
+        bool current = _snapshot?.WorkspaceLayout.ShowToolStrip ?? false;
+        _session.SetShowToolStrip(!current);
     }
 
     private void OnQuickStabilizerChanged(object sender, SelectionChangedEventArgs e)
@@ -3299,6 +4172,18 @@ public sealed partial class MainWindow : Window
 
     private void OnSaveBrushPresetClick(object sender, RoutedEventArgs e)
     {
+        if (_snapshot is not null)
+        {
+            var tabs = ResolveBrushShelfTabs(_snapshot);
+            if (!BrushCatalog.IsBuiltinTabId(_activeBrushShelfTab) || !tabs.Any(t => t.Id == BrushCatalog.CustomTabKey))
+            {
+                var slots = ResolveSlotsForTab(_snapshot, _activeBrushShelfTab);
+                int firstEmpty = slots.FindIndex(s => s is null);
+                int targetSlot = firstEmpty >= 0 ? firstEmpty : slots.Count;
+                _session.SaveCustomBrushPresetAtSlot(targetSlot, _activeBrushShelfTab);
+                return;
+            }
+        }
         _activeBrushShelfTab = BrushCatalog.CustomTabKey;
         _session.SaveCustomBrushPreset();
     }
@@ -3509,14 +4394,16 @@ public sealed partial class MainWindow : Window
     {
         if (sender is FrameworkElement el && el.Tag is string preset)
         {
-            _standaloneToolRailOverride = null;
             _lastLayoutSignature = "";
             _session.SetWorkspacePreset(preset);
         }
     }
     private async void OnSaveCustomWorkspaceClick(object sender, RoutedEventArgs e)
     {
-        string? name = await TextInputDialog.ShowTextAsync(RootGrid.XamlRoot, "保存自定义布局", "输入布局名称…", "我的绘画布局", "保存");
+        string defaultName = !string.IsNullOrWhiteSpace(_snapshot?.WorkspaceLayout.ActiveCustomWorkspace)
+            ? _snapshot.WorkspaceLayout.ActiveCustomWorkspace
+            : "我的绘画布局";
+        string? name = await TextInputDialog.ShowTextAsync(RootGrid.XamlRoot, "保存自定义布局", "输入布局名称…", defaultName, "保存");
         if (!string.IsNullOrWhiteSpace(name))
         {
             _session.SaveCustomWorkspace(name.Trim());
@@ -3562,6 +4449,10 @@ public sealed partial class MainWindow : Window
         if (_snapshot?.ActiveLayerId is not ulong id) return;
         var active = _snapshot.Layers.FirstOrDefault(l => l.Id == id);
         if (active?.HasMask == true) _session.DeleteLayerMask(id); else _session.AddLayerMask(id);
+    }
+    private void OnClearLayerClick(object sender, RoutedEventArgs e)
+    {
+        if (_snapshot?.ActiveLayerId is ulong id) _session.ClearLayer(id);
     }
     private void OnLayerSelectionChanged(object sender, SelectionChangedEventArgs e) { if (!_initialized || _suppressUiEvents || LayerListView.SelectedItem is not LayerRowViewModel row) return; _session.SelectLayer(row.Id); }
     private void OnLayerVisibleToggle(object sender, RoutedEventArgs e)

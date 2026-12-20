@@ -31,7 +31,10 @@ use saier_studio::keymap::{KeyCommand, KeyCommandCategory, KeymapPreset};
 use saier_studio::native_dialog::{pick_folder, pick_open_file, pick_save_file};
 use saier_studio::platform_ux::{clamp_modal_height, DialogButtonOrder, TopMenuMnemonic};
 use saier_studio::prefs::{
-    DockSide, PenButtonAction, SplitViewMode, StudioPanelId, StylusBackendPref,
+    compute_brush_display_slot_count, compute_brush_grid_columns, parse_brush_slot_ref,
+    BrushSlotRef, DockSide, PenButtonAction, SplitViewMode, StudioPanelId, StylusBackendPref,
+    BRUSH_SHELF_HEIGHT_DEFAULT, BRUSH_SHELF_HEIGHT_MAX, BRUSH_SHELF_HEIGHT_MIN,
+    BRUSH_SHELF_TAB_CUSTOM,
 };
 use saier_studio::rulers::{level_ruler_horizon, RulerHandleKind, RulerMode, SymmetryMode};
 use saier_studio::theme::ThemeSpec;
@@ -144,17 +147,6 @@ fn active_document_generation(vm: &StudioViewModel) -> u64 {
         .map_or(0, |tab| tab.document_generation)
 }
 
-/// Active tab inside the compact Brush & Tool preset shelf.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum BrushShelfTab {
-    Classic,
-    Sketch,
-    Watercolor,
-    Impasto,
-    Effects,
-    Custom,
-}
-
 /// Persistent desktop UI state across frames (cached textures & brand icon).
 pub struct UiRuntimeState {
     pub color_wheel: ColorWheelCache,
@@ -166,7 +158,12 @@ pub struct UiRuntimeState {
     pub custom_brush_icon_textures: HashMap<String, TextureHandle>,
     pub brush_icons_rev: u64,
     pub brush_icon_picker_open: bool,
-    pub brush_shelf_tab: BrushShelfTab,
+    pub active_brush_shelf_tab: String,
+    pub brush_shelf_tab_editor: Option<(Option<String>, String)>,
+    pub brush_shelf_drag: Option<(String, usize)>,
+    pub brush_shelf_drag_height: Option<f32>,
+    pub brush_shelf_drag_ref: Option<String>,
+    pub brush_shelf_pending_select_newest_tab: bool,
     pub last_synced_builtin_preset: Option<String>,
     pub last_synced_custom_preset: Option<String>,
     pub wet_mix_pro: bool,
@@ -250,7 +247,12 @@ impl Default for UiRuntimeState {
             custom_brush_icon_textures: HashMap::new(),
             brush_icons_rev: 0,
             brush_icon_picker_open: false,
-            brush_shelf_tab: BrushShelfTab::Classic,
+            active_brush_shelf_tab: "classic".to_owned(),
+            brush_shelf_tab_editor: None,
+            brush_shelf_drag: None,
+            brush_shelf_drag_height: None,
+            brush_shelf_drag_ref: None,
+            brush_shelf_pending_select_newest_tab: false,
             last_synced_builtin_preset: None,
             last_synced_custom_preset: None,
             wet_mix_pro: false,
@@ -2270,197 +2272,14 @@ fn render_paper_texture_controls(
     }
 }
 
-fn render_custom_brushes_section(
+fn render_custom_preset_editors(
     ui: &mut Ui,
-    p: &ThemePalette,
     loc: Locale,
     vm: &StudioViewModel,
     state: &mut UiRuntimeState,
     actions: &mut Vec<StudioAction>,
     inner_w: f32,
 ) {
-    if vm.custom_presets.is_empty() {
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new(loc.pick(
-                "暂无自定义预设。点击上方 + 保存当前笔刷，或用 ⋯ 导入 .saierbrush / .abr / SAI2 目录。",
-                "No custom presets yet. Click + to save current brush, or ⋯ to import .saierbrush / .abr / SAI2.",
-            ))
-            .size(10.0)
-            .color(p.text_muted),
-        );
-        return;
-    }
-
-    type GroupedBrushPresets<'a> = Vec<(Option<String>, Vec<(usize, &'a CustomBrushPresetView)>)>;
-    let mut groups: GroupedBrushPresets<'_> = Vec::new();
-    for (idx, preset) in vm.custom_presets.iter().enumerate() {
-        if let Some((_, list)) = groups.iter_mut().find(|(g, _)| *g == preset.group) {
-            list.push((idx, preset));
-        } else {
-            groups.push((preset.group.clone(), vec![(idx, preset)]));
-        }
-    }
-
-    for (group_key, items) in groups {
-        ui.add_space(2.0);
-        let group_title = group_key
-            .as_deref()
-            .unwrap_or_else(|| loc.pick("未分组", "Ungrouped"));
-        ui.label(RichText::new(group_title).size(9.5).color(p.text_muted));
-        let group_len = items.len();
-        for (group_pos, (_idx, preset)) in items.into_iter().enumerate() {
-            let active = vm.active_custom_preset_id.as_deref() == Some(preset.id.as_str());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
-                let chip_w = (inner_w - 86.0).max(76.0);
-                let (rect, resp) =
-                    ui.allocate_exact_size(Vec2::new(chip_w, 23.0), egui::Sense::click());
-                ui.painter().rect_filled(
-                    rect,
-                    CornerRadius::same(6),
-                    if active {
-                        p.accent_fill
-                    } else if resp.hovered() {
-                        p.control_hover
-                    } else {
-                        p.control_bg
-                    },
-                );
-                ui.painter().rect_stroke(
-                    rect,
-                    CornerRadius::same(6),
-                    stroke_control(p, active, resp.hovered(), ui.ctx().pixels_per_point()),
-                    egui::StrokeKind::Inside,
-                );
-                let icon_rect = Rect::from_min_size(
-                    Pos2::new(rect.min.x + 3.0, rect.min.y + 3.0),
-                    Vec2::splat(17.0),
-                );
-                let fg = if active { p.accent } else { p.text_primary };
-                paint_brush_icon(
-                    ui.painter(),
-                    icon_rect,
-                    &preset.icon,
-                    &state.custom_brush_icon_textures,
-                    fg,
-                    1.25,
-                );
-                let mode_tag = if preset.binary_mode {
-                    loc.pick(" · 二值", " · 1px")
-                } else {
-                    ""
-                };
-                ui.painter().text(
-                    Pos2::new(icon_rect.max.x + 4.0, rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    format!("{} · {:.0}px{mode_tag}", preset.name, preset.radius * 2.0),
-                    egui::FontId::proportional(10.0),
-                    fg,
-                );
-                if resp.clicked() {
-                    actions.push(StudioAction::SelectCustomBrushPreset(preset.id.clone()));
-                    state.rename_preset_buf = preset.name.clone();
-                    state.rename_preset_target = Some(preset.id.clone());
-                }
-                resp.context_menu(|ui| {
-                    if ui.button(loc.pick("启用此笔刷", "Select")).clicked() {
-                        actions.push(StudioAction::SelectCustomBrushPreset(preset.id.clone()));
-                        ui.close();
-                    }
-                    if ui
-                        .add_enabled(
-                            group_pos > 0,
-                            egui::Button::new(loc.pick("上移", "Move Up")),
-                        )
-                        .clicked()
-                    {
-                        actions.push(StudioAction::ReorderCustomBrushPreset {
-                            id: preset.id.clone(),
-                            delta: -1,
-                        });
-                        ui.close();
-                    }
-                    if ui
-                        .add_enabled(
-                            group_pos + 1 < group_len,
-                            egui::Button::new(loc.pick("下移", "Move Down")),
-                        )
-                        .clicked()
-                    {
-                        actions.push(StudioAction::ReorderCustomBrushPreset {
-                            id: preset.id.clone(),
-                            delta: 1,
-                        });
-                        ui.close();
-                    }
-                    if ui.button(loc.pick("复制", "Duplicate")).clicked() {
-                        actions.push(StudioAction::DuplicateCustomBrushPreset(preset.id.clone()));
-                        ui.close();
-                    }
-                    if ui.button(loc.pick("设置分组…", "Set Group…")).clicked() {
-                        state.brush_group_edit_id = Some(preset.id.clone());
-                        state.brush_group_edit_buf = preset.group.clone().unwrap_or_default();
-                        ui.close();
-                    }
-                    if ui.button(loc.pick("删除", "Delete")).clicked() {
-                        actions.push(StudioAction::DeleteCustomBrushPreset(preset.id.clone()));
-                        ui.close();
-                    }
-                });
-
-                if ui
-                    .add_enabled(
-                        group_pos > 0,
-                        egui::Button::new(RichText::new("↑").size(9.5)),
-                    )
-                    .on_hover_text(loc.pick("上移", "Move Up"))
-                    .clicked()
-                {
-                    actions.push(StudioAction::ReorderCustomBrushPreset {
-                        id: preset.id.clone(),
-                        delta: -1,
-                    });
-                }
-                if ui
-                    .add_enabled(
-                        group_pos + 1 < group_len,
-                        egui::Button::new(RichText::new("↓").size(9.5)),
-                    )
-                    .on_hover_text(loc.pick("下移", "Move Down"))
-                    .clicked()
-                {
-                    actions.push(StudioAction::ReorderCustomBrushPreset {
-                        id: preset.id.clone(),
-                        delta: 1,
-                    });
-                }
-                if ui
-                    .button(RichText::new("+").size(10.0))
-                    .on_hover_text(loc.pick("复制预设", "Duplicate Preset"))
-                    .clicked()
-                {
-                    actions.push(StudioAction::DuplicateCustomBrushPreset(preset.id.clone()));
-                }
-                if ui
-                    .button(RichText::new(loc.pick("组", "G")).size(9.5))
-                    .on_hover_text(loc.pick("编辑分组", "Edit Group"))
-                    .clicked()
-                {
-                    state.brush_group_edit_id = Some(preset.id.clone());
-                    state.brush_group_edit_buf = preset.group.clone().unwrap_or_default();
-                }
-                if ui
-                    .button(RichText::new("×").size(10.0).color(p.text_muted))
-                    .on_hover_text(loc.pick("删除自定义笔刷", "Delete custom brush"))
-                    .clicked()
-                {
-                    actions.push(StudioAction::DeleteCustomBrushPreset(preset.id.clone()));
-                }
-            });
-        }
-    }
-
     if let Some(active_id) = &vm.active_custom_preset_id {
         if state.rename_preset_target.as_deref() != Some(active_id.as_str()) {
             if let Some(found) = vm.custom_presets.iter().find(|p| p.id == *active_id) {
@@ -2668,7 +2487,19 @@ fn render_brush_properties_section(
                         .clicked()
                     {
                         actions.push(StudioAction::SaveCustomBrushPreset);
-                        state.brush_shelf_tab = BrushShelfTab::Custom;
+                        if vm.brush_shelf_tabs.iter().any(|t| t.id == BRUSH_SHELF_TAB_CUSTOM) {
+                            state.active_brush_shelf_tab = BRUSH_SHELF_TAB_CUSTOM.to_owned();
+                        }
+                        ui.close();
+                    }
+                    if ui
+                        .button(
+                            RichText::new(loc.pick("恢复默认笔刷标签页", "Reset Default Tabs"))
+                                .size(11.0),
+                        )
+                        .clicked()
+                    {
+                        actions.push(StudioAction::ResetAllBrushShelfTabs);
                         ui.close();
                     }
                     if ui
@@ -2689,7 +2520,9 @@ fn render_brush_properties_section(
                             actions.push(StudioAction::ImportBrushPackageFromPath(
                                 path.to_string_lossy().into_owned(),
                             ));
-                            state.brush_shelf_tab = BrushShelfTab::Custom;
+                            if vm.brush_shelf_tabs.iter().any(|t| t.id == BRUSH_SHELF_TAB_CUSTOM) {
+                                state.active_brush_shelf_tab = BRUSH_SHELF_TAB_CUSTOM.to_owned();
+                            }
                         }
                         ui.close();
                     }
@@ -2708,7 +2541,9 @@ fn render_brush_properties_section(
                             actions.push(StudioAction::ImportBrushPackageFromPath(
                                 dir.to_string_lossy().into_owned(),
                             ));
-                            state.brush_shelf_tab = BrushShelfTab::Custom;
+                            if vm.brush_shelf_tabs.iter().any(|t| t.id == BRUSH_SHELF_TAB_CUSTOM) {
+                                state.active_brush_shelf_tab = BRUSH_SHELF_TAB_CUSTOM.to_owned();
+                            }
                         }
                         ui.close();
                     }
@@ -2754,7 +2589,9 @@ fn render_brush_properties_section(
             .clicked()
             {
                 actions.push(StudioAction::SaveCustomBrushPreset);
-                state.brush_shelf_tab = BrushShelfTab::Custom;
+                if vm.brush_shelf_tabs.iter().any(|t| t.id == BRUSH_SHELF_TAB_CUSTOM) {
+                    state.active_brush_shelf_tab = BRUSH_SHELF_TAB_CUSTOM.to_owned();
+                }
             }
 
             if icon_pill_button(
@@ -4306,21 +4143,15 @@ struct BuiltinBrushEntry {
 }
 
 struct BuiltinBrushGroup {
-    tab: BrushShelfTab,
     short_zh: &'static str,
     short_en: &'static str,
-    full_zh: &'static str,
-    full_en: &'static str,
     presets: &'static [BuiltinBrushEntry],
 }
 
 const BUILTIN_BRUSH_GROUPS: &[BuiltinBrushGroup] = &[
     BuiltinBrushGroup {
-        tab: BrushShelfTab::Classic,
         short_zh: "经典",
         short_en: "Classic",
-        full_zh: "SAI2 经典 8 笔",
-        full_en: "SAI2 Classic Pack",
         presets: &[
             BuiltinBrushEntry {
                 id: "sai_gpen",
@@ -4389,11 +4220,8 @@ const BUILTIN_BRUSH_GROUPS: &[BuiltinBrushGroup] = &[
         ],
     },
     BuiltinBrushGroup {
-        tab: BrushShelfTab::Sketch,
         short_zh: "线稿",
         short_en: "Sketch",
-        full_zh: "起稿与线稿",
-        full_en: "Sketch & Line Art",
         presets: &[
             BuiltinBrushEntry {
                 id: "sketch_pencil",
@@ -4430,11 +4258,8 @@ const BUILTIN_BRUSH_GROUPS: &[BuiltinBrushGroup] = &[
         ],
     },
     BuiltinBrushGroup {
-        tab: BrushShelfTab::Watercolor,
         short_zh: "水彩",
         short_en: "Water",
-        full_zh: "平涂与水彩",
-        full_en: "Flat Color & Watercolor",
         presets: &[
             BuiltinBrushEntry {
                 id: "sai2_watercolor",
@@ -4479,11 +4304,8 @@ const BUILTIN_BRUSH_GROUPS: &[BuiltinBrushGroup] = &[
         ],
     },
     BuiltinBrushGroup {
-        tab: BrushShelfTab::Impasto,
         short_zh: "厚涂",
         short_en: "Paint",
-        full_zh: "不透明厚涂",
-        full_en: "Opaque & Impasto",
         presets: &[
             BuiltinBrushEntry {
                 id: "square_gouache",
@@ -4536,11 +4358,8 @@ const BUILTIN_BRUSH_GROUPS: &[BuiltinBrushGroup] = &[
         ],
     },
     BuiltinBrushGroup {
-        tab: BrushShelfTab::Effects,
         short_zh: "特效",
         short_en: "FX",
-        full_zh: "双笔刷与特效",
-        full_en: "Dual Brushes & Effects",
         presets: &[
             BuiltinBrushEntry {
                 id: "dry_ink_brush",
@@ -4578,25 +4397,73 @@ fn find_builtin_brush_entry(id: &str) -> Option<&'static BuiltinBrushEntry> {
 }
 
 fn sync_brush_shelf_tab(vm: &StudioViewModel, state: &mut UiRuntimeState) {
+    if state.brush_shelf_pending_select_newest_tab {
+        if let Some(last) = vm.brush_shelf_tabs.last() {
+            state.active_brush_shelf_tab = last.id.clone();
+            state.brush_shelf_pending_select_newest_tab = false;
+        }
+    }
+    if !vm
+        .brush_shelf_tabs
+        .iter()
+        .any(|t| t.id == state.active_brush_shelf_tab)
+    {
+        state.active_brush_shelf_tab = vm
+            .brush_shelf_tabs
+            .first()
+            .map(|t| t.id.clone())
+            .unwrap_or_else(|| "classic".to_owned());
+    }
     if vm.active_custom_preset_id != state.last_synced_custom_preset {
         state.last_synced_custom_preset = vm.active_custom_preset_id.clone();
-        if vm.active_custom_preset_id.is_some() {
-            state.brush_shelf_tab = BrushShelfTab::Custom;
+        if let Some(ref cid) = vm.active_custom_preset_id {
+            let cur_has = vm
+                .brush_shelf_slots
+                .get(&state.active_brush_shelf_tab)
+                .is_some_and(|slots| {
+                    slots.iter().flatten().any(|raw| {
+                        matches!(
+                            parse_brush_slot_ref(&state.active_brush_shelf_tab, raw),
+                            BrushSlotRef::Custom(id) if id == cid.as_str()
+                        )
+                    })
+                });
+            if !cur_has
+                && vm
+                    .brush_shelf_tabs
+                    .iter()
+                    .any(|t| t.id == BRUSH_SHELF_TAB_CUSTOM)
+            {
+                state.active_brush_shelf_tab = BRUSH_SHELF_TAB_CUSTOM.to_owned();
+            }
         }
     }
     if vm.active_builtin_preset_id != state.last_synced_builtin_preset {
         state.last_synced_builtin_preset = vm.active_builtin_preset_id.clone();
         if let Some(ref id) = vm.active_builtin_preset_id {
-            let cur_contains = BUILTIN_BRUSH_GROUPS
-                .iter()
-                .find(|g| g.tab == state.brush_shelf_tab)
-                .is_some_and(|g| g.presets.iter().any(|entry| entry.id == id.as_str()));
+            let cur_contains = vm
+                .brush_shelf_slots
+                .get(&state.active_brush_shelf_tab)
+                .is_some_and(|slots| {
+                    slots.iter().flatten().any(|raw| {
+                        matches!(
+                            parse_brush_slot_ref(&state.active_brush_shelf_tab, raw),
+                            BrushSlotRef::Builtin(bid) if bid == id.as_str()
+                        )
+                    })
+                });
             if !cur_contains {
-                if let Some(group) = BUILTIN_BRUSH_GROUPS
-                    .iter()
-                    .find(|g| g.presets.iter().any(|entry| entry.id == id.as_str()))
-                {
-                    state.brush_shelf_tab = group.tab;
+                if let Some(tab) = vm.brush_shelf_tabs.iter().find(|t| {
+                    vm.brush_shelf_slots.get(&t.id).is_some_and(|slots| {
+                        slots.iter().flatten().any(|raw| {
+                            matches!(
+                                parse_brush_slot_ref(&t.id, raw),
+                                BrushSlotRef::Builtin(bid) if bid == id.as_str()
+                            )
+                        })
+                    })
+                }) {
+                    state.active_brush_shelf_tab = tab.id.clone();
                 }
             }
         }
@@ -4683,193 +4550,958 @@ fn render_brush_shelf(
     inner_w: f32,
 ) {
     let ppp = ui.ctx().pixels_per_point();
+    if !vm
+        .brush_shelf_tabs
+        .iter()
+        .any(|t| t.id == state.active_brush_shelf_tab)
+    {
+        state.active_brush_shelf_tab = vm
+            .brush_shelf_tabs
+            .first()
+            .map(|t| t.id.clone())
+            .unwrap_or_else(|| "classic".to_owned());
+    }
+    let can_delete_tab = vm.brush_shelf_tabs.len() > 1;
+    let dragging_other_ref: Option<(String, String)> = state
+        .brush_shelf_drag
+        .as_ref()
+        .zip(state.brush_shelf_drag_ref.as_ref())
+        .map(|((drag_tab, _), r)| (drag_tab.clone(), r.clone()));
+    let mut dropped_on_tab: Option<(String, String)> = None;
+    let pointer_pos_top = ui.input(|i| i.pointer.hover_pos());
 
-    // Compact tab bar (5 built-in groups + Custom tab with count badge)
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
-        for group in BUILTIN_BRUSH_GROUPS {
-            let active = state.brush_shelf_tab == group.tab;
-            let label = loc.pick(group.short_zh, group.short_en);
-            let full_tip = loc.pick(group.full_zh, group.full_en);
-            let fg = if active { p.accent } else { p.text_muted };
-            let job = egui::text::LayoutJob::simple_singleline(
-                label.to_owned(),
-                egui::FontId::proportional(10.0),
-                fg,
-            );
-            let galley = ui.painter().layout_job(job);
-            let pill_w = (galley.size().x + 12.0).max(32.0);
-            let (rect, resp) =
-                ui.allocate_exact_size(Vec2::new(pill_w, 21.0), egui::Sense::click());
-            ui.painter().rect_filled(
-                rect,
-                CornerRadius::same(5),
-                if active {
-                    p.accent_fill
-                } else if resp.hovered() {
-                    p.control_hover
-                } else {
-                    p.control_bg
-                },
-            );
-            ui.painter().rect_stroke(
-                rect,
-                CornerRadius::same(5),
-                stroke_control(p, active, resp.hovered(), ppp),
-                egui::StrokeKind::Inside,
-            );
-            ui.painter().galley(
-                Pos2::new(
-                    rect.center().x - galley.size().x * 0.5,
-                    rect.center().y - galley.size().y * 0.5,
-                ),
-                galley,
-                fg,
-            );
-            if resp.on_hover_text(full_tip).clicked() {
-                state.brush_shelf_tab = group.tab;
-            }
-        }
+    // Compact single-line scrollable dynamic tab bar + pinned '+' button (21px tall)
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+        let tabs_scroll_w = (inner_w - 23.0).max(40.0);
+        ScrollArea::horizontal()
+            .id_salt("brush_shelf_tabs_scroll")
+            .max_width(tabs_scroll_w)
+            .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(2.0, 0.0);
+                    for (tab_idx, tab) in vm.brush_shelf_tabs.iter().enumerate() {
+                        let active = state.active_brush_shelf_tab == tab.id;
+                        let drop_candidate = dragging_other_ref
+                            .as_ref()
+                            .filter(|(src_tab, _)| src_tab != &tab.id);
+                        let fg = if active { p.accent } else { p.text_muted };
+                        let job = egui::text::LayoutJob::simple_singleline(
+                            tab.name.clone(),
+                            egui::FontId::proportional(10.0),
+                            fg,
+                        );
+                        let galley = ui.painter().layout_job(job);
+                        let pill_w = (galley.size().x + 11.0).max(30.0);
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(pill_w, 21.0), egui::Sense::click());
+                        let is_drop_hover = drop_candidate.is_some()
+                            && pointer_pos_top.is_some_and(|pos| rect.contains(pos));
+                        if is_drop_hover {
+                            if let Some((_, ref bref)) = drop_candidate {
+                                dropped_on_tab = Some((tab.id.clone(), bref.clone()));
+                            }
+                        }
+                        ui.painter().rect_filled(
+                            rect,
+                            CornerRadius::same(5),
+                            if active || is_drop_hover {
+                                p.accent_fill
+                            } else if resp.hovered() {
+                                p.control_hover
+                            } else {
+                                p.control_bg
+                            },
+                        );
+                        ui.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(5),
+                            if is_drop_hover {
+                                Stroke::new(1.5, p.accent)
+                            } else {
+                                stroke_control(p, active, resp.hovered(), ppp)
+                            },
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().galley(
+                            Pos2::new(
+                                rect.center().x - galley.size().x * 0.5,
+                                rect.center().y - galley.size().y * 0.5,
+                            ),
+                            galley,
+                            fg,
+                        );
+                        let resp = resp.on_hover_text(format!(
+                            "{} · {}",
+                            tab.name,
+                            loc.pick(
+                                "右键管理，可拖入笔刷",
+                                "Right-click to manage, drop brush here"
+                            )
+                        ));
+                        if resp.clicked() {
+                            state.active_brush_shelf_tab = tab.id.clone();
+                        }
+                        let tab_count = vm.brush_shelf_tabs.len();
+                        resp.context_menu(|ui| {
+                            if ui.button(loc.pick("重命名…", "Rename…")).clicked() {
+                                state.brush_shelf_tab_editor =
+                                    Some((Some(tab.id.clone()), tab.name.clone()));
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(
+                                    tab_idx > 0,
+                                    egui::Button::new(loc.pick("左移", "Move Left")),
+                                )
+                                .clicked()
+                            {
+                                actions.push(StudioAction::ReorderBrushShelfTab {
+                                    tab: tab.id.clone(),
+                                    delta: -1,
+                                });
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(
+                                    tab_idx + 1 < tab_count,
+                                    egui::Button::new(loc.pick("右移", "Move Right")),
+                                )
+                                .clicked()
+                            {
+                                actions.push(StudioAction::ReorderBrushShelfTab {
+                                    tab: tab.id.clone(),
+                                    delta: 1,
+                                });
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui.button(loc.pick("紧缩空位", "Compact Gaps")).clicked() {
+                                actions.push(StudioAction::CompactBrushShelfTab(tab.id.clone()));
+                                ui.close();
+                            }
+                            if ui
+                                .button(loc.pick("重置/清空此页", "Reset / Clear Tab"))
+                                .clicked()
+                            {
+                                actions.push(StudioAction::ResetBrushShelfTab(tab.id.clone()));
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui
+                                .add_enabled(
+                                    can_delete_tab,
+                                    egui::Button::new(loc.pick("删除此标签页", "Delete Tab")),
+                                )
+                                .clicked()
+                            {
+                                actions.push(StudioAction::DeleteBrushShelfTab {
+                                    tab: tab.id.clone(),
+                                });
+                                ui.close();
+                            }
+                            if ui
+                                .button(loc.pick("恢复默认全部标签页", "Reset All Default Tabs"))
+                                .clicked()
+                            {
+                                actions.push(StudioAction::ResetAllBrushShelfTabs);
+                                ui.close();
+                            }
+                        });
+                    }
+                });
+            });
 
-        let custom_active = state.brush_shelf_tab == BrushShelfTab::Custom;
-        let custom_label = if vm.custom_presets.is_empty() {
-            loc.pick("自定义", "Custom").to_owned()
-        } else {
-            format!(
-                "{}({})",
-                loc.pick("自定义", "Custom"),
-                vm.custom_presets.len()
-            )
-        };
-        let fg = if custom_active {
-            p.accent
-        } else {
-            p.text_muted
-        };
-        let job = egui::text::LayoutJob::simple_singleline(
-            custom_label,
-            egui::FontId::proportional(10.0),
-            fg,
-        );
-        let galley = ui.painter().layout_job(job);
-        let pill_w = (galley.size().x + 12.0).max(36.0);
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(pill_w, 21.0), egui::Sense::click());
+        let (add_rect, add_resp) =
+            ui.allocate_exact_size(Vec2::new(20.0, 21.0), egui::Sense::click());
         ui.painter().rect_filled(
-            rect,
+            add_rect,
             CornerRadius::same(5),
-            if custom_active {
-                p.accent_fill
-            } else if resp.hovered() {
+            if add_resp.hovered() {
                 p.control_hover
             } else {
                 p.control_bg
             },
         );
         ui.painter().rect_stroke(
-            rect,
+            add_rect,
             CornerRadius::same(5),
-            stroke_control(p, custom_active, resp.hovered(), ppp),
+            stroke_control(p, false, add_resp.hovered(), ppp),
             egui::StrokeKind::Inside,
         );
-        ui.painter().galley(
-            Pos2::new(
-                rect.center().x - galley.size().x * 0.5,
-                rect.center().y - galley.size().y * 0.5,
-            ),
-            galley,
-            fg,
+        ui.painter().text(
+            add_rect.center(),
+            Align2::CENTER_CENTER,
+            "+",
+            egui::FontId::proportional(12.5),
+            p.text_primary,
         );
-        if resp
-            .on_hover_text(loc.pick("自定义笔刷预设", "Custom Brush Presets"))
+        if add_resp
+            .on_hover_text(loc.pick("新建自定义笔刷标签页", "New custom brush tab"))
             .clicked()
         {
-            state.brush_shelf_tab = BrushShelfTab::Custom;
+            state.brush_shelf_tab_editor = Some((None, String::new()));
         }
     });
 
-    ui.add_space(4.0);
-
-    if state.brush_shelf_tab == BrushShelfTab::Custom {
-        render_custom_brushes_section(ui, p, loc, vm, state, actions, inner_w);
-        return;
-    }
-
-    let group = BUILTIN_BRUSH_GROUPS
-        .iter()
-        .find(|g| g.tab == state.brush_shelf_tab)
-        .unwrap_or(&BUILTIN_BRUSH_GROUPS[0]);
-    let col_gap = 5.0;
-    let col_w = ((inner_w - col_gap) * 0.5).floor().max(84.0);
-    let card_h = 26.0;
-    let label_max_w = (col_w - 28.0).max(24.0);
-
-    egui::Grid::new(ui.scope_id().with("brush_shelf_grid"))
-        .num_columns(2)
-        .spacing([col_gap, 4.0])
-        .show(ui, |ui| {
-            for (idx, entry) in group.presets.iter().enumerate() {
-                let active = vm.active_custom_preset_id.is_none()
-                    && vm.active_builtin_preset_id.as_deref() == Some(entry.id);
-                let (rect, resp) =
-                    ui.allocate_exact_size(Vec2::new(col_w, card_h), egui::Sense::click());
-                ui.painter().rect_filled(
-                    rect,
-                    CornerRadius::same(6),
-                    if active {
-                        p.accent_fill
-                    } else if resp.hovered() {
-                        p.control_hover
-                    } else {
-                        p.control_bg
-                    },
-                );
-                ui.painter().rect_stroke(
-                    rect,
-                    CornerRadius::same(6),
-                    stroke_control(p, active, resp.hovered(), ppp),
-                    egui::StrokeKind::Inside,
-                );
-                let fg = if active { p.accent } else { p.text_primary };
-                let icon_rect = Rect::from_min_size(
-                    Pos2::new(rect.min.x + 5.0, rect.center().y - 8.0),
-                    Vec2::splat(16.0),
-                );
-                paint_brush_icon(
-                    ui.painter(),
-                    icon_rect,
-                    entry.icon_id,
-                    &state.custom_brush_icon_textures,
-                    fg,
-                    1.3,
-                );
-                let label = loc.pick(entry.zh, entry.en);
-                let mut job = egui::text::LayoutJob::simple_singleline(
-                    label.to_owned(),
-                    egui::FontId::proportional(10.5),
-                    fg,
-                );
-                job.wrap = egui::text::TextWrapping::truncate_at_width(label_max_w);
-                let galley = ui.painter().layout_job(job);
-                ui.painter().galley(
-                    Pos2::new(
-                        icon_rect.max.x + 4.0,
-                        rect.center().y - galley.size().y * 0.5,
-                    ),
-                    galley,
-                    fg,
-                );
-                let tooltip = format!("{label} · {}", loc.pick(entry.trait_zh, entry.trait_en));
-                if resp.on_hover_text(tooltip).clicked() {
-                    actions.push(StudioAction::SelectBuiltinBrushPreset(entry.id.to_owned()));
+    if let Some((target_opt, mut buf)) = state.brush_shelf_tab_editor.take() {
+        let mut keep_open = true;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let hint = if target_opt.is_some() {
+                loc.pick("重命名标签页", "Rename tab")
+            } else {
+                loc.pick("新标签页名称", "New tab name")
+            };
+            let te_resp = ui.add(
+                egui::TextEdit::singleline(&mut buf)
+                    .desired_width((inner_w - 64.0).max(60.0))
+                    .hint_text(hint),
+            );
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let confirm = ui.button(RichText::new("✓").size(10.5)).clicked() || enter;
+            let cancel = ui.button(RichText::new("×").size(10.5)).clicked() || esc;
+            if cancel {
+                keep_open = false;
+            } else if confirm {
+                let trimmed = buf.trim().to_owned();
+                match target_opt.clone() {
+                    Some(tab_id) => {
+                        if !trimmed.is_empty() {
+                            actions.push(StudioAction::RenameBrushShelfTab {
+                                tab: tab_id,
+                                name: trimmed,
+                            });
+                        }
+                    }
+                    None => {
+                        actions.push(StudioAction::CreateBrushShelfTab { name: trimmed });
+                        state.brush_shelf_pending_select_newest_tab = true;
+                    }
                 }
-                if idx % 2 == 1 {
-                    ui.end_row();
-                }
-            }
-            if group.presets.len() % 2 == 1 {
-                ui.end_row();
+                keep_open = false;
+            } else {
+                te_resp.request_focus();
             }
         });
+        if keep_open {
+            state.brush_shelf_tab_editor = Some((target_opt, buf));
+        }
+    }
+
+    ui.add_space(1.0);
+
+    let tab_key = state.active_brush_shelf_tab.clone();
+    let is_custom = tab_key == BRUSH_SHELF_TAB_CUSTOM;
+    let shelf_h = state
+        .brush_shelf_drag_height
+        .unwrap_or(vm.workspace_layout.brush_shelf_height)
+        .clamp(BRUSH_SHELF_HEIGHT_MIN, BRUSH_SHELF_HEIGHT_MAX);
+    let cell_h = 44.0_f32;
+    let gap = 3.0_f32;
+    let slots: &[Option<String>] = vm
+        .brush_shelf_slots
+        .get(tab_key.as_str())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let active_drag_from: Option<usize> = state
+        .brush_shelf_drag
+        .as_ref()
+        .and_then(|(drag_tab, from)| (drag_tab == &tab_key).then_some(*from));
+    let mut hovered_drop_slot: Option<usize> = None;
+    let mut dragged_ghost_label: Option<String> = None;
+
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        Frame::new()
+            .fill(p.panel_bg.gamma_multiply(0.55))
+            .stroke(stroke_subtle(p, ppp))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::same(2))
+            .show(ui, |ui| {
+            ScrollArea::vertical()
+                .id_salt(("brush_shelf_scroll", tab_key.as_str()))
+                .max_height(shelf_h)
+                .min_scrolled_height(shelf_h)
+                .scroll_bar_visibility(ScrollBarVisibility::VisibleWhenNeeded)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let grid_w = ui.available_width().max(120.0);
+                    let cols = compute_brush_grid_columns(grid_w);
+                    let cell_w = ((grid_w - gap * (cols.saturating_sub(1)) as f32) / cols as f32)
+                        .floor()
+                        .max(48.0);
+                    let display_slots =
+                        compute_brush_display_slot_count(slots.len(), cols, shelf_h, cell_h, gap);
+                    let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+                    let clip = ui.clip_rect();
+
+                    egui::Grid::new(ui.scope_id().with(("brush_shelf_grid", tab_key.as_str())))
+                        .num_columns(cols)
+                        .spacing([gap, gap])
+                        .show(ui, |ui| {
+                            for slot_idx in 0..display_slots {
+                                let slot_raw = slots.get(slot_idx).and_then(Option::as_deref);
+                                let parsed_ref = slot_raw
+                                    .map(|raw| parse_brush_slot_ref(&tab_key, raw));
+                                let builtin_entry = match parsed_ref {
+                                    Some(BrushSlotRef::Builtin(id)) => find_builtin_brush_entry(id),
+                                    _ => None,
+                                };
+                                let custom_entry: Option<&CustomBrushPresetView> =
+                                    match parsed_ref {
+                                        Some(BrushSlotRef::Custom(id)) => {
+                                            vm.custom_presets.iter().find(|c| c.id == id)
+                                        }
+                                        _ => None,
+                                    };
+                                let occupied = builtin_entry.is_some() || custom_entry.is_some();
+                                let sense = if occupied {
+                                    egui::Sense::click_and_drag()
+                                } else {
+                                    egui::Sense::click()
+                                };
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(Vec2::new(cell_w, cell_h), sense);
+                                let is_drag_source = active_drag_from == Some(slot_idx);
+                                let pointer_over = active_drag_from.is_some()
+                                    && pointer_pos.is_some_and(|pos| {
+                                        rect.contains(pos) && clip.contains(pos)
+                                    });
+                                if pointer_over && active_drag_from != Some(slot_idx) {
+                                    hovered_drop_slot = Some(slot_idx);
+                                }
+
+                                if let Some(entry) = builtin_entry {
+                                    let active = vm.active_custom_preset_id.is_none()
+                                        && vm.active_builtin_preset_id.as_deref() == Some(entry.id);
+                                    let label = loc.pick(entry.zh, entry.en);
+                                    if is_drag_source {
+                                        dragged_ghost_label = Some(label.to_owned());
+                                    }
+                                    let fill = if active {
+                                        p.accent_fill
+                                    } else if resp.hovered() {
+                                        p.control_hover
+                                    } else {
+                                        p.control_bg
+                                    };
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        CornerRadius::same(5),
+                                        if is_drag_source {
+                                            fill.gamma_multiply(0.5)
+                                        } else {
+                                            fill
+                                        },
+                                    );
+                                    let border = if pointer_over && !is_drag_source {
+                                        Stroke::new(1.5, p.accent)
+                                    } else {
+                                        stroke_control(p, active, resp.hovered(), ppp)
+                                    };
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        CornerRadius::same(5),
+                                        border,
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let fg = if active { p.accent } else { p.text_primary };
+                                    let mut job = egui::text::LayoutJob::simple_singleline(
+                                        label.to_owned(),
+                                        egui::FontId::proportional(10.0),
+                                        fg,
+                                    );
+                                    job.wrap = egui::text::TextWrapping::truncate_at_width(
+                                        (cell_w - 8.0).max(20.0),
+                                    );
+                                    let galley = ui.painter().layout_job(job);
+                                    ui.painter().galley(
+                                        Pos2::new(rect.min.x + 4.0, rect.min.y + 4.0),
+                                        galley,
+                                        fg,
+                                    );
+                                    let icon_rect = Rect::from_min_size(
+                                        Pos2::new(rect.max.x - 19.0, rect.max.y - 19.0),
+                                        Vec2::splat(15.0),
+                                    );
+                                    paint_brush_icon(
+                                        ui.painter(),
+                                        icon_rect,
+                                        entry.icon_id,
+                                        &state.custom_brush_icon_textures,
+                                        fg,
+                                        1.2,
+                                    );
+                                    let tooltip = format!(
+                                        "{label} · {}",
+                                        loc.pick(entry.trait_zh, entry.trait_en)
+                                    );
+                                    if resp.drag_started() {
+                                        state.brush_shelf_drag =
+                                            Some((tab_key.clone(), slot_idx));
+                                        state.brush_shelf_drag_ref =
+                                            Some(format!("builtin:{}", entry.id));
+                                    }
+                                    let resp = resp.on_hover_text(tooltip);
+                                    if resp.clicked() {
+                                        actions.push(StudioAction::SelectBuiltinBrushPreset(
+                                            entry.id.to_owned(),
+                                        ));
+                                    }
+                                    resp.context_menu(|ui| {
+                                        if ui.button(loc.pick("启用此笔刷", "Select")).clicked() {
+                                            actions.push(StudioAction::SelectBuiltinBrushPreset(
+                                                entry.id.to_owned(),
+                                            ));
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .button(loc.pick(
+                                                "存为自定义预设",
+                                                "Save as Custom Preset",
+                                            ))
+                                            .clicked()
+                                        {
+                                            actions.push(StudioAction::SaveCustomBrushPreset);
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .button(loc.pick("重置默认参数", "Reset Defaults"))
+                                            .clicked()
+                                        {
+                                            actions.push(StudioAction::ResetActiveBrushToDefault);
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                        ui.menu_button(
+                                            loc.pick("添加到标签页", "Add to Tab"),
+                                            |ui| {
+                                                let bref = format!("builtin:{}", entry.id);
+                                                for target in &vm.brush_shelf_tabs {
+                                                    if target.id == tab_key {
+                                                        continue;
+                                                    }
+                                                    if ui.button(&target.name).clicked() {
+                                                        actions.push(
+                                                            StudioAction::AddBrushToShelfTab {
+                                                                tab: target.id.clone(),
+                                                                brush_ref: bref.clone(),
+                                                                slot: None,
+                                                            },
+                                                        );
+                                                        ui.close();
+                                                    }
+                                                }
+                                            },
+                                        );
+                                        if ui
+                                            .button(loc.pick("从此标签页移出", "Remove from Tab"))
+                                            .clicked()
+                                        {
+                                            actions.push(StudioAction::RemoveBrushFromShelfTab {
+                                                tab: tab_key.clone(),
+                                                slot: slot_idx,
+                                            });
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                        if ui
+                                            .button(loc.pick(
+                                                "在此前插入空位",
+                                                "Insert Blank Before",
+                                            ))
+                                            .clicked()
+                                        {
+                                            actions.push(
+                                                StudioAction::InsertBrushShelfBlankSlot {
+                                                    tab: tab_key.clone(),
+                                                    slot: slot_idx,
+                                                },
+                                            );
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .button(loc.pick("紧缩空位", "Compact Gaps"))
+                                            .clicked()
+                                        {
+                                            actions.push(StudioAction::CompactBrushShelfTab(
+                                                tab_key.clone(),
+                                            ));
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .button(loc.pick("重置/清空此页", "Reset / Clear Tab"))
+                                            .clicked()
+                                        {
+                                            actions.push(StudioAction::ResetBrushShelfTab(
+                                                tab_key.clone(),
+                                            ));
+                                            ui.close();
+                                        }
+                                    });
+                                } else if let Some(preset) = custom_entry {
+                                    let active = vm.active_custom_preset_id.as_deref()
+                                        == Some(preset.id.as_str());
+                                    if is_drag_source {
+                                        dragged_ghost_label = Some(preset.name.clone());
+                                    }
+                                    let fill = if active {
+                                        p.accent_fill
+                                    } else if resp.hovered() {
+                                        p.control_hover
+                                    } else {
+                                        p.control_bg
+                                    };
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        CornerRadius::same(5),
+                                        if is_drag_source {
+                                            fill.gamma_multiply(0.5)
+                                        } else {
+                                            fill
+                                        },
+                                    );
+                                    let border = if pointer_over && !is_drag_source {
+                                        Stroke::new(1.5, p.accent)
+                                    } else {
+                                        stroke_control(p, active, resp.hovered(), ppp)
+                                    };
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        CornerRadius::same(5),
+                                        border,
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let fg = if active { p.accent } else { p.text_primary };
+                                    let mut job = egui::text::LayoutJob::simple_singleline(
+                                        preset.name.clone(),
+                                        egui::FontId::proportional(10.0),
+                                        fg,
+                                    );
+                                    job.wrap = egui::text::TextWrapping::truncate_at_width(
+                                        (cell_w - 8.0).max(20.0),
+                                    );
+                                    let galley = ui.painter().layout_job(job);
+                                    ui.painter().galley(
+                                        Pos2::new(rect.min.x + 4.0, rect.min.y + 4.0),
+                                        galley,
+                                        fg,
+                                    );
+                                    let icon_rect = Rect::from_min_size(
+                                        Pos2::new(rect.max.x - 19.0, rect.max.y - 19.0),
+                                        Vec2::splat(15.0),
+                                    );
+                                    paint_brush_icon(
+                                        ui.painter(),
+                                        icon_rect,
+                                        &preset.icon,
+                                        &state.custom_brush_icon_textures,
+                                        fg,
+                                        1.2,
+                                    );
+                                    let mode_tag = if preset.binary_mode {
+                                        loc.pick(" · 二值", " · 1px")
+                                    } else {
+                                        ""
+                                    };
+                                    let tooltip = format!(
+                                        "{} · {:.0}px{mode_tag}",
+                                        preset.name,
+                                        preset.radius * 2.0
+                                    );
+                                    if resp.drag_started() {
+                                        state.brush_shelf_drag =
+                                            Some((tab_key.clone(), slot_idx));
+                                        state.brush_shelf_drag_ref =
+                                            Some(format!("custom:{}", preset.id));
+                                    }
+                                    let resp = resp.on_hover_text(tooltip);
+                                    if resp.clicked() {
+                                        actions.push(StudioAction::SelectCustomBrushPreset(
+                                            preset.id.clone(),
+                                        ));
+                                        state.rename_preset_buf = preset.name.clone();
+                                        state.rename_preset_target = Some(preset.id.clone());
+                                    }
+                                    resp.context_menu(|ui| {
+                                        if ui.button(loc.pick("启用此笔刷", "Select")).clicked() {
+                                            actions.push(StudioAction::SelectCustomBrushPreset(
+                                                preset.id.clone(),
+                                            ));
+                                            ui.close();
+                                        }
+                                        if ui.button(loc.pick("复制预设", "Duplicate")).clicked() {
+                                            actions.push(StudioAction::DuplicateCustomBrushPreset(
+                                                preset.id.clone(),
+                                            ));
+                                            ui.close();
+                                        }
+                                        if ui.button(loc.pick("上移", "Move Up")).clicked() {
+                                            actions.push(StudioAction::ReorderCustomBrushPreset {
+                                                id: preset.id.clone(),
+                                                delta: -1,
+                                            });
+                                            ui.close();
+                                        }
+                                        if ui.button(loc.pick("下移", "Move Down")).clicked() {
+                                            actions.push(StudioAction::ReorderCustomBrushPreset {
+                                                id: preset.id.clone(),
+                                                delta: 1,
+                                            });
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .button(loc.pick("设置分组…", "Set Group…"))
+                                            .clicked()
+                                        {
+                                            state.brush_group_edit_id = Some(preset.id.clone());
+                                            state.brush_group_edit_buf =
+                                                preset.group.clone().unwrap_or_default();
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                        ui.menu_button(
+                                            loc.pick("添加到标签页", "Add to Tab"),
+                                            |ui| {
+                                                let bref = format!("custom:{}", preset.id);
+                                                for target in &vm.brush_shelf_tabs {
+                                                    if target.id == tab_key {
+                                                        continue;
+                                                    }
+                                                    if ui.button(&target.name).clicked() {
+                                                        actions.push(
+                                                            StudioAction::AddBrushToShelfTab {
+                                                                tab: target.id.clone(),
+                                                                brush_ref: bref.clone(),
+                                                                slot: None,
+                                                            },
+                                                        );
+                                                        ui.close();
+                                                    }
+                                                }
+                                            },
+                                        );
+                                        if !is_custom
+                                            && ui
+                                                .button(loc.pick(
+                                                    "从此标签页移出",
+                                                    "Remove from Tab",
+                                                ))
+                                                .clicked()
+                                        {
+                                            actions.push(StudioAction::RemoveBrushFromShelfTab {
+                                                tab: tab_key.clone(),
+                                                slot: slot_idx,
+                                            });
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                        if ui
+                                            .button(loc.pick(
+                                                "在此前插入空位",
+                                                "Insert Blank Before",
+                                            ))
+                                            .clicked()
+                                        {
+                                            actions.push(
+                                                StudioAction::InsertBrushShelfBlankSlot {
+                                                    tab: tab_key.clone(),
+                                                    slot: slot_idx,
+                                                },
+                                            );
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .button(loc.pick("紧缩空位", "Compact Gaps"))
+                                            .clicked()
+                                        {
+                                            actions.push(StudioAction::CompactBrushShelfTab(
+                                                tab_key.clone(),
+                                            ));
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .button(loc.pick("重置/清空此页", "Reset / Clear Tab"))
+                                            .clicked()
+                                        {
+                                            actions.push(StudioAction::ResetBrushShelfTab(
+                                                tab_key.clone(),
+                                            ));
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                        if ui.button(loc.pick("删除", "Delete")).clicked() {
+                                            actions.push(StudioAction::DeleteCustomBrushPreset(
+                                                preset.id.clone(),
+                                            ));
+                                            ui.close();
+                                        }
+                                    });
+                                } else {
+                                    // Empty slot: recessed target for dragging or right-click creation
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        CornerRadius::same(5),
+                                        if pointer_over {
+                                            p.accent_fill.gamma_multiply(0.45)
+                                        } else {
+                                            p.control_bg.gamma_multiply(0.28)
+                                        },
+                                    );
+                                    let border = if pointer_over {
+                                        Stroke::new(1.5, p.accent)
+                                    } else {
+                                        Stroke::new(
+                                            1.0 / ppp.max(1.0),
+                                            p.text_muted.gamma_multiply(0.18),
+                                        )
+                                    };
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        CornerRadius::same(5),
+                                        border,
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let empty_tip = if is_custom {
+                                        loc.pick(
+                                            "空白格位：可拖入笔刷，或右键保存当前笔刷至此",
+                                            "Empty slot: drop a brush here or right-click to save current brush",
+                                        )
+                                    } else {
+                                        loc.pick(
+                                            "空白格位：可拖入笔刷调整排列",
+                                            "Empty slot: drop a brush here to arrange",
+                                        )
+                                    };
+                                    let resp = resp.on_hover_text(empty_tip);
+                                    resp.context_menu(|ui| {
+                                        ui.menu_button(
+                                            loc.pick("放入现有笔刷", "Place Existing Brush"),
+                                            |ui| {
+                                                for grp in BUILTIN_BRUSH_GROUPS {
+                                                    ui.menu_button(
+                                                        loc.pick(grp.short_zh, grp.short_en),
+                                                        |ui| {
+                                                            for entry in grp.presets {
+                                                                if ui
+                                                                    .button(loc.pick(
+                                                                        entry.zh, entry.en,
+                                                                    ))
+                                                                    .clicked()
+                                                                {
+                                                                    actions.push(
+                                                                        StudioAction::AddBrushToShelfTab {
+                                                                            tab: tab_key.clone(),
+                                                                            brush_ref: format!(
+                                                                                "builtin:{}",
+                                                                                entry.id
+                                                                            ),
+                                                                            slot: Some(slot_idx),
+                                                                        },
+                                                                    );
+                                                                    ui.close();
+                                                                }
+                                                            }
+                                                        },
+                                                    );
+                                                }
+                                                if !vm.custom_presets.is_empty() {
+                                                    ui.separator();
+                                                    ui.menu_button(
+                                                        loc.pick("自定义预设", "Custom Presets"),
+                                                        |ui| {
+                                                            for preset in &vm.custom_presets {
+                                                                if ui.button(&preset.name).clicked()
+                                                                {
+                                                                    actions.push(
+                                                                        StudioAction::AddBrushToShelfTab {
+                                                                            tab: tab_key.clone(),
+                                                                            brush_ref: format!(
+                                                                                "custom:{}",
+                                                                                preset.id
+                                                                            ),
+                                                                            slot: Some(slot_idx),
+                                                                        },
+                                                                    );
+                                                                    ui.close();
+                                                                }
+                                                            }
+                                                        },
+                                                    );
+                                                }
+                                            },
+                                        );
+                                        if ui
+                                            .button(loc.pick(
+                                                "保存当前笔刷至此格",
+                                                "Save Current Brush Here",
+                                            ))
+                                            .clicked()
+                                        {
+                                            actions.push(
+                                                StudioAction::SaveCustomBrushPresetAtSlot {
+                                                    slot: slot_idx,
+                                                    tab: Some(tab_key.clone()),
+                                                },
+                                            );
+                                            ui.close();
+                                        }
+                                        if slot_idx < slots.len()
+                                            && ui
+                                                .button(loc.pick(
+                                                    "移除此空位",
+                                                    "Remove Blank Slot",
+                                                ))
+                                                .clicked()
+                                        {
+                                            actions.push(
+                                                StudioAction::RemoveBrushShelfBlankSlot {
+                                                    tab: tab_key.clone(),
+                                                    slot: slot_idx,
+                                                },
+                                            );
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .button(loc.pick("紧缩空位", "Compact Gaps"))
+                                            .clicked()
+                                        {
+                                            actions.push(StudioAction::CompactBrushShelfTab(
+                                                tab_key.clone(),
+                                            ));
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .button(loc.pick("重置/清空此页", "Reset / Clear Tab"))
+                                            .clicked()
+                                        {
+                                            actions.push(StudioAction::ResetBrushShelfTab(
+                                                tab_key.clone(),
+                                            ));
+                                            ui.close();
+                                        }
+                                    });
+                                }
+
+                                if (slot_idx + 1) % cols == 0 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                });
+        });
+
+    // Draw floating drag ghost & commit drop on pointer release
+    if let Some(from_slot) = active_drag_from {
+        let primary_down = ui.input(|i| i.pointer.primary_down());
+        if primary_down {
+            if let (Some(pos), Some(label)) =
+                (ui.input(|i| i.pointer.hover_pos()), dragged_ghost_label)
+            {
+                let painter = ui.ctx().layer_painter(LayerId::new(
+                    Order::Tooltip,
+                    Id::unique("brush_shelf_drag_ghost"),
+                ));
+                let ghost = Rect::from_min_size(pos + Vec2::new(8.0, 6.0), Vec2::new(66.0, 22.0));
+                painter.rect_filled(ghost, CornerRadius::same(4), p.accent_fill);
+                painter.rect_stroke(
+                    ghost,
+                    CornerRadius::same(4),
+                    Stroke::new(1.0, p.accent),
+                    egui::StrokeKind::Inside,
+                );
+                let mut job = egui::text::LayoutJob::simple_singleline(
+                    label,
+                    egui::FontId::proportional(10.0),
+                    p.text_primary,
+                );
+                job.wrap = egui::text::TextWrapping::truncate_at_width(58.0);
+                let galley = painter.layout_job(job);
+                painter.galley(
+                    Pos2::new(ghost.min.x + 4.0, ghost.center().y - galley.size().y * 0.5),
+                    galley,
+                    p.text_primary,
+                );
+            }
+        } else {
+            if let Some((target_tab, bref)) = dropped_on_tab {
+                actions.push(StudioAction::AddBrushToShelfTab {
+                    tab: target_tab,
+                    brush_ref: bref,
+                    slot: None,
+                });
+            } else if let Some(to_slot) = hovered_drop_slot {
+                if to_slot != from_slot {
+                    actions.push(StudioAction::MoveBrushShelfSlot {
+                        tab: tab_key.clone(),
+                        from_slot,
+                        to_slot,
+                    });
+                }
+            }
+            state.brush_shelf_drag = None;
+            state.brush_shelf_drag_ref = None;
+        }
+    }
+
+    // SAI2-style bottom horizontal resize handle for brush shelf scroll area
+    let (handle_rect, handle_resp) =
+        ui.allocate_exact_size(Vec2::new(inner_w, 8.0), egui::Sense::click_and_drag());
+    let handle_active = handle_resp.hovered() || handle_resp.dragged();
+    if handle_active {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    let pill_rect = Rect::from_center_size(handle_rect.center(), Vec2::new(28.0, 3.0));
+    ui.painter().rect_filled(
+        pill_rect,
+        CornerRadius::same(2),
+        if handle_active {
+            p.accent
+        } else {
+            p.text_muted.gamma_multiply(0.45)
+        },
+    );
+    let handle_resp = handle_resp.on_hover_text(loc.pick(
+        "拖拽调整笔刷区高度（双击重置）",
+        "Drag to resize brush shelf height (double-click to reset)",
+    ));
+    if handle_resp.double_clicked() {
+        state.brush_shelf_drag_height = None;
+        actions.push(StudioAction::SetBrushShelfHeight(
+            BRUSH_SHELF_HEIGHT_DEFAULT,
+        ));
+    } else if handle_resp.dragged() {
+        let base = state
+            .brush_shelf_drag_height
+            .unwrap_or(vm.workspace_layout.brush_shelf_height);
+        let next = (base + handle_resp.drag_delta().y)
+            .clamp(BRUSH_SHELF_HEIGHT_MIN, BRUSH_SHELF_HEIGHT_MAX);
+        state.brush_shelf_drag_height = Some(next);
+    } else if handle_resp.drag_stopped() {
+        if let Some(final_h) = state.brush_shelf_drag_height.take() {
+            actions.push(StudioAction::SetBrushShelfHeight(final_h));
+        }
+    }
+    }); // end ui.scope(item_spacing.y = 0.0)
+
+    if is_custom {
+        if vm.custom_presets.is_empty() {
+            ui.label(
+                RichText::new(loc.pick(
+                    "暂无自定义预设。点击上方 + 或右键空格保存，或用 ⋯ 导入笔刷包。",
+                    "No custom presets yet. Click +, right-click an empty slot, or use ⋯ to import.",
+                ))
+                .size(10.0)
+                .color(p.text_muted),
+            );
+        }
+        render_custom_preset_editors(ui, loc, vm, state, actions, inner_w);
+    }
 }
 
 pub(crate) fn pen_button_action_label(loc: Locale, action: PenButtonAction) -> &'static str {
@@ -7058,11 +7690,24 @@ fn render_layers_section(
         .max_height(list_max_h)
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            let is_dark = vm.dark_theme;
+            let blend_accent = if is_dark {
+                Color32::from_rgb(192, 132, 252)
+            } else {
+                Color32::from_rgb(126, 34, 206)
+            };
+            let opacity_accent = if is_dark {
+                Color32::from_rgb(45, 212, 191)
+            } else {
+                Color32::from_rgb(15, 118, 110)
+            };
             for layer in &vm.layers {
                 let row_fill = if layer.is_active {
                     p.accent_fill
                 } else if layer.is_selected {
                     p.control_hover
+                } else if layer.is_group {
+                    p.control_hover.gamma_multiply(0.65)
                 } else {
                     p.control_bg
                 };
@@ -7075,7 +7720,17 @@ fn render_layers_section(
                 };
                 ui.horizontal(|ui| {
                     if layer.depth > 0 {
-                        ui.add_space((layer.depth as f32) * 14.0);
+                        let indent_w = (layer.depth as f32) * 14.0;
+                        let (indent_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(indent_w, 34.0), egui::Sense::hover());
+                        let guide_x = indent_rect.max.x - 6.0;
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(guide_x, indent_rect.min.y + 2.0),
+                                Pos2::new(guide_x, indent_rect.max.y - 2.0),
+                            ],
+                            Stroke::new(1.5, p.border_control),
+                        );
                     }
                     Frame::new()
                         .fill(row_fill)
@@ -7086,9 +7741,157 @@ fn render_layers_section(
                         .show(ui, |ui| {
                             let row_w = ui.available_width();
                             let group_w = if layer.is_group { 18.0 } else { 0.0 };
-                            let text_w = (row_w - 30.0 - 24.0 - 24.0 - group_w).max(52.0);
+                            let text_w = (row_w - 23.0 - 30.0 - 16.0 - group_w).max(52.0);
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 5.0;
+                                // SAI2-style dual stacked square icon toggles on the left edge
+                                let ppp = ui.ctx().pixels_per_point();
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    // Top box: visibility eye toggle
+                                    let (eye_rect, eye_resp) = ui.allocate_exact_size(
+                                        Vec2::new(18.0, 15.0),
+                                        egui::Sense::click(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        eye_rect,
+                                        CornerRadius::same(3),
+                                        if eye_resp.hovered() {
+                                            p.control_hover
+                                        } else if layer.visible {
+                                            p.control_bg
+                                        } else {
+                                            p.panel_bg.gamma_multiply(0.5)
+                                        },
+                                    );
+                                    ui.painter().rect_stroke(
+                                        eye_rect,
+                                        CornerRadius::same(3),
+                                        stroke_control(p, false, eye_resp.hovered(), ppp),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    if layer.visible {
+                                        paint_icon(
+                                            ui.painter(),
+                                            eye_rect.shrink(1.5),
+                                            IconKind::Eye,
+                                            p.text_primary,
+                                            1.2,
+                                        );
+                                    }
+                                    if eye_resp
+                                        .on_hover_text(if layer.visible {
+                                            loc.pick("隐藏图层", "Hide Layer")
+                                        } else {
+                                            loc.pick("显示图层", "Show Layer")
+                                        })
+                                        .clicked()
+                                    {
+                                        actions.push(StudioAction::SetLayerVisible(
+                                            layer.id,
+                                            !layer.visible,
+                                        ));
+                                    }
+
+                                    // Bottom box: locked -> unlock, active -> edit pen, multi-selected -> check, else empty
+                                    let (tgt_rect, tgt_resp) = ui.allocate_exact_size(
+                                        Vec2::new(18.0, 15.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let tgt_active = layer.is_active || layer.is_selected;
+                                    ui.painter().rect_filled(
+                                        tgt_rect,
+                                        CornerRadius::same(3),
+                                        if tgt_resp.hovered() {
+                                            p.control_hover
+                                        } else if tgt_active {
+                                            p.accent_fill
+                                        } else {
+                                            p.control_bg
+                                        },
+                                    );
+                                    ui.painter().rect_stroke(
+                                        tgt_rect,
+                                        CornerRadius::same(3),
+                                        stroke_control(
+                                            p,
+                                            tgt_active && !layer.locked,
+                                            tgt_resp.hovered(),
+                                            ppp,
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    if layer.locked {
+                                        let c = tgt_rect.center();
+                                        let body = Rect::from_center_size(
+                                            Pos2::new(c.x, c.y + 1.5),
+                                            Vec2::new(7.5, 5.5),
+                                        );
+                                        ui.painter().rect_filled(
+                                            body,
+                                            CornerRadius::same(1),
+                                            p.text_primary,
+                                        );
+                                        let shackle = [
+                                            Pos2::new(c.x - 2.2, c.y - 1.0),
+                                            Pos2::new(c.x - 2.2, c.y - 3.2),
+                                            Pos2::new(c.x - 1.0, c.y - 4.2),
+                                            Pos2::new(c.x + 1.0, c.y - 4.2),
+                                            Pos2::new(c.x + 2.2, c.y - 3.2),
+                                            Pos2::new(c.x + 2.2, c.y - 1.0),
+                                        ];
+                                        ui.painter().add(Shape::line(
+                                            shackle.to_vec(),
+                                            Stroke::new(1.2, p.text_primary),
+                                        ));
+                                    } else if layer.is_active {
+                                        paint_icon(
+                                            ui.painter(),
+                                            tgt_rect.shrink(1.8),
+                                            IconKind::Pencil,
+                                            p.accent,
+                                            1.2,
+                                        );
+                                    } else if layer.is_selected {
+                                        paint_glyph(
+                                            ui.painter(),
+                                            tgt_rect.shrink(2.0),
+                                            GlyphKind::Check,
+                                            p.accent,
+                                        );
+                                    }
+                                    let tgt_tip = if layer.locked {
+                                        loc.pick("已锁定 · 点击解锁", "Locked · Click to unlock")
+                                    } else if layer.is_active {
+                                        loc.pick(
+                                            "当前编辑图层（点击切换多选）",
+                                            "Active edit layer (click to toggle multi-select)",
+                                        )
+                                    } else if layer.is_selected {
+                                        loc.pick(
+                                            "已多选 · 点击取消",
+                                            "Multi-selected · Click to remove",
+                                        )
+                                    } else {
+                                        loc.pick(
+                                            "点击加入多选图层",
+                                            "Click to add to multi-selection",
+                                        )
+                                    };
+                                    if tgt_resp.on_hover_text(tgt_tip).clicked() {
+                                        if layer.locked {
+                                            actions.push(StudioAction::SetLayerLocked(
+                                                layer.id, false,
+                                            ));
+                                        } else {
+                                            actions.push(StudioAction::SelectLayerMulti {
+                                                id: layer.id,
+                                                additive: true,
+                                                range: false,
+                                            });
+                                        }
+                                    }
+                                });
                                 if layer.is_group
                                     && chevron_toggle_button(
                                         ui,
@@ -7214,15 +8017,22 @@ fn render_layers_section(
                                                     }
                                                 }
                                             } else {
+                                                let title_color = if layer.visible {
+                                                    p.text_primary
+                                                } else {
+                                                    p.text_primary.gamma_multiply(0.55)
+                                                };
+                                                let mut title_rt = RichText::new(&layer.name)
+                                                    .size(11.5)
+                                                    .color(title_color);
+                                                if layer.is_group || layer.is_active {
+                                                    title_rt = title_rt.strong();
+                                                }
                                                 let name_resp = ui
                                                     .add(
-                                                        egui::Label::new(
-                                                            RichText::new(&layer.name)
-                                                                .size(11.5)
-                                                                .color(p.text_primary),
-                                                        )
-                                                        .truncate()
-                                                        .sense(egui::Sense::click()),
+                                                        egui::Label::new(title_rt)
+                                                            .truncate()
+                                                            .sense(egui::Sense::click()),
                                                     )
                                                     .on_hover_text(format!(
                                                         "{} ({})",
@@ -7247,65 +8057,77 @@ fn render_layers_section(
                                         } else {
                                             ""
                                         };
-                                        let subtitle = if role_tag.is_empty() {
-                                            format!(
-                                                "{} · {} · {:.0}%{}",
-                                                layer.kind_label,
-                                                i18n::blend_label(loc, layer.blend_mode),
-                                                layer.opacity * 100.0,
-                                                lock_tag
-                                            )
+                                        let muted_col = if layer.visible {
+                                            p.text_muted
                                         } else {
-                                            format!(
-                                                "{} · {} · {}{}",
-                                                role_tag,
-                                                i18n::blend_label(loc, layer.blend_mode),
-                                                layer.kind_label,
-                                                lock_tag
-                                            )
+                                            p.text_muted.gamma_multiply(0.6)
                                         };
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(subtitle)
-                                                    .size(9.5)
-                                                    .color(p.text_muted),
-                                            )
-                                            .truncate(),
-                                        );
+                                        let blend_col =
+                                            if layer.blend_mode != saier_scene::BlendMode::Normal {
+                                                if layer.visible {
+                                                    blend_accent
+                                                } else {
+                                                    blend_accent.gamma_multiply(0.6)
+                                                }
+                                            } else {
+                                                muted_col
+                                            };
+                                        let opacity_col = if layer.opacity < 0.995 {
+                                            if layer.visible {
+                                                opacity_accent
+                                            } else {
+                                                opacity_accent.gamma_multiply(0.6)
+                                            }
+                                        } else {
+                                            muted_col
+                                        };
+                                        let sub_font = egui::FontId::proportional(9.5);
+                                        let mut job = egui::text::LayoutJob {
+                                            wrap: egui::text::TextWrapping::truncate_at_width(
+                                                text_w.max(36.0),
+                                            ),
+                                            ..Default::default()
+                                        };
+                                        let append = |job: &mut egui::text::LayoutJob,
+                                                      text: &str,
+                                                      color: Color32| {
+                                            job.append(
+                                                text,
+                                                0.0,
+                                                egui::TextFormat::simple(sub_font.clone(), color),
+                                            );
+                                        };
+                                        if role_tag.is_empty() {
+                                            append(&mut job, layer.kind_label, muted_col);
+                                            append(&mut job, " · ", muted_col);
+                                            append(
+                                                &mut job,
+                                                i18n::blend_label(loc, layer.blend_mode),
+                                                blend_col,
+                                            );
+                                            append(&mut job, " · ", muted_col);
+                                            append(
+                                                &mut job,
+                                                &format!("{:.0}%", layer.opacity * 100.0),
+                                                opacity_col,
+                                            );
+                                        } else {
+                                            append(&mut job, role_tag, muted_col);
+                                            append(&mut job, " · ", muted_col);
+                                            append(
+                                                &mut job,
+                                                i18n::blend_label(loc, layer.blend_mode),
+                                                blend_col,
+                                            );
+                                            append(&mut job, " · ", muted_col);
+                                            append(&mut job, layer.kind_label, muted_col);
+                                        }
+                                        if !lock_tag.is_empty() {
+                                            append(&mut job, lock_tag, muted_col);
+                                        }
+                                        ui.add(egui::Label::new(job).truncate());
                                     });
                                 });
-
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if icon_pill_button(
-                                            ui,
-                                            Vec2::splat(22.0),
-                                            if layer.visible {
-                                                IconKind::Eye
-                                            } else {
-                                                IconKind::EyeOff
-                                            },
-                                            false,
-                                            if layer.visible {
-                                                p.text_primary
-                                            } else {
-                                                p.text_muted
-                                            },
-                                            p.control_hover,
-                                            p.accent_fill,
-                                            p.accent,
-                                            loc.pick("显示 / 隐藏图层", "Toggle Visibility"),
-                                        )
-                                        .clicked()
-                                        {
-                                            actions.push(StudioAction::SetLayerVisible(
-                                                layer.id,
-                                                !layer.visible,
-                                            ));
-                                        }
-                                    },
-                                );
                             });
                         });
                 });
@@ -13100,10 +13922,7 @@ mod tests {
         use std::collections::HashSet;
 
         assert_eq!(super::BUILTIN_BRUSH_GROUPS.len(), 5);
-        assert_eq!(
-            super::BUILTIN_BRUSH_GROUPS[0].tab,
-            super::BrushShelfTab::Classic
-        );
+        assert_eq!(super::BUILTIN_BRUSH_GROUPS[0].short_en, "Classic");
         assert_eq!(super::BUILTIN_BRUSH_GROUPS[0].presets.len(), 8);
 
         for group in super::BUILTIN_BRUSH_GROUPS {
@@ -13171,5 +13990,17 @@ mod tests {
             measured_height <= 210.0,
             "classic brush engine strip + shelf must stay compact (got {measured_height}px)"
         );
+    }
+
+    #[test]
+    fn brush_shelf_columns_adapt_to_width() {
+        use saier_studio::prefs::compute_brush_grid_columns;
+        assert_eq!(compute_brush_grid_columns(120.0), 2);
+        assert_eq!(compute_brush_grid_columns(180.0), 3);
+        assert_eq!(compute_brush_grid_columns(216.0), 3);
+        assert_eq!(compute_brush_grid_columns(244.0), 4);
+        assert_eq!(compute_brush_grid_columns(310.0), 5);
+        assert_eq!(compute_brush_grid_columns(420.0), 6);
+        assert_eq!(compute_brush_grid_columns(800.0), 6);
     }
 }

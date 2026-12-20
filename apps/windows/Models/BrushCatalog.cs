@@ -12,6 +12,55 @@ internal sealed record BuiltinBrushGroup(string TabKey, string Label, string Tit
 internal static class BrushCatalog
 {
     public const string CustomTabKey = "custom";
+    public const int MaxTabs = 16;
+
+    public static readonly (string Id, string Name)[] DefaultTabs =
+    [
+        ("classic", "经典"),
+        ("sketch", "线稿"),
+        ("watercolor", "水彩"),
+        ("impasto", "厚涂"),
+        ("effects", "特效"),
+        (CustomTabKey, "自定"),
+    ];
+
+    public static bool IsBuiltinTabId(string? tabId) => tabId is
+        "classic" or "sketch" or "watercolor" or "impasto" or "effects" or CustomTabKey;
+
+    public const double ShelfHeightMin = 76.0;
+    public const double ShelfHeightMax = 420.0;
+    public const double ShelfHeightDefault = 128.0;
+    public const double CellHeight = 44.0;
+    public const double GridGap = 3.0;
+    public const double MinCellWidth = 58.0;
+    public const int MaxSlots = 256;
+
+    /// <summary>
+    /// Computes adaptive column count (2..6) for a brush shelf of <paramref name="availWidth"/> DIPs.
+    /// Matches <c>compute_brush_grid_columns</c> in <c>crates/saier-studio/src/prefs.rs</c>.
+    /// </summary>
+    public static int ComputeAdaptiveColumns(double availWidth)
+    {
+        if (!double.IsFinite(availWidth) || availWidth <= 0.0) return 2;
+        int raw = (int)Math.Floor((availWidth + GridGap) / (MinCellWidth + GridGap));
+        return Math.Clamp(raw, 2, 6);
+    }
+
+    /// <summary>
+    /// Computes rendered slot count (including trailing empty rows) to fill the scroll box.
+    /// Matches <c>compute_brush_display_slot_count</c> in <c>crates/saier-studio/src/prefs.rs</c>.
+    /// </summary>
+    public static int ComputeDisplaySlotCount(int resolvedLen, int cols, double shelfHeight, double cellHeight = CellHeight, double rowGap = GridGap)
+    {
+        cols = Math.Max(1, cols);
+        int occupiedRows = resolvedLen <= 0 ? 1 : (resolvedLen + cols - 1) / cols;
+        double step = Math.Max(1.0, cellHeight + rowGap);
+        int visibleRows = double.IsFinite(shelfHeight) && shelfHeight > 0.0
+            ? Math.Max(1, (int)Math.Ceiling((shelfHeight + rowGap) / step))
+            : 1;
+        int totalRows = Math.Max(Math.Max(occupiedRows + 1, visibleRows), 3);
+        return Math.Min(totalRows * cols, MaxSlots);
+    }
 
     public static readonly (float DiameterPx, double DotRadius)[] QuickBrushDiameters =
     [
@@ -96,6 +145,20 @@ internal static class BrushCatalog
         }
         return null;
     }
+
+    public static (bool IsBuiltin, string Id) ParseBrushSlotRef(string tabId, string raw)
+    {
+        if (raw.StartsWith("builtin:", StringComparison.Ordinal))
+            return (true, raw["builtin:".Length..]);
+        if (raw.StartsWith("custom:", StringComparison.Ordinal))
+            return (false, raw["custom:".Length..]);
+        if (tabId == CustomTabKey)
+            return (false, raw);
+        return FindById(raw) is not null ? (true, raw) : (false, raw);
+    }
+
+    public static string FormatBrushRef(bool isBuiltin, string id) =>
+        isBuiltin ? $"builtin:{id}" : $"custom:{id}";
 
     public static string? FindTabForPreset(string? id)
     {

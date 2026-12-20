@@ -214,6 +214,7 @@ internal sealed class LayerItemDto
     [JsonPropertyName("has_mask")] public bool HasMask { get; set; }
     [JsonPropertyName("mask_enabled")] public bool MaskEnabled { get; set; }
     [JsonPropertyName("editing_mask")] public bool EditingMask { get; set; }
+    [JsonPropertyName("thumbnail_rev")] public ulong ThumbnailRev { get; set; }
 }
 
 internal sealed class DocumentTabDto

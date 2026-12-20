@@ -1313,6 +1313,9 @@
                                         RightTapped="OnLayerListRightTapped"
                                         Background="{ThemeResource StudioPanelBg}"
                                         CornerRadius="4">
+                                        <ListView.ItemContainerTransitions>
+                                            <TransitionCollection />
+                                        </ListView.ItemContainerTransitions>
                                         <ListView.ItemTemplate>
                                             <DataTemplate>
                                                 <Grid ColumnSpacing="6" Padding="2,3">

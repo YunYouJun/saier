@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.IO;
 using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
@@ -22,21 +23,23 @@ using Windows.UI.ViewManagement;
 
 namespace SaierWin;
 
-internal sealed class LayerRowViewModel
+internal sealed class LayerRowViewModel : INotifyPropertyChanged
 {
+    public event PropertyChangedEventHandler? PropertyChanged;
+
     public ulong Id { get; init; }
-    public string Name { get; init; } = "";
-    public string KindId { get; init; } = "raster";
-    public int Depth { get; init; }
-    public bool Visible { get; init; }
-    public float Opacity { get; init; }
-    public string BlendMode { get; init; } = "normal";
-    public bool LockAlpha { get; init; }
-    public bool ClippingMask { get; init; }
-    public bool Locked { get; init; }
-    public bool SelectionSource { get; init; }
-    public bool HasMask { get; init; }
-    public WriteableBitmap? Thumbnail { get; init; }
+    public string Name { get; private set; } = "";
+    public string KindId { get; private set; } = "raster";
+    public int Depth { get; private set; }
+    public bool Visible { get; private set; }
+    public float Opacity { get; private set; }
+    public string BlendMode { get; private set; } = "normal";
+    public bool LockAlpha { get; private set; }
+    public bool ClippingMask { get; private set; }
+    public bool Locked { get; private set; }
+    public bool SelectionSource { get; private set; }
+    public bool HasMask { get; private set; }
+    public WriteableBitmap? Thumbnail { get; private set; }
 
     public string DisplayTitle
     {
@@ -50,6 +53,31 @@ internal sealed class LayerRowViewModel
     }
 
     public string MetaText => $"{BlendMode} · {Math.Round(Opacity * 100f)}%";
+
+    public void UpdateFrom(LayerItemDto l, WriteableBitmap? thumb)
+    {
+        bool titleChanged = false;
+        bool metaChanged = false;
+
+        if (Name != l.Name) { Name = l.Name; titleChanged = true; Raise(nameof(Name)); }
+        if (KindId != l.KindId) { KindId = l.KindId; Raise(nameof(KindId)); }
+        if (Depth != l.Depth) { Depth = l.Depth; titleChanged = true; Raise(nameof(Depth)); }
+        if (Visible != l.Visible) { Visible = l.Visible; Raise(nameof(Visible)); }
+        if (MathF.Abs(Opacity - l.Opacity) > 1e-4f) { Opacity = l.Opacity; metaChanged = true; Raise(nameof(Opacity)); }
+        if (BlendMode != l.BlendMode) { BlendMode = l.BlendMode; metaChanged = true; Raise(nameof(BlendMode)); }
+        if (LockAlpha != l.LockAlpha) { LockAlpha = l.LockAlpha; Raise(nameof(LockAlpha)); }
+        if (ClippingMask != l.ClippingMask) { ClippingMask = l.ClippingMask; Raise(nameof(ClippingMask)); }
+        if (Locked != l.Locked) { Locked = l.Locked; Raise(nameof(Locked)); }
+        if (SelectionSource != l.SelectionSource) { SelectionSource = l.SelectionSource; titleChanged = true; Raise(nameof(SelectionSource)); }
+        if (HasMask != l.HasMask) { HasMask = l.HasMask; titleChanged = true; Raise(nameof(HasMask)); }
+        if (!ReferenceEquals(Thumbnail, thumb)) { Thumbnail = thumb; Raise(nameof(Thumbnail)); }
+
+        if (titleChanged) Raise(nameof(DisplayTitle));
+        if (metaChanged) Raise(nameof(MetaText));
+    }
+
+    private void Raise(string propertyName) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propertyName));
 }
 
 public sealed partial class MainWindow : Window
@@ -76,6 +104,7 @@ public sealed partial class MainWindow : Window
     private IndependentCanvasInputService? _independentInput;
     private readonly ObservableCollection<LayerRowViewModel> _layerRows = [];
     private readonly Dictionary<ulong, WriteableBitmap> _layerThumbs = [];
+    private readonly Dictionary<ulong, ulong> _layerThumbRevs = [];
     private readonly Dictionary<string, StudioDockPanel> _panels = [];
     private readonly List<MenuFlyoutItemBase> _dynamicCustomWorkspaceItems = [];
     private readonly List<(float DiameterPx, ToggleButton Button, Microsoft.UI.Xaml.Shapes.Ellipse Dot)> _quickSizeButtons = [];
@@ -110,6 +139,7 @@ public sealed partial class MainWindow : Window
     private string _lastBrushShelfSignature = "";
     private string _lastActiveBrushIconKey = "";
     private string _lastCustomTexturesSignature = "";
+    private string _lastTabsSignature = "";
     private string _lastLayoutSignature = "";
     private string _lastCustomWorkspacesSignature = "";
     private string _lastPluginsMenuSignature = "";
@@ -2267,6 +2297,12 @@ public sealed partial class MainWindow : Window
 
     private void SyncTabs(StudioSnapshot snap)
     {
+        string tabSig = string.Join("|", snap.Tabs.Select(t => $"{t.Id}:{t.Index}:{t.Title}:{t.Dirty}:{t.Active}"));
+        if (tabSig == _lastTabsSignature)
+        {
+            return;
+        }
+        _lastTabsSignature = tabSig;
         TabsPanel.Children.Clear();
         var softStyle = Application.Current.Resources.TryGetValue("StudioSoftToggleStyle", out object? st) && st is Style s ? s : null;
         for (int i = 0; i < snap.Tabs.Count; i++)
@@ -2319,36 +2355,63 @@ public sealed partial class MainWindow : Window
         foreach (ulong stale in _layerThumbs.Keys.Where(id => !liveIds.Contains(id)).ToList())
         {
             _layerThumbs.Remove(stale);
+            _layerThumbRevs.Remove(stale);
         }
 
-        _layerRows.Clear();
+        for (int i = _layerRows.Count - 1; i >= 0; i--)
+        {
+            if (!liveIds.Contains(_layerRows[i].Id))
+            {
+                _layerRows.RemoveAt(i);
+            }
+        }
+
         int selectedIndex = -1;
         for (int i = 0; i < snap.Layers.Count; i++)
         {
             var l = snap.Layers[i];
-            if (refreshThumbs || !_layerThumbs.ContainsKey(l.Id))
+            bool needThumbCopy = !_layerThumbs.ContainsKey(l.Id)
+                || !_layerThumbRevs.TryGetValue(l.Id, out ulong prevRev)
+                || prevRev != l.ThumbnailRev
+                || (refreshThumbs && l.ThumbnailRev == 0);
+            if (needThumbCopy)
             {
                 if (_session.CopyLayerThumbnailBgra(l.Id) is { } thumb)
                 {
                     _layerThumbs[l.Id] = thumb.ToWriteableBitmap(_layerThumbs.GetValueOrDefault(l.Id));
+                    _layerThumbRevs[l.Id] = l.ThumbnailRev;
                 }
             }
-            _layerRows.Add(new LayerRowViewModel
+
+            WriteableBitmap? layerThumb = _layerThumbs.GetValueOrDefault(l.Id);
+            if (i < _layerRows.Count && _layerRows[i].Id == l.Id)
             {
-                Id = l.Id,
-                Name = l.Name,
-                KindId = l.KindId,
-                Depth = l.Depth,
-                Visible = l.Visible,
-                Opacity = l.Opacity,
-                BlendMode = l.BlendMode,
-                LockAlpha = l.LockAlpha,
-                ClippingMask = l.ClippingMask,
-                Locked = l.Locked,
-                SelectionSource = l.SelectionSource,
-                HasMask = l.HasMask,
-                Thumbnail = _layerThumbs.GetValueOrDefault(l.Id),
-            });
+                _layerRows[i].UpdateFrom(l, layerThumb);
+            }
+            else
+            {
+                int existingIdx = -1;
+                for (int j = i + 1; j < _layerRows.Count; j++)
+                {
+                    if (_layerRows[j].Id == l.Id)
+                    {
+                        existingIdx = j;
+                        break;
+                    }
+                }
+                if (existingIdx >= 0)
+                {
+                    _layerRows.Move(existingIdx, i);
+                    _layerRows[i].UpdateFrom(l, layerThumb);
+                }
+                else
+                {
+                    var row = new LayerRowViewModel { Id = l.Id };
+                    row.UpdateFrom(l, layerThumb);
+                    _layerRows.Insert(i, row);
+                }
+            }
+
             if (l.IsActive || (snap.ActiveLayerId.HasValue && l.Id == snap.ActiveLayerId.Value))
             {
                 selectedIndex = i;
@@ -2357,7 +2420,10 @@ public sealed partial class MainWindow : Window
 
         if (selectedIndex >= 0 && selectedIndex < _layerRows.Count)
         {
-            LayerListView.SelectedIndex = selectedIndex;
+            if (LayerListView.SelectedIndex != selectedIndex)
+            {
+                LayerListView.SelectedIndex = selectedIndex;
+            }
             var active = _layerRows[selectedIndex];
             LayerOpacitySlider.Value = Math.Clamp(active.Opacity * 100f, 0f, 100f);
             LockAlphaButton.IsChecked = active.LockAlpha;

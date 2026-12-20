@@ -1,6 +1,6 @@
 namespace SaierWin.Models;
 
-internal sealed record BuiltinBrushEntry(string Id, string Name, string Trait);
+internal sealed record BuiltinBrushEntry(string Id, string Name, string Trait, string IconKey, string Family);
 
 internal sealed record BuiltinBrushGroup(string TabKey, string Label, string Title, BuiltinBrushEntry[] Presets);
 
@@ -40,44 +40,44 @@ internal static class BrushCatalog
     [
         new("classic", "经典", "SAI2 经典 8 笔",
         [
-            new("sai_gpen", "赛璐璐 G 笔", "锐利线稿"),
-            new("sai2_pencil", "SAI2 铅笔", "颗粒素描"),
-            new("sai2_watercolor", "压感水彩", "湿混过渡"),
-            new("sai_watercolor_blend", "柔边水彩混色", "柔边混色"),
-            new("sai2_marker", "SAI2 马克笔", "平滑叠色"),
-            new("sai2_airbrush", "SAI2 喷枪", "柔雾渐变"),
-            new("sai2_blur", "SAI2 模糊笔", "边缘柔化"),
-            new("binary_pen", "二值笔", "无抗锯齿像素"),
+            new("sai_gpen", "赛璐璐 G 笔", "锐利线稿", "pen", "pen"),
+            new("sai2_pencil", "SAI2 铅笔", "颗粒素描", "pencil", "pencil"),
+            new("sai2_watercolor", "压感水彩", "湿混过渡", "watercolor", "watercolor"),
+            new("sai_watercolor_blend", "柔边水彩混色", "柔边混色", "watercolor", "blur"),
+            new("sai2_marker", "SAI2 马克笔", "平滑叠色", "marker", "marker"),
+            new("sai2_airbrush", "SAI2 喷枪", "柔雾渐变", "airbrush", "airbrush"),
+            new("sai2_blur", "SAI2 模糊笔", "边缘柔化", "blur", "blur"),
+            new("binary_pen", "二值笔", "无抗锯齿像素", "binary_pen", "binary"),
         ]),
         new("sketch", "线稿", "起稿与线稿",
         [
-            new("sketch_pencil", "软铅起稿笔", "轻盈起稿"),
-            new("sai_gpen", "赛璐璐 G 笔", "锐利线稿"),
-            new("charcoal", "炭笔", "粗颗粒炭条"),
-            new("crayon", "蜡笔", "蜡质干擦"),
+            new("sketch_pencil", "软铅起稿笔", "轻盈起稿", "pencil", "pencil"),
+            new("sai_gpen", "赛璐璐 G 笔", "锐利线稿", "pen", "pen"),
+            new("charcoal", "炭笔", "粗颗粒炭条", "charcoal", "charcoal"),
+            new("crayon", "蜡笔", "蜡质干擦", "crayon", "crayon"),
         ]),
         new("watercolor", "水彩", "平涂与水彩",
         [
-            new("sai2_watercolor", "压感水彩", "压感混色"),
-            new("sai_watercolor_blend", "柔边水彩混色", "柔边混色"),
-            new("watercolor", "纸纹水彩", "冷压纸纹"),
-            new("pigment_watercolor", "光学水彩", "颜料光学混色"),
-            new("wet_watercolor", "湿水彩晕染", "水痕晕染"),
+            new("sai2_watercolor", "压感水彩", "压感混色", "watercolor", "watercolor"),
+            new("sai_watercolor_blend", "柔边水彩混色", "柔边混色", "watercolor", "blur"),
+            new("watercolor", "纸纹水彩", "冷压纸纹", "watercolor", "watercolor"),
+            new("pigment_watercolor", "光学水彩", "颜料光学混色", "watercolor", "marker"),
+            new("wet_watercolor", "湿水彩晕染", "水痕晕染", "watercolor", "watercolor"),
         ]),
         new("impasto", "厚涂", "不透明厚涂",
         [
-            new("square_gouache", "方头水粉", "方头遮盖"),
-            new("pigment_oil", "光学油画", "颜料油画"),
-            new("impasto_oil", "厚涂油画", "堆叠肌理"),
-            new("palette_knife", "油画刮刀", "刀锋刮涂"),
-            new("bristle", "鬃毛刷", "多毛束刷痕"),
-            new("flat_bristle", "扁头鬃毛刷", "宽扁排刷"),
+            new("square_gouache", "方头水粉", "方头遮盖", "gouache", "oil"),
+            new("pigment_oil", "光学油画", "颜料油画", "oil", "oil"),
+            new("impasto_oil", "厚涂油画", "堆叠肌理", "oil", "oil"),
+            new("palette_knife", "油画刮刀", "刀锋刮涂", "knife", "knife"),
+            new("bristle", "鬃毛刷", "多毛束刷痕", "bristle", "oil"),
+            new("flat_bristle", "扁头鬃毛刷", "宽扁排刷", "bristle", "knife"),
         ]),
         new("effects", "特效", "双笔刷与特效",
         [
-            new("dry_ink_brush", "枯笔飞白", "飞白枯锋"),
-            new("dual_chalk", "双笔刷粉笔", "双笔尖粉笔"),
-            new("foliage_dynamics", "彩叶动力学", "散射叶脉"),
+            new("dry_ink_brush", "枯笔飞白", "飞白枯锋", "dry_ink", "ink"),
+            new("dual_chalk", "双笔刷粉笔", "双笔尖粉笔", "chalk", "effects"),
+            new("foliage_dynamics", "彩叶动力学", "散射叶脉", "foliage", "foliage"),
         ]),
     ];
 

@@ -108,6 +108,7 @@ public sealed partial class MainWindow : Window
     private string? _lastSyncedBuiltinPreset;
     private string? _lastSyncedCustomPreset;
     private string _lastBrushShelfSignature = "";
+    private string _lastActiveBrushIconKey = "";
     private string _lastCustomTexturesSignature = "";
     private string _lastLayoutSignature = "";
     private string _lastCustomWorkspacesSignature = "";
@@ -165,6 +166,7 @@ public sealed partial class MainWindow : Window
         LayerListView.ItemsSource = _layerRows;
 
         RegisterDockPanels();
+        ApplyCustomToolRailIcons();
         PopulateBuiltinSwatches();
         PopulateQuickBrushSizes();
         PopulateBrushSizeMatrix();
@@ -195,6 +197,13 @@ public sealed partial class MainWindow : Window
         _session.ViewportChanged += ApplyViewportState;
         _session.SelectionOverlayChanged += overlay => CanvasOverlay.UpdateSelectionOverlay(overlay);
         _session.SetSystemAppearance(IsSystemLightTheme());
+
+        BrushStrokePreviewCtrl.DiameterScrubbed += diam =>
+        {
+            _currentBrushRadius = Math.Clamp(diam * 0.5f, 0.5f, 256f);
+            BrushSizeSlider.Value = Math.Clamp(diam, 1f, 512f);
+            _session.SetBrushRadius(_currentBrushRadius);
+        };
 
         _canvasInput = new CanvasInputController(CanvasPanel, _session)
         {
@@ -327,6 +336,43 @@ public sealed partial class MainWindow : Window
         QuickStabilizerCombo.SelectedIndex = 0;
     }
 
+    private void ApplyCustomToolRailIcons()
+    {
+        (FrameworkElement Control, string IconKey)[] railIcons =
+        [
+            (ToolPen, "pen"),
+            (ToolBinaryPen, "binary_pen"),
+            (ToolPencil, "pencil"),
+            (ToolMarker, "marker"),
+            (ToolWatercolor, "watercolor"),
+            (ToolAirbrush, "airbrush"),
+            (ToolSmudge, "smudge"),
+            (ToolBlur, "blur"),
+            (ToolLiquify, "liquify"),
+            (ToolEraser, "eraser"),
+            (ToolFill, "flood_fill"),
+            (ToolLassoFill, "lasso_fill"),
+            (ToolGradient, "gradient"),
+            (ToolEyedropper, "eyedropper"),
+            (ToolText, "text"),
+            (ToolVectorMenuButton, "vector"),
+            (ToolSelectRect, "select_rect"),
+            (ToolSelectEllipse, "select_ellipse"),
+            (ToolSelectLasso, "select_lasso"),
+            (ToolMagicWand, "magic_wand"),
+            (ToolSelectionPen, "selection_pen"),
+            (ToolSelectionEraser, "selection_eraser"),
+            (ToolFocusButton, "focus"),
+        ];
+        foreach (var (control, key) in railIcons)
+        {
+            if (control is ContentControl cc)
+            {
+                cc.Content = StudioIcons.CreateToolIcon(key, 15);
+            }
+        }
+    }
+
     private void PopulateInlineToolGrid()
     {
         InlineToolGrid.Children.Clear();
@@ -334,42 +380,47 @@ public sealed partial class MainWindow : Window
         InlineToolGrid.RowDefinitions.Clear();
         _inlineToolButtons.Clear();
 
-        (string Tag, string Glyph, string Tip)[] tools =
+        (string Tag, string Tip)[] tools =
         [
-            ("pen", "\uE70F", "钢笔 / 画笔 (B)"),
-            ("pencil", "\uEE56", "铅笔 (P)"),
-            ("watercolor", "\uEB42", "水彩"),
-            ("airbrush", "\uE9F5", "喷枪"),
-            ("smudge", "\uE81E", "涂抹 / 混色"),
-            ("blur", "\uE9CA", "模糊"),
-            ("eraser", "\uE75C", "橡皮 (E)"),
-            ("select_rect", "\uE7B3", "矩形选区 (M)"),
-            ("select_lasso", "\uE922", "套索选区 (L)"),
-            ("magic_wand", "\uE734", "魔棒 (W)"),
-            ("selection_pen", "\uED63", "选区笔"),
-            ("flood_fill", "\uE790", "油漆桶 (G)"),
-            ("eyedropper", "\uEF3C", "吸管 (I)"),
-            ("text", "\uE8D2", "文字 (T)"),
+            // Row 0: Drawing & Painting
+            ("pen", "钢笔 / 画笔 (B)"),
+            ("pencil", "铅笔 (P)"),
+            ("watercolor", "水彩"),
+            ("airbrush", "喷枪"),
+            ("smudge", "涂抹 / 混色"),
+            ("blur", "模糊"),
+            ("binary_pen", "二值笔 (像素无抗锯齿)"),
+            ("eraser", "橡皮 (E)"),
+            // Row 1: Selection & Utility
+            ("select_rect", "矩形选区 (M)"),
+            ("select_ellipse", "椭圆选区"),
+            ("select_lasso", "套索选区 (L)"),
+            ("magic_wand", "魔棒 (W)"),
+            ("selection_pen", "选区笔"),
+            ("flood_fill", "油漆桶 (G)"),
+            ("eyedropper", "吸管 (I)"),
+            ("text", "文字 (T)"),
         ];
 
-        const int cols = 7;
+        var softStyle = Application.Current.Resources.TryGetValue("StudioSoftToggleStyle", out object? st) && st is Style s ? s : null;
+        const int cols = 8;
         for (int c = 0; c < cols; c++) InlineToolGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        for (int r = 0; r < 2; r++) InlineToolGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(26) });
+        for (int r = 0; r < 2; r++) InlineToolGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(27) });
 
         for (int i = 0; i < tools.Length; i++)
         {
-            var (tag, glyph, tip) = tools[i];
+            var (tag, tip) = tools[i];
             var btn = new ToggleButton
             {
                 Tag = tag,
+                Style = softStyle,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 VerticalAlignment = VerticalAlignment.Stretch,
                 MinWidth = 0,
                 MinHeight = 0,
                 Padding = new Thickness(0),
-                BorderThickness = new Thickness(0),
                 CornerRadius = new CornerRadius(4),
-                Content = new FontIcon { Glyph = glyph, FontSize = 11.5 },
+                Content = StudioIcons.CreateToolIcon(tag, 13.5),
             };
             ToolTipService.SetToolTip(btn, tip);
             btn.Click += OnToolClick;
@@ -387,50 +438,59 @@ public sealed partial class MainWindow : Window
         BrushSizeMatrixGrid.RowDefinitions.Clear();
         _sizeMatrixButtons.Clear();
 
+        var softStyle = Application.Current.Resources.TryGetValue("StudioSoftToggleStyle", out object? st) && st is Style s ? s : null;
+        var tileBg = LookupStudioBrush("StudioTileBg");
+        var borderBrush = LookupStudioBrush("StudioBorderBrush");
+
         const int cols = 5;
         int rows = (BrushCatalog.Sai2SizeMatrix.Length + cols - 1) / cols;
         for (int c = 0; c < cols; c++) BrushSizeMatrixGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        for (int r = 0; r < rows; r++) BrushSizeMatrixGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(31) });
+        for (int r = 0; r < rows; r++) BrushSizeMatrixGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(32) });
 
         for (int i = 0; i < BrushCatalog.Sai2SizeMatrix.Length; i++)
         {
             var (diam, dotR) = BrushCatalog.Sai2SizeMatrix[i];
+            var lbl = new TextBlock
+            {
+                Text = diam >= 1f ? ((int)MathF.Round(diam)).ToString() : diam.ToString("0.#"),
+                FontSize = 8.5,
+                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                Opacity = 0.72,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                Margin = new Thickness(0, 1, 0, 0),
+            };
             var dot = new Microsoft.UI.Xaml.Shapes.Ellipse
             {
                 Width = dotR * 2.0,
                 Height = dotR * 2.0,
-                Fill = new SolidColorBrush(Color.FromArgb(220, 128, 132, 144)),
+                Fill = new SolidColorBrush(Color.FromArgb(235, 32, 36, 44)),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
             };
-            var lbl = new TextBlock
-            {
-                Text = diam >= 1f ? ((int)MathF.Round(diam)).ToString() : diam.ToString("0.#"),
-                FontSize = 9,
-                FontFamily = new FontFamily("Cascadia Mono, Consolas"),
-                Opacity = 0.78,
-                HorizontalAlignment = HorizontalAlignment.Center,
-            };
+            var dotBox = new Grid { Height = 17 };
+            dotBox.Children.Add(dot);
+
             var stack = new StackPanel
             {
                 Spacing = 0,
                 VerticalAlignment = VerticalAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Center,
             };
-            var dotBox = new Grid { Height = 16 };
-            dotBox.Children.Add(dot);
-            stack.Children.Add(dotBox);
             stack.Children.Add(lbl);
+            stack.Children.Add(dotBox);
 
             float capturedDiam = diam;
             var btn = new ToggleButton
             {
+                Style = softStyle,
+                Background = tileBg,
+                BorderBrush = borderBrush,
+                BorderThickness = new Thickness(1),
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 VerticalAlignment = VerticalAlignment.Stretch,
                 MinWidth = 0,
                 MinHeight = 0,
                 Padding = new Thickness(0),
-                BorderThickness = new Thickness(0),
                 CornerRadius = new CornerRadius(4),
                 Content = stack,
             };
@@ -448,6 +508,11 @@ public sealed partial class MainWindow : Window
         QuickBrushSizesGrid.Children.Clear();
         QuickBrushSizesGrid.ColumnDefinitions.Clear();
         _quickSizeButtons.Clear();
+
+        var softStyle = Application.Current.Resources.TryGetValue("StudioSoftToggleStyle", out object? st) && st is Style s ? s : null;
+        var tileBg = LookupStudioBrush("StudioTileBg");
+        var borderBrush = LookupStudioBrush("StudioBorderBrush");
+
         for (int i = 0; i < BrushCatalog.QuickBrushDiameters.Length; i++)
         {
             var (diam, dotR) = BrushCatalog.QuickBrushDiameters[i];
@@ -456,18 +521,21 @@ public sealed partial class MainWindow : Window
             {
                 Width = dotR * 2.0,
                 Height = dotR * 2.0,
-                Fill = new SolidColorBrush(Color.FromArgb(220, 128, 132, 144)),
+                Fill = new SolidColorBrush(Color.FromArgb(235, 32, 36, 44)),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
             };
             float capturedDiam = diam;
             var btn = new ToggleButton
             {
+                Style = softStyle,
+                Background = tileBg,
+                BorderBrush = borderBrush,
+                BorderThickness = new Thickness(1),
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 VerticalAlignment = VerticalAlignment.Stretch,
                 MinWidth = 0,
                 Padding = new Thickness(0),
-                BorderThickness = new Thickness(0),
                 CornerRadius = new CornerRadius(4),
                 Content = dot,
             };
@@ -477,6 +545,23 @@ public sealed partial class MainWindow : Window
             QuickBrushSizesGrid.Children.Add(btn);
             _quickSizeButtons.Add((diam, btn, dot));
         }
+    }
+
+    private Brush? LookupStudioBrush(string key)
+    {
+        string themeKey = RootGrid?.ActualTheme == ElementTheme.Dark ? "Dark" : "Light";
+        if (Application.Current.Resources.ThemeDictionaries.TryGetValue(themeKey, out object? tdObj)
+            && tdObj is ResourceDictionary td
+            && td.TryGetValue(key, out object? tb)
+            && tb is Brush b1)
+        {
+            return b1;
+        }
+        if (Application.Current.Resources.TryGetValue(key, out object? fb) && fb is Brush b2)
+        {
+            return b2;
+        }
+        return null;
     }
 
     private void RegisterDockPanels()
@@ -1667,7 +1752,12 @@ public sealed partial class MainWindow : Window
             snap.BrushMinSize,
             snap.PressureAffectsSize,
             snap.Tool == "binary_pen",
-            snap.TransparentEraseMode || snap.Tool == "eraser");
+            snap.TransparentEraseMode || snap.Tool == "eraser",
+            snap.BrushRoundness,
+            snap.BrushScatter,
+            snap.BrushTexture,
+            !string.IsNullOrEmpty(snap.BrushDualTipId),
+            snap.BrushBlending);
 
         LassoFillFeatherPanel.Visibility = snap.Tool == "lasso_fill" ? Visibility.Visible : Visibility.Collapsed;
         LassoFillFeatherSlider.Value = Math.Clamp(snap.LassoFillFeatherPx, 0f, 32f);
@@ -1760,42 +1850,62 @@ public sealed partial class MainWindow : Window
         DualTipRotationSlider.Value = ((snap.BrushDualTipRotation * (180f / MathF.PI)) % 360f + 360f) % 360f;
         DualTipStrengthSlider.Value = Math.Clamp(snap.BrushDualTipStrength * 100f, 0f, 100f);
 
-        // Quick size dots & 4x5 matrix highlight
+        // Quick size dots & 4x5 matrix highlight (keep dot fill high-contrast ink in all states!)
         bool effectiveDark = snap.ThemeMode == "system" ? !IsSystemLightTheme() : snap.DarkTheme;
-        var activeDotBrush = Application.Current.Resources.TryGetValue("AccentFillColorDefaultBrush", out object? ab) && ab is Brush accentBrush
-            ? accentBrush
-            : new SolidColorBrush(Color.FromArgb(255, 37, 99, 235));
-        var normalDotColor = effectiveDark ? Color.FromArgb(220, 226, 230, 238) : Color.FromArgb(215, 42, 46, 54);
-        var normalDotBrush = new SolidColorBrush(normalDotColor);
+        var inkDotColor = effectiveDark ? Color.FromArgb(235, 232, 236, 244) : Color.FromArgb(235, 28, 32, 40);
+        var inkDotBrush = new SolidColorBrush(inkDotColor);
+        var activeTextBrush = new SolidColorBrush(StudioIcons.ResolveBrushFamilyAccent("pen", effectiveDark));
+        var normalTextBrush = LookupStudioBrush("TextFillColorPrimaryBrush") ?? inkDotBrush;
+        var tileBg = LookupStudioBrush("StudioTileBg");
+        var tileBorder = LookupStudioBrush("StudioBorderBrush");
         foreach (var (d, btn, dot) in _quickSizeButtons)
         {
             float tol = MathF.Max(0.75f, d * 0.12f);
             bool active = MathF.Abs(diameter - d) <= tol;
             btn.IsChecked = active;
-            dot.Fill = active ? activeDotBrush : normalDotBrush;
+            dot.Fill = inkDotBrush;
+            if (!active && tileBg is not null) btn.Background = tileBg;
+            if (!active && tileBorder is not null) btn.BorderBrush = tileBorder;
         }
         foreach (var (d, btn, dot, lbl) in _sizeMatrixButtons)
         {
             float tol = MathF.Max(0.45f, d * 0.10f);
             bool active = MathF.Abs(diameter - d) <= tol;
             btn.IsChecked = active;
-            dot.Fill = active ? activeDotBrush : normalDotBrush;
+            dot.Fill = inkDotBrush;
+            lbl.Foreground = active ? activeTextBrush : normalTextBrush;
+            lbl.FontWeight = active ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal;
             lbl.Opacity = active ? 1.0 : 0.72;
+            if (!active && tileBg is not null) btn.Background = tileBg;
+            if (!active && tileBorder is not null) btn.BorderBrush = tileBorder;
         }
 
-        // Active brush title
+        // Active brush title, badge icon & key stats readout
+        string iconKey;
+        string iconFamily;
         if (!string.IsNullOrEmpty(snap.ActiveCustomPresetId) &&
             snap.CustomPresets.FirstOrDefault(p => p.Id == snap.ActiveCustomPresetId) is { } activeCustom)
         {
             ActiveBrushTitleText.Text = activeCustom.Name;
+            (iconKey, iconFamily) = StudioIcons.ResolveCustomPresetVisual(activeCustom);
         }
         else if (BrushCatalog.FindById(snap.ActiveBuiltinPresetId) is { } activeBuiltin)
         {
             ActiveBrushTitleText.Text = activeBuiltin.Name;
+            iconKey = activeBuiltin.IconKey;
+            iconFamily = activeBuiltin.Family;
         }
         else
         {
             ActiveBrushTitleText.Text = ToolDisplayName(snap.Tool);
+            (iconKey, iconFamily) = StudioIcons.ResolveToolVisual(snap.Tool);
+        }
+        ActiveBrushMetaText.Text = $"{diameter:0}px · {Math.Round(snap.BrushOpacity * 100f):0}%";
+        string activeIconSig = $"{iconKey}|{iconFamily}|{effectiveDark}";
+        if (activeIconSig != _lastActiveBrushIconKey)
+        {
+            _lastActiveBrushIconKey = activeIconSig;
+            ActiveBrushIconHost.Content = StudioIcons.CreateBrushBadge(iconKey, iconFamily, effectiveDark, 22);
         }
 
         // Auto-sync shelf tab on external preset change
@@ -1815,12 +1925,12 @@ public sealed partial class MainWindow : Window
         }
 
         UpdateBrushShelfTabButtons();
-        string shelfSig = $"{_activeBrushShelfTab}|{snap.ActiveBuiltinPresetId}|{snap.ActiveCustomPresetId}|" +
+        string shelfSig = $"{effectiveDark}|{_activeBrushShelfTab}|{snap.ActiveBuiltinPresetId}|{snap.ActiveCustomPresetId}|" +
             string.Join(";", snap.CustomPresets.Select(p => $"{p.Id}:{p.Name}:{p.Group}:{p.Radius:0.#}:{p.BinaryMode}:{p.SortOrder}"));
         if (shelfSig != _lastBrushShelfSignature)
         {
             _lastBrushShelfSignature = shelfSig;
-            RebuildBrushShelf(snap);
+            RebuildBrushShelf(snap, effectiveDark);
         }
 
         string texSig = $"{snap.ActiveCustomTextureId}|" + string.Join(";", snap.CustomTextures.Select(t => $"{t.Id}:{t.Name}"));
@@ -1841,11 +1951,46 @@ public sealed partial class MainWindow : Window
         ShelfTabCustom.IsChecked = _activeBrushShelfTab == BrushCatalog.CustomTabKey;
     }
 
-    private void RebuildBrushShelf(StudioSnapshot snap)
+    private void RebuildBrushShelf(StudioSnapshot snap, bool isDark)
     {
         bool isCustom = _activeBrushShelfTab == BrushCatalog.CustomTabKey;
         BrushShelfGrid.Visibility = isCustom ? Visibility.Collapsed : Visibility.Visible;
         CustomPresetsPanel.Visibility = isCustom ? Visibility.Visible : Visibility.Collapsed;
+
+        var softStyle = Application.Current.Resources.TryGetValue("StudioSoftToggleStyle", out object? st) && st is Style s ? s : null;
+        var tileBg = LookupStudioBrush("StudioTileBg");
+        var tileBorder = LookupStudioBrush("StudioBorderBrush");
+
+        FrameworkElement BuildTileContent(string iconKey, string family, string title, string subtitle, bool active)
+        {
+            var grid = new Grid { ColumnSpacing = 6 };
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var badge = StudioIcons.CreateBrushBadge(iconKey, family, isDark, 22);
+            grid.Children.Add(badge);
+
+            var textStack = new StackPanel { Spacing = 0, VerticalAlignment = VerticalAlignment.Center };
+            textStack.Children.Add(new TextBlock
+            {
+                Text = title,
+                FontSize = 11,
+                FontWeight = active ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                LineHeight = 13,
+            });
+            textStack.Children.Add(new TextBlock
+            {
+                Text = subtitle,
+                FontSize = 9.5,
+                Opacity = 0.58,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                LineHeight = 11,
+            });
+            Grid.SetColumn(textStack, 1);
+            grid.Children.Add(textStack);
+            return grid;
+        }
 
         if (!isCustom)
         {
@@ -1863,21 +2008,28 @@ public sealed partial class MainWindow : Window
                 var entry = group.Presets[i];
                 bool active = snap.ActiveCustomPresetId is null && snap.ActiveBuiltinPresetId == entry.Id;
                 string capturedId = entry.Id;
+                var ctx = new MenuFlyout();
+                var saveItem = new MenuFlyoutItem { Text = "存为自定义预设…" };
+                saveItem.Click += OnSaveBrushPresetClick;
+                var resetItem = new MenuFlyoutItem { Text = "重置笔刷默认参数" };
+                resetItem.Click += OnResetBrushClick;
+                ctx.Items.Add(saveItem);
+                ctx.Items.Add(resetItem);
+
                 var btn = new ToggleButton
                 {
-                    Content = new TextBlock
-                    {
-                        Text = entry.Name,
-                        FontSize = 10.5,
-                        TextTrimming = TextTrimming.CharacterEllipsis,
-                    },
+                    Style = softStyle,
+                    Background = tileBg,
+                    BorderBrush = tileBorder,
+                    BorderThickness = new Thickness(1),
+                    Content = BuildTileContent(entry.IconKey, entry.Family, entry.Name, entry.Trait, active),
                     IsChecked = active,
                     HorizontalAlignment = HorizontalAlignment.Stretch,
                     HorizontalContentAlignment = HorizontalAlignment.Left,
-                    Padding = new Thickness(7, 4, 6, 4),
+                    Padding = new Thickness(5, 5, 6, 5),
                     MinWidth = 0,
-                    BorderThickness = new Thickness(active ? 1 : 0),
-                    CornerRadius = new CornerRadius(5),
+                    CornerRadius = new CornerRadius(6),
+                    ContextFlyout = ctx,
                 };
                 ToolTipService.SetToolTip(btn, $"{entry.Name} · {entry.Trait}");
                 btn.Click += (_, _) => _session.SelectBuiltinBrushPreset(capturedId);
@@ -1906,30 +2058,44 @@ public sealed partial class MainWindow : Window
             .ToList();
         foreach (var g in grouped)
         {
-            CustomPresetsPanel.Children.Add(new TextBlock { Text = g.Key, FontSize = 10, Opacity = 0.58, Margin = new Thickness(2, 2, 0, 0) });
+            CustomPresetsPanel.Children.Add(new TextBlock { Text = g.Key, FontSize = 10, Opacity = 0.58, Margin = new Thickness(2, 2, 0, 1) });
             var items = g.ToList();
+            var groupGrid = new Grid { ColumnSpacing = 4, RowSpacing = 4 };
+            groupGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            groupGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            int rows = (items.Count + 1) / 2;
+            for (int r = 0; r < rows; r++) groupGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
             for (int i = 0; i < items.Count; i++)
             {
                 var preset = items[i];
                 bool active = snap.ActiveCustomPresetId == preset.Id;
                 int pos = i;
                 int count = items.Count;
-                string label = $"{preset.Name} · {Math.Round(preset.Radius * 2f)}px{(preset.BinaryMode ? " · 二值" : "")}";
+                var (iconKey, family) = StudioIcons.ResolveCustomPresetVisual(preset);
+                string meta = $"{Math.Round(preset.Radius * 2f)}px{(preset.BinaryMode ? " · 二值" : "")}";
                 var btn = new ToggleButton
                 {
-                    Content = new TextBlock { Text = label, FontSize = 10.5, TextTrimming = TextTrimming.CharacterEllipsis },
+                    Style = softStyle,
+                    Background = tileBg,
+                    BorderBrush = tileBorder,
+                    BorderThickness = new Thickness(1),
+                    Content = BuildTileContent(iconKey, family, preset.Name, meta, active),
                     IsChecked = active,
                     HorizontalAlignment = HorizontalAlignment.Stretch,
                     HorizontalContentAlignment = HorizontalAlignment.Left,
-                    Padding = new Thickness(7, 4, 6, 4),
+                    Padding = new Thickness(5, 5, 6, 5),
                     MinWidth = 0,
-                    BorderThickness = new Thickness(active ? 1 : 0),
-                    CornerRadius = new CornerRadius(5),
+                    CornerRadius = new CornerRadius(6),
                     ContextFlyout = BuildCustomPresetContextMenu(preset, pos > 0, pos + 1 < count),
                 };
+                ToolTipService.SetToolTip(btn, $"{preset.Name} · {meta}");
                 btn.Click += (_, _) => _session.SelectCustomBrushPreset(preset.Id);
-                CustomPresetsPanel.Children.Add(btn);
+                Grid.SetRow(btn, i / 2);
+                Grid.SetColumn(btn, i % 2);
+                groupGrid.Children.Add(btn);
             }
+            CustomPresetsPanel.Children.Add(groupGrid);
         }
     }
 
@@ -2467,8 +2633,9 @@ public sealed partial class MainWindow : Window
         UpdateBrushShelfTabButtons();
         if (_snapshot is not null)
         {
+            bool effectiveDark = _snapshot.ThemeMode == "system" ? !IsSystemLightTheme() : _snapshot.DarkTheme;
             _lastBrushShelfSignature = "";
-            RebuildBrushShelf(_snapshot);
+            RebuildBrushShelf(_snapshot, effectiveDark);
         }
     }
 

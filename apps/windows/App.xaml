@@ -19,6 +19,11 @@
                     <SolidColorBrush x:Key="StudioBorderBrush" Color="#1C181A20" />
                     <SolidColorBrush x:Key="StudioDividerBrush" Color="#14181A20" />
                     <SolidColorBrush x:Key="StudioPillBg" Color="#EBFFFFFF" />
+                    <SolidColorBrush x:Key="StudioTileBg" Color="#FFFFFFFF" />
+                    <SolidColorBrush x:Key="StudioTileHoverBg" Color="#FFF4F6FA" />
+                    <SolidColorBrush x:Key="StudioTileActiveBg" Color="#222563EB" />
+                    <SolidColorBrush x:Key="StudioTileActiveBorder" Color="#B82563EB" />
+                    <SolidColorBrush x:Key="StudioSegmentTrackBg" Color="#FFE2E4EA" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Dark">
                     <SolidColorBrush x:Key="StudioChromeBg" Color="#FF202227" />
@@ -30,8 +35,88 @@
                     <SolidColorBrush x:Key="StudioBorderBrush" Color="#1EFFFFFF" />
                     <SolidColorBrush x:Key="StudioDividerBrush" Color="#14FFFFFF" />
                     <SolidColorBrush x:Key="StudioPillBg" Color="#EB252830" />
+                    <SolidColorBrush x:Key="StudioTileBg" Color="#FF262930" />
+                    <SolidColorBrush x:Key="StudioTileHoverBg" Color="#FF2F333D" />
+                    <SolidColorBrush x:Key="StudioTileActiveBg" Color="#333B82F6" />
+                    <SolidColorBrush x:Key="StudioTileActiveBorder" Color="#CC60A5FA" />
+                    <SolidColorBrush x:Key="StudioSegmentTrackBg" Color="#FF14161A" />
                 </ResourceDictionary>
             </ResourceDictionary.ThemeDictionaries>
+
+            <Style x:Key="StudioSoftToggleStyle" TargetType="ToggleButton">
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="BorderBrush" Value="Transparent" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="CornerRadius" Value="5" />
+                <Setter Property="Padding" Value="6,4" />
+                <Setter Property="HorizontalContentAlignment" Value="Center" />
+                <Setter Property="VerticalContentAlignment" Value="Center" />
+                <Setter Property="Foreground" Value="{ThemeResource TextFillColorPrimaryBrush}" />
+                <Setter Property="UseSystemFocusVisuals" Value="True" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="ToggleButton">
+                            <Border
+                                x:Name="RootBorder"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="{TemplateBinding CornerRadius}"
+                                Padding="{TemplateBinding Padding}">
+                                <VisualStateManager.VisualStateGroups>
+                                    <VisualStateGroup x:Name="CommonStates">
+                                        <VisualState x:Name="Normal" />
+                                        <VisualState x:Name="PointerOver">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.Background" Value="{ThemeResource StudioHoverBg}" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Pressed">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.Background" Value="{ThemeResource StudioWellBg}" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Checked">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.Background" Value="{ThemeResource StudioTileActiveBg}" />
+                                                <Setter Target="RootBorder.BorderBrush" Value="{ThemeResource StudioTileActiveBorder}" />
+                                                <Setter Target="RootBorder.BorderThickness" Value="1" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="CheckedPointerOver">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.Background" Value="{ThemeResource StudioTileActiveBg}" />
+                                                <Setter Target="RootBorder.BorderBrush" Value="{ThemeResource StudioTileActiveBorder}" />
+                                                <Setter Target="RootBorder.BorderThickness" Value="1" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="CheckedPressed">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.Background" Value="{ThemeResource StudioTileActiveBg}" />
+                                                <Setter Target="RootBorder.BorderBrush" Value="{ThemeResource StudioTileActiveBorder}" />
+                                                <Setter Target="RootBorder.BorderThickness" Value="1" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Disabled">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.Opacity" Value="0.45" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                    </VisualStateGroup>
+                                </VisualStateManager.VisualStateGroups>
+                                <ContentPresenter
+                                    x:Name="ContentPresenter"
+                                    Content="{TemplateBinding Content}"
+                                    ContentTemplate="{TemplateBinding ContentTemplate}"
+                                    ContentTransitions="{TemplateBinding ContentTransitions}"
+                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                                    HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                    VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+                            </Border>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
         </ResourceDictionary>
     </Application.Resources>
 </Application>

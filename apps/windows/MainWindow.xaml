@@ -272,8 +272,8 @@
                     <Border Width="1" Height="16" Margin="4,0" Background="{ThemeResource StudioBorderBrush}" />
 
                     <!-- Quick View Toggles -->
-                    <ToggleButton x:Name="QuickFlipButton" Height="24" Padding="7,0" FontSize="11" BorderThickness="0" Click="OnFlipHClick" ToolTipService.ToolTip="水平镜像视图 (H)">镜像</ToggleButton>
-                    <ToggleButton x:Name="QuickGridButton" Height="24" Padding="7,0" FontSize="11" BorderThickness="0" Click="OnToggleGridClick" ToolTipService.ToolTip="显示 / 隐藏参考网格">网格</ToggleButton>
+                    <ToggleButton x:Name="QuickFlipButton" Style="{StaticResource StudioSoftToggleStyle}" Height="24" Padding="7,0" FontSize="11" Click="OnFlipHClick" ToolTipService.ToolTip="水平镜像视图 (H)">镜像</ToggleButton>
+                    <ToggleButton x:Name="QuickGridButton" Style="{StaticResource StudioSoftToggleStyle}" Height="24" Padding="7,0" FontSize="11" Click="OnToggleGridClick" ToolTipService.ToolTip="显示 / 隐藏参考网格">网格</ToggleButton>
 
                     <Border Width="1" Height="16" Margin="4,0" Background="{ThemeResource StudioBorderBrush}" />
 
@@ -307,50 +307,50 @@
                     </Grid.RowDefinitions>
                     <ScrollViewer Grid.Row="0" VerticalScrollBarVisibility="Hidden">
                         <StackPanel Spacing="2" Margin="5,6,5,6">
-                        <ToggleButton x:Name="ToolPen" Width="34" Height="30" Padding="0" Tag="pen" Click="OnToolClick" ToolTipService.ToolTip="钢笔 / 画笔 (B)">
+                        <ToggleButton x:Name="ToolPen" Style="{StaticResource StudioSoftToggleStyle}" Width="34" Height="30" Padding="0" Tag="pen" Click="OnToolClick" ToolTipService.ToolTip="钢笔 / 画笔 (B)">
                             <FontIcon Glyph="&#xE70F;" FontSize="12.5" />
                         </ToggleButton>
-                        <ToggleButton x:Name="ToolBinaryPen" Width="34" Height="30" Padding="0" Tag="binary_pen" Click="OnToolClick" ToolTipService.ToolTip="二值笔 (像素无抗锯齿)">
+                        <ToggleButton x:Name="ToolBinaryPen" Style="{StaticResource StudioSoftToggleStyle}" Width="34" Height="30" Padding="0" Tag="binary_pen" Click="OnToolClick" ToolTipService.ToolTip="二值笔 (像素无抗锯齿)">
                             <FontIcon Glyph="&#xE80A;" FontSize="12.5" />
                         </ToggleButton>
-                        <ToggleButton x:Name="ToolPencil" Width="34" Height="30" Padding="0" Tag="pencil" Click="OnToolClick" ToolTipService.ToolTip="铅笔 (P)">
+                        <ToggleButton x:Name="ToolPencil" Style="{StaticResource StudioSoftToggleStyle}" Width="34" Height="30" Padding="0" Tag="pencil" Click="OnToolClick" ToolTipService.ToolTip="铅笔 (P)">
                             <FontIcon Glyph="&#xEE56;" FontSize="12.5" />
                         </ToggleButton>
-                        <ToggleButton x:Name="ToolMarker" Width="34" Height="30" Padding="0" Tag="marker" Click="OnToolClick" ToolTipService.ToolTip="马克笔">
+                        <ToggleButton x:Name="ToolMarker" Style="{StaticResource StudioSoftToggleStyle}" Width="34" Height="30" Padding="0" Tag="marker" Click="OnToolClick" ToolTipService.ToolTip="马克笔">
                             <FontIcon Glyph="&#xE7AC;" FontSize="12.5" />
                         </ToggleButton>
-                        <ToggleButton x:Name="ToolWatercolor" Width="34" Height="30" Padding="0" Tag="watercolor" Click="OnToolClick" ToolTipService.ToolTip="水彩">
+                        <ToggleButton x:Name="ToolWatercolor" Style="{StaticResource StudioSoftToggleStyle}" Width="34" Height="30" Padding="0" Tag="watercolor" Click="OnToolClick" ToolTipService.ToolTip="水彩">
                             <FontIcon Glyph="&#xEB42;" FontSize="12.5" />
                         </ToggleButton>
-                        <ToggleButton x:Name="ToolAirbrush" Width="34" Height="30" Padding="0" Tag="airbrush" Click="OnToolClick" ToolTipService.ToolTip="喷枪">
+                        <ToggleButton x:Name="ToolAirbrush" Style="{StaticResource StudioSoftToggleStyle}" Width="34" Height="30" Padding="0" Tag="airbrush" Click="OnToolClick" ToolTipService.ToolTip="喷枪">
                             <FontIcon Glyph="&#xE9F5;" FontSize="12.5" />
                         </ToggleButton>
-                        <ToggleButton x:Name="ToolSmudge" Width="34" Height="30" Padding="0" Tag="smudge" Click="OnToolClick" ToolTipService.ToolTip="涂抹 / 混色">
+                        <ToggleButton x:Name="ToolSmudge" Style="{StaticResource StudioSoftToggleStyle}" Width="34" Height="30" Padding="0" Tag="smudge" Click="OnToolClick" ToolTipService.ToolTip="涂抹 / 混色">
                             <FontIcon Glyph="&#xE81E;" FontSize="12.5" />
                         </ToggleButton>
-                        <ToggleButton x:Name="ToolBlur" Width="34" Height="30" Padding="0" Tag="blur" Click="OnToolClick" ToolTipService.ToolTip="模糊">
+                        <ToggleButton x:Name="ToolBlur" Style="{StaticResource StudioSoftToggleStyle}" Width="34" Height="30" Padding="0" Tag="blur" Click="OnToolClick" ToolTipService.ToolTip="模糊">
                             <FontIcon Glyph="&#xE9CA;" FontSize="12.5" />
                         </ToggleButton>
-                        <ToggleButton x:Name="ToolLiquify" Width="34" Height="30" Padding="0" Tag="liquify" Click="OnToolClick" ToolTipService.ToolTip="液化">
+                        <ToggleButton x:Name="ToolLiquify" Style="{StaticResource StudioSoftToggleStyle}" Width="34" Height="30" Padding="0" Tag="liquify" Click="OnToolClick" ToolTipService.ToolTip="液化">
                             <FontIcon Glyph="&#xE7C1;" FontSize="12.5" />
                         </ToggleButton>
-                        <ToggleButton x:Name="ToolEraser" Width="34" Height="30" Padding="0" Tag="eraser" Click="OnToolClick" ToolTipService.ToolTip="橡皮 (E)">
+                        <ToggleButton x:Name="ToolEraser" Style="{StaticResource StudioSoftToggleStyle}" Width="34" Height="30" Padding="0" Tag="eraser" Click="OnToolClick" ToolTipService.ToolTip="橡皮 (E)">
                             <FontIcon Glyph="&#xE75C;" FontSize="12.5" />
                         </ToggleButton>
                         <Border Height="1" Margin="6,3" Background="{ThemeResource StudioBorderBrush}" />
-                        <ToggleButton x:Name="ToolFill" Width="34" Height="30" Padding="0" Tag="flood_fill" Click="OnToolClick" ToolTipService.ToolTip="油漆桶 (G)">
+                        <ToggleButton x:Name="ToolFill" Style="{StaticResource StudioSoftToggleStyle}" Width="34" Height="30" Padding="0" Tag="flood_fill" Click="OnToolClick" ToolTipService.ToolTip="油漆桶 (G)">
                             <FontIcon Glyph="&#xE790;" FontSize="12.5" />
                         </ToggleButton>
-                        <ToggleButton x:Name="ToolLassoFill" Width="34" Height="30" Padding="0" Tag="lasso_fill" Click="OnToolClick" ToolTipService.ToolTip="套索填充">
+                        <ToggleButton x:Name="ToolLassoFill" Style="{StaticResource StudioSoftToggleStyle}" Width="34" Height="30" Padding="0" Tag="lasso_fill" Click="OnToolClick" ToolTipService.ToolTip="套索填充">
                             <FontIcon Glyph="&#xE762;" FontSize="12.5" />
                         </ToggleButton>
-                        <ToggleButton x:Name="ToolGradient" Width="34" Height="30" Padding="0" Tag="gradient" Click="OnToolClick" ToolTipService.ToolTip="渐变">
+                        <ToggleButton x:Name="ToolGradient" Style="{StaticResource StudioSoftToggleStyle}" Width="34" Height="30" Padding="0" Tag="gradient" Click="OnToolClick" ToolTipService.ToolTip="渐变">
                             <FontIcon Glyph="&#xE793;" FontSize="12.5" />
                         </ToggleButton>
-                        <ToggleButton x:Name="ToolEyedropper" Width="34" Height="30" Padding="0" Tag="eyedropper" Click="OnToolClick" ToolTipService.ToolTip="吸管 (I)">
+                        <ToggleButton x:Name="ToolEyedropper" Style="{StaticResource StudioSoftToggleStyle}" Width="34" Height="30" Padding="0" Tag="eyedropper" Click="OnToolClick" ToolTipService.ToolTip="吸管 (I)">
                             <FontIcon Glyph="&#xEF3C;" FontSize="12.5" />
                         </ToggleButton>
-                        <ToggleButton x:Name="ToolText" Width="34" Height="30" Padding="0" Tag="text" Click="OnToolClick" ToolTipService.ToolTip="文字 (T)">
+                        <ToggleButton x:Name="ToolText" Style="{StaticResource StudioSoftToggleStyle}" Width="34" Height="30" Padding="0" Tag="text" Click="OnToolClick" ToolTipService.ToolTip="文字 (T)">
                             <FontIcon Glyph="&#xE8D2;" FontSize="12.5" />
                         </ToggleButton>
                         <Button x:Name="ToolVectorMenuButton" Width="34" Height="30" Padding="0" Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="矢量线稿工具">
@@ -367,26 +367,26 @@
                             </Button.Flyout>
                         </Button>
                         <Border Height="1" Margin="6,3" Background="{ThemeResource StudioBorderBrush}" />
-                        <ToggleButton x:Name="ToolSelectRect" Width="34" Height="30" Padding="0" Tag="select_rect" Click="OnToolClick" ToolTipService.ToolTip="矩形选区 (M)">
+                        <ToggleButton x:Name="ToolSelectRect" Style="{StaticResource StudioSoftToggleStyle}" Width="34" Height="30" Padding="0" Tag="select_rect" Click="OnToolClick" ToolTipService.ToolTip="矩形选区 (M)">
                             <FontIcon Glyph="&#xE7B3;" FontSize="12.5" />
                         </ToggleButton>
-                        <ToggleButton x:Name="ToolSelectEllipse" Width="34" Height="30" Padding="0" Tag="select_ellipse" Click="OnToolClick" ToolTipService.ToolTip="椭圆选区">
+                        <ToggleButton x:Name="ToolSelectEllipse" Style="{StaticResource StudioSoftToggleStyle}" Width="34" Height="30" Padding="0" Tag="select_ellipse" Click="OnToolClick" ToolTipService.ToolTip="椭圆选区">
                             <FontIcon Glyph="&#xEA3A;" FontSize="12.5" />
                         </ToggleButton>
-                        <ToggleButton x:Name="ToolSelectLasso" Width="34" Height="30" Padding="0" Tag="select_lasso" Click="OnToolClick" ToolTipService.ToolTip="套索选区 (L)">
+                        <ToggleButton x:Name="ToolSelectLasso" Style="{StaticResource StudioSoftToggleStyle}" Width="34" Height="30" Padding="0" Tag="select_lasso" Click="OnToolClick" ToolTipService.ToolTip="套索选区 (L)">
                             <FontIcon Glyph="&#xE922;" FontSize="12.5" />
                         </ToggleButton>
-                        <ToggleButton x:Name="ToolMagicWand" Width="34" Height="30" Padding="0" Tag="magic_wand" Click="OnToolClick" ToolTipService.ToolTip="魔棒 (W)">
+                        <ToggleButton x:Name="ToolMagicWand" Style="{StaticResource StudioSoftToggleStyle}" Width="34" Height="30" Padding="0" Tag="magic_wand" Click="OnToolClick" ToolTipService.ToolTip="魔棒 (W)">
                             <FontIcon Glyph="&#xE734;" FontSize="12.5" />
                         </ToggleButton>
-                        <ToggleButton x:Name="ToolSelectionPen" Width="34" Height="30" Padding="0" Tag="selection_pen" Click="OnToolClick" ToolTipService.ToolTip="选区笔">
+                        <ToggleButton x:Name="ToolSelectionPen" Style="{StaticResource StudioSoftToggleStyle}" Width="34" Height="30" Padding="0" Tag="selection_pen" Click="OnToolClick" ToolTipService.ToolTip="选区笔">
                             <FontIcon Glyph="&#xED63;" FontSize="12.5" />
                         </ToggleButton>
-                        <ToggleButton x:Name="ToolSelectionEraser" Width="34" Height="30" Padding="0" Tag="selection_eraser" Click="OnToolClick" ToolTipService.ToolTip="选区擦">
+                        <ToggleButton x:Name="ToolSelectionEraser" Style="{StaticResource StudioSoftToggleStyle}" Width="34" Height="30" Padding="0" Tag="selection_eraser" Click="OnToolClick" ToolTipService.ToolTip="选区擦">
                             <FontIcon Glyph="&#xED60;" FontSize="12.5" />
                         </ToggleButton>
                         <Border Height="1" Margin="6,3" Background="{ThemeResource StudioBorderBrush}" />
-                        <Button Width="34" Height="32" Padding="0" Click="OnToggleFocusClick" ToolTipService.ToolTip="专注模式 (Tab)" Background="Transparent" BorderThickness="0">
+                        <Button x:Name="ToolFocusButton" Width="34" Height="32" Padding="0" Click="OnToggleFocusClick" ToolTipService.ToolTip="专注模式 (Tab)" Background="Transparent" BorderThickness="0">
                             <FontIcon Glyph="&#xE740;" FontSize="13" />
                         </Button>
                     </StackPanel>
@@ -648,9 +648,15 @@
                             <controls:StudioDockPanel x:Name="BrushDockPanel" PanelId="brush_props" Title="笔刷">
                                 <controls:StudioDockPanel.PanelBody>
                                     <StackPanel Spacing="6">
-                                        <!-- Zone A: Active brush header + save/reset/overflow menu -->
-                                        <Grid Height="24">
-                                            <TextBlock x:Name="ActiveBrushTitleText" Text="钢笔" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Margin="0,0,76,0" />
+                                        <!-- Zone A: Active brush header with custom icon badge + save/reset/overflow menu -->
+                                        <Grid Height="26">
+                                            <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="0,0,70,0">
+                                                <ContentPresenter x:Name="ActiveBrushIconHost" Width="22" Height="22" VerticalAlignment="Center" />
+                                                <StackPanel Spacing="0" VerticalAlignment="Center">
+                                                    <TextBlock x:Name="ActiveBrushTitleText" Text="钢笔" FontSize="11.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" LineHeight="13" />
+                                                    <TextBlock x:Name="ActiveBrushMetaText" Text="16px · 100%" FontSize="9.5" FontFamily="Cascadia Mono, Consolas" Opacity="0.60" LineHeight="11" />
+                                                </StackPanel>
+                                            </StackPanel>
                                             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="1">
                                                 <Button Width="22" Height="22" Padding="0" Click="OnSaveBrushPresetClick" Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="存为自定义预设">
                                                     <FontIcon Glyph="&#xE710;" FontSize="10" />
@@ -685,22 +691,24 @@
 
                                         <!-- Zone C: 6-Tab Classic / Sketch / Water / Paint / FX / Custom Shelf -->
                                         <StackPanel Spacing="5">
-                                            <Grid x:Name="BrushShelfTabsGrid" ColumnSpacing="2">
-                                                <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="*" />
-                                                    <ColumnDefinition Width="*" />
-                                                    <ColumnDefinition Width="*" />
-                                                    <ColumnDefinition Width="*" />
-                                                    <ColumnDefinition Width="*" />
-                                                    <ColumnDefinition Width="Auto" />
-                                                </Grid.ColumnDefinitions>
-                                                <ToggleButton Grid.Column="0" x:Name="ShelfTabClassic" Content="经典" Tag="classic" FontSize="10" Padding="2,2" MinWidth="0" HorizontalAlignment="Stretch" BorderThickness="0" IsChecked="True" Click="OnBrushShelfTabClick" />
-                                                <ToggleButton Grid.Column="1" x:Name="ShelfTabSketch" Content="线稿" Tag="sketch" FontSize="10" Padding="2,2" MinWidth="0" HorizontalAlignment="Stretch" BorderThickness="0" Click="OnBrushShelfTabClick" />
-                                                <ToggleButton Grid.Column="2" x:Name="ShelfTabWatercolor" Content="水彩" Tag="watercolor" FontSize="10" Padding="2,2" MinWidth="0" HorizontalAlignment="Stretch" BorderThickness="0" Click="OnBrushShelfTabClick" />
-                                                <ToggleButton Grid.Column="3" x:Name="ShelfTabImpasto" Content="厚涂" Tag="impasto" FontSize="10" Padding="2,2" MinWidth="0" HorizontalAlignment="Stretch" BorderThickness="0" Click="OnBrushShelfTabClick" />
-                                                <ToggleButton Grid.Column="4" x:Name="ShelfTabEffects" Content="特效" Tag="effects" FontSize="10" Padding="2,2" MinWidth="0" HorizontalAlignment="Stretch" BorderThickness="0" Click="OnBrushShelfTabClick" />
-                                                <ToggleButton Grid.Column="5" x:Name="ShelfTabCustom" Content="自定" Tag="custom" FontSize="10" Padding="5,2" MinWidth="0" BorderThickness="0" Click="OnBrushShelfTabClick" />
-                                            </Grid>
+                                            <Border Background="{ThemeResource StudioSegmentTrackBg}" CornerRadius="6" Padding="2">
+                                                <Grid x:Name="BrushShelfTabsGrid" ColumnSpacing="2">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="Auto" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <ToggleButton Grid.Column="0" x:Name="ShelfTabClassic" Style="{StaticResource StudioSoftToggleStyle}" Content="经典" Tag="classic" FontSize="10.5" Padding="2,2" CornerRadius="4" MinWidth="0" HorizontalAlignment="Stretch" IsChecked="True" Click="OnBrushShelfTabClick" />
+                                                    <ToggleButton Grid.Column="1" x:Name="ShelfTabSketch" Style="{StaticResource StudioSoftToggleStyle}" Content="线稿" Tag="sketch" FontSize="10.5" Padding="2,2" CornerRadius="4" MinWidth="0" HorizontalAlignment="Stretch" Click="OnBrushShelfTabClick" />
+                                                    <ToggleButton Grid.Column="2" x:Name="ShelfTabWatercolor" Style="{StaticResource StudioSoftToggleStyle}" Content="水彩" Tag="watercolor" FontSize="10.5" Padding="2,2" CornerRadius="4" MinWidth="0" HorizontalAlignment="Stretch" Click="OnBrushShelfTabClick" />
+                                                    <ToggleButton Grid.Column="3" x:Name="ShelfTabImpasto" Style="{StaticResource StudioSoftToggleStyle}" Content="厚涂" Tag="impasto" FontSize="10.5" Padding="2,2" CornerRadius="4" MinWidth="0" HorizontalAlignment="Stretch" Click="OnBrushShelfTabClick" />
+                                                    <ToggleButton Grid.Column="4" x:Name="ShelfTabEffects" Style="{StaticResource StudioSoftToggleStyle}" Content="特效" Tag="effects" FontSize="10.5" Padding="2,2" CornerRadius="4" MinWidth="0" HorizontalAlignment="Stretch" Click="OnBrushShelfTabClick" />
+                                                    <ToggleButton Grid.Column="5" x:Name="ShelfTabCustom" Style="{StaticResource StudioSoftToggleStyle}" Content="自定" Tag="custom" FontSize="10.5" Padding="5,2" CornerRadius="4" MinWidth="0" Click="OnBrushShelfTabClick" />
+                                                </Grid>
+                                            </Border>
 
                                             <Grid x:Name="BrushShelfGrid" ColumnSpacing="4" RowSpacing="4" />
                                             <StackPanel x:Name="CustomPresetsPanel" Visibility="Collapsed" Spacing="4" />
@@ -769,8 +777,8 @@
                                         </StackPanel>
 
                                         <StackPanel Orientation="Horizontal" Spacing="4">
-                                            <ToggleButton x:Name="PressureSizeToggle" Content="压感·大小" FontSize="10.5" Padding="6,2" Click="OnPressureSizeClick" />
-                                            <ToggleButton x:Name="PressureOpacityToggle" Content="压感·浓度" FontSize="10.5" Padding="6,2" Click="OnPressureOpacityClick" />
+                                            <ToggleButton x:Name="PressureSizeToggle" Style="{StaticResource StudioSoftToggleStyle}" Content="压感·大小" FontSize="10.5" Padding="7,3" CornerRadius="4" Click="OnPressureSizeClick" />
+                                            <ToggleButton x:Name="PressureOpacityToggle" Style="{StaticResource StudioSoftToggleStyle}" Content="压感·浓度" FontSize="10.5" Padding="7,3" CornerRadius="4" Click="OnPressureOpacityClick" />
                                         </StackPanel>
 
                                         <!-- Zone E: Classic SAI2 4×5 Brush Size Dot Matrix (or compact 8-dot strip) -->
@@ -1278,10 +1286,10 @@
                                                 <ColumnDefinition Width="*" />
                                                 <ColumnDefinition Width="*" />
                                             </Grid.ColumnDefinitions>
-                                            <ToggleButton Grid.Column="0" x:Name="LockAlphaButton" Content="锁透" FontSize="9.5" Padding="1,2" MinWidth="0" HorizontalAlignment="Stretch" Click="OnToggleLockAlphaClick" ToolTipService.ToolTip="锁定透明像素" />
-                                            <ToggleButton Grid.Column="1" x:Name="ClippingButton" Content="剪贴" FontSize="9.5" Padding="1,2" MinWidth="0" HorizontalAlignment="Stretch" Click="OnToggleClippingClick" ToolTipService.ToolTip="剪贴蒙版" />
-                                            <ToggleButton Grid.Column="2" x:Name="LayerLockedButton" Content="锁定" FontSize="9.5" Padding="1,2" MinWidth="0" HorizontalAlignment="Stretch" Click="OnToggleLayerLockedClick" ToolTipService.ToolTip="锁定图层" />
-                                            <ToggleButton Grid.Column="3" x:Name="SelectionSourceButton" Content="选区源" FontSize="9.5" Padding="1,2" MinWidth="0" HorizontalAlignment="Stretch" Click="OnToggleSelectionSourceClick" ToolTipService.ToolTip="指定为选区样本（油漆桶 / 魔棒参考层）" />
+                                            <ToggleButton Grid.Column="0" x:Name="LockAlphaButton" Style="{StaticResource StudioSoftToggleStyle}" Content="锁透" FontSize="9.5" Padding="1,3" CornerRadius="4" MinWidth="0" HorizontalAlignment="Stretch" Click="OnToggleLockAlphaClick" ToolTipService.ToolTip="锁定透明像素" />
+                                            <ToggleButton Grid.Column="1" x:Name="ClippingButton" Style="{StaticResource StudioSoftToggleStyle}" Content="剪贴" FontSize="9.5" Padding="1,3" CornerRadius="4" MinWidth="0" HorizontalAlignment="Stretch" Click="OnToggleClippingClick" ToolTipService.ToolTip="剪贴蒙版" />
+                                            <ToggleButton Grid.Column="2" x:Name="LayerLockedButton" Style="{StaticResource StudioSoftToggleStyle}" Content="锁定" FontSize="9.5" Padding="1,3" CornerRadius="4" MinWidth="0" HorizontalAlignment="Stretch" Click="OnToggleLayerLockedClick" ToolTipService.ToolTip="锁定图层" />
+                                            <ToggleButton Grid.Column="3" x:Name="SelectionSourceButton" Style="{StaticResource StudioSoftToggleStyle}" Content="选区源" FontSize="9.5" Padding="1,3" CornerRadius="4" MinWidth="0" HorizontalAlignment="Stretch" Click="OnToggleSelectionSourceClick" ToolTipService.ToolTip="指定为选区样本（油漆桶 / 魔棒参考层）" />
                                             <Button Grid.Column="4" Content="蒙版" FontSize="9.5" Padding="1,2" MinWidth="0" HorizontalAlignment="Stretch" Click="OnToggleMaskPresenceClick" ToolTipService.ToolTip="添加 / 移除图层蒙版" />
                                         </Grid>
                                     </StackPanel>

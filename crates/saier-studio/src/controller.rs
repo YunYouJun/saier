@@ -4485,6 +4485,8 @@ impl StudioController {
             },
         );
 
+        let components = ComponentManager::new();
+        components.sync_global_ffmpeg_dir();
         let detected_blender = blender_runtime::detect_blender_fast(None);
         let extension_installed = blender_runtime::is_bridge_extension_installed();
         let initial_device_id = generate_device_id();
@@ -4779,7 +4781,7 @@ impl StudioController {
             },
             keymap: KeymapRegistry::default(),
             plugins: PluginRegistry::new(),
-            components: ComponentManager::new(),
+            components,
             disabled_plugins: Vec::new(),
             locale,
             status_message: locale
@@ -7229,10 +7231,10 @@ impl StudioController {
         Some((RectU32::new(x0, y0, w, h), sub))
     }
 
-    /// Returns `true` when an async video export or FFmpeg install job is running in the background.
+    /// Returns `true` when an async video export, FFmpeg install, or managed component download is running.
     #[must_use]
     pub const fn has_pending_background_job(&self) -> bool {
-        self.bg_job_rx.is_some()
+        self.bg_job_rx.is_some() || self.components.is_busy()
     }
 
     /// Flushes the background timelapse worker thread and returns the number of recorded frames.
@@ -7273,6 +7275,7 @@ impl StudioController {
         if let Some(comp_res) = self.components.poll() {
             self.components.sync_global_ffmpeg_dir();
             self.video_backend = detect_video_backend().0;
+            self.refresh_blender_detection();
             self.status_message = match comp_res {
                 Ok(msg) => msg,
                 Err(err) => format!(
@@ -11691,6 +11694,9 @@ impl StudioController {
                     Ok(msg) => {
                         self.components.sync_global_ffmpeg_dir();
                         self.video_backend = detect_video_backend().0;
+                        if component_id == crate::components::COMPONENT_ID_BLENDER {
+                            self.refresh_blender_detection();
+                        }
                         self.status_message = msg;
                     }
                     Err(err) => {
@@ -11735,6 +11741,9 @@ impl StudioController {
                 Ok(msg) => {
                     self.components.sync_global_ffmpeg_dir();
                     self.video_backend = detect_video_backend().0;
+                    if id == crate::components::COMPONENT_ID_BLENDER {
+                        self.refresh_blender_detection();
+                    }
                     self.status_message = msg;
                 }
                 Err(err) => {
@@ -11748,6 +11757,9 @@ impl StudioController {
                 Ok(msg) => {
                     self.components.sync_global_ffmpeg_dir();
                     self.video_backend = detect_video_backend().0;
+                    if id == crate::components::COMPONENT_ID_BLENDER {
+                        self.refresh_blender_detection();
+                    }
                     self.status_message = msg;
                 }
                 Err(err) => {

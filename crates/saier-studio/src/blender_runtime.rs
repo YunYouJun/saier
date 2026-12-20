@@ -266,6 +266,16 @@ pub fn detect_blender_fast(custom_path: Option<&str>) -> Option<BlenderInstallat
         }
     }
 
+    if let Some(exe) =
+        crate::components::managed_component_entry_path(crate::components::COMPONENT_ID_BLENDER)
+    {
+        return Some(BlenderInstallation {
+            executable: exe,
+            version: None,
+            source: BlenderInstallSource::Managed,
+        });
+    }
+
     let managed_dir = blender_install_dir();
     if let Some(exe) = find_blender_in_dir(&managed_dir) {
         return Some(BlenderInstallation {

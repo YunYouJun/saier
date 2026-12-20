@@ -4337,3 +4337,139 @@ fn cloud_export_does_not_mutate_active_text_or_inactive_tabs_and_open_preserves_
 
     let _ = std::fs::remove_dir_all(&tab0_export.staging_dir);
 }
+
+#[test]
+fn component_url_install_reports_pending_job_and_managed_blender_discovery() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{mpsc, Mutex};
+
+    static COMPONENT_ENV_LOCK: Mutex<()> = Mutex::new(());
+    struct EnvGuard {
+        dir: std::path::PathBuf,
+        prev_app_data: Option<std::ffi::OsString>,
+        prev_disable_prefs: Option<std::ffi::OsString>,
+        prev_disable_blender: Option<std::ffi::OsString>,
+        prev_blender_path: Option<std::ffi::OsString>,
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            saier_timelapse::set_managed_ffmpeg_bin_dir(None);
+            match self.prev_app_data.take() {
+                Some(v) => std::env::set_var("SAIER_APP_DATA_DIR", v),
+                None => std::env::remove_var("SAIER_APP_DATA_DIR"),
+            }
+            match self.prev_disable_prefs.take() {
+                Some(v) => std::env::set_var("SAIER_DISABLE_PREFS", v),
+                None => std::env::remove_var("SAIER_DISABLE_PREFS"),
+            }
+            match self.prev_disable_blender.take() {
+                Some(v) => std::env::set_var("SAIER_DISABLE_BLENDER_DETECT", v),
+                None => std::env::remove_var("SAIER_DISABLE_BLENDER_DETECT"),
+            }
+            match self.prev_blender_path.take() {
+                Some(v) => std::env::set_var("SAIER_BLENDER_PATH", v),
+                None => std::env::remove_var("SAIER_BLENDER_PATH"),
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    let _lock = COMPONENT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("saier_studio_comp_wiring_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _env = EnvGuard {
+        dir: dir.clone(),
+        prev_app_data: std::env::var_os("SAIER_APP_DATA_DIR"),
+        prev_disable_prefs: std::env::var_os("SAIER_DISABLE_PREFS"),
+        prev_disable_blender: std::env::var_os("SAIER_DISABLE_BLENDER_DETECT"),
+        prev_blender_path: std::env::var_os("SAIER_BLENDER_PATH"),
+    };
+    std::env::set_var("SAIER_APP_DATA_DIR", &dir);
+    std::env::set_var("SAIER_DISABLE_PREFS", "1");
+    std::env::remove_var("SAIER_DISABLE_BLENDER_DETECT");
+    std::env::remove_var("SAIER_BLENDER_PATH");
+
+    let payload = b"saier-managed-blender-stub".to_vec();
+    let expected_sha = saier_storage::sha256_hex(&payload);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (accepted_tx, accepted_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let payload_bg = payload.clone();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut req_buf = [0u8; 1024];
+        let _ = stream.read(&mut req_buf);
+        let _ = accepted_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload_bg.len()
+        );
+        let _ = stream.write_all(header.as_bytes());
+        let _ = stream.write_all(&payload_bg);
+    });
+
+    let mut ctrl = StudioController::new();
+    assert!(!ctrl.has_pending_background_job());
+    ctrl.apply_action(
+        StudioAction::InstallComponentFromUrl {
+            component_id: saier_studio::components::COMPONENT_ID_BLENDER.to_owned(),
+            url: format!("http://127.0.0.1:{port}/blender"),
+            version: "4.5.0".to_owned(),
+            sha256: expected_sha,
+            total_bytes: Some(payload.len() as u64),
+        },
+        1280.0,
+        720.0,
+    );
+
+    accepted_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("loopback server received component download request");
+    assert!(
+        ctrl.has_pending_background_job(),
+        "StudioController::has_pending_background_job must be true during component download"
+    );
+
+    let _ = release_tx.send(());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut finished = false;
+    while Instant::now() < deadline {
+        if ctrl.poll_background_jobs() {
+            finished = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = server.join();
+    assert!(
+        finished,
+        "component download should complete via poll_background_jobs"
+    );
+    assert!(!ctrl.has_pending_background_job());
+
+    let detected = saier_studio::blender_runtime::detect_blender_fast(None)
+        .expect("detect_blender_fast should discover managed blender component");
+    assert_eq!(
+        detected.source,
+        saier_studio::blender_runtime::BlenderInstallSource::Managed
+    );
+    assert_eq!(std::fs::read(&detected.executable).unwrap(), payload);
+
+    let vm = ctrl.view_model();
+    assert!(vm.blender_bridge.blender_detected);
+    assert_eq!(vm.blender_bridge.blender_source.as_deref(), Some("managed"));
+
+    ctrl.apply_action(
+        StudioAction::UninstallComponent(saier_studio::components::COMPONENT_ID_BLENDER.to_owned()),
+        1280.0,
+        720.0,
+    );
+    assert!(saier_studio::components::managed_component_entry_path(
+        saier_studio::components::COMPONENT_ID_BLENDER
+    )
+    .is_none());
+}

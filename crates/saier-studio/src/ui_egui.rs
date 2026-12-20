@@ -12966,7 +12966,9 @@ fn render_psd_export_confirm_modal(
         },
         |ui, budget_h| {
             ui.add_space(10.0);
-            let max_scroll_h = (screen_h - 260.0).clamp(80.0, 300.0).min(budget_h);
+            let max_scroll_h = (budget_h - 28.0)
+                .clamp(64.0, 300.0)
+                .min((screen_h - 280.0).max(64.0));
             well_frame(p, 8).show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("psd_export_warnings_scroll")
@@ -13015,47 +13017,53 @@ mod tests {
 
     #[test]
     fn psd_export_confirm_modal_constrains_long_warning_lists() {
-        let ctx = egui::Context::default();
-        let ctrl = saier_studio::controller::StudioController::new();
-        let mut vm = ctrl.view_model();
-        vm.psd_export_warnings = (0..40)
-            .map(|i| {
-                format!(
-                    "Group 'FX {i}' has watercolor fringe / paper texture ({i} hidden child omitted)."
-                )
-            })
-            .collect();
-        let palette = crate::ui_kit::ThemePalette::from_spec(&vm.active_theme);
-        let mut state = super::UiRuntimeState {
-            pending_psd_export_confirm: true,
-            ..Default::default()
-        };
-        let mut actions = Vec::new();
+        for locale in [
+            saier_studio::i18n::Locale::ZhCn,
+            saier_studio::i18n::Locale::En,
+        ] {
+            let ctx = egui::Context::default();
+            let ctrl = saier_studio::controller::StudioController::new();
+            let mut vm = ctrl.view_model();
+            vm.locale = locale;
+            vm.psd_export_warnings = (0..40)
+                .map(|i| {
+                    format!(
+                        "Group 'FX {i}' has watercolor fringe / paper texture ({i} hidden child omitted)."
+                    )
+                })
+                .collect();
+            let palette = crate::ui_kit::ThemePalette::from_spec(&vm.active_theme);
+            let mut state = super::UiRuntimeState {
+                pending_psd_export_confirm: true,
+                ..Default::default()
+            };
+            let mut actions = Vec::new();
 
-        let raw_input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(800.0, 480.0),
-            )),
-            ..Default::default()
-        };
-        let mut modal_rect = None;
-        let mut full_output = ctx.run_ui(raw_input, |ui| {
-            modal_rect = super::render_psd_export_confirm_modal(
-                ui.ctx(),
-                &palette,
-                &vm,
-                &mut state,
-                &mut actions,
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 480.0),
+                )),
+                ..Default::default()
+            };
+            let mut modal_rect = None;
+            let mut full_output = ctx.run_ui(raw_input, |ui| {
+                modal_rect = super::render_psd_export_confirm_modal(
+                    ui.ctx(),
+                    &palette,
+                    &vm,
+                    &mut state,
+                    &mut actions,
+                );
+            });
+            full_output.textures_delta.clear();
+            let rect = modal_rect.expect("PSD export confirmation modal should have laid out");
+            assert!(
+                rect.height() <= 460.0 && rect.height() <= 680.0,
+                "PSD export confirmation modal ({locale:?}) must stay bounded within small viewports (got {})",
+                rect.height()
             );
-        });
-        full_output.textures_delta.clear();
-        let rect = modal_rect.expect("PSD export confirmation modal should have laid out");
-        assert!(
-            rect.height() <= 460.0 && rect.height() <= 680.0,
-            "PSD export confirmation modal must stay bounded within small viewports (got {})",
-            rect.height()
-        );
+        }
     }
 
     #[test]

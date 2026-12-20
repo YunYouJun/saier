@@ -661,6 +661,7 @@ pub(crate) fn elevated_scope<R>(
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum GlyphKind {
     Close,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Check,
     Warning,
     /// Arrow pointing into a left edge bar (dock to left column).
@@ -2081,6 +2082,7 @@ pub(crate) fn confirm_modal(
         .show(ctx, |ui| {
             ui.multiply_opacity(t);
             let card = modal_card_frame(p).show(ui, |ui| {
+                let card_top = ui.cursor().top();
                 ui.set_width(width - 2.0);
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
 
@@ -2115,8 +2117,12 @@ pub(crate) fn confirm_modal(
                                     )
                                     .wrap(),
                                 );
-                                // Budget for extra content: card cap minus header/footer chrome.
-                                extra(ui, (max_h - 200.0).max(80.0));
+                                // Measure actual header height so multi-line localized body text
+                                // cannot push the modal past `max_h`. Reserve body bottom margin
+                                // (16) + footer bar height (~68) + card border (2) = 86px.
+                                let header_used = (ui.cursor().top() - card_top).max(0.0);
+                                let extra_budget_h = (max_h - header_used - 86.0).max(72.0);
+                                extra(ui, extra_budget_h);
                             });
                         });
                     });

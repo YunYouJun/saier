@@ -10,9 +10,13 @@ struct LayerOutlineActions {
     let onSelect: (UInt64) -> Void
     let onSelectOpacity: (UInt64) -> Void
     let onToggleVisible: (UInt64, Bool) -> Void
+    let onToggleMultiSelect: (UInt64) -> Void
+    let onToggleLocked: (UInt64, Bool) -> Void
     let onToggleGroupCollapsed: (UInt64) -> Void
     let onRename: (UInt64, String) -> Void
     let onReorder: (UInt64, UInt64, Bool) -> Bool
+    let onMoveIntoGroup: (UInt64, UInt64) -> Bool
+    let onMoveOutOfGroup: (UInt64) -> Bool
     let onDuplicate: (UInt64) -> Void
     let onMergeDown: (UInt64) -> Void
     let onClear: (UInt64) -> Void
@@ -22,9 +26,13 @@ struct LayerOutlineActions {
         onSelect: @escaping (UInt64) -> Void,
         onSelectOpacity: @escaping (UInt64) -> Void = { _ in },
         onToggleVisible: @escaping (UInt64, Bool) -> Void,
+        onToggleMultiSelect: @escaping (UInt64) -> Void = { _ in },
+        onToggleLocked: @escaping (UInt64, Bool) -> Void = { _, _ in },
         onToggleGroupCollapsed: @escaping (UInt64) -> Void,
         onRename: @escaping (UInt64, String) -> Void,
         onReorder: @escaping (UInt64, UInt64, Bool) -> Bool,
+        onMoveIntoGroup: @escaping (UInt64, UInt64) -> Bool = { _, _ in false },
+        onMoveOutOfGroup: @escaping (UInt64) -> Bool = { _ in false },
         onDuplicate: @escaping (UInt64) -> Void,
         onMergeDown: @escaping (UInt64) -> Void,
         onClear: @escaping (UInt64) -> Void,
@@ -33,9 +41,13 @@ struct LayerOutlineActions {
         self.onSelect = onSelect
         self.onSelectOpacity = onSelectOpacity
         self.onToggleVisible = onToggleVisible
+        self.onToggleMultiSelect = onToggleMultiSelect
+        self.onToggleLocked = onToggleLocked
         self.onToggleGroupCollapsed = onToggleGroupCollapsed
         self.onRename = onRename
         self.onReorder = onReorder
+        self.onMoveIntoGroup = onMoveIntoGroup
+        self.onMoveOutOfGroup = onMoveOutOfGroup
         self.onDuplicate = onDuplicate
         self.onMergeDown = onMergeDown
         self.onClear = onClear
@@ -240,18 +252,42 @@ struct NativeLayerOutlineView: NSViewRepresentable {
             return item
         }
 
+        private func isDescendant(_ candidateId: UInt64, of ancestorId: UInt64) -> Bool {
+            var current: UInt64? = candidateId
+            var guardCount = 0
+            while let id = current, guardCount < 64 {
+                guardCount += 1
+                if id == ancestorId { return true }
+                guard let item = layers.first(where: { $0.id == id }) else { break }
+                current = item.parentId
+            }
+            return false
+        }
+
         func tableView(
             _ tableView: NSTableView,
             validateDrop info: any NSDraggingInfo,
             proposedRow row: Int,
             proposedDropOperation dropOperation: NSTableView.DropOperation
         ) -> NSDragOperation {
-            guard !isFiltered, info.draggingPasteboard.string(forType: .saierLayerId) != nil else {
+            guard !isFiltered,
+                  let raw = info.draggingPasteboard.string(forType: .saierLayerId),
+                  let draggedId = UInt64(raw) else {
                 return []
             }
-            // Always present crisp insertion line above a row (or below the final row).
+            if dropOperation == .on, layers.indices.contains(row), layers[row].isGroup {
+                let target = layers[row]
+                if target.id == draggedId || isDescendant(target.id, of: draggedId) {
+                    return []
+                }
+                return .move
+            }
+            // Otherwise present crisp insertion line above a row (or below the final row).
             if dropOperation != .above {
                 tableView.setDropRow(row, dropOperation: .above)
+            }
+            if layers.indices.contains(row), isDescendant(layers[row].id, of: draggedId) {
+                return []
             }
             return .move
         }
@@ -267,12 +303,19 @@ struct NativeLayerOutlineView: NSViewRepresentable {
                   !layers.isEmpty else {
                 return false
             }
+            if dropOperation == .on,
+               layers.indices.contains(row),
+               layers[row].isGroup {
+                let target = layers[row]
+                guard target.id != draggedId, !isDescendant(target.id, of: draggedId) else { return false }
+                return actions.onMoveIntoGroup(draggedId, target.id)
+            }
             if row < layers.count {
                 let targetId = layers[row].id
-                guard targetId != draggedId else { return false }
+                guard targetId != draggedId, !isDescendant(targetId, of: draggedId) else { return false }
                 return actions.onReorder(draggedId, targetId, true)
             } else if let last = layers.last {
-                guard last.id != draggedId else { return false }
+                guard last.id != draggedId, !isDescendant(last.id, of: draggedId) else { return false }
                 return actions.onReorder(draggedId, last.id, false)
             }
             return false
@@ -430,6 +473,60 @@ struct NativeLayerOutlineView: NSViewRepresentable {
             clearItem.representedObject = item.id
             menu.addItem(clearItem)
 
+            var addedGroupSection = false
+            if item.depth > 0 {
+                menu.addItem(.separator())
+                let unnestItem = NSMenuItem(
+                    title: L10n.pick(isZh, "移出图层组", "Move Out of Group"),
+                    action: #selector(contextMoveOutOfGroup(_:)),
+                    keyEquivalent: ""
+                )
+                unnestItem.target = self
+                unnestItem.representedObject = item.id
+                menu.addItem(unnestItem)
+                addedGroupSection = true
+            }
+
+            let eligibleGroups = layers.filter { grp in
+                grp.isGroup && grp.id != item.id && item.parentId != grp.id && !isDescendant(grp.id, of: item.id)
+            }
+            if eligibleGroups.count == 1, let grp = eligibleGroups.first {
+                if !addedGroupSection {
+                    menu.addItem(.separator())
+                }
+                let nestItem = NSMenuItem(
+                    title: L10n.pick(isZh, "移入图层组「\(grp.name)」", "Move Into Group \"\(grp.name)\""),
+                    action: #selector(contextMoveIntoGroup(_:)),
+                    keyEquivalent: ""
+                )
+                nestItem.target = self
+                nestItem.representedObject = (item.id, grp.id)
+                menu.addItem(nestItem)
+            } else if eligibleGroups.count > 1 {
+                if !addedGroupSection {
+                    menu.addItem(.separator())
+                }
+                let nestParentItem = NSMenuItem(
+                    title: L10n.pick(isZh, "移入图层组", "Move Into Group"),
+                    action: nil,
+                    keyEquivalent: ""
+                )
+                let submenu = NSMenu()
+                submenu.autoenablesItems = false
+                for grp in eligibleGroups {
+                    let grpItem = NSMenuItem(
+                        title: grp.name,
+                        action: #selector(contextMoveIntoGroup(_:)),
+                        keyEquivalent: ""
+                    )
+                    grpItem.target = self
+                    grpItem.representedObject = (item.id, grp.id)
+                    submenu.addItem(grpItem)
+                }
+                nestParentItem.submenu = submenu
+                menu.addItem(nestParentItem)
+            }
+
             menu.addItem(.separator())
 
             let deleteItem = NSMenuItem(
@@ -471,6 +568,18 @@ struct NativeLayerOutlineView: NSViewRepresentable {
         @objc private func contextClear(_ sender: NSMenuItem) {
             if let id = sender.representedObject as? UInt64 {
                 actions.onClear(id)
+            }
+        }
+
+        @objc private func contextMoveOutOfGroup(_ sender: NSMenuItem) {
+            if let id = sender.representedObject as? UInt64 {
+                _ = actions.onMoveOutOfGroup(id)
+            }
+        }
+
+        @objc private func contextMoveIntoGroup(_ sender: NSMenuItem) {
+            if let pair = sender.representedObject as? (UInt64, UInt64) {
+                _ = actions.onMoveIntoGroup(pair.0, pair.1)
             }
         }
 

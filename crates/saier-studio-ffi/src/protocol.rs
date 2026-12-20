@@ -1513,6 +1513,13 @@ pub enum MacStudioCommand {
         target_id: u64,
         place_above: bool,
     },
+    MoveLayerIntoGroup {
+        layer_id: u64,
+        group_id: u64,
+    },
+    MoveLayerOutOfGroup {
+        id: u64,
+    },
     ToggleGroupCollapsed {
         id: u64,
     },
@@ -3563,6 +3570,12 @@ pub fn apply_mac_command(
             place_above,
         } => {
             return ctrl.reorder_layer_relative(NodeId(dragged_id), NodeId(target_id), place_above);
+        }
+        MacStudioCommand::MoveLayerIntoGroup { layer_id, group_id } => {
+            return ctrl.move_layer_into_group(NodeId(layer_id), NodeId(group_id));
+        }
+        MacStudioCommand::MoveLayerOutOfGroup { id } => {
+            return ctrl.move_layer_out_of_group(NodeId(id));
         }
         MacStudioCommand::ToggleGroupCollapsed { id } => {
             StudioAction::ToggleGroupCollapsed(NodeId(id))

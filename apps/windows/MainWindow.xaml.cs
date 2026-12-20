@@ -23,11 +23,21 @@ using Windows.UI.ViewManagement;
 
 namespace SaierWin;
 
+internal enum LayerDropIndicator
+{
+    None,
+    Above,
+    IntoGroup,
+    Below,
+    BelowRoot,
+}
+
 internal sealed class LayerRowViewModel : INotifyPropertyChanged
 {
     public event PropertyChangedEventHandler? PropertyChanged;
 
     public ulong Id { get; init; }
+    public ulong? ParentId { get; private set; }
     public string Name { get; private set; } = "";
     public string KindId { get; private set; } = "raster";
     public int Depth { get; private set; }
@@ -39,41 +49,158 @@ internal sealed class LayerRowViewModel : INotifyPropertyChanged
     public bool Locked { get; private set; }
     public bool SelectionSource { get; private set; }
     public bool HasMask { get; private set; }
+    public bool IsActive { get; private set; }
+    public bool IsSelected { get; private set; }
+    public bool IsGroup { get; private set; }
+    public bool Collapsed { get; private set; }
     public WriteableBitmap? Thumbnail { get; private set; }
+
+    private LayerDropIndicator _dropIndicator = LayerDropIndicator.None;
+    public LayerDropIndicator DropIndicator
+    {
+        get => _dropIndicator;
+        set
+        {
+            if (_dropIndicator == value) return;
+            _dropIndicator = value;
+            Raise(nameof(DropAboveVisibility));
+            Raise(nameof(DropBelowVisibility));
+            Raise(nameof(DropBelowRootVisibility));
+            Raise(nameof(DropIntoVisibility));
+            Raise(nameof(DropIntoOverlayBackground));
+        }
+    }
+
+    public Visibility DropAboveVisibility => _dropIndicator == LayerDropIndicator.Above ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility DropBelowVisibility => _dropIndicator == LayerDropIndicator.Below ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility DropBelowRootVisibility => _dropIndicator == LayerDropIndicator.BelowRoot ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility DropIntoVisibility => _dropIndicator == LayerDropIndicator.IntoGroup ? Visibility.Visible : Visibility.Collapsed;
+    public Brush DropIntoOverlayBackground => new SolidColorBrush(Color.FromArgb(_isDark ? (byte)44 : (byte)30, 59, 130, 246));
+
+    private bool _isDark = true;
+
+    public Thickness IndentMargin => new(Math.Min(Depth, 4) * 14, 0, 0, 0);
+    public Visibility IndentGuideVisibility => Depth > 0 ? Visibility.Visible : Visibility.Collapsed;
+    public double RowContentOpacity => Visible ? 1.0 : 0.48;
+    public Windows.UI.Text.FontWeight TitleFontWeight => (IsGroup || IsActive)
+        ? Microsoft.UI.Text.FontWeights.SemiBold
+        : Microsoft.UI.Text.FontWeights.Normal;
+    public Brush GroupRowBackground => IsGroup
+        ? new SolidColorBrush(Color.FromArgb(_isDark ? (byte)22 : (byte)14, 128, 134, 152))
+        : new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
+    public string VisibleIconGlyph => Visible ? "\uE7B3" : "";
+    public string VisibleTooltip => Visible ? "隐藏图层" : "显示图层";
+    public string TargetIconGlyph => Locked ? "\uE72E" : (IsActive ? "\uE70F" : (IsSelected ? "\uE73E" : ""));
+    public string TargetTooltip => Locked
+        ? "已锁定 · 点击解锁"
+        : (IsActive ? "当前编辑图层（点击切换多选）" : (IsSelected ? "已多选 · 点击取消" : "点击加入多选图层"));
+    public Visibility GroupChevronVisibility => IsGroup ? Visibility.Visible : Visibility.Collapsed;
+    public string GroupChevronGlyph => Collapsed ? "\uE76C" : "\uE70D";
+    public Visibility ThumbnailVisibility => IsGroup ? Visibility.Collapsed : Visibility.Visible;
+    public Visibility ClippingVisibility => ClippingMask ? Visibility.Visible : Visibility.Collapsed;
 
     public string DisplayTitle
     {
         get
         {
-            string indent = Depth > 0 ? new string(' ', Math.Min(Depth, 4) * 2) : "";
             string mask = HasMask ? " [M]" : "";
             string selSrc = SelectionSource ? " [选]" : "";
-            return $"{indent}{Name}{mask}{selSrc}";
+            return $"{Name}{mask}{selSrc}";
         }
     }
 
-    public string MetaText => $"{BlendMode} · {Math.Round(Opacity * 100f)}%";
+    public string BlendModeText => BlendMode switch
+    {
+        "normal" => "正常",
+        "multiply" => "正片叠底",
+        "screen" => "滤色",
+        "overlay" => "叠加",
+        "add_glow" => "发光",
+        "darken" => "变暗",
+        "lighten" => "变亮",
+        _ => BlendMode,
+    };
 
-    public void UpdateFrom(LayerItemDto l, WriteableBitmap? thumb)
+    public string OpacityText => $"{Math.Round(Opacity * 100f)}%";
+
+    private static Brush LookupMutedTextBrush() =>
+        Application.Current.Resources.TryGetValue("TextFillColorSecondaryBrush", out object? br) && br is Brush b
+            ? b
+            : new SolidColorBrush(Color.FromArgb(170, 130, 134, 145));
+
+    public Brush BlendModeForeground => BlendMode != "normal"
+        ? new SolidColorBrush(_isDark ? Color.FromArgb(255, 192, 132, 252) : Color.FromArgb(255, 126, 34, 206))
+        : LookupMutedTextBrush();
+
+    public Brush OpacityForeground => Opacity < 0.995f
+        ? new SolidColorBrush(_isDark ? Color.FromArgb(255, 45, 212, 191) : Color.FromArgb(255, 15, 118, 110))
+        : LookupMutedTextBrush();
+
+    public string MetaText => $"{BlendModeText} · {OpacityText}";
+
+    public void UpdateFrom(LayerItemDto l, WriteableBitmap? thumb, bool isDark)
     {
         bool titleChanged = false;
         bool metaChanged = false;
+        bool targetChanged = false;
+        bool visChanged = false;
+        bool groupChanged = false;
+        bool depthChanged = false;
+        bool themeChanged = _isDark != isDark;
+        _isDark = isDark;
 
+        if (ParentId != l.ParentId) { ParentId = l.ParentId; Raise(nameof(ParentId)); }
         if (Name != l.Name) { Name = l.Name; titleChanged = true; Raise(nameof(Name)); }
         if (KindId != l.KindId) { KindId = l.KindId; Raise(nameof(KindId)); }
-        if (Depth != l.Depth) { Depth = l.Depth; titleChanged = true; Raise(nameof(Depth)); }
-        if (Visible != l.Visible) { Visible = l.Visible; Raise(nameof(Visible)); }
+        if (Depth != l.Depth) { Depth = l.Depth; depthChanged = true; Raise(nameof(Depth)); }
+        if (Visible != l.Visible) { Visible = l.Visible; visChanged = true; Raise(nameof(Visible)); }
         if (MathF.Abs(Opacity - l.Opacity) > 1e-4f) { Opacity = l.Opacity; metaChanged = true; Raise(nameof(Opacity)); }
         if (BlendMode != l.BlendMode) { BlendMode = l.BlendMode; metaChanged = true; Raise(nameof(BlendMode)); }
         if (LockAlpha != l.LockAlpha) { LockAlpha = l.LockAlpha; Raise(nameof(LockAlpha)); }
-        if (ClippingMask != l.ClippingMask) { ClippingMask = l.ClippingMask; Raise(nameof(ClippingMask)); }
-        if (Locked != l.Locked) { Locked = l.Locked; Raise(nameof(Locked)); }
+        if (ClippingMask != l.ClippingMask) { ClippingMask = l.ClippingMask; Raise(nameof(ClippingMask)); Raise(nameof(ClippingVisibility)); }
+        if (Locked != l.Locked) { Locked = l.Locked; targetChanged = true; Raise(nameof(Locked)); }
         if (SelectionSource != l.SelectionSource) { SelectionSource = l.SelectionSource; titleChanged = true; Raise(nameof(SelectionSource)); }
         if (HasMask != l.HasMask) { HasMask = l.HasMask; titleChanged = true; Raise(nameof(HasMask)); }
+        if (IsActive != l.IsActive) { IsActive = l.IsActive; targetChanged = true; Raise(nameof(IsActive)); }
+        if (IsSelected != l.IsSelected) { IsSelected = l.IsSelected; targetChanged = true; Raise(nameof(IsSelected)); }
+        if (IsGroup != l.IsGroup) { IsGroup = l.IsGroup; groupChanged = true; Raise(nameof(IsGroup)); }
+        if (Collapsed != l.Collapsed) { Collapsed = l.Collapsed; groupChanged = true; Raise(nameof(Collapsed)); }
         if (!ReferenceEquals(Thumbnail, thumb)) { Thumbnail = thumb; Raise(nameof(Thumbnail)); }
 
         if (titleChanged) Raise(nameof(DisplayTitle));
-        if (metaChanged) Raise(nameof(MetaText));
+        if (depthChanged) { Raise(nameof(IndentMargin)); Raise(nameof(IndentGuideVisibility)); }
+        if (metaChanged || themeChanged)
+        {
+            Raise(nameof(MetaText));
+            Raise(nameof(BlendModeText));
+            Raise(nameof(OpacityText));
+            Raise(nameof(BlendModeForeground));
+            Raise(nameof(OpacityForeground));
+        }
+        if (visChanged)
+        {
+            Raise(nameof(VisibleIconGlyph));
+            Raise(nameof(VisibleTooltip));
+            Raise(nameof(RowContentOpacity));
+        }
+        if (targetChanged)
+        {
+            Raise(nameof(TargetIconGlyph));
+            Raise(nameof(TargetTooltip));
+            Raise(nameof(TitleFontWeight));
+        }
+        if (groupChanged || themeChanged)
+        {
+            Raise(nameof(GroupChevronVisibility));
+            Raise(nameof(GroupChevronGlyph));
+            Raise(nameof(ThumbnailVisibility));
+            Raise(nameof(GroupRowBackground));
+            Raise(nameof(TitleFontWeight));
+        }
+        if (themeChanged)
+        {
+            Raise(nameof(DropIntoOverlayBackground));
+        }
     }
 
     private void Raise(string propertyName) =>
@@ -160,7 +287,9 @@ public sealed partial class MainWindow : Window
     private bool _imeComposing;
     private ulong? _activeTextEditLayerId;
     private ulong? _draggedLayerId;
-    private int _draggedLayerStartIndex = -1;
+    private ulong? _layerDropTargetId;
+    private LayerDropIndicator _layerDropIndicator = LayerDropIndicator.None;
+    private int _layerDropIndicatorRowIndex = -1;
     private WriteableBitmap? _navigatorBitmap;
     private WriteableBitmap? _referenceBitmap;
     private WriteableBitmap? _splitBitmap;
@@ -2589,6 +2718,7 @@ public sealed partial class MainWindow : Window
             }
         }
 
+        bool effectiveDark = snap.ThemeMode == "system" ? !IsSystemLightTheme() : snap.DarkTheme;
         int selectedIndex = -1;
         for (int i = 0; i < snap.Layers.Count; i++)
         {
@@ -2609,7 +2739,7 @@ public sealed partial class MainWindow : Window
             WriteableBitmap? layerThumb = _layerThumbs.GetValueOrDefault(l.Id);
             if (i < _layerRows.Count && _layerRows[i].Id == l.Id)
             {
-                _layerRows[i].UpdateFrom(l, layerThumb);
+                _layerRows[i].UpdateFrom(l, layerThumb, effectiveDark);
             }
             else
             {
@@ -2625,12 +2755,12 @@ public sealed partial class MainWindow : Window
                 if (existingIdx >= 0)
                 {
                     _layerRows.Move(existingIdx, i);
-                    _layerRows[i].UpdateFrom(l, layerThumb);
+                    _layerRows[i].UpdateFrom(l, layerThumb, effectiveDark);
                 }
                 else
                 {
                     var row = new LayerRowViewModel { Id = l.Id };
-                    row.UpdateFrom(l, layerThumb);
+                    row.UpdateFrom(l, layerThumb, effectiveDark);
                     _layerRows.Insert(i, row);
                 }
             }
@@ -3434,7 +3564,25 @@ public sealed partial class MainWindow : Window
         if (active?.HasMask == true) _session.DeleteLayerMask(id); else _session.AddLayerMask(id);
     }
     private void OnLayerSelectionChanged(object sender, SelectionChangedEventArgs e) { if (!_initialized || _suppressUiEvents || LayerListView.SelectedItem is not LayerRowViewModel row) return; _session.SelectLayer(row.Id); }
-    private void OnLayerVisibleToggle(object sender, RoutedEventArgs e) { if (!_initialized || _suppressUiEvents || sender is not CheckBox cb || cb.Tag is not ulong id) return; _session.SetLayerVisible(id, cb.IsChecked == true); }
+    private void OnLayerVisibleToggle(object sender, RoutedEventArgs e)
+    {
+        if (!_initialized || _suppressUiEvents || sender is not Button btn || btn.Tag is not ulong id) return;
+        var row = _layerRows.FirstOrDefault(r => r.Id == id);
+        if (row is not null) _session.SetLayerVisible(id, !row.Visible);
+    }
+    private void OnLayerTargetToggle(object sender, RoutedEventArgs e)
+    {
+        if (!_initialized || _suppressUiEvents || sender is not Button btn || btn.Tag is not ulong id) return;
+        var row = _layerRows.FirstOrDefault(r => r.Id == id);
+        if (row is null) return;
+        if (row.Locked) _session.SetLayerLocked(id, false);
+        else _session.SelectLayerMulti(id, additive: true, range: false);
+    }
+    private void OnLayerGroupCollapseToggle(object sender, RoutedEventArgs e)
+    {
+        if (!_initialized || _suppressUiEvents || sender is not Button btn || btn.Tag is not ulong id) return;
+        _session.ToggleGroupCollapsed(id);
+    }
     private void OnLayerOpacitySliderChanged(double value) { if (!_initialized || _suppressUiEvents || _snapshot?.ActiveLayerId is not ulong id) return; _session.SetLayerOpacity(id, (float)(value / 100.0)); }
     private void OnLayerBlendChanged(object sender, SelectionChangedEventArgs e) { if (!_initialized || _suppressUiEvents || _snapshot?.ActiveLayerId is not ulong id) return; if (LayerBlendCombo.SelectedItem is ComboBoxItem item && item.Tag is string m) _session.SetLayerBlendMode(id, m); }
     private void OnToggleLockAlphaClick(object sender, RoutedEventArgs e) { if (!_initialized || _suppressUiEvents || _snapshot?.ActiveLayerId is not ulong id) return; _session.SetLayerLockAlpha(id, LockAlphaButton.IsChecked == true); }
@@ -3442,47 +3590,265 @@ public sealed partial class MainWindow : Window
     private void OnToggleLayerLockedClick(object sender, RoutedEventArgs e) { if (!_initialized || _suppressUiEvents || _snapshot?.ActiveLayerId is not ulong id) return; _session.SetLayerLocked(id, LayerLockedButton.IsChecked == true); }
     private void OnToggleSelectionSourceClick(object sender, RoutedEventArgs e) { if (!_initialized || _suppressUiEvents || _snapshot?.ActiveLayerId is not ulong id) return; _session.SetLayerSelectionSource(id, SelectionSourceButton.IsChecked == true); }
 
+    private bool IsLayerDescendantOf(ulong candidateId, ulong ancestorId)
+    {
+        ulong? current = candidateId;
+        for (int guard = 0; guard < 64 && current is ulong id; guard++)
+        {
+            if (id == ancestorId) return true;
+            LayerRowViewModel? row = _layerRows.FirstOrDefault(r => r.Id == id);
+            if (row is null) break;
+            current = row.ParentId;
+        }
+        return false;
+    }
+
+    private void SetLayerDropIndicator(int rowIndex, LayerDropIndicator indicator)
+    {
+        if (_layerDropIndicatorRowIndex == rowIndex && _layerDropIndicator == indicator) return;
+        if (_layerDropIndicatorRowIndex >= 0 && _layerDropIndicatorRowIndex < _layerRows.Count && _layerDropIndicatorRowIndex != rowIndex)
+        {
+            _layerRows[_layerDropIndicatorRowIndex].DropIndicator = LayerDropIndicator.None;
+        }
+        _layerDropIndicatorRowIndex = rowIndex;
+        _layerDropIndicator = indicator;
+        if (rowIndex >= 0 && rowIndex < _layerRows.Count)
+        {
+            _layerRows[rowIndex].DropIndicator = indicator;
+        }
+    }
+
+    private void ClearLayerDropIndicator()
+    {
+        if (_layerDropIndicatorRowIndex >= 0 && _layerDropIndicatorRowIndex < _layerRows.Count)
+        {
+            _layerRows[_layerDropIndicatorRowIndex].DropIndicator = LayerDropIndicator.None;
+        }
+        _layerDropIndicatorRowIndex = -1;
+        _layerDropIndicator = LayerDropIndicator.None;
+    }
+
+    private bool TryResolveLayerDropTarget(
+        DragEventArgs e,
+        ulong draggedId,
+        out int indicatorRowIdx,
+        out ulong actionTargetId,
+        out LayerDropIndicator mode,
+        out string caption)
+    {
+        indicatorRowIdx = -1;
+        actionTargetId = 0;
+        mode = LayerDropIndicator.None;
+        caption = "";
+
+        if (_layerRows.Count == 0) return false;
+
+        Point listPos = e.GetPosition(LayerListView);
+        int hitIdx = -1;
+        double hitFraction = 0.5;
+        int firstRealized = -1;
+        double firstTop = double.MaxValue;
+        int lastRealized = -1;
+        double lastBottom = double.MinValue;
+
+        for (int i = 0; i < _layerRows.Count; i++)
+        {
+            if (LayerListView.ContainerFromIndex(i) is not ListViewItem container) continue;
+            double height = container.ActualHeight;
+            if (height <= 0) continue;
+
+            Point topLeft = container.TransformToVisual(LayerListView).TransformPoint(new Point(0, 0));
+            double top = topLeft.Y;
+            double bottom = top + height;
+            if (top < firstTop) { firstTop = top; firstRealized = i; }
+            if (bottom > lastBottom) { lastBottom = bottom; lastRealized = i; }
+
+            Point posInItem = e.GetPosition(container);
+            if (posInItem.Y >= 0 && posInItem.Y <= height)
+            {
+                hitIdx = i;
+                hitFraction = Math.Clamp(posInItem.Y / height, 0.0, 1.0);
+                break;
+            }
+        }
+
+        if (hitIdx >= 0)
+        {
+            LayerRowViewModel target = _layerRows[hitIdx];
+            if (target.Id == draggedId || IsLayerDescendantOf(target.Id, draggedId))
+            {
+                return false;
+            }
+            indicatorRowIdx = hitIdx;
+            actionTargetId = target.Id;
+            if (target.IsGroup)
+            {
+                bool hasVisibleChildBelow = hitIdx + 1 < _layerRows.Count && _layerRows[hitIdx + 1].ParentId == target.Id;
+                if (hitFraction < 0.25)
+                {
+                    mode = LayerDropIndicator.Above;
+                    caption = $"移到「{target.Name}」上方";
+                }
+                else if (hasVisibleChildBelow || hitFraction <= 0.75)
+                {
+                    mode = LayerDropIndicator.IntoGroup;
+                    caption = $"移入图层组「{target.Name}」";
+                }
+                else
+                {
+                    mode = LayerDropIndicator.Below;
+                    caption = $"移到「{target.Name}」下方";
+                }
+            }
+            else
+            {
+                if (hitFraction < 0.5)
+                {
+                    mode = LayerDropIndicator.Above;
+                    caption = "移动到上方";
+                }
+                else
+                {
+                    mode = LayerDropIndicator.Below;
+                    caption = "移动到下方";
+                }
+            }
+            return true;
+        }
+
+        if (firstRealized >= 0 && listPos.Y < firstTop)
+        {
+            LayerRowViewModel firstRow = _layerRows[firstRealized];
+            if (firstRow.Id == draggedId || IsLayerDescendantOf(firstRow.Id, draggedId)) return false;
+            indicatorRowIdx = firstRealized;
+            actionTargetId = firstRow.Id;
+            mode = LayerDropIndicator.Above;
+            caption = "移动到最顶层";
+            return true;
+        }
+
+        if (lastRealized >= 0 && listPos.Y > lastBottom)
+        {
+            LayerRowViewModel lastRow = _layerRows[lastRealized];
+            if (lastRow.Depth > 0)
+            {
+                LayerRowViewModel? lastRoot = _layerRows.LastOrDefault(r => r.Depth == 0);
+                if (lastRoot is null || lastRoot.Id == draggedId || IsLayerDescendantOf(lastRoot.Id, draggedId)) return false;
+                indicatorRowIdx = lastRealized;
+                actionTargetId = lastRoot.Id;
+                mode = LayerDropIndicator.BelowRoot;
+                caption = "移出图层组并放到最底层";
+                return true;
+            }
+            if (lastRow.Id == draggedId || IsLayerDescendantOf(lastRow.Id, draggedId)) return false;
+            indicatorRowIdx = lastRealized;
+            actionTargetId = lastRow.Id;
+            mode = LayerDropIndicator.Below;
+            caption = "移动到最底层";
+            return true;
+        }
+
+        return false;
+    }
+
     private void OnLayerDragItemsStarting(object sender, DragItemsStartingEventArgs e)
     {
         if (e.Items.FirstOrDefault() is LayerRowViewModel row)
         {
             _isDraggingLayer = true;
             _draggedLayerId = row.Id;
-            _draggedLayerStartIndex = _layerRows.IndexOf(row);
+            _layerDropTargetId = null;
+            ClearLayerDropIndicator();
+            e.Data.RequestedOperation = DataPackageOperation.Move;
+            e.Data.SetText($"saier-layer:{row.Id}");
+        }
+    }
+
+    private void OnLayerListDragOver(object sender, DragEventArgs e)
+    {
+        if (_draggedLayerId is ulong draggedId &&
+            TryResolveLayerDropTarget(e, draggedId, out int indicatorRowIdx, out ulong actionTargetId, out LayerDropIndicator mode, out string caption))
+        {
+            e.AcceptedOperation = DataPackageOperation.Move;
+            if (e.DragUIOverride is { } uiOverride)
+            {
+                uiOverride.IsCaptionVisible = true;
+                uiOverride.IsGlyphVisible = false;
+                uiOverride.IsContentVisible = true;
+                uiOverride.Caption = caption;
+            }
+            _layerDropTargetId = actionTargetId;
+            SetLayerDropIndicator(indicatorRowIdx, mode);
+            e.Handled = true;
+        }
+        else
+        {
+            e.AcceptedOperation = DataPackageOperation.None;
+            _layerDropTargetId = null;
+            ClearLayerDropIndicator();
+        }
+    }
+
+    private void OnLayerListDragLeave(object sender, DragEventArgs e)
+    {
+        _layerDropTargetId = null;
+        ClearLayerDropIndicator();
+    }
+
+    private void OnLayerListDrop(object sender, DragEventArgs e)
+    {
+        ulong? maybeDraggedId = _draggedLayerId;
+        ulong? targetId = null;
+        LayerDropIndicator mode = LayerDropIndicator.None;
+
+        if (maybeDraggedId is ulong draggedId)
+        {
+            if (TryResolveLayerDropTarget(e, draggedId, out _, out ulong resolvedTargetId, out LayerDropIndicator resolvedMode, out _))
+            {
+                targetId = resolvedTargetId;
+                mode = resolvedMode;
+            }
+            else if (_layerDropTargetId is ulong cachedTargetId && _layerDropIndicator != LayerDropIndicator.None)
+            {
+                targetId = cachedTargetId;
+                mode = _layerDropIndicator;
+            }
+        }
+
+        ClearLayerDropIndicator();
+        _layerDropTargetId = null;
+        _draggedLayerId = null;
+        _isDraggingLayer = false;
+
+        if (maybeDraggedId is ulong dId && targetId is ulong tId && mode != LayerDropIndicator.None)
+        {
+            switch (mode)
+            {
+                case LayerDropIndicator.IntoGroup:
+                    _session.MoveLayerIntoGroup(dId, tId);
+                    break;
+                case LayerDropIndicator.Above:
+                    _session.ReorderLayer(dId, tId, placeAbove: true);
+                    break;
+                case LayerDropIndicator.Below:
+                case LayerDropIndicator.BelowRoot:
+                    _session.ReorderLayer(dId, tId, placeAbove: false);
+                    break;
+            }
+            e.Handled = true;
+        }
+        else if (_snapshot is not null)
+        {
+            SyncLayers(_snapshot);
         }
     }
 
     private void OnLayerDragItemsCompleted(ListViewBase sender, DragItemsCompletedEventArgs args)
     {
-        _isDraggingLayer = false;
-        if (_draggedLayerId is not ulong draggedId || _draggedLayerStartIndex < 0)
-        {
-            _draggedLayerId = null;
-            _draggedLayerStartIndex = -1;
-            if (_snapshot is not null) SyncLayers(_snapshot);
-            return;
-        }
-        int newIdx = -1;
-        for (int i = 0; i < _layerRows.Count; i++)
-        {
-            if (_layerRows[i].Id == draggedId) { newIdx = i; break; }
-        }
-        int oldIdx = _draggedLayerStartIndex;
+        ClearLayerDropIndicator();
+        _layerDropTargetId = null;
         _draggedLayerId = null;
-        _draggedLayerStartIndex = -1;
-        if (newIdx < 0 || newIdx == oldIdx || _layerRows.Count < 2)
-        {
-            if (_snapshot is not null) SyncLayers(_snapshot);
-            return;
-        }
-        if (newIdx < _layerRows.Count - 1)
-        {
-            _session.ReorderLayer(draggedId, _layerRows[newIdx + 1].Id, placeAbove: true);
-        }
-        else
-        {
-            _session.ReorderLayer(draggedId, _layerRows[newIdx - 1].Id, placeAbove: false);
-        }
+        _isDraggingLayer = false;
         if (_snapshot is not null) SyncLayers(_snapshot);
     }
 
@@ -3530,6 +3896,39 @@ public sealed partial class MainWindow : Window
         menu.Items.Add(selAlpha);
         menu.Items.Add(toggleMask);
         menu.Items.Add(editMask);
+        bool addedGroupMenu = false;
+        if (row.Depth > 0)
+        {
+            var unnest = new MenuFlyoutItem { Text = "移出图层组" };
+            unnest.Click += (_, _) => _session.MoveLayerOutOfGroup(row.Id);
+            menu.Items.Add(new MenuFlyoutSeparator());
+            menu.Items.Add(unnest);
+            addedGroupMenu = true;
+        }
+        var eligibleGroups = _layerRows
+            .Where(g => g.IsGroup && g.Id != row.Id && row.ParentId != g.Id && !IsLayerDescendantOf(g.Id, row.Id))
+            .ToList();
+        if (eligibleGroups.Count == 1)
+        {
+            var grp = eligibleGroups[0];
+            if (!addedGroupMenu) menu.Items.Add(new MenuFlyoutSeparator());
+            var nest = new MenuFlyoutItem { Text = $"移入图层组「{grp.Name}」" };
+            nest.Click += (_, _) => _session.MoveLayerIntoGroup(row.Id, grp.Id);
+            menu.Items.Add(nest);
+        }
+        else if (eligibleGroups.Count > 1)
+        {
+            if (!addedGroupMenu) menu.Items.Add(new MenuFlyoutSeparator());
+            var nestSub = new MenuFlyoutSubItem { Text = "移入图层组" };
+            foreach (var grp in eligibleGroups)
+            {
+                ulong targetGrpId = grp.Id;
+                var grpItem = new MenuFlyoutItem { Text = grp.Name };
+                grpItem.Click += (_, _) => _session.MoveLayerIntoGroup(row.Id, targetGrpId);
+                nestSub.Items.Add(grpItem);
+            }
+            menu.Items.Add(nestSub);
+        }
         if (row.KindId == "vector")
         {
             var rast = new MenuFlyoutItem { Text = "栅格化矢量图层" };

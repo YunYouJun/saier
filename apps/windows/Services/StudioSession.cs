@@ -388,6 +388,9 @@ internal sealed class StudioSession : IDisposable
     public void AddTextLayer(string text, float fontSize = 48f) => Send(new { type = "add_text_layer", text, font_size = fontSize });
     public void AddRulerLayer(string kind) => Send(new { type = "add_ruler_layer", kind });
     public void SelectLayer(ulong id) => Send(new { type = "select_layer", id });
+    public void SelectLayerMulti(ulong id, bool additive, bool range) =>
+        Send(new { type = "select_layer_multi", id, additive, range });
+    public void ToggleGroupCollapsed(ulong id) => Send(new { type = "toggle_group_collapsed", id });
     public void DeleteLayer(ulong id) => Send(new { type = "delete_layer", id });
     public void DuplicateLayer(ulong id) => Send(new { type = "duplicate_layer", id });
     public void ClearLayer(ulong id) => Send(new { type = "clear_layer", id });
@@ -405,6 +408,10 @@ internal sealed class StudioSession : IDisposable
         Send(new { type = "set_layer_selection_source", id, selection_source = selectionSource });
     public void ReorderLayer(ulong draggedId, ulong targetId, bool placeAbove) =>
         Send(new { type = "reorder_layer", dragged_id = draggedId, target_id = targetId, place_above = placeAbove });
+    public void MoveLayerIntoGroup(ulong layerId, ulong groupId) =>
+        Send(new { type = "move_layer_into_group", layer_id = layerId, group_id = groupId });
+    public void MoveLayerOutOfGroup(ulong id) =>
+        Send(new { type = "move_layer_out_of_group", id });
     public void FocusRulerLayer(ulong id) => Send(new { type = "focus_ruler_layer", id });
     public void BeginTextEdit(ulong id) => Send(new { type = "begin_text_edit", id });
     public void CommitTextEdit() => Send(new { type = "commit_text_edit" });

@@ -1375,10 +1375,13 @@
                                         MinHeight="120"
                                         SelectionMode="Single"
                                         CanDragItems="True"
-                                        CanReorderItems="True"
+                                        CanReorderItems="False"
                                         AllowDrop="True"
                                         DragItemsStarting="OnLayerDragItemsStarting"
                                         DragItemsCompleted="OnLayerDragItemsCompleted"
+                                        DragOver="OnLayerListDragOver"
+                                        DragLeave="OnLayerListDragLeave"
+                                        Drop="OnLayerListDrop"
                                         DoubleTapped="OnLayerListDoubleTapped"
                                         SelectionChanged="OnLayerSelectionChanged"
                                         RightTapped="OnLayerListRightTapped"
@@ -1389,20 +1392,90 @@
                                         </ListView.ItemContainerTransitions>
                                         <ListView.ItemTemplate>
                                             <DataTemplate>
-                                                <Grid ColumnSpacing="6" Padding="2,3">
-                                                    <Grid.ColumnDefinitions>
-                                                        <ColumnDefinition Width="Auto" />
-                                                        <ColumnDefinition Width="30" />
-                                                        <ColumnDefinition Width="*" />
-                                                    </Grid.ColumnDefinitions>
-                                                    <CheckBox Grid.Column="0" IsChecked="{Binding Visible, Mode=OneWay}" MinWidth="0" Tag="{Binding Id}" Click="OnLayerVisibleToggle" />
-                                                    <Border Grid.Column="1" Width="28" Height="28" CornerRadius="4" BorderThickness="1" BorderBrush="{ThemeResource StudioBorderBrush}" Background="{ThemeResource StudioCardBg}">
-                                                        <Image Source="{Binding Thumbnail}" Stretch="Uniform" />
+                                                <Grid HorizontalAlignment="Stretch">
+                                                    <Border
+                                                        CornerRadius="5"
+                                                        Background="{Binding GroupRowBackground}"
+                                                        Margin="{Binding IndentMargin}"
+                                                        Padding="2,3">
+                                                    <Grid ColumnSpacing="5">
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="Auto" />
+                                                            <ColumnDefinition Width="Auto" />
+                                                            <ColumnDefinition Width="Auto" />
+                                                            <ColumnDefinition Width="Auto" />
+                                                            <ColumnDefinition Width="Auto" />
+                                                            <ColumnDefinition Width="*" />
+                                                        </Grid.ColumnDefinitions>
+                                                        <Border
+                                                            Grid.Column="0"
+                                                            Width="2"
+                                                            CornerRadius="1"
+                                                            Background="{ThemeResource StudioBorderBrush}"
+                                                            Opacity="0.72"
+                                                            Margin="0,2,2,2"
+                                                            Visibility="{Binding IndentGuideVisibility}" />
+                                                        <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                                            <Button
+                                                                Width="18" Height="17" Padding="0"
+                                                                MinWidth="0" MinHeight="0"
+                                                                CornerRadius="3"
+                                                                BorderThickness="1"
+                                                                BorderBrush="{ThemeResource StudioBorderBrush}"
+                                                                Background="{ThemeResource StudioCardBg}"
+                                                                Tag="{Binding Id}"
+                                                                Click="OnLayerVisibleToggle"
+                                                                ToolTipService.ToolTip="{Binding VisibleTooltip}">
+                                                                <FontIcon Glyph="{Binding VisibleIconGlyph}" FontSize="10" />
+                                                            </Button>
+                                                            <Button
+                                                                Width="18" Height="17" Padding="0"
+                                                                MinWidth="0" MinHeight="0"
+                                                                CornerRadius="3"
+                                                                BorderThickness="1"
+                                                                BorderBrush="{ThemeResource StudioBorderBrush}"
+                                                                Background="{ThemeResource StudioCardBg}"
+                                                                Tag="{Binding Id}"
+                                                                Click="OnLayerTargetToggle"
+                                                                ToolTipService.ToolTip="{Binding TargetTooltip}">
+                                                                <FontIcon Glyph="{Binding TargetIconGlyph}" FontSize="9.5" />
+                                                            </Button>
+                                                        </StackPanel>
+                                                        <Button
+                                                            Grid.Column="2"
+                                                            Width="16" Height="20" Padding="0"
+                                                            MinWidth="0" MinHeight="0"
+                                                            Background="Transparent" BorderThickness="0"
+                                                            Visibility="{Binding GroupChevronVisibility}"
+                                                            Tag="{Binding Id}"
+                                                            Click="OnLayerGroupCollapseToggle"
+                                                            ToolTipService.ToolTip="折叠 / 展开图层组">
+                                                            <FontIcon Glyph="{Binding GroupChevronGlyph}" FontSize="9" />
+                                                        </Button>
+                                                        <FontIcon
+                                                            Grid.Column="3"
+                                                            Glyph="&#xE72A;"
+                                                            FontSize="9"
+                                                            Opacity="0.78"
+                                                            VerticalAlignment="Center"
+                                                            Visibility="{Binding ClippingVisibility}" />
+                                                        <Border Grid.Column="4" Width="32" Height="32" CornerRadius="4" BorderThickness="1" BorderBrush="{ThemeResource StudioBorderBrush}" Background="{ThemeResource StudioCardBg}" Opacity="{Binding RowContentOpacity}" Visibility="{Binding ThumbnailVisibility}">
+                                                            <Image Source="{Binding Thumbnail}" Stretch="Uniform" />
+                                                        </Border>
+                                                        <StackPanel Grid.Column="5" VerticalAlignment="Center" Spacing="1" Opacity="{Binding RowContentOpacity}">
+                                                            <TextBlock Text="{Binding DisplayTitle}" FontSize="11.5" FontWeight="{Binding TitleFontWeight}" TextTrimming="CharacterEllipsis" />
+                                                            <StackPanel Orientation="Horizontal" Spacing="4">
+                                                                <TextBlock Text="{Binding BlendModeText}" FontSize="10" Foreground="{Binding BlendModeForeground}" />
+                                                                <TextBlock Text="·" FontSize="10" Opacity="0.52" />
+                                                                <TextBlock Text="{Binding OpacityText}" FontSize="10" Foreground="{Binding OpacityForeground}" />
+                                                            </StackPanel>
+                                                        </StackPanel>
+                                                    </Grid>
                                                     </Border>
-                                                    <StackPanel Grid.Column="2" VerticalAlignment="Center">
-                                                        <TextBlock Text="{Binding DisplayTitle}" FontSize="11.5" TextTrimming="CharacterEllipsis" />
-                                                        <TextBlock Text="{Binding MetaText}" FontSize="10" Opacity="0.58" />
-                                                    </StackPanel>
+                                                    <Border Height="2" CornerRadius="1" VerticalAlignment="Top" HorizontalAlignment="Stretch" IsHitTestVisible="False" Margin="{Binding IndentMargin}" Background="{ThemeResource AccentFillColorDefaultBrush}" Visibility="{Binding DropAboveVisibility}" />
+                                                    <Border Height="2" CornerRadius="1" VerticalAlignment="Bottom" HorizontalAlignment="Stretch" IsHitTestVisible="False" Margin="{Binding IndentMargin}" Background="{ThemeResource AccentFillColorDefaultBrush}" Visibility="{Binding DropBelowVisibility}" />
+                                                    <Border Height="2" CornerRadius="1" VerticalAlignment="Bottom" HorizontalAlignment="Stretch" IsHitTestVisible="False" Background="{ThemeResource AccentFillColorDefaultBrush}" Visibility="{Binding DropBelowRootVisibility}" />
+                                                    <Border CornerRadius="5" Margin="{Binding IndentMargin}" BorderThickness="1.5" BorderBrush="{ThemeResource AccentFillColorDefaultBrush}" Background="{Binding DropIntoOverlayBackground}" IsHitTestVisible="False" Visibility="{Binding DropIntoVisibility}" />
                                                 </Grid>
                                             </DataTemplate>
                                         </ListView.ItemTemplate>

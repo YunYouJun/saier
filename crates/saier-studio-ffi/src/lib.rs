@@ -2278,6 +2278,80 @@ mod tests {
             let reordered = snap_reordered["layers"].as_array().unwrap();
             assert_eq!(reordered.last().unwrap()["id"].as_u64(), Some(top_id));
 
+            // 3b. Move layers into and out of groups (including collapsed auto-expand & cycle rejection)
+            assert!(run_cmd(r#"{"type":"add_group_layer"}"#));
+            let snap_grp = read_snapshot();
+            let group_id = snap_grp["active_layer_id"].as_u64().unwrap();
+            assert!(run_cmd(&format!(
+                r#"{{"type":"move_layer_into_group","layer_id":{top_id},"group_id":{group_id}}}"#
+            )));
+            let snap_in_grp = read_snapshot();
+            let in_grp_layers = snap_in_grp["layers"].as_array().unwrap();
+            let moved_item = in_grp_layers
+                .iter()
+                .find(|l| l["id"].as_u64() == Some(top_id))
+                .expect("moved layer should be visible in expanded group");
+            assert_eq!(moved_item["parent_id"].as_u64(), Some(group_id));
+            assert_eq!(moved_item["depth"].as_u64(), Some(1));
+            // Repeating move on the topmost child of the same expanded group is a no-op
+            assert!(!run_cmd(&format!(
+                r#"{{"type":"move_layer_into_group","layer_id":{top_id},"group_id":{group_id}}}"#
+            )));
+            // Collapse group hides child; moving another layer in auto-expands and places it first
+            assert!(run_cmd(&format!(
+                r#"{{"type":"toggle_group_collapsed","id":{group_id}}}"#
+            )));
+            let snap_collapsed = read_snapshot();
+            assert!(snap_collapsed["layers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|l| l["id"].as_u64() != Some(top_id)));
+            assert!(run_cmd(&format!(
+                r#"{{"type":"move_layer_into_group","layer_id":{bottom_id},"group_id":{group_id}}}"#
+            )));
+            let snap_expanded = read_snapshot();
+            let exp_layers = snap_expanded["layers"].as_array().unwrap();
+            let grp_pos = exp_layers
+                .iter()
+                .position(|l| l["id"].as_u64() == Some(group_id))
+                .unwrap();
+            assert_eq!(exp_layers[grp_pos]["collapsed"].as_bool(), Some(false));
+            assert_eq!(exp_layers[grp_pos + 1]["id"].as_u64(), Some(bottom_id));
+            assert_eq!(
+                exp_layers[grp_pos + 1]["parent_id"].as_u64(),
+                Some(group_id)
+            );
+            // Creating a subgroup and trying to move outer group into subgroup must fail (cycle rejected)
+            assert!(run_cmd(&format!(
+                r#"{{"type":"select_layer","id":{group_id}}}"#
+            )));
+            assert!(run_cmd(r#"{"type":"add_group_layer"}"#));
+            let snap_sub = read_snapshot();
+            let sub_group_id = snap_sub["active_layer_id"].as_u64().unwrap();
+            assert!(run_cmd(&format!(
+                r#"{{"type":"move_layer_into_group","layer_id":{sub_group_id},"group_id":{group_id}}}"#
+            )));
+            assert!(!run_cmd(&format!(
+                r#"{{"type":"move_layer_into_group","layer_id":{group_id},"group_id":{sub_group_id}}}"#
+            )));
+            // Move child back out of group restores depth 0
+            assert!(run_cmd(&format!(
+                r#"{{"type":"move_layer_out_of_group","id":{bottom_id}}}"#
+            )));
+            let snap_out = read_snapshot();
+            let out_item = snap_out["layers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|l| l["id"].as_u64() == Some(bottom_id))
+                .expect("unnested layer should remain visible");
+            assert_eq!(out_item["depth"].as_u64(), Some(0));
+            // Restore a raster layer as active for subsequent test assertions
+            assert!(run_cmd(&format!(
+                r#"{{"type":"select_layer","id":{bottom_id}}}"#
+            )));
+
             // 4. Keymap-driven TriggerKeyChord & tool_shortcuts projection
             assert!(run_cmd(
                 r#"{"type":"set_keymap_preset","preset":"photoshop"}"#

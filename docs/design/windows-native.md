@@ -41,7 +41,7 @@ title: Windows Native Studio (WinUI 3 + DX12 SwapChainPanel)
 遵循 [UI 统一设计规范](./ui-guidelines)：严禁在画布、色轮或图层检查器区域大面积使用 Mica/Acrylic 透色，保持极低饱和中性灰底色：
 
 - **一体顶栏与快捷工具条**：
-  - 顶栏（40px）：`ExtendsContentIntoTitleBar = true`，内置 8 类完整 `MenuBar`、文档标题与未保存圆点、撤销/重做、欢迎页、双侧栏开关与外观主题菜单（**跟随系统 / 浅色中性灰 / 深色石墨灰**，默认跟随 Windows 系统主题）。
+  - 顶栏（40px）：`ExtendsContentIntoTitleBar = true`，左侧展示品牌 Logo + 可点击「云绘」应用菜单，内置 9 类完整 `MenuBar`（含 `帮助`）、文档标题与未保存圆点、撤销/重做、欢迎页、双侧栏开关与外观主题菜单（**跟随系统 / 浅色中性灰 / 深色石墨灰**，默认跟随 Windows 系统主题）。
   - 画布与防抖快捷条（32px）：选区快捷（全选/取消/反选/变换）、缩放（`-/百分比/+/1:1`）、旋转（`-15°/0°/+15°`）、镜像/网格开关与全局防抖下拉（`0–15` / `S-1~S-7`）。
 - **可自由自定义布局（`WorkspacePreset::Sai2DualLeft` 等 5 套预设）**：
   - **SAI2 现代双左列（推荐）**：最左列（默认 192px）上导航器、下图层；内左列（默认 236px）上色彩（三模式 `Sai2ColorWheel` + 滑块/色板切换）、中笔刷（内嵌 14 项高频工具、6 标签笔刷架、34px 实时收尖笔迹预览 `BrushStrokePreview`、22px 紧凑填充进度滑块 `CompactValueSlider`、4×5 点阵尺寸矩阵与可折叠混色/动态参数）；右侧全留给画布。
@@ -49,7 +49,7 @@ title: Windows Native Studio (WinUI 3 + DX12 SwapChainPanel)
 - **中间主画布与 120Hz 实时反馈**：
   - 纯净 DX12 `SwapChainPanel` + `CanvasCursorHost`（动态切换十字/抓手/水平缩放光标）+ 零抖动 `CanvasOverlayView`（椭圆/旋转/橡皮配色笔刷圆圈与中心点、`Ctrl+Alt` 实时笔径 HUD、S-1~S-7 防抖牵引绳与选区蚁行线预览）。
   - 支持 `Shift+Click` 直线、数位笔橡皮端自动切换、单实例命名管道文件路由与底部状态栏实时进程内存指示。
-- **引导与原生弹窗**：首次启动自动弹出 `WorkspaceOnboardingDialog`（2×2 线框布局卡片 + 跟随系统/浅色/深色卡片实时预览），退出未保存拦截 `AppWindow.Closing` 弹出 `ContentDialog`，内置 `WelcomeHubDialog`、`StudioSettingsDialog`、`PluginActionDialog`（`.saierext` 参数化原生表单）与 `ShortcutsDialog`；`滤镜 → 扩展与线稿动作` 菜单与设置页全面支持扩展启用/安装/导出模板/执行与组件下载进度条。
+- **引导与原生弹窗**：首次启动自动弹出 `WorkspaceOnboardingDialog`（2×2 线框布局卡片 + 跟随系统/浅色/深色卡片实时预览），退出未保存拦截 `AppWindow.Closing` 弹出 `ContentDialog`，内置 `WelcomeHubDialog`、`StudioSettingsDialog`、`PluginActionDialog`（`.saierext` 参数化原生表单）、`ShortcutsDialog` 与 `AboutDialog`；`滤镜 → 扩展与线稿动作` 菜单与设置页全面支持扩展启用/安装/导出模板/执行与组件下载进度条。
 - **正式安装包**：`apps/windows/SaierWin.csproj` 嵌入 `AppIcon.ico` 与产品/版本元数据，`scripts/bundle-windows-native.ps1 -Release -Zip -Installer` 调用 `scripts/windows-winui-installer.nsi` 生成便携 `.zip` 与每用户 NSIS 安装包（注册 `.saier` / `.saierbrush` / `.saierext` / `.psd` / `.sai2` 关联，自动清理旧版 egui 二进制但保留用户 `.saier` 工程，支持 `-SelfContained`）。
 
 ## 五、里程碑与验收标准

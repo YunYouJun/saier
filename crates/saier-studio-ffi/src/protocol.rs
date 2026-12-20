@@ -159,6 +159,19 @@ pub type NativeRecentArtwork = MacRecentArtwork;
 pub type NativeStudioSnapshot = MacStudioSnapshot;
 pub type NativeStudioCommand = MacStudioCommand;
 
+/// Live tile memory statistics projected for native shells.
+#[derive(Copy, Clone, Debug, Default, Serialize)]
+pub struct MacMemoryStats {
+    pub active_canvas_cpu_bytes: u64,
+    pub active_canvas_compressed_bytes: u64,
+    pub active_canvas_disk_bytes: u64,
+    pub active_canvas_tiles: u64,
+    pub all_canvases_cpu_bytes: u64,
+    pub all_canvases_compressed_bytes: u64,
+    pub all_canvases_disk_bytes: u64,
+    pub all_canvases_tiles: u64,
+}
+
 /// Document tab summary for multi-tab workspace bar.
 #[derive(Clone, Debug, Serialize)]
 pub struct MacDocumentTab {
@@ -364,6 +377,7 @@ pub struct MacWorkspaceLayout {
     pub right_dock_width: f32,
     pub left_split_ratio: f32,
     pub right_split_ratio: f32,
+    pub brush_shelf_height: f32,
     pub panels: Vec<MacPanelState>,
 }
 
@@ -562,6 +576,8 @@ pub struct MacStudioSnapshot {
     pub active_custom_preset_id: Option<String>,
     #[serde(default)]
     pub sai2_compact_brush_panel: bool,
+    #[serde(default)]
+    pub brush_shelf_slots: BTreeMap<String, Vec<Option<String>>>,
     pub color_wheel_style: String,
     pub pressure_curve_points: [[f32; 2]; 4],
     pub keymap_preset: String,
@@ -738,6 +754,7 @@ pub struct MacStudioSnapshot {
     pub components_dir: String,
     pub available_themes: Vec<MacThemeItemView>,
     pub active_theme_canvas_backdrop: [u8; 4],
+    pub memory_stats: MacMemoryStats,
     pub update: MacUpdateView,
 }
 
@@ -914,6 +931,31 @@ pub enum MacStudioCommand {
         enabled: bool,
     },
     SaveCustomBrushPreset,
+    SaveCustomBrushPresetAtSlot {
+        slot: usize,
+    },
+    SetBrushShelfHeight {
+        height: f32,
+    },
+    MoveBrushShelfSlot {
+        tab: String,
+        from_slot: usize,
+        to_slot: usize,
+    },
+    InsertBrushShelfBlankSlot {
+        tab: String,
+        slot: usize,
+    },
+    RemoveBrushShelfBlankSlot {
+        tab: String,
+        slot: usize,
+    },
+    CompactBrushShelfTab {
+        tab: String,
+    },
+    ResetBrushShelfTab {
+        tab: String,
+    },
     SelectCustomBrushPreset {
         id: String,
     },
@@ -2219,6 +2261,7 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         active_builtin_preset_id: vm.active_builtin_preset_id,
         active_custom_preset_id: vm.active_custom_preset_id,
         sai2_compact_brush_panel: vm.sai2_compact_brush_panel,
+        brush_shelf_slots: vm.brush_shelf_slots,
         color_wheel_style: vm.color_wheel_style.as_str().to_owned(),
         pressure_curve_points: vm.global_pressure_curve.points,
         keymap_preset: keymap_preset_to_str(vm.keymap_preset).to_owned(),
@@ -2473,6 +2516,7 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
             right_dock_width: vm.workspace_layout.right_dock_width,
             left_split_ratio: vm.workspace_layout.left_split_ratio,
             right_split_ratio: vm.workspace_layout.right_split_ratio,
+            brush_shelf_height: vm.workspace_layout.brush_shelf_height,
             panels: StudioPanelId::ALL
                 .into_iter()
                 .map(|panel| MacPanelState {
@@ -2602,6 +2646,19 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
             .map(|(id, name, is_dark)| MacThemeItemView { id, name, is_dark })
             .collect(),
         active_theme_canvas_backdrop: vm.active_theme.canvas_backdrop,
+        memory_stats: {
+            let m = ctrl.memory_stats();
+            MacMemoryStats {
+                active_canvas_cpu_bytes: m.active_canvas_cpu_bytes,
+                active_canvas_compressed_bytes: m.active_canvas_compressed_bytes,
+                active_canvas_disk_bytes: m.active_canvas_disk_bytes,
+                active_canvas_tiles: m.active_canvas_tiles,
+                all_canvases_cpu_bytes: m.all_canvases_cpu_bytes,
+                all_canvases_compressed_bytes: m.all_canvases_compressed_bytes,
+                all_canvases_disk_bytes: m.all_canvases_disk_bytes,
+                all_canvases_tiles: m.all_canvases_tiles,
+            }
+        },
         update: {
             let u = vm.update;
             let (status, info, version, installer_path, error, downloaded_bytes) = match &u.state {
@@ -2830,6 +2887,29 @@ pub fn apply_mac_command(
             StudioAction::SetSmudgeSampleAllLayers(enabled)
         }
         MacStudioCommand::SaveCustomBrushPreset => StudioAction::SaveCustomBrushPreset,
+        MacStudioCommand::SaveCustomBrushPresetAtSlot { slot } => {
+            StudioAction::SaveCustomBrushPresetAtSlot { slot }
+        }
+        MacStudioCommand::SetBrushShelfHeight { height } => {
+            StudioAction::SetBrushShelfHeight(height)
+        }
+        MacStudioCommand::MoveBrushShelfSlot {
+            tab,
+            from_slot,
+            to_slot,
+        } => StudioAction::MoveBrushShelfSlot {
+            tab,
+            from_slot,
+            to_slot,
+        },
+        MacStudioCommand::InsertBrushShelfBlankSlot { tab, slot } => {
+            StudioAction::InsertBrushShelfBlankSlot { tab, slot }
+        }
+        MacStudioCommand::RemoveBrushShelfBlankSlot { tab, slot } => {
+            StudioAction::RemoveBrushShelfBlankSlot { tab, slot }
+        }
+        MacStudioCommand::CompactBrushShelfTab { tab } => StudioAction::CompactBrushShelfTab(tab),
+        MacStudioCommand::ResetBrushShelfTab { tab } => StudioAction::ResetBrushShelfTab(tab),
         MacStudioCommand::SelectCustomBrushPreset { id } => {
             StudioAction::SelectCustomBrushPreset(id)
         }

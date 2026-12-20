@@ -31,6 +31,9 @@
     <None Include="Assets\AppIcon.ico" Link="AppIcon.ico">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <None Include="..\..\crates\saier-studio\assets\app-icon-512.png" Link="AppLogo.png">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
   </ItemGroup>
 
   <ItemGroup>

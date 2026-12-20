@@ -14,7 +14,7 @@
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <!-- Row 0: Integrated Win11 Titlebar + Complete 8-Category MenuBar -->
+        <!-- Row 0: Integrated Win11 Titlebar + Brand App Menu + Complete 9-Category MenuBar -->
         <Grid Grid.Row="0" Background="{ThemeResource StudioChromeBg}" BorderBrush="{ThemeResource StudioBorderBrush}" BorderThickness="0,0,0,1">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto" />
@@ -24,9 +24,69 @@
                 <ColumnDefinition Width="138" />
             </Grid.ColumnDefinitions>
 
-            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,4,0" Spacing="6">
-                <TextBlock Text="云绘" FontWeight="SemiBold" FontSize="13" VerticalAlignment="Center" />
-                <Border Width="1" Height="14" Background="{ThemeResource StudioBorderBrush}" />
+            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,4,0" Spacing="4">
+                <Button
+                    x:Name="BrandMenuButton"
+                    Height="28"
+                    Padding="6,0,7,0"
+                    Background="Transparent"
+                    BorderThickness="0"
+                    CornerRadius="5"
+                    AutomationProperties.Name="云绘应用菜单"
+                    ToolTipService.ToolTip="云绘 · 应用菜单">
+                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                        <Border
+                            x:Name="BrandLogoFrame"
+                            Width="18"
+                            Height="18"
+                            CornerRadius="4"
+                            BorderBrush="{ThemeResource StudioBorderBrush}"
+                            BorderThickness="1"
+                            Visibility="Collapsed"
+                            VerticalAlignment="Center">
+                            <Image x:Name="BrandLogoImage" Stretch="UniformToFill" />
+                        </Border>
+                        <TextBlock Text="云绘" FontWeight="SemiBold" FontSize="13" VerticalAlignment="Center" />
+                        <FontIcon Glyph="&#xE70D;" FontSize="8" Opacity="0.6" VerticalAlignment="Center" Margin="-2,1,0,0" />
+                    </StackPanel>
+                    <Button.Flyout>
+                        <MenuFlyout Placement="BottomEdgeAlignedLeft">
+                            <MenuFlyoutItem Text="关于云绘 (Saier Studio)..." Click="OnAboutClick">
+                                <MenuFlyoutItem.Icon>
+                                    <FontIcon Glyph="&#xE946;" />
+                                </MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
+                            <MenuFlyoutItem Text="检查更新..." Click="OnCheckUpdatesClick">
+                                <MenuFlyoutItem.Icon>
+                                    <FontIcon Glyph="&#xE895;" />
+                                </MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
+                            <MenuFlyoutSeparator />
+                            <MenuFlyoutItem Text="欢迎页与最近画稿..." Click="OnWelcomeHubClick">
+                                <MenuFlyoutItem.Icon>
+                                    <FontIcon Glyph="&#xE80F;" />
+                                </MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
+                            <MenuFlyoutItem Text="工作室设置与扩展..." Click="OnSettingsHubClick">
+                                <MenuFlyoutItem.Icon>
+                                    <FontIcon Glyph="&#xE713;" />
+                                </MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
+                            <MenuFlyoutItem Text="快捷键速查..." Click="OnShortcutsClick">
+                                <MenuFlyoutItem.Icon>
+                                    <FontIcon Glyph="&#xE765;" />
+                                </MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
+                            <MenuFlyoutSeparator />
+                            <MenuFlyoutItem Text="退出云绘 (Alt+F4)" Click="OnExitAppClick">
+                                <MenuFlyoutItem.Icon>
+                                    <FontIcon Glyph="&#xE7E8;" />
+                                </MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
+                        </MenuFlyout>
+                    </Button.Flyout>
+                </Button>
+                <Border Width="1" Height="14" Background="{ThemeResource StudioBorderBrush}" VerticalAlignment="Center" />
             </StackPanel>
 
             <MenuBar Grid.Column="1" VerticalAlignment="Center" Height="32">
@@ -43,6 +103,8 @@
                     <MenuFlyoutItem Text="导出 PNG..." Click="OnExportPngClick" />
                     <MenuFlyoutItem Text="导出 PSD..." Click="OnExportPsdClick" />
                     <MenuFlyoutItem Text="导出延时摄影 MP4..." Click="OnExportTimelapseClick" />
+                    <MenuFlyoutSeparator />
+                    <MenuFlyoutItem Text="退出 (Alt+F4)" Click="OnExitAppClick" />
                 </MenuBarItem>
                 <MenuBarItem Title="编辑">
                     <MenuFlyoutItem Text="撤销 (Ctrl+Z)" Click="OnUndoClick" />
@@ -186,8 +248,17 @@
                     <MenuFlyoutItem Text="开启 / 停止延时录制" Click="OnToggleTimelapseClick" />
                     <MenuFlyoutSeparator />
                     <MenuFlyoutItem Text="工作室设置 / AI / Blender / 插件..." Click="OnSettingsHubClick" />
+                </MenuBarItem>
+                <MenuBarItem Title="帮助">
+                    <MenuFlyoutItem Text="初始布局与外观引导..." Click="OnOpenOnboardingClick" />
                     <MenuFlyoutItem Text="快捷键速查..." Click="OnShortcutsClick" />
-                    <MenuFlyoutItem Text="检查更新" Click="OnCheckUpdatesClick" />
+                    <MenuFlyoutItem Text="检查更新..." Click="OnCheckUpdatesClick" />
+                    <MenuFlyoutSeparator />
+                    <MenuFlyoutItem Text="在线使用文档..." Click="OnOpenDocsClick" />
+                    <MenuFlyoutItem Text="反馈问题 / 上报 Bug (GitHub)..." Click="OnOpenGitHubIssueClick" />
+                    <MenuFlyoutItem Text="打开数据与日志目录" Click="OnOpenAppDataDirClick" />
+                    <MenuFlyoutSeparator />
+                    <MenuFlyoutItem Text="关于云绘 (Saier Studio)..." Click="OnAboutClick" />
                 </MenuBarItem>
             </MenuBar>
 
@@ -195,7 +266,7 @@
             <Grid x:Name="TitleDragArea" Grid.Column="2" Background="Transparent" VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="6" IsHitTestVisible="False">
                     <TextBlock x:Name="DocTitleText" Text="未命名画布" FontSize="12" Opacity="0.82" TextTrimming="CharacterEllipsis" />
-                    <Ellipse x:Name="UnsavedDot" Width="6" Height="6" Fill="{ThemeResource AccentFillColorDefaultBrush}" Visibility="Collapsed" VerticalAlignment="Center" />
+                    <Ellipse x:Name="UnsavedDot" Width="6" Height="6" Fill="{ThemeResource StudioWarningBrush}" Visibility="Collapsed" VerticalAlignment="Center" ToolTipService.ToolTip="有未保存的更改" />
                 </StackPanel>
             </Grid>
 
@@ -1391,7 +1462,15 @@
                     <TextBlock x:Name="CursorCoordText" Text="(--, --)" FontSize="10.5" FontFamily="Consolas" Opacity="0.72" VerticalAlignment="Center" />
                     <Button x:Name="ColorGamutButton" Content="sRGB" FontSize="10" FontFamily="Consolas" Padding="6,1" Height="19" Background="Transparent" BorderThickness="0" Click="OnToggleSoftProofClick" ToolTipService.ToolTip="点击切换 CMYK 软打样" />
                     <Border Width="1" Height="11" Background="{ThemeResource StudioBorderBrush}" />
-                    <TextBlock x:Name="MemoryStatusText" Text="-- MB" FontSize="10" FontFamily="Cascadia Mono, Consolas" Opacity="0.62" VerticalAlignment="Center" ToolTipService.ToolTip="当前进程内存占用" />
+                    <StackPanel x:Name="MemoryStatusPanel" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Background="Transparent" Padding="2,0">
+                        <Border x:Name="MemoryMeterTrack" Width="38" Height="6" CornerRadius="3" Background="{ThemeResource StudioMeterTrackBrush}" VerticalAlignment="Center">
+                            <Grid>
+                                <Border x:Name="MemoryMeterSystemFill" HorizontalAlignment="Left" Width="0" CornerRadius="3" Background="{ThemeResource StudioMeterNormalBrush}" Opacity="0.28" />
+                                <Border x:Name="MemoryMeterProcessFill" HorizontalAlignment="Left" Width="2" CornerRadius="3" Background="{ThemeResource StudioMeterNormalBrush}" />
+                            </Grid>
+                        </Border>
+                        <TextBlock x:Name="MemoryStatusText" Text="-- MB" FontSize="10" FontFamily="Cascadia Mono, Consolas" Opacity="0.72" VerticalAlignment="Center" />
+                    </StackPanel>
                     <Border Width="1" Height="11" Background="{ThemeResource StudioBorderBrush}" />
                     <TextBlock Text="Tab 沉浸 · 空格平移 · Alt+空格旋转 · Ctrl+Alt调笔径 · Shift直线 · 右键吸色" FontSize="10" Opacity="0.54" VerticalAlignment="Center" />
                 </StackPanel>

@@ -191,7 +191,20 @@ internal sealed class StudioSnapshot
     [JsonPropertyName("components")] public List<ComponentDto> Components { get; set; } = [];
     [JsonPropertyName("components_dir")] public string ComponentsDir { get; set; } = "";
     [JsonPropertyName("available_themes")] public List<ThemeItemDto> AvailableThemes { get; set; } = [];
+    [JsonPropertyName("memory_stats")] public MemoryStatsDto MemoryStats { get; set; } = new();
     [JsonPropertyName("update")] public UpdateDto Update { get; set; } = new();
+}
+
+internal sealed class MemoryStatsDto
+{
+    [JsonPropertyName("active_canvas_cpu_bytes")] public ulong ActiveCanvasCpuBytes { get; set; }
+    [JsonPropertyName("active_canvas_compressed_bytes")] public ulong ActiveCanvasCompressedBytes { get; set; }
+    [JsonPropertyName("active_canvas_disk_bytes")] public ulong ActiveCanvasDiskBytes { get; set; }
+    [JsonPropertyName("active_canvas_tiles")] public ulong ActiveCanvasTiles { get; set; }
+    [JsonPropertyName("all_canvases_cpu_bytes")] public ulong AllCanvasesCpuBytes { get; set; }
+    [JsonPropertyName("all_canvases_compressed_bytes")] public ulong AllCanvasesCompressedBytes { get; set; }
+    [JsonPropertyName("all_canvases_disk_bytes")] public ulong AllCanvasesDiskBytes { get; set; }
+    [JsonPropertyName("all_canvases_tiles")] public ulong AllCanvasesTiles { get; set; }
 }
 
 internal sealed class LayerItemDto

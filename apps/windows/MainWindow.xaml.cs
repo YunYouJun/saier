@@ -154,6 +154,7 @@ public sealed partial class MainWindow : Window
     private double _lastCanvasX;
     private double _lastCanvasY;
     private long _lastMemoryUpdateTick;
+    private string _lastMemoryStatsSignature = "";
     private long _lastAutosaveTick = Environment.TickCount64;
     private bool _startupUpdateCheckSent;
     private bool _imeComposing;
@@ -214,11 +215,25 @@ public sealed partial class MainWindow : Window
         {
             AppWindow.SetIcon(iconPath);
         }
+        if (AboutDialog.TryLoadBrandLogo(36) is { } brandLogo)
+        {
+            BrandLogoImage.Source = brandLogo;
+            BrandLogoFrame.Visibility = Visibility.Visible;
+        }
         AppWindow.Closing += OnAppWindowClosing;
         Activated += OnWindowActivated;
         Closed += OnWindowClosed;
 
         _uiSettings.ColorValuesChanged += OnSystemColorValuesChanged;
+        RootGrid.ActualThemeChanged += (_, _) =>
+        {
+            _lastTabsSignature = "";
+            if (_snapshot is not null)
+            {
+                SyncTabs(_snapshot);
+            }
+            UpdateMemoryStatusDisplay();
+        };
 
         nint hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         _wintabService = new WintabTabletService(hwnd);
@@ -776,8 +791,7 @@ public sealed partial class MainWindow : Window
         if (now - _lastMemoryUpdateTick >= 2000)
         {
             _lastMemoryUpdateTick = now;
-            long mb = Environment.WorkingSet / (1024 * 1024);
-            MemoryStatusText.Text = $"{mb} MB";
+            UpdateMemoryStatusDisplay();
         }
     }
 
@@ -878,6 +892,12 @@ public sealed partial class MainWindow : Window
             SyncBrushControls(snap);
             SyncTabs(snap);
             SyncLayers(snap);
+            string memSig = BuildMemoryStatsSignature(snap.MemoryStats);
+            if (memSig != _lastMemoryStatsSignature)
+            {
+                _lastMemoryStatsSignature = memSig;
+                UpdateMemoryStatusDisplay();
+            }
             SyncWorkspaceLayout(snap.WorkspaceLayout);
             SyncPluginActionsMenu(snap);
             SyncContextualOverlays(snap);
@@ -2295,9 +2315,133 @@ public sealed partial class MainWindow : Window
         _ => tool,
     };
 
+    private static string BuildMemoryStatsSignature(MemoryStatsDto? m) =>
+        m is null
+            ? ""
+            : $"{m.ActiveCanvasCpuBytes}:{m.ActiveCanvasCompressedBytes}:{m.ActiveCanvasDiskBytes}:{m.ActiveCanvasTiles}:{m.AllCanvasesCpuBytes}:{m.AllCanvasesCompressedBytes}:{m.AllCanvasesDiskBytes}:{m.AllCanvasesTiles}";
+
+    private static string FormatMemoryBytes(ulong bytes)
+    {
+        if (bytes < 1024UL)
+        {
+            return $"{bytes} B";
+        }
+        double kb = bytes / 1024.0;
+        if (kb < 1024.0)
+        {
+            return kb < 10.0 ? $"{kb:0.0} KB" : $"{Math.Round(kb):0} KB";
+        }
+        double mb = kb / 1024.0;
+        if (mb < 1024.0)
+        {
+            return mb < 10.0 ? $"{mb:0.0} MB" : $"{Math.Round(mb):0} MB";
+        }
+        double gb = mb / 1024.0;
+        return $"{gb:0.0} GB";
+    }
+
+    private void UpdateMemoryStatusDisplay()
+    {
+        long workingSet = Environment.WorkingSet;
+        ulong processBytes = workingSet > 0 ? (ulong)workingSet : 0UL;
+        var sys = SystemMemoryInfo.Query();
+        var mem = _snapshot?.MemoryStats;
+
+        ulong activeCpu = mem?.ActiveCanvasCpuBytes ?? 0UL;
+        ulong activeLz4 = mem?.ActiveCanvasCompressedBytes ?? 0UL;
+        ulong activeDisk = mem?.ActiveCanvasDiskBytes ?? 0UL;
+        ulong activeTiles = mem?.ActiveCanvasTiles ?? 0UL;
+        ulong activeCanvasRam = activeCpu + activeLz4;
+
+        ulong allCpu = mem?.AllCanvasesCpuBytes ?? 0UL;
+        ulong allLz4 = mem?.AllCanvasesCompressedBytes ?? 0UL;
+        ulong allDisk = mem?.AllCanvasesDiskBytes ?? 0UL;
+        ulong allTiles = mem?.AllCanvasesTiles ?? 0UL;
+        ulong allCanvasesRam = allCpu + allLz4;
+
+        double processPct = sys.Valid && sys.TotalPhysicalBytes > 0
+            ? (double)processBytes / sys.TotalPhysicalBytes * 100.0
+            : 0.0;
+        uint systemLoadPct = sys.Valid ? sys.MemoryLoadPercent : 0U;
+        double canvasSharePct = processBytes > 0
+            ? (double)allCanvasesRam / processBytes * 100.0
+            : 0.0;
+
+        string pctText = !sys.Valid
+            ? "--%"
+            : processPct > 0.0 && processPct < 1.0
+                ? "<1%"
+                : $"{Math.Round(processPct):0}%";
+        string diskSuffix = allDisk > 0 ? $" · 暂存 {FormatMemoryBytes(allDisk)}" : "";
+        MemoryStatusText.Text = $"画布 {FormatMemoryBytes(activeCanvasRam)} · 内存 {FormatMemoryBytes(processBytes)} ({pctText}){diskSuffix}";
+
+        const double trackWidth = 38.0;
+        double sysFillW = sys.Valid
+            ? Math.Clamp(trackWidth * (systemLoadPct / 100.0), 0.0, trackWidth)
+            : 0.0;
+        double procFillW = sys.Valid
+            ? Math.Clamp(trackWidth * (processPct / 100.0), processBytes > 0 ? 2.0 : 0.0, trackWidth)
+            : 2.0;
+        MemoryMeterSystemFill.Width = sysFillW;
+        MemoryMeterProcessFill.Width = procFillW;
+
+        bool isDanger = systemLoadPct >= 88U || processPct >= 70.0;
+        bool isWarning = !isDanger && (systemLoadPct >= 75U || processPct >= 50.0);
+        string fillKey = isDanger
+            ? "StudioDangerBrush"
+            : isWarning
+                ? "StudioWarningBrush"
+                : "StudioMeterNormalBrush";
+        var fillBrush = LookupStudioBrush(fillKey);
+        if (fillBrush is not null)
+        {
+            MemoryMeterSystemFill.Background = fillBrush;
+            MemoryMeterProcessFill.Background = fillBrush;
+        }
+        if (isDanger || isWarning)
+        {
+            if (fillBrush is not null)
+            {
+                MemoryStatusText.Foreground = fillBrush;
+            }
+        }
+        else
+        {
+            MemoryStatusText.ClearValue(TextBlock.ForegroundProperty);
+        }
+
+        var lines = new List<string>
+        {
+            $"当前画布瓦片：{FormatMemoryBytes(activeCanvasRam)}（CPU 常驻 {FormatMemoryBytes(activeCpu)} · LZ4 压缩 {FormatMemoryBytes(activeLz4)} · {activeTiles} 块）",
+        };
+        int tabCount = _snapshot?.Tabs.Count ?? 1;
+        if (tabCount > 1 || allCanvasesRam != activeCanvasRam || allDisk != activeDisk)
+        {
+            lines.Add($"全部标签画布（{tabCount} 个）：{FormatMemoryBytes(allCanvasesRam)}（共 {allTiles} 块，占进程约 {canvasSharePct:0.0}%）");
+        }
+        else if (processBytes > 0)
+        {
+            lines.Add($"画布占进程内存：约 {canvasSharePct:0.0}%");
+        }
+        lines.Add(allDisk > 0
+            ? $"磁盘暂存溢出：{FormatMemoryBytes(allDisk)}"
+            : "磁盘暂存溢出：无");
+        if (sys.Valid)
+        {
+            lines.Add($"进程内存：{FormatMemoryBytes(processBytes)} / {FormatMemoryBytes(sys.TotalPhysicalBytes)}（{pctText}）");
+            lines.Add($"系统内存负载：{systemLoadPct}%（可用 {FormatMemoryBytes(sys.AvailablePhysicalBytes)}）");
+        }
+        else
+        {
+            lines.Add($"进程内存：{FormatMemoryBytes(processBytes)}");
+        }
+        ToolTipService.SetToolTip(MemoryStatusPanel, string.Join("\n", lines));
+    }
+
     private void SyncTabs(StudioSnapshot snap)
     {
-        string tabSig = string.Join("|", snap.Tabs.Select(t => $"{t.Id}:{t.Index}:{t.Title}:{t.Dirty}:{t.Active}"));
+        string themeKey = RootGrid?.ActualTheme == ElementTheme.Dark ? "Dark" : "Light";
+        string tabSig = $"{themeKey}||" + string.Join("|", snap.Tabs.Select(t => $"{t.Id}:{t.Index}:{t.Title}:{t.Dirty}:{t.Active}"));
         if (tabSig == _lastTabsSignature)
         {
             return;
@@ -2305,40 +2449,119 @@ public sealed partial class MainWindow : Window
         _lastTabsSignature = tabSig;
         TabsPanel.Children.Clear();
         var softStyle = Application.Current.Resources.TryGetValue("StudioSoftToggleStyle", out object? st) && st is Style s ? s : null;
+        var warningBrush = LookupStudioBrush("StudioWarningBrush");
+        bool multiTab = snap.Tabs.Count > 1;
         for (int i = 0; i < snap.Tabs.Count; i++)
         {
             var tab = snap.Tabs[i];
             int idx = tab.Index;
-            string label = tab.Dirty ? $"{tab.Title} •" : tab.Title;
-            var container = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2 };
+            var tabGrid = new Grid();
+            var titleBlock = new TextBlock
+            {
+                Text = tab.Title,
+                FontSize = 11.5,
+                MaxWidth = 180,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+
+            object btnContent;
+            Thickness btnPadding;
+            if (!multiTab)
+            {
+                var singleContent = new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 6,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                singleContent.Children.Add(titleBlock);
+                if (tab.Dirty)
+                {
+                    singleContent.Children.Add(new Microsoft.UI.Xaml.Shapes.Ellipse
+                    {
+                        Width = 6,
+                        Height = 6,
+                        Fill = warningBrush,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        IsHitTestVisible = false,
+                    });
+                }
+                btnContent = singleContent;
+                btnPadding = new Thickness(10, 2, tab.Dirty ? 8 : 10, 2);
+            }
+            else
+            {
+                btnContent = titleBlock;
+                btnPadding = new Thickness(10, 2, 24, 2);
+            }
+
             var switchBtn = new ToggleButton
             {
                 Style = softStyle,
-                Content = label,
+                Content = btnContent,
                 IsChecked = tab.Active,
                 FontSize = 11.5,
-                Padding = new Thickness(10, 2, 8, 2),
+                Padding = btnPadding,
                 Height = 24,
                 CornerRadius = new CornerRadius(5),
             };
+            ToolTipService.SetToolTip(switchBtn, tab.Dirty ? $"{tab.Title}（未保存）" : tab.Title);
             switchBtn.Click += (_, _) => _session.SwitchDocumentTab(idx);
-            container.Children.Add(switchBtn);
-            if (snap.Tabs.Count > 1)
+            tabGrid.Children.Add(switchBtn);
+
+            if (multiTab)
             {
+                var actionSlot = new Grid
+                {
+                    Width = 16,
+                    Height = 16,
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, 0, 5, 0),
+                };
+                var dirtyDot = new Microsoft.UI.Xaml.Shapes.Ellipse
+                {
+                    Width = 6,
+                    Height = 6,
+                    Fill = warningBrush,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    IsHitTestVisible = false,
+                    Visibility = tab.Dirty ? Visibility.Visible : Visibility.Collapsed,
+                };
                 var closeBtn = new Button
                 {
                     Content = "×",
                     FontSize = 11,
-                    Width = 20,
-                    Height = 22,
+                    Width = 16,
+                    Height = 16,
                     Padding = new Thickness(0),
                     Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0)),
                     BorderThickness = new Thickness(0),
+                    CornerRadius = new CornerRadius(3),
+                    Visibility = (!tab.Dirty && tab.Active) ? Visibility.Visible : Visibility.Collapsed,
                 };
+                ToolTipService.SetToolTip(closeBtn, "关闭标签页");
                 closeBtn.Click += async (_, _) => await CloseTabWithPromptAsync(tab);
-                container.Children.Add(closeBtn);
+                actionSlot.Children.Add(dirtyDot);
+                actionSlot.Children.Add(closeBtn);
+                tabGrid.Children.Add(actionSlot);
+
+                bool isDirty = tab.Dirty;
+                bool isActive = tab.Active;
+                tabGrid.PointerEntered += (_, _) =>
+                {
+                    dirtyDot.Visibility = Visibility.Collapsed;
+                    closeBtn.Visibility = Visibility.Visible;
+                };
+                tabGrid.PointerExited += (_, _) =>
+                {
+                    dirtyDot.Visibility = isDirty ? Visibility.Visible : Visibility.Collapsed;
+                    closeBtn.Visibility = (!isDirty && isActive) ? Visibility.Visible : Visibility.Collapsed;
+                };
             }
-            TabsPanel.Children.Add(container);
+            TabsPanel.Children.Add(tabGrid);
         }
     }
 
@@ -3436,6 +3659,12 @@ public sealed partial class MainWindow : Window
         if (_snapshot is not null) await StudioSettingsDialog.ShowAsync(this, RootGrid.XamlRoot, _snapshot, _session, IsSystemLightTheme);
     }
     private async void OnShortcutsClick(object sender, RoutedEventArgs e) => await ShortcutsDialog.ShowAsync(RootGrid.XamlRoot);
+    private async void OnAboutClick(object sender, RoutedEventArgs e) => await AboutDialog.ShowAsync(RootGrid.XamlRoot, _snapshot, _session);
+    private void OnOpenDocsClick(object sender, RoutedEventArgs e) => AboutDialog.OpenExternalUrl(AboutDialog.DocsUrl);
+    private void OnOpenGitHubIssueClick(object sender, RoutedEventArgs e) => AboutDialog.OpenExternalUrl(AboutDialog.IssuesUrl);
+    private void OnOpenAppDataDirClick(object sender, RoutedEventArgs e) => AboutDialog.OpenAppDataDirectory();
+    private void OnExitAppClick(object sender, RoutedEventArgs e) =>
+        PostMessageW(WinRT.Interop.WindowNative.GetWindowHandle(this), 0x0010, 0, 0);
     private async void OnNewCustomCanvasClick(object sender, RoutedEventArgs e)
     {
         var size = await TextInputDialog.ShowCanvasSizeAsync(RootGrid.XamlRoot, "新建画布", 2048, 2048, showAnchor: false);
@@ -3587,6 +3816,9 @@ public sealed partial class MainWindow : Window
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(nint hWnd);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern bool PostMessageW(nint hWnd, uint msg, nint wParam, nint lParam);
 
     public void HandleExternalLaunchPaths(string[] paths)
     {

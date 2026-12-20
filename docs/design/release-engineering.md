@@ -142,10 +142,10 @@ Desktop runtime latency and numerical correctness take priority over shaving the
 
 Never bundle static `ffmpeg` (`libx264` GPL, 30–80 MB per OS) inside default installers. Follow the 3-tier cascade implemented in `crates/saier-timelapse/src/video_io.rs`:
 
-1. **Tier 1 (FFmpeg if present)**: Discover user-installed or app-managed `ffmpeg(.exe)` in `<app_data_dir>/bin` or `PATH`.
+1. **Tier 1 (FFmpeg if present)**: Discover user-installed or app-managed `ffmpeg(.exe)` in `<app_data_dir>/components/` (with legacy `<app_data_dir>/bin` fallback) or `PATH`.
 2. **Tier 2 (OS native hardware/system encoder)**: On macOS, invoke built-in `/usr/bin/avconvert` (`PresetHighestQuality`) over a temporary Photo-JPEG `.mov`; on Windows, encode BT.709 NV12 frames directly via dynamic MediaFoundation `IMFSinkWriter` H.264 MP4 with streaming `+faststart` (`moov`-before-`mdat`) relocation.
 3. **Tier 3 (Zero-dependency built-in muxer)**: Emit pure-Rust QuickTime Photo-JPEG `.mov` directly so exports never fail offline.
-4. **On-Demand Installer**: Provide an explicit UI action that downloads a standalone `ffmpeg` binary into `<app_data_dir>/bin` on request.
+4. **On-Demand Installer**: Provide an explicit UI action that installs a standalone `ffmpeg` binary into `<app_data_dir>/components/` on request with SHA-256 tracking and rollback.
 
 ---
 
@@ -225,7 +225,7 @@ See the [Code signing policy](https://github.com/YunYouJun/saier/blob/main/CODE_
 
 1. Apply through the [SignPath Foundation](https://signpath.org/apply). Confirm the [eligibility and approval requirements](https://signpath.org/terms.html), signing roles, multi-factor authentication, system changes during installation, and privacy disclosures with the maintainer.
 2. Connect the [GitHub build integration](https://docs.signpath.io/trusted-build-systems/github) to `YunYouJun/saier`. Restrict production signing to the approved Studio Release workflow, refs and reviewers. Use manual approval. Confirm the permitted rehearsal ref with the provider before enabling the integration.
-3. Configure the SignPath artifact rules for ZIP archives containing only Saier executables at the root. Allow the desktop pair (`saier-studio.exe`, `Uninstall.exe`), the single CLI (`saier-studio.exe`) and the single installer (`Saier-Studio-windows-x86_64-setup.exe`). Enforce the version resource product name `云绘 (Saier Studio)` and a common four-part product version per release. Keep the upstream `SDL3.dll` outside the signing inputs. Require a trusted timestamp.
+3. Configure the SignPath artifact rules for ZIP archives containing only Saier-owned binaries at the root. Allow the desktop executables (`SaierWin.exe`, `SaierWin.dll`, `saier_studio_ffi.dll`, `Uninstall.exe`), the single CLI (`saier-studio.exe`), and the single installer (`Saier-Studio-windows-x86_64-setup.exe`). Enforce the version resource product name `云绘 (Saier Studio)` and a common four-part product version per release. Exclude Microsoft-signed `.NET` and Windows App SDK runtime DLLs from the signing inputs. Require a trusted timestamp.
 4. In [Actions secrets](https://github.com/YunYouJun/saier/settings/secrets/actions), set `SIGNPATH_API_TOKEN` to the submitter credential. Keep the signing key with the provider. Set the following [Actions variables](https://github.com/YunYouJun/saier/settings/variables/actions).
 
 | Variable                               | Value                                                            |

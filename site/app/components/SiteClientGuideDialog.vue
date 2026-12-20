@@ -132,7 +132,7 @@ const desktopCards = computed(() => {
         : (props.labels.windowsLabel ?? 'Windows (x86_64)'),
       subtitle: isMac
         ? (props.labels.macosSubtitle ?? 'Native SwiftUI + Metal Saier.app (macOS 15+)')
-        : (props.labels.windowsSubtitle ?? 'Portable desktop archive (saier-studio.exe + SDL3.dll)'),
+        : (props.labels.windowsSubtitle ?? 'Native WinUI 3 + DX12 installer / self-contained portable ZIP'),
       icon: isMac ? 'i-ph-apple-logo' : 'i-ph-windows-logo',
       recommended: entry.platform === platform,
     }

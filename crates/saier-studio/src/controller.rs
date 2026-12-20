@@ -1854,6 +1854,7 @@ struct BgJobResult {
     message: String,
     refresh_backend: bool,
     refresh_blender: bool,
+    adopted_ffmpeg: Option<(PathBuf, PathBuf)>,
 }
 
 enum AiCleanupEvent {
@@ -7251,12 +7252,37 @@ impl StudioController {
                     self.bg_job_rx = None;
                     self.bg_job_label = None;
                     self.status_message = res.message;
+                    if let Some((bin_path, stage_dir)) = res.adopted_ffmpeg {
+                        match self.components.install_from_local_path(
+                            crate::components::COMPONENT_ID_FFMPEG,
+                            &bin_path,
+                            "managed",
+                            None,
+                        ) {
+                            Ok(_) => {
+                                self.components.sync_global_ffmpeg_dir();
+                            }
+                            Err(err) => {
+                                self.status_message = format!(
+                                    "{}: {err}",
+                                    self.locale.pick(
+                                        "登记托管 FFmpeg 组件失败",
+                                        "Failed registering managed FFmpeg component"
+                                    )
+                                );
+                            }
+                        }
+                        let _ = std::fs::remove_dir_all(&stage_dir);
+                    }
                     if res.refresh_backend {
                         self.video_backend = detect_video_backend().0;
                     }
                     if res.refresh_blender {
                         self.blender_install_in_progress = false;
                         self.refresh_blender_detection();
+                    }
+                    if res.refresh_backend || res.refresh_blender {
+                        self.components.refresh();
                     }
                     changed = true;
                 }
@@ -23714,6 +23740,7 @@ impl StudioController {
                     ),
                     refresh_backend: false,
                     refresh_blender: true,
+                    adopted_ffmpeg: None,
                 },
                 Err(err) => BgJobResult {
                     message: format!(
@@ -23722,6 +23749,7 @@ impl StudioController {
                     ),
                     refresh_backend: false,
                     refresh_blender: true,
+                    adopted_ffmpeg: None,
                 },
             },
         );
@@ -23758,6 +23786,7 @@ impl StudioController {
                     ),
                     refresh_backend: false,
                     refresh_blender: true,
+                    adopted_ffmpeg: None,
                 },
                 Err(err) => BgJobResult {
                     message: format!(
@@ -23769,6 +23798,7 @@ impl StudioController {
                     ),
                     refresh_backend: false,
                     refresh_blender: true,
+                    adopted_ffmpeg: None,
                 },
             },
         );
@@ -23987,6 +24017,7 @@ impl StudioController {
                 ),
                 refresh_backend: false,
                 refresh_blender: false,
+                adopted_ffmpeg: None,
             },
             Err(err) => BgJobResult {
                 message: format!(
@@ -23995,6 +24026,7 @@ impl StudioController {
                 ),
                 refresh_backend: false,
                 refresh_blender: false,
+                adopted_ffmpeg: None,
             },
         });
     }
@@ -24025,6 +24057,7 @@ impl StudioController {
                     ),
                     refresh_backend: true,
                     refresh_blender: false,
+                    adopted_ffmpeg: None,
                 },
                 Err(err) => BgJobResult {
                     message: format!(
@@ -24033,6 +24066,7 @@ impl StudioController {
                     ),
                     refresh_backend: false,
                     refresh_blender: false,
+                    adopted_ffmpeg: None,
                 },
             }
         });
@@ -24070,6 +24104,7 @@ impl StudioController {
                     ),
                     refresh_backend: true,
                     refresh_blender: false,
+                    adopted_ffmpeg: None,
                 },
                 Err(err) => BgJobResult {
                     message: format!(
@@ -24078,6 +24113,7 @@ impl StudioController {
                     ),
                     refresh_backend: false,
                     refresh_blender: false,
+                    adopted_ffmpeg: None,
                 },
             }
         });
@@ -24091,30 +24127,50 @@ impl StudioController {
                 "Installing standalone FFmpeg on demand…",
             )
             .to_owned();
-        self.spawn_background_job(label, move || match install_ffmpeg_on_demand(None) {
-            Ok(bin_path) => BgJobResult {
-                message: format!(
-                    "{}: {}",
-                    loc.pick(
-                        "FFmpeg 按需安装就绪 (支持 H.264 MP4)",
-                        "FFmpeg ready for H.264 MP4"
-                    ),
-                    bin_path.display()
-                ),
-                refresh_backend: true,
-                refresh_blender: false,
-            },
-            Err(err) => BgJobResult {
-                message: format!(
-                    "{}: {err}",
-                    loc.pick(
-                        "按需安装 FFmpeg 失败（仍可使用内置视频导出）",
-                        "On-demand FFmpeg install failed (built-in export still works)"
-                    )
-                ),
-                refresh_backend: true,
-                refresh_blender: false,
-            },
+        self.spawn_background_job(label, move || {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let stage_dir = std::env::temp_dir()
+                .join(format!("saier-ffmpeg-stage-{}-{nanos}", std::process::id()));
+            match install_ffmpeg_on_demand(Some(&stage_dir)) {
+                Ok(bin_path) => {
+                    let adopted_ffmpeg = if bin_path.starts_with(&stage_dir) {
+                        Some((bin_path.clone(), stage_dir))
+                    } else {
+                        let _ = std::fs::remove_dir_all(&stage_dir);
+                        None
+                    };
+                    BgJobResult {
+                        message: format!(
+                            "{}: {}",
+                            loc.pick(
+                                "FFmpeg 按需安装就绪 (支持 H.264 MP4)",
+                                "FFmpeg ready for H.264 MP4"
+                            ),
+                            bin_path.display()
+                        ),
+                        refresh_backend: true,
+                        refresh_blender: false,
+                        adopted_ffmpeg,
+                    }
+                }
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                    BgJobResult {
+                        message: format!(
+                            "{}: {err}",
+                            loc.pick(
+                                "按需安装 FFmpeg 失败（仍可使用内置视频导出）",
+                                "On-demand FFmpeg install failed (built-in export still works)"
+                            )
+                        ),
+                        refresh_backend: true,
+                        refresh_blender: false,
+                        adopted_ffmpeg: None,
+                    }
+                }
+            }
         });
     }
 

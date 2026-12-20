@@ -173,6 +173,27 @@ internal static class StudioSettingsDialog
         pBtns.Children.Add(pReload);
         pBtns.Children.Add(pDir);
         puPanel.Children.Add(pBtns);
+        if (snap.PluginErrors.Count > 0)
+        {
+            var errBox = new StackPanel { Spacing = 2, Margin = new Thickness(0, 2, 0, 4) };
+            errBox.Children.Add(new TextBlock
+            {
+                Text = $"扩展加载异常 ({snap.PluginErrors.Count})",
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                FontSize = 11,
+            });
+            foreach (var err in snap.PluginErrors)
+            {
+                errBox.Children.Add(new TextBlock
+                {
+                    Text = $"{err.Path}: {err.Message}",
+                    Opacity = 0.78,
+                    FontSize = 11,
+                    TextWrapping = TextWrapping.Wrap,
+                });
+            }
+            puPanel.Children.Add(errBox);
+        }
         foreach (var pl in snap.Plugins)
         {
             var row = new StackPanel { Spacing = 4 };
@@ -190,30 +211,56 @@ internal static class StudioSettingsDialog
         if (snap.Components.Count > 0)
         {
             puPanel.Children.Add(new TextBlock { Text = "按需组件 (FFmpeg / Blender)", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 8, 0, 0) });
+            var cHeaderBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            var cRefresh = new Button { Content = "刷新状态", FontSize = 11 };
+            cRefresh.Click += (_, _) => session.RefreshComponents();
+            var cReveal = new Button { Content = "打开目录", FontSize = 11 };
+            cReveal.Click += (_, _) => session.RevealComponentsDir();
+            cHeaderBtns.Children.Add(cRefresh);
+            cHeaderBtns.Children.Add(cReveal);
+            puPanel.Children.Add(cHeaderBtns);
             foreach (var comp in snap.Components)
             {
                 var cRow = new StackPanel { Spacing = 2 };
                 cRow.Children.Add(new TextBlock { Text = $"{comp.Name} · {comp.State}{(comp.Version is not null ? $" v{comp.Version}" : "")}", FontSize = 12 });
                 if (comp.ResolvedPath is not null)
                     cRow.Children.Add(new TextBlock { Text = comp.ResolvedPath, Opacity = 0.65, FontSize = 11 });
+                if (!string.IsNullOrEmpty(comp.Error))
+                    cRow.Children.Add(new TextBlock { Text = comp.Error, Opacity = 0.85, FontSize = 11, TextWrapping = TextWrapping.Wrap });
                 var cBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
-                if (comp.CanRollback)
+                if (comp.State == "installing")
                 {
-                    var rb = new Button { Content = "回滚", FontSize = 11 };
-                    rb.Click += (_, _) => session.RollbackComponent(comp.Id);
-                    cBtns.Children.Add(rb);
+                    var cancelBtn = new Button { Content = "取消", FontSize = 11 };
+                    cancelBtn.Click += (_, _) => session.CancelComponentJob();
+                    cBtns.Children.Add(cancelBtn);
                 }
-                if (comp.Managed)
+                else
                 {
-                    var un = new Button { Content = "卸载", FontSize = 11 };
-                    un.Click += (_, _) => session.UninstallComponent(comp.Id);
-                    cBtns.Children.Add(un);
+                    var localBtn = new Button { Content = "安装本地包…", FontSize = 11 };
+                    localBtn.Click += async (_, _) =>
+                    {
+                        string? path = await FileDialogService.PickOpenFileAsync(owner, "*");
+                        if (path is not null) session.InstallComponentFromPath(comp.Id, path, "local");
+                    };
+                    cBtns.Children.Add(localBtn);
+                    if (comp.CanRollback)
+                    {
+                        var rb = new Button { Content = "回滚", FontSize = 11 };
+                        rb.Click += (_, _) => session.RollbackComponent(comp.Id);
+                        cBtns.Children.Add(rb);
+                    }
+                    if (comp.Managed)
+                    {
+                        var un = new Button { Content = "卸载", FontSize = 11 };
+                        un.Click += (_, _) => session.UninstallComponent(comp.Id);
+                        cBtns.Children.Add(un);
+                    }
                 }
                 if (cBtns.Children.Count > 0) cRow.Children.Add(cBtns);
                 puPanel.Children.Add(cRow);
             }
         }
-        pivot.Items.Add(new PivotItem { Header = "插件与更新", Content = puPanel });
+        pivot.Items.Add(new PivotItem { Header = "插件与更新", Content = new ScrollViewer { MaxHeight = 460, Content = puPanel } });
 
         dialog = new ContentDialog
         {

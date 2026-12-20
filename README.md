@@ -35,14 +35,15 @@
 
 Built with Rust + `wgpu` (Metal / Vulkan / DX12) for low-latency pen sessions, large canvases, and AI-native collaboration:
 
-### Two Native Desktop Targets
+### Native Desktop Targets
 
-- **Cross-Platform Desktop (`crates/saier-studio` → `Saier.app` / `saier-studio.exe`)**: Rust + `SDL3` native tablet pen input + `wgpu` + `egui` workspace, shipped with prebuilt macOS & Windows installers on GitHub Releases.
-- **Native macOS Shell (`apps/macos` + `crates/saier-studio-ffi` → `SaierNative.app`)**: SwiftUI + AppKit (`NSApp.mainMenu` & floating `NSPanel` utility windows) + `CAMetalLayer` / `wgpu`, available to build and bundle from source (see [`apps/macos/README.md`](./apps/macos/README.md)).
+- **macOS Flagship (`apps/macos` + `crates/saier-studio-ffi` → `Saier.app`)**: Native SwiftUI + AppKit (`NSApp.mainMenu` & floating `NSPanel` utility windows) + `CAMetalLayer` / `wgpu` for Apple Silicon (macOS 15+).
+- **Windows Flagship (`apps/windows` + `crates/saier-studio-ffi` → `SaierWin.exe`)**: Self-contained native WinUI 3 + Fluent 2 + DX12 `SwapChainPanel` with 240Hz+ `CoreIndependentInputSource` ink and Wintab fallback.
+- **Linux / Cross-Platform Source Shell (`crates/saier-studio`)**: Rust + `SDL3` + `wgpu` + `egui` workspace and headless MCP CLI (`saier-studio mcp-stdio`).
 
 ### Core Native Capabilities
 
-- **~9 MB Ultra-Light Native Binary (Zero Electron / Zero Bundled FFmpeg)**: Compiled with full-LTO pure Rust (`~9.6 MB` macOS `.dmg`, `~8.7 MB` Windows `.zip` / `~4.5 MB` NSIS `setup.exe`, `~4.0–4.1 MB` headless MCP CLI, `~10 KB` Blender bridge). Bundles `SDL3` without Electron/Chromium bloat or static FFmpeg (timelapse export uses a 3-tier cascade: FFmpeg → macOS `avconvert` / Windows MediaFoundation hardware H.264 MP4 → built-in QuickTime `.mov`), enabling instant cold start.
+- **Lightweight Native Engines (Zero Electron / Zero Bundled FFmpeg)**: Compiled with full-LTO pure Rust (`~9.6 MB` macOS `.dmg`, `~4.0–4.1 MB` headless MCP CLI, `~10 KB` Blender bridge) and a zero-prerequisite self-contained WinUI 3 Windows package (`.exe` / `.zip`). Bundles zero Electron/Chromium bloat or static FFmpeg (timelapse export uses a 3-tier cascade: FFmpeg → macOS `avconvert` / Windows MediaFoundation hardware H.264 MP4 → built-in QuickTime `.mov`), enabling instant cold start.
 - **Native MCP Protocol · 22 Built-in Tools + Opt-In AI Cleanup & Lineart Vectorization**: Built-in headless JSON-RPC 2.0 MCP server (`saier-studio mcp-stdio`, including `raster_vectorize_to_layer`) connects directly to Claude Desktop, Cursor, or Codex CLI with no third-party bridge needed. Also includes an opt-in, zero-weight-bloat **AI Lineart Cleanup** workflow (unified Gemini Nano Banana 3 native-alpha & local Codex CLI providers, OS Keychain/CredMan secret storage) with **120Hz GPU Red/Blue, Overlay & Split** shadow-branch review, anti-drift alignment, **pure-Rust deterministic raster-to-vector re-inking & skippable animated inking preview**, single-step `Cmd/Ctrl+Z` rollback, and clean timelapse exclusion.
 - **GPU Tile Atlas, Mipmap AA & 3-Tier LZ4 Spill**: Linear 16-bit `256×256` CoW sparse tile pool backed by a GPU Tile Atlas and `CpuResident → CompressedLz4 → Evicted` 3-tier memory paging (supporting 10,000×10,000+ multi-layer canvases beyond single-texture limits), plus incremental Mipmap pyramid AA for crisp downscaled and rotated lineart.
 - **Optical Pigment Mixing, Wet Watercolor Diffusion, Impasto Relief & Color Dynamics / Dual Brush**: CPU/GPU-parity 6-band spectral Kubelka-Munk optical pigment mixing (natural yellow + blue → green with zero proprietary LUTs), paper-guided wet/dry watercolor capillary diffusion, granulation, coffee-ring backrun & undoable Dry Layer, non-destructive 3D normal-mapped Impasto oil & palette knife relief shading with live document lighting, deterministic Color Dynamics (random/pressure/velocity/FG-BG jitter) & Dual Brush secondary tip masking (4 blend modes across CPU & GPU with `.saierbrush` round-trip), full Tilt/Azimuth brush dynamics, SAI2 dual-mode stabilizer (`0–15` weighted smoothing + `S-1..S-7` pull-string), GPU-accelerated textured/200px+ wet brushes, paper textures, and `.myb` / `.abr` / `.saierbrush` support.
@@ -57,12 +58,12 @@ Built with Rust + `wgpu` (Metal / Vulkan / DX12) for low-latency pen sessions, l
 - **All Releases & Assets**: <https://github.com/YunYouJun/saier/releases>
 - **Release Manifest (`app-release-manifest.v1`)**: <https://dl.yunle.fun/saier/studio-latest.json>
 
-| Platform / Component              | Artifact                                                                     | Approx. Size      | Notes                                                                                                                                                                        |
-| --------------------------------- | ---------------------------------------------------------------------------- | ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **macOS (Apple Silicon `arm64`)** | `Saier-Native-macos-arm64.dmg` / `.zip`                                      | ~9.6 MB / ~9.4 MB | Native SwiftUI + AppKit + Metal `Saier.app` (macOS 15+, statically linked `saier-studio-ffi`)                                                                                |
-| **Windows (`x86_64`)**            | `Saier-Studio-windows-x86_64-setup.exe`<br>`Saier-Studio-windows-x86_64.zip` | ~4.5 MB / ~8.7 MB | NSIS `setup.exe` registers `.saier` / `.saierbrush` / `.psd` associations with single-instance opening; `.zip` is portable (keep `saier-studio.exe` and `SDL3.dll` together) |
-| **Headless CLI / MCP Server**     | `saier-studio-cli-linux-x86_64.tar.gz` / `windows-x86_64.zip`                | ~4.1 MB / ~4.0 MB | Headless MCP stdio server (`saier-studio mcp-stdio`, 22 native tools)                                                                                                        |
-| **Blender 5.2 LTS Bridge**        | `saier-studio-blender-bridge.zip`                                            | ~10 KB            | Pure Python stdlib extension for live camera perspective, viewport/render passes & bidirectional pull                                                                        |
+| Platform / Component              | Artifact                                                                     | Approx. Size      | Notes                                                                                                                                                                                                       |
+| --------------------------------- | ---------------------------------------------------------------------------- | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **macOS (Apple Silicon `arm64`)** | `Saier-Native-macos-arm64.dmg` / `.zip`                                      | ~9.6 MB / ~9.4 MB | Native SwiftUI + AppKit + Metal `Saier.app` (macOS 15+, statically linked `saier-studio-ffi`)                                                                                                               |
+| **Windows (`x86_64`)**            | `Saier-Studio-windows-x86_64-setup.exe`<br>`Saier-Studio-windows-x86_64.zip` | Self-contained    | Native WinUI 3 + DX12 installer (`setup.exe` registers `.saier` / `.saierbrush` / `.psd` / `.sai2` with single-instance opening); extract the entire portable `.zip` into one folder and run `SaierWin.exe` |
+| **Headless CLI / MCP Server**     | `saier-studio-cli-linux-x86_64.tar.gz` / `windows-x86_64.zip`                | ~4.1 MB / ~4.0 MB | Headless MCP stdio server (`saier-studio mcp-stdio`, 22 native tools)                                                                                                                                       |
+| **Blender 5.2 LTS Bridge**        | `saier-studio-blender-bridge.zip`                                            | ~10 KB            | Pure Python stdlib extension for live camera perspective, viewport/render passes & bidirectional pull                                                                                                       |
 
 [Code signing policy](./CODE_SIGNING.md) · [Windows 0.4.0 verification record](https://github.com/YunYouJun/saier/attestations/80811321)
 
@@ -110,7 +111,8 @@ packages/
   vue/            # @saier/vue — Vue UI controls
   shodo/          # @saier/shodo — experimental calligraphy stroke engine
 crates/           # Rust native engine (saier-{scene,brush,command,gpu,mcp,storage,timelapse,studio,studio-ffi})
-apps/macos/       # Native macOS SwiftUI + AppKit + Metal desktop shell (links saier-studio-ffi)
+apps/macos/     # Native macOS SwiftUI + AppKit + Metal desktop shell (links saier-studio-ffi)
+apps/windows/   # Native Windows WinUI 3 + Fluent 2 + DX12 desktop shell (links saier-studio-ffi)
 addons/           # Blender 5.2 LTS live bridge extension (addons/blender-saier-bridge)
 schemas/          # Shared TS <-> Rust JSON schemas (MCP, presets, project, release manifest)
 site/             # Nuxt 4 web studio & /download page (see site/README.md)

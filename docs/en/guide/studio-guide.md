@@ -6,12 +6,13 @@ title: Saier Studio Desktop Guide
 
 **Saier Studio** is YunLeFun's native desktop painting application (Rust + `wgpu`), engineered for high-FPS tablet drawing, large canvases, offline projects, and AI-native collaboration.
 
-## Two Desktop Targets
+## Desktop Targets
 
-| Target                                                        | Distribution                                                              | Architecture                                                                                           |
-| ------------------------------------------------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| **Cross-Platform Desktop (`Saier.app` / `saier-studio.exe`)** | Prebuilt macOS (`arm64`) & Windows (`x86_64`) packages on GitHub Releases | Rust + `SDL3` native tablet pen input + `wgpu` (Metal / Vulkan / DX12) + `egui` workspace              |
-| **Native macOS Shell (`SaierNative.app`)**                    | Build / bundle from source (`apps/macos` + `saier-studio-ffi`)            | SwiftUI + AppKit native `NSApp.mainMenu`, floating `NSPanel` utility windows & `CAMetalLayer` / `wgpu` |
+| Target                                    | Distribution                                                        | Architecture                                                                                           |
+| ----------------------------------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| **macOS Flagship (`Saier.app`)**          | Prebuilt macOS (`arm64`) packages on GitHub Releases (`apps/macos`) | SwiftUI + AppKit native `NSApp.mainMenu`, floating `NSPanel` utility windows & `CAMetalLayer` / `wgpu` |
+| **Windows Flagship (`SaierWin.exe`)**     | Self-contained Windows (`x86_64`) packages (`apps/windows`)         | WinUI 3 + Fluent 2 + DX12 `SwapChainPanel`, 240Hz+ independent ink thread & Wintab fallback            |
+| **Linux / Source Shell (`saier-studio`)** | Build from source & headless CLI / MCP (`crates/saier-studio`)      | Rust + `SDL3` native tablet pen input + `wgpu` (Metal / Vulkan / DX12) + `egui` workspace              |
 
 See [Download Saier Studio](/en/guide/download) for installers and build commands.
 

@@ -35,14 +35,15 @@
 
 面向专业插画长会话创作与 AI 原生协同的桌面客户端，基于 Rust + `wgpu`（Metal / Vulkan / DX12）构建：
 
-### 两种原生桌面形态
+### 原生桌面形态
 
-- **跨平台桌面端（`crates/saier-studio` → `Saier.app` / `saier-studio.exe`）**：Rust + `SDL3` 原生数位板压感 + `wgpu` + `egui` 工作台，已在 GitHub Releases 提供预构建 macOS / Windows 安装包。
-- **macOS 原生壳（`apps/macos` + `crates/saier-studio-ffi` → `SaierNative.app`）**：SwiftUI + AppKit + `CAMetalLayer` / `wgpu`，支持原生菜单栏与悬浮 `NSPanel` 工具窗，可从源码直接运行或打包（详见 [`apps/macos/README.md`](./apps/macos/README.md)）。
+- **macOS 旗舰（`apps/macos` + `crates/saier-studio-ffi` → `Saier.app`）**：原生 SwiftUI + AppKit（`NSApp.mainMenu` 与悬浮 `NSPanel` 工具窗）+ `CAMetalLayer` / `wgpu`（Apple Silicon · macOS 15+）。
+- **Windows 旗舰（`apps/windows` + `crates/saier-studio-ffi` → `SaierWin.exe`）**：自包含原生 WinUI 3 + Fluent 2 + DX12 `SwapChainPanel`，支持 240Hz+ `CoreIndependentInputSource` 独立输入线程与 Wintab 回退。
+- **Linux / 跨平台源码壳（`crates/saier-studio`）**：Rust + `SDL3` + `wgpu` + `egui` 工作台与无头 MCP CLI（`saier-studio mcp-stdio`）。
 
 ### 原生端核心特性
 
-- **约 9 MB 极致轻量体积（零 Electron / 零内置 FFmpeg）**：基于纯 Rust LTO 编译（`macOS .dmg` 约 **9.6 MB** / `Windows .zip` 约 **8.7 MB** / NSIS `setup.exe` 约 **4.5 MB** / 无头 MCP CLI 约 **4.0–4.1 MB** / Blender 桥接仅 **10 KB**），内置 `SDL3` 而不打包 Electron/Chromium 或静态 FFmpeg（延时导出采用 `FFmpeg → macOS avconvert / Windows MediaFoundation 原生硬件 H.264 MP4 → 内置 QuickTime .mov` 三级回退），冷启动极快。
+- **轻量原生引擎（零 Electron / 零内置 FFmpeg）**：基于纯 Rust LTO 编译（`macOS .dmg` 约 **9.6 MB** / 无头 MCP CLI 约 **4.0–4.1 MB** / Blender 桥接仅 **10 KB**），Windows 提供零前置依赖的**自包含 WinUI 3 安装包与便携版**；不打包 Electron/Chromium 或静态 FFmpeg（延时导出采用 `FFmpeg → macOS avconvert / Windows MediaFoundation 原生硬件 H.264 MP4 → 内置 QuickTime .mov` 三级回退），冷启动极快。
 - **原生 MCP 协议 · 22 个工具直控画布 + 可选 AI 清稿与线稿矢量化**：内置无头 JSON-RPC 2.0 MCP Server（`saier-studio mcp-stdio`，含 `raster_vectorize_to_layer`），直连 Claude Desktop / Cursor / Codex CLI；同时提供默认关闭、零模型权重的**可选 AI 清稿勾线**（统一接入 Gemini Nano Banana 3 原生透明线稿与本机 Codex CLI，API Key 托管系统钥匙串），配合 **120Hz GPU 红蓝对比 / 叠加 / 分屏卷帘**、防漂移对齐、**纯 Rust 确定性线稿矢量化与当前笔刷重绘 / 逐笔勾线演示**、单步 `Cmd/Ctrl+Z` 整包撤回与纯净延时过滤，不锁 `main` 主画布、绝不覆盖原草稿。
 - **GPU Tile Atlas、Mipmap 抗锯齿与三级 LZ4 换出**：Linear 16-bit `256×256` CoW 稀疏瓦片池配合 GPU Tile Atlas 与 `CpuResident → CompressedLz4 → Evicted` 三级内存分页（支持 10,000×10,000+ 多图层画布突破单纹理上限），并内置增量 Mipmap 金字塔抗锯齿，缩小或旋转画布时细线稿依然锐利无摩尔纹。
 - **光学颜料混色、真实水彩扩散、厚涂浮雕（Impasto）与色彩动力学 / 双笔刷**：CPU 与 GPU 同构的 **6 波段光谱 Kubelka-Munk 光学颜料混色**（零专有 LUT，黄+蓝自然混绿）、纸纹驱动的**真实水彩干湿毛细扩散 / 凹谷沉淀 / 水痕回流与一键吹干图层**、非破坏性 3D 法线**厚涂油画与刮刀浮雕光照**、确定性**色彩动力学（随机/压感/速度/前背景色混色抖动）与 CPU/GPU 双笔刷（4 种混合模式 + `.saierbrush` 往返）**，配合完整笔锋倾斜角（Tilt / Azimuth）动力学、SAI2 双模防抖（`0–15` + `S-1..S-7` 牵引绳）、GPU Compute 加速的纹理/200px+ 湿画混色笔刷及 `.myb` / `.abr` / `.saierbrush` 生态。
@@ -57,12 +58,12 @@
 - **所有历史版本与安装包**：<https://github.com/YunYouJun/saier/releases>
 - **Release Manifest (`app-release-manifest.v1`)**：<https://dl.yunle.fun/saier/studio-latest.json>
 
-| 平台 / 组件                       | 产物格式                                                                     | 参考体积           | 说明                                                                                                                                                  |
-| --------------------------------- | ---------------------------------------------------------------------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **macOS (Apple Silicon `arm64`)** | `Saier-Native-macos-arm64.dmg` / `.zip`                                      | 约 9.6 MB / 9.4 MB | 原生 SwiftUI + AppKit + Metal `Saier.app`（需 macOS 15+，静态链接 `saier-studio-ffi`）                                                                |
-| **Windows (`x86_64`)**            | `Saier-Studio-windows-x86_64-setup.exe`<br>`Saier-Studio-windows-x86_64.zip` | 约 4.5 MB / 8.7 MB | NSIS `setup.exe` 自动注册 `.saier` / `.saierbrush` / `.psd` 关联并支持单实例多标签；`.zip` 为便携版（需保持 `saier-studio.exe` 与 `SDL3.dll` 同目录） |
-| **Headless CLI / MCP Server**     | `saier-studio-cli-linux-x86_64.tar.gz` / `windows-x86_64.zip`                | 约 4.1 MB / 4.0 MB | 无头 MCP stdio 服务（`saier-studio mcp-stdio`，21 个原生工具）                                                                                        |
-| **Blender 5.2 LTS Bridge**        | `saier-studio-blender-bridge.zip`                                            | 约 10 KB           | 纯 Python 标准库扩展插件，配合桌面端实时同步白模相机与深度/遮罩通道                                                                                   |
+| 平台 / 组件                       | 产物格式                                                                     | 参考体积           | 说明                                                                                                                                                                     |
+| --------------------------------- | ---------------------------------------------------------------------------- | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **macOS (Apple Silicon `arm64`)** | `Saier-Native-macos-arm64.dmg` / `.zip`                                      | 约 9.6 MB / 9.4 MB | 原生 SwiftUI + AppKit + Metal `Saier.app`（需 macOS 15+，静态链接 `saier-studio-ffi`）                                                                                   |
+| **Windows (`x86_64`)**            | `Saier-Studio-windows-x86_64-setup.exe`<br>`Saier-Studio-windows-x86_64.zip` | 自包含             | 原生 WinUI 3 + DX12 安装包（`setup.exe` 注册 `.saier` / `.saierbrush` / `.psd` / `.sai2` 关联并支持单实例多标签）；便携 `.zip` 请完整解压到同一目录后运行 `SaierWin.exe` |
+| **Headless CLI / MCP Server**     | `saier-studio-cli-linux-x86_64.tar.gz` / `windows-x86_64.zip`                | 约 4.1 MB / 4.0 MB | 无头 MCP stdio 服务（`saier-studio mcp-stdio`，22 个原生工具）                                                                                                           |
+| **Blender 5.2 LTS Bridge**        | `saier-studio-blender-bridge.zip`                                            | 约 10 KB           | 纯 Python 标准库扩展插件，配合桌面端实时同步白模相机与深度/遮罩通道                                                                                                      |
 
 [代码签名政策 · Code signing policy](./CODE_SIGNING.md) · [Windows 0.4.0 签名核验记录](https://github.com/YunYouJun/saier/attestations/80811321)
 

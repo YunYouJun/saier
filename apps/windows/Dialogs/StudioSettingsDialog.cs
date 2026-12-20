@@ -15,6 +15,7 @@ internal static class StudioSettingsDialog
     {
         ContentDialog? dialog = null;
         bool openGuide = false;
+        (PluginDto Plugin, PluginActionDto Action)? pendingPluginAction = null;
         var pivot = new Pivot { MinWidth = 520, MinHeight = 360 };
 
         // Tab 1: Brush, Pressure & Keymap
@@ -169,9 +170,16 @@ internal static class StudioSettingsDialog
         pReload.Click += (_, _) => session.ReloadPlugins();
         var pDir = new Button { Content = "打开插件目录" };
         pDir.Click += (_, _) => session.RevealPluginsDir();
+        var pStarter = new Button { Content = "导出模板…" };
+        pStarter.Click += async (_, _) =>
+        {
+            string? path = await FileDialogService.PickSaveFileAsync(owner, "starter-pack", "Saier Extension", ".saierext");
+            if (path is not null) session.ExportStarterPlugin(path);
+        };
         pBtns.Children.Add(pInstall);
         pBtns.Children.Add(pReload);
         pBtns.Children.Add(pDir);
+        pBtns.Children.Add(pStarter);
         puPanel.Children.Add(pBtns);
         if (snap.PluginErrors.Count > 0)
         {
@@ -196,14 +204,60 @@ internal static class StudioSettingsDialog
         }
         foreach (var pl in snap.Plugins)
         {
-            var row = new StackPanel { Spacing = 4 };
+            var capturedPlugin = pl;
+            var row = new StackPanel { Spacing = 4, Margin = new Thickness(0, 2, 0, 4) };
             var sw = new ToggleSwitch { Header = $"{pl.Name} v{pl.Version} ({(pl.Source == "user_installed" ? "已安装" : "内置")})", IsOn = pl.Enabled };
-            sw.Toggled += (_, _) => session.TogglePluginEnabled(pl.Id);
+            sw.Toggled += (_, _) => session.TogglePluginEnabled(capturedPlugin.Id);
             row.Children.Add(sw);
+            if (!string.IsNullOrEmpty(pl.Description))
+            {
+                row.Children.Add(new TextBlock { Text = pl.Description, Opacity = 0.72, FontSize = 11, TextWrapping = TextWrapping.Wrap });
+            }
+            if (!string.IsNullOrEmpty(pl.Sha256))
+            {
+                string shortSha = pl.Sha256.Length > 16 ? $"{pl.Sha256[..16]}…" : pl.Sha256;
+                row.Children.Add(new TextBlock { Text = $"SHA-256: {shortSha}", Opacity = 0.58, FontSize = 10.5 });
+            }
+            if (pl.Capabilities.Count > 0)
+            {
+                row.Children.Add(new TextBlock { Text = $"能力：{string.Join(" · ", pl.Capabilities)}", Opacity = 0.65, FontSize = 10.5 });
+            }
+            if (pl.Actions.Count > 0)
+            {
+                var actRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+                foreach (var act in pl.Actions)
+                {
+                    var capturedAction = act;
+                    var actBtn = new Button
+                    {
+                        Content = act.Params.Count > 0 ? $"{act.Label}…" : act.Label,
+                        FontSize = 11,
+                        IsEnabled = pl.Enabled,
+                    };
+                    if (!string.IsNullOrEmpty(act.Description))
+                    {
+                        ToolTipService.SetToolTip(actBtn, act.Description);
+                    }
+                    actBtn.Click += (_, _) =>
+                    {
+                        if (capturedAction.Params.Count == 0)
+                        {
+                            session.RunPluginAction(capturedPlugin.Id, capturedAction.Id);
+                        }
+                        else
+                        {
+                            pendingPluginAction = (capturedPlugin, capturedAction);
+                            dialog?.Hide();
+                        }
+                    };
+                    actRow.Children.Add(actBtn);
+                }
+                row.Children.Add(actRow);
+            }
             if (pl.Source == "user_installed")
             {
                 var rm = new Button { Content = "卸载", FontSize = 11 };
-                rm.Click += (_, _) => session.UninstallPlugin(pl.Id);
+                rm.Click += (_, _) => session.UninstallPlugin(capturedPlugin.Id);
                 row.Children.Add(rm);
             }
             puPanel.Children.Add(row);
@@ -230,6 +284,18 @@ internal static class StudioSettingsDialog
                 var cBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
                 if (comp.State == "installing")
                 {
+                    var prog = new ProgressBar { Width = 140, VerticalAlignment = VerticalAlignment.Center };
+                    if (comp.ProgressBytes is ulong done && comp.TotalBytes is ulong total && total > 0)
+                    {
+                        prog.IsIndeterminate = false;
+                        prog.Maximum = total;
+                        prog.Value = Math.Min(done, total);
+                    }
+                    else
+                    {
+                        prog.IsIndeterminate = true;
+                    }
+                    cBtns.Children.Add(prog);
                     var cancelBtn = new Button { Content = "取消", FontSize = 11 };
                     cancelBtn.Click += (_, _) => session.CancelComponentJob();
                     cBtns.Children.Add(cancelBtn);
@@ -270,7 +336,11 @@ internal static class StudioSettingsDialog
             CloseButtonText = "关闭",
         };
         await dialog.ShowAsync();
-        if (openGuide && isSystemLight is not null)
+        if (pendingPluginAction is { } pa)
+        {
+            await PluginActionDialog.ShowAsync(xamlRoot, pa.Plugin, pa.Action, session);
+        }
+        else if (openGuide && isSystemLight is not null)
         {
             await WorkspaceOnboardingDialog.ShowAsync(owner, xamlRoot, snap, session, isSystemLight);
         }

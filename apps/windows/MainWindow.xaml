@@ -127,6 +127,8 @@
                         <MenuFlyoutItem Text="赛博蓝紫" Tag="cyber_blue" Click="OnGradientPresetClick" />
                         <MenuFlyoutItem Text="单色版画" Tag="mono_print" Click="OnGradientPresetClick" />
                     </MenuFlyoutSubItem>
+                    <MenuFlyoutSeparator />
+                    <MenuFlyoutSubItem x:Name="PluginActionsMenu" Text="扩展与线稿动作" />
                 </MenuBarItem>
                 <MenuBarItem Title="视图">
                     <MenuFlyoutItem Text="适应画布 (Ctrl+0)" Click="OnFitCanvasClick" />

@@ -426,10 +426,9 @@ describe('painting-benchmark audit and runner validation', () => {
         `process.stdin.on('data', d => { const m = JSON.parse(d.toString().trim()); process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, error: { code: -32600, message: 'bad init' } }) + '\\n'); })\n`,
         'utf8',
       )
-      const errWrapper = join(dir, 'init-error.sh')
-      writeFileSync(errWrapper, `#!/bin/sh\nexec "${process.execPath}" "${errScript}"\n`, { mode: 0o755 })
       const errClient = new SaierMcpClient({
-        bin: errWrapper,
+        bin: process.execPath,
+        binArgs: [errScript],
         projectPath: join(dir, 'p1.saier'),
         timeoutMs: 1000,
       })
@@ -442,12 +441,11 @@ describe('painting-benchmark audit and runner validation', () => {
         `let buf = ''; process.stdin.on('data', chunk => { buf += chunk; const lines = buf.split('\\n'); buf = lines.pop() ?? ''; for (const line of lines) { if (!line.trim()) continue; const m = JSON.parse(line); if (m.id != null) { const result = m.method === 'initialize' ? {} : { content: [{ text: JSON.stringify({ ok: true }) }] }; process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result }) + '\\n'); } } })\n`,
         'utf8',
       )
-      const okWrapper = join(dir, 'ok-server.sh')
-      writeFileSync(okWrapper, `#!/bin/sh\nexec "${process.execPath}" "${okScript}"\n`, { mode: 0o755 })
       const runDir = join(dir, 'logged-run')
       mkdirSync(runDir, { recursive: true })
       const okClient = new SaierMcpClient({
-        bin: okWrapper,
+        bin: process.execPath,
+        binArgs: [okScript],
         projectPath: join(runDir, 'study.saier'),
         timeoutMs: 1000,
       })
@@ -461,10 +459,9 @@ describe('painting-benchmark audit and runner validation', () => {
 
       const sleeper = join(dir, 'sleeper.mjs')
       writeFileSync(sleeper, 'setInterval(() => {}, 1000)\n', 'utf8')
-      const shWrapper = join(dir, 'sleeper.sh')
-      writeFileSync(shWrapper, `#!/bin/sh\nexec "${process.execPath}" "${sleeper}"\n`, { mode: 0o755 })
       const slowClient = new SaierMcpClient({
-        bin: shWrapper,
+        bin: process.execPath,
+        binArgs: [sleeper],
         projectPath: join(dir, 'p2.saier'),
         timeoutMs: 120,
       })

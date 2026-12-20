@@ -7,12 +7,27 @@ on:
     paths-ignore:
       - 'crates/**'
       - 'apps/macos/**'
+      - 'apps/windows/**'
       - 'addons/**'
+      - scripts/benchmark-studio.ps1
+      - scripts/bundle-macos-native.sh
+      - scripts/bundle-windows-native.ps1
+      - scripts/ci-macos-keychain.sh
+      - scripts/lib-macos-codesign.sh
+      - 'scripts/macos-*.py'
+      - 'scripts/macos-*.plist'
+      - scripts/package-blender-addon.sh
+      - scripts/run-windows-native.ps1
+      - scripts/test-windows-studio.ps1
+      - scripts/verify-windows-release.py
+      - scripts/windows-winui-installer.nsi
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
       - .github/workflows/rust.yml
       - .github/workflows/studio-release.yml
+      - .github/workflows/studio-verify.yml
+      - .github/workflows/compatibility.yml
 
   pull_request:
     branches:
@@ -20,12 +35,27 @@ on:
     paths-ignore:
       - 'crates/**'
       - 'apps/macos/**'
+      - 'apps/windows/**'
       - 'addons/**'
+      - scripts/benchmark-studio.ps1
+      - scripts/bundle-macos-native.sh
+      - scripts/bundle-windows-native.ps1
+      - scripts/ci-macos-keychain.sh
+      - scripts/lib-macos-codesign.sh
+      - 'scripts/macos-*.py'
+      - 'scripts/macos-*.plist'
+      - scripts/package-blender-addon.sh
+      - scripts/run-windows-native.ps1
+      - scripts/test-windows-studio.ps1
+      - scripts/verify-windows-release.py
+      - scripts/windows-winui-installer.nsi
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
       - .github/workflows/rust.yml
       - .github/workflows/studio-release.yml
+      - .github/workflows/studio-verify.yml
+      - .github/workflows/compatibility.yml
 
 permissions:
   contents: read

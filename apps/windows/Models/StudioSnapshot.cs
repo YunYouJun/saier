@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 namespace SaierWin.Models;
@@ -351,7 +352,64 @@ internal sealed class PluginParamDto
     [JsonPropertyName("step")] public double? Step { get; set; }
     [JsonPropertyName("unit")] public string? Unit { get; set; }
     [JsonPropertyName("options")] public List<PluginParamOptionDto> Options { get; set; } = [];
-    [JsonPropertyName("default_value")] public object? DefaultValue { get; set; }
+    [JsonPropertyName("default_value")] public JsonElement? DefaultValue { get; set; }
+
+    public double GetDefaultDouble(double fallback) =>
+        DefaultValue is { ValueKind: JsonValueKind.Number } el && el.TryGetDouble(out double d)
+            ? d
+            : fallback;
+
+    public int GetDefaultInt(int fallback)
+    {
+        if (DefaultValue is not { ValueKind: JsonValueKind.Number } el)
+        {
+            return fallback;
+        }
+        if (el.TryGetInt32(out int i))
+        {
+            return i;
+        }
+        return el.TryGetDouble(out double d) ? (int)Math.Round(d) : fallback;
+    }
+
+    public bool GetDefaultBool(bool fallback) => DefaultValue switch
+    {
+        { ValueKind: JsonValueKind.True } => true,
+        { ValueKind: JsonValueKind.False } => false,
+        _ => fallback,
+    };
+
+    public string GetDefaultString(string fallback) =>
+        DefaultValue is { ValueKind: JsonValueKind.String } el && el.GetString() is { } s
+            ? s
+            : fallback;
+
+    public double[] GetDefaultColorRgba()
+    {
+        if (DefaultValue is { ValueKind: JsonValueKind.Array } arr)
+        {
+            int len = arr.GetArrayLength();
+            if (len is 3 or 4)
+            {
+                double[] rgba = [1.0, 1.0, 1.0, 1.0];
+                bool valid = true;
+                for (int i = 0; i < len; i++)
+                {
+                    if (!arr[i].TryGetDouble(out double c))
+                    {
+                        valid = false;
+                        break;
+                    }
+                    rgba[i] = Math.Clamp(c, 0.0, 1.0);
+                }
+                if (valid)
+                {
+                    return rgba;
+                }
+            }
+        }
+        return [1.0, 1.0, 1.0, 1.0];
+    }
 }
 
 internal sealed class PluginActionDto
@@ -399,6 +457,8 @@ internal sealed class ComponentDto
     [JsonPropertyName("resolved_path")] public string? ResolvedPath { get; set; }
     [JsonPropertyName("managed")] public bool Managed { get; set; }
     [JsonPropertyName("sha256")] public string? Sha256 { get; set; }
+    [JsonPropertyName("progress_bytes")] public ulong? ProgressBytes { get; set; }
+    [JsonPropertyName("total_bytes")] public ulong? TotalBytes { get; set; }
     [JsonPropertyName("error")] public string? Error { get; set; }
 }
 

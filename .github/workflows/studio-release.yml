@@ -313,7 +313,8 @@ jobs:
 
                   expected = f'"{installed / "SaierWin.exe"}" "%1"'
                   for extension, kind in ((".saier", "Project"), (".saierbrush", "BrushPackage"),
-                                          (".saierbrushes", "BrushPackage"), (".psd", "Psd"), (".sai2", "Sai2")):
+                                          (".saierbrushes", "BrushPackage"), (".saierext", "Extension"),
+                                          (".psd", "Psd"), (".sai2", "Sai2")):
                       prog_id = "SaierStudio." + kind
                       if extension in (".psd", ".sai2"):
                           registered(extension + r"\OpenWithProgids", prog_id)
@@ -628,7 +629,7 @@ jobs:
             '' \
             '- **Official Homepage**: https://www.yunle.fun/apps/saier' \
             '- **macOS (`arm64`, SwiftUI + Metal)**: `Saier-Native-macos-arm64.dmg` / `.zip` (`Saier.app`, macOS 15+)' \
-            '- **Windows (`x86_64`, WinUI 3 + DX12, Self-Contained)**: `Saier-Studio-windows-x86_64-setup.exe` (NSIS installer with `.saier` / `.saierbrush` / `.psd` / `.sai2` associations) & `Saier-Studio-windows-x86_64.zip` (portable self-contained `SaierWin.exe` + `saier_studio_ffi.dll` — no separate .NET installation required)' \
+            '- **Windows (`x86_64`, WinUI 3 + DX12, Self-Contained)**: `Saier-Studio-windows-x86_64-setup.exe` (NSIS installer with `.saier` / `.saierbrush` / `.saierext` / `.psd` / `.sai2` associations) & `Saier-Studio-windows-x86_64.zip` (portable self-contained `SaierWin.exe` + `saier_studio_ffi.dll` — no separate .NET installation required)' \
             '- **Headless CLI / MCP Server**: `saier-studio-cli-*`' \
             '- **Blender 5.2 Bridge Extension**: `saier-studio-blender-bridge.zip`' \
             "- **Release Manifest**: \`https://github.com/${REPO}/releases/download/${TAG}/studio-latest.json\` (attached below)" \

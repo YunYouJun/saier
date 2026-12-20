@@ -89,6 +89,9 @@ LangString PsdTypeDesc ${LANG_ENGLISH} "Adobe Photoshop Document (Saier)"
 LangString Sai2TypeDesc ${LANG_SIMPCHINESE} "PaintTool SAI2 工程 (用云绘打开)"
 LangString Sai2TypeDesc ${LANG_ENGLISH} "PaintTool SAI2 Project (Saier)"
 
+LangString ExtensionTypeDesc ${LANG_SIMPCHINESE} "云绘扩展包"
+LangString ExtensionTypeDesc ${LANG_ENGLISH} "Saier Extension Package"
+
 LangString AppLockedAbort ${LANG_SIMPCHINESE} "云绘 (SaierWin.exe 或 saier_studio_ffi.dll) 仍在运行，无法安全更新。请先退出云绘后重试。"
 LangString AppLockedAbort ${LANG_ENGLISH} "Saier Studio (SaierWin.exe or saier_studio_ffi.dll) is still running and cannot be updated safely. Please close Saier Studio and try again."
 
@@ -167,6 +170,11 @@ Section "MainApplication" SecMain
   WriteRegStr HKCU "Software\Classes\SaierStudio.BrushPackage\DefaultIcon" "" "$INSTDIR\SaierWin.exe,0"
   WriteRegStr HKCU "Software\Classes\SaierStudio.BrushPackage\shell\open\command" "" '"$INSTDIR\SaierWin.exe" "%1"'
 
+  WriteRegStr HKCU "Software\Classes\.saierext" "" "SaierStudio.Extension"
+  WriteRegStr HKCU "Software\Classes\SaierStudio.Extension" "" "$(ExtensionTypeDesc)"
+  WriteRegStr HKCU "Software\Classes\SaierStudio.Extension\DefaultIcon" "" "$INSTDIR\SaierWin.exe,0"
+  WriteRegStr HKCU "Software\Classes\SaierStudio.Extension\shell\open\command" "" '"$INSTDIR\SaierWin.exe" "%1"'
+
   WriteRegStr HKCU "Software\Classes\.psd\OpenWithProgids" "SaierStudio.Psd" ""
   WriteRegStr HKCU "Software\Classes\SaierStudio.Psd" "" "$(PsdTypeDesc)"
   WriteRegStr HKCU "Software\Classes\SaierStudio.Psd\DefaultIcon" "" "$INSTDIR\SaierWin.exe,0"
@@ -184,6 +192,7 @@ Section "MainApplication" SecMain
   WriteRegStr HKCU "Software\Classes\Applications\SaierWin.exe\SupportedTypes" ".sai2" ""
   WriteRegStr HKCU "Software\Classes\Applications\SaierWin.exe\SupportedTypes" ".saierbrush" ""
   WriteRegStr HKCU "Software\Classes\Applications\SaierWin.exe\SupportedTypes" ".saierbrushes" ""
+  WriteRegStr HKCU "Software\Classes\Applications\SaierWin.exe\SupportedTypes" ".saierext" ""
   WriteRegStr HKCU "Software\Classes\Applications\SaierWin.exe\SupportedTypes" ".psd" ""
   WriteRegStr HKCU "Software\Classes\Applications\SaierWin.exe\SupportedTypes" ".png" ""
   WriteRegStr HKCU "Software\Classes\Applications\SaierWin.exe\SupportedTypes" ".jpg" ""
@@ -246,6 +255,12 @@ Section "Uninstall"
     DeleteRegValue HKCU "Software\Classes\.saierbrushes" ""
   skip_del_brushes_default:
   DeleteRegKey HKCU "Software\Classes\SaierStudio.BrushPackage"
+
+  ReadRegStr $0 HKCU "Software\Classes\.saierext" ""
+  StrCmp $0 "SaierStudio.Extension" 0 skip_del_ext_default
+    DeleteRegValue HKCU "Software\Classes\.saierext" ""
+  skip_del_ext_default:
+  DeleteRegKey HKCU "Software\Classes\SaierStudio.Extension"
 
   DeleteRegValue HKCU "Software\Classes\.psd\OpenWithProgids" "SaierStudio.Psd"
   DeleteRegKey HKCU "Software\Classes\SaierStudio.Psd"

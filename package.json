@@ -70,6 +70,7 @@
     "studio:win:release": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/bundle-windows-studio.ps1 -Release -Zip -Installer",
     "test": "vitest",
     "test:e2e": "playwright test",
+    "test:market:live": "node e2e/market-live.ts",
     "typecheck": "pnpm run build:lib && pnpm run typecheck:packages && pnpm run typecheck:site && pnpm run typecheck:root",
     "typecheck:packages": "pnpm -r --filter \"./packages/*\" run --if-present typecheck",
     "typecheck:root": "tsc --noEmit",

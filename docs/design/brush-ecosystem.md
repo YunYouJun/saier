@@ -58,8 +58,19 @@ TS（`@saier/core`）与 Rust（`crates/saier-brush`）共享 [`schemas/brush-pr
 
 ### 受管账号验收
 
-通过 YunLeFun/admin 的 `scripts/test-accounts.mjs run --login-mode=oidc` 向 `tsx e2e/market-release.ts <action> <YYYYMMDD-runid> --live` 传入单个已获授权的生产测试身份。每轮使用唯一标记。脚本通过真实登录表单操作，关闭浏览器后不保存会话。仅在上线前验证本地静态产物时使用 `--candidate`，它在登录完成后为隔离浏览器提供本地构建的首页和 Nuxt 资源，认证、回调、市场和云存储仍使用线上服务。
+日常开发运行 `pnpm exec vitest run --project node test/market-live.test.ts`。这些测试使用内存数据，覆盖流量上限、账号隔离、写入响应丢失、中断及重复清理。生产验收独立于 Vitest、Playwright 默认发现和 CI，仅在发布或相关问题复验时手动运行一次。
 
-1. A 执行 `publish`，然后 `update`。
-2. B 执行 `reader`，验证无撤下权限、收藏、点赞、安装和重新打开后的状态。仅有一个账号时 `owner-install` 可检查作者自己的安装流程，不覆盖跨账号隔离。
-3. A 执行 `remove`，B 执行 `absent`。即使中途失败也要撤下本轮测试投稿。
+使用 Node.js 26、仓库依赖、`agent-browser` 和已配置的 `YunLeFun/admin` 工作区（默认 `../../YunLeFun/admin`，可设 `YUNLEFUN_ADMIN_DIR`）。操作者须有生产验收授权和已验证主机密钥的 `yunlefun-prod` SSH 运维入口，能通过 `sudo -n docker exec` 在存储容器运行仓库的只读核对脚本。仅在可信工作树上执行。先在 Admin 确认两个受管账号均为 production、ready、zero-balance、已开通统一登录且未被其他任务占用。
+
+```bash
+export SAIER_MARKET_OWNER='<发布者的受管账号 ID>'
+export SAIER_MARKET_READER='<另一个受管账号 ID>'
+pnpm test:market:live --production
+```
+
+- 使用 Admin 的 `test-accounts.mjs check` 和 `login`，优先复用对应的 `managed-<id>.json`，否则使用默认池。只传 ID，勿在命令行或仓库填写密码。两个临时浏览器分别从云绘发起统一登录。
+- 默认 A 发布一个小笔刷，B 收藏、点赞、安装，确认 B 没有撤下按钮。脚本只读核对 PostgreSQL 中的版本和跨账号互动。A 撤下后 B 再次打开市场确认消失。仅在验证更新链路时改用 `pnpm test:market:live --production --update`，同一条投稿再发布 v2，B 验证原互动并安装新版。两种模式择一运行。
+- 线上列表会读取可见投稿的 COS 内容。打开市场前若可见社区投稿超过 10 条或合计超过 128 KiB，流程会停止。单个验收包写入后核验不超过 16 KiB。该预算按检查时的目录估算，并发投稿可能改变实际流量。脚本复用页面请求和完整性校验，不额外下载对象、不自动重跑发布。仅对本轮尚未确认删除的对象执行 COS HEAD，最多 5 轮，间隔 90 秒。
+- 失败、SIGINT 或 SIGTERM 时会尝试通过作者正常撤下流程清理。等待生产 GC 后核对对象返回 404、投稿和互动均为零。清理未确认则退出失败，并保留 `~/.local/state/saier/market-live.json`（仅运行标记、发布者 ID、投稿和对象标识）。硬中断或临时故障后，保留原发布者 ID，运行 `pnpm test:market:live --production --cleanup`。恢复模式仅清理该轮，按需登录，不重新发布。未清理前阻止新一轮。不要手动批量删除测试账号的历史投稿。
+
+单步调试仍可通过 Admin 的 `scripts/test-accounts.mjs run --login-mode=oidc` 向 `node e2e/market-release.ts <action> <YYYYMMDD-runid> --live` 传递单个身份。仅上线前验证本地静态产物时使用 `--candidate`，认证、市场和存储仍在线上。单步模式需自行配对 `publish`、可选 `update`、另一账号的 `reader`、作者的 `remove` 和另一账号的 `absent`，不会创建自动清理记录。

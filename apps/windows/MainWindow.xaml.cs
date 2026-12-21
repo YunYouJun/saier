@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using Microsoft.UI;
 using Microsoft.UI.Input;
@@ -238,10 +239,15 @@ public sealed partial class MainWindow : Window
     private readonly List<(float DiameterPx, ToggleButton Button, Microsoft.UI.Xaml.Shapes.Ellipse Dot)> _quickSizeButtons = [];
     private readonly List<(float DiameterPx, ToggleButton Button, Microsoft.UI.Xaml.Shapes.Ellipse Dot, TextBlock Label)> _sizeMatrixButtons = [];
     private readonly Dictionary<string, ToggleButton> _inlineToolButtons = [];
+    private readonly Dictionary<string, string> _inlineToolIconKeys = [];
     private Button? _inlineVectorButton;
     private string _lastInlineBrushTool = "pen";
     private string? _lastInlineBrushCustomPresetId;
     private readonly UISettings _uiSettings = new();
+    private readonly WinUiPreferences _winUiPrefs = WinUiPreferences.Load();
+    private bool _fluentColoredIcons;
+    private bool? _lastIconsDark;
+    private bool? _lastIconsColored;
     private readonly string[] _startupPaths;
 
     private bool _initialized;
@@ -262,7 +268,9 @@ public sealed partial class MainWindow : Window
     private string? _lastDualTipsSignature;
     private string _lastSystemFontsSignature = "";
     private string _activeInfoBarKind = "";
+    private string _lastUpdateBannerSignature = "";
     private string _lastCrashBannerSummary = "";
+    private string? _pendingUpdateInstallerPath;
     private bool _isDraggingLayer;
     private string _activeBrushShelfTab = "classic";
     private int _brushShelfCols = 3;
@@ -346,12 +354,13 @@ public sealed partial class MainWindow : Window
         InitializeComponent();
         LayerListView.ItemsSource = _layerRows;
 
+        _fluentColoredIcons = _winUiPrefs.FluentColoredIcons;
         RegisterDockPanels();
-        ApplyCustomStudioIcons();
         PopulateBuiltinSwatches();
         PopulateQuickBrushSizes();
         PopulateBrushSizeMatrix();
         PopulateInlineToolGrid();
+        ApplyAllIconStyles(!IsSystemLightTheme(), force: true);
         PopulateQuickStabilizerCombo();
 
         StabilizerSlider.CustomFormatter = FormatStabilizerLabel;
@@ -541,7 +550,36 @@ public sealed partial class MainWindow : Window
         QuickStabilizerCombo.SelectedIndex = 0;
     }
 
-    private void ApplyCustomStudioIcons()
+    private void ApplyAllIconStyles(bool effectiveDark, bool force = false)
+    {
+        if (!force && _lastIconsDark == effectiveDark && _lastIconsColored == _fluentColoredIcons)
+        {
+            return;
+        }
+        _lastIconsDark = effectiveDark;
+        _lastIconsColored = _fluentColoredIcons;
+
+        ApplyCustomStudioIcons(_fluentColoredIcons, effectiveDark);
+
+        foreach (var (tag, btn) in _inlineToolButtons)
+        {
+            if (_inlineToolIconKeys.TryGetValue(tag, out string? iconKey))
+            {
+                btn.Content = StudioIcons.CreateToolIcon(iconKey, 13.5, _fluentColoredIcons, effectiveDark);
+            }
+        }
+        if (_inlineVectorButton is not null)
+        {
+            _inlineVectorButton.Content = StudioIcons.CreateToolIcon("vector", 13.5, _fluentColoredIcons, effectiveDark);
+        }
+
+        ColorDockPanel.SetFluentIconStyle(_fluentColoredIcons, effectiveDark);
+        BrushDockPanel.SetFluentIconStyle(_fluentColoredIcons, effectiveDark);
+        NavigatorDockPanel.SetFluentIconStyle(_fluentColoredIcons, effectiveDark);
+        LayersDockPanel.SetFluentIconStyle(_fluentColoredIcons, effectiveDark);
+    }
+
+    private void ApplyCustomStudioIcons(bool colored, bool isDark)
     {
         (FrameworkElement Control, string IconKey, double Size)[] icons =
         [
@@ -588,7 +626,7 @@ public sealed partial class MainWindow : Window
         {
             if (control is ContentControl cc)
             {
-                cc.Content = StudioIcons.CreateToolIcon(key, size);
+                cc.Content = StudioIcons.CreateToolIcon(key, size, colored, isDark);
             }
         }
     }
@@ -602,6 +640,7 @@ public sealed partial class MainWindow : Window
         InlineToolGrid.ColumnDefinitions.Clear();
         InlineToolGrid.RowDefinitions.Clear();
         _inlineToolButtons.Clear();
+        _inlineToolIconKeys.Clear();
 
         (string Tag, string IconKey, string Tip, int Col, int Row)[] tools =
         [
@@ -631,6 +670,7 @@ public sealed partial class MainWindow : Window
 
         foreach (var (tag, iconKey, tip, col, row) in tools)
         {
+            _inlineToolIconKeys[tag] = iconKey;
             var btn = new ToggleButton
             {
                 Tag = tag,
@@ -641,7 +681,7 @@ public sealed partial class MainWindow : Window
                 MinHeight = 0,
                 Padding = new Thickness(0),
                 CornerRadius = new CornerRadius(4),
-                Content = StudioIcons.CreateToolIcon(iconKey, 13.5),
+                Content = StudioIcons.CreateToolIcon(iconKey, 13.5, _fluentColoredIcons, _lastIconsDark ?? !IsSystemLightTheme()),
             };
             ToolTipService.SetToolTip(btn, tip);
             btn.Click += OnToolClick;
@@ -678,7 +718,7 @@ public sealed partial class MainWindow : Window
             CornerRadius = new CornerRadius(4),
             Background = new SolidColorBrush(Colors.Transparent),
             BorderThickness = new Thickness(0),
-            Content = StudioIcons.CreateToolIcon("vector", 13.5),
+            Content = StudioIcons.CreateToolIcon("vector", 13.5, _fluentColoredIcons, _lastIconsDark ?? !IsSystemLightTheme()),
             Flyout = vectorFlyout,
         };
         ToolTipService.SetToolTip(_inlineVectorButton, "矢量线稿工具");
@@ -1150,6 +1190,7 @@ public sealed partial class MainWindow : Window
             ThemeModeLightItem.IsChecked = themeMode == "light";
             ThemeModeDarkItem.IsChecked = themeMode == "dark";
             ApplyTitleBarTheme(effectiveDark);
+            ApplyAllIconStyles(effectiveDark);
 
             _currentTool = snap.Tool;
             _currentBrushRadius = Math.Clamp(snap.BrushRadius, 0.5f, 256f);
@@ -3754,6 +3795,7 @@ public sealed partial class MainWindow : Window
         if (!string.IsNullOrEmpty(snap.ExternalConflictPath))
         {
             _activeInfoBarKind = "conflict";
+            _lastUpdateBannerSignature = "";
             _lastCrashBannerSummary = "";
             ContextInfoBar.ActionButton = null;
             ContextInfoBar.Content = null;
@@ -3765,6 +3807,7 @@ public sealed partial class MainWindow : Window
         else if (snap.AiCleanupRunning)
         {
             _activeInfoBarKind = "ai_running";
+            _lastUpdateBannerSignature = "";
             _lastCrashBannerSummary = "";
             ContextInfoBar.ActionButton = null;
             ContextInfoBar.Content = null;
@@ -3773,15 +3816,17 @@ public sealed partial class MainWindow : Window
             ContextInfoBar.Message = snap.AiCleanupStatusText ?? "";
             ContextInfoBar.IsOpen = true;
         }
-        else if (snap.Update.ShowBanner && snap.Update.LatestVersion is not null)
+        else if (snap.Update.ShowBanner)
         {
-            _activeInfoBarKind = "update";
-            _lastCrashBannerSummary = "";
-            ContextInfoBar.ActionButton = null;
-            ContextInfoBar.Content = null;
-            ContextInfoBar.Severity = InfoBarSeverity.Informational;
-            ContextInfoBar.Title = $"发现新版本 v{snap.Update.LatestVersion}";
-            ContextInfoBar.Message = "可在「窗口 → 工作室设置 → 插件与更新」中下载安装。";
+            var u = snap.Update;
+            string sig = $"{u.Status}|{u.LatestVersion}|{u.AssetName}|{u.AssetSizeLabel}|{u.DownloadedBytes}|{u.DownloadTotalBytes}|{u.InstallerPath}|{u.ReleaseUrl}|{u.Error}";
+            if (_activeInfoBarKind != "update" || sig != _lastUpdateBannerSignature)
+            {
+                _activeInfoBarKind = "update";
+                _lastUpdateBannerSignature = sig;
+                _lastCrashBannerSummary = "";
+                ApplyUpdateInfoBar(u);
+            }
             ContextInfoBar.IsOpen = true;
         }
         else if (!string.IsNullOrEmpty(snap.PendingCrashSummary))
@@ -3789,6 +3834,7 @@ public sealed partial class MainWindow : Window
             if (_activeInfoBarKind != "crash" || _lastCrashBannerSummary != snap.PendingCrashSummary)
             {
                 _activeInfoBarKind = "crash";
+                _lastUpdateBannerSignature = "";
                 _lastCrashBannerSummary = snap.PendingCrashSummary!;
                 var reportBtn = new Button { Content = "一键反馈崩溃" };
                 reportBtn.Click += async (_, _) => await FeedbackDialog.ShowAsync(RootGrid.XamlRoot, _snapshot, _session, presetCrash: true);
@@ -3803,6 +3849,7 @@ public sealed partial class MainWindow : Window
         else if (!string.IsNullOrEmpty(snap.AiCleanupError))
         {
             _activeInfoBarKind = "ai_error";
+            _lastUpdateBannerSignature = "";
             _lastCrashBannerSummary = "";
             ContextInfoBar.ActionButton = null;
             ContextInfoBar.Content = null;
@@ -3814,11 +3861,201 @@ public sealed partial class MainWindow : Window
         else
         {
             _activeInfoBarKind = "";
+            _lastUpdateBannerSignature = "";
             _lastCrashBannerSummary = "";
             ContextInfoBar.ActionButton = null;
             ContextInfoBar.Content = null;
             ContextInfoBar.IsOpen = false;
         }
+    }
+
+    private void ApplyUpdateInfoBar(UpdateDto u)
+    {
+        string ver = string.IsNullOrWhiteSpace(u.LatestVersion) ? "" : $"v{u.LatestVersion.TrimStart('v')}";
+        var accentStyle = Application.Current.Resources.TryGetValue("AccentButtonStyle", out object? st) && st is Style s ? s : null;
+        ContextInfoBar.ActionButton = null;
+        ContextInfoBar.Content = null;
+
+        switch (u.Status)
+        {
+            case "available":
+            {
+                ContextInfoBar.Severity = InfoBarSeverity.Informational;
+                ContextInfoBar.Title = string.IsNullOrEmpty(ver) ? "发现新版本" : $"发现新版本 {ver}";
+                ContextInfoBar.Message = !string.IsNullOrWhiteSpace(u.AssetSizeLabel)
+                    ? $"安装包大小约 {u.AssetSizeLabel}，可在后台下载并自动校验完整性。"
+                    : "可在后台下载并自动校验完整性。";
+                if (!string.IsNullOrEmpty(u.AssetName))
+                {
+                    var dlBtn = new Button { Content = "下载更新", Style = accentStyle };
+                    dlBtn.Click += (_, _) => _session.DownloadUpdate();
+                    ContextInfoBar.ActionButton = dlBtn;
+                }
+                else if (!string.IsNullOrEmpty(u.ReleaseUrl))
+                {
+                    string relUrl = u.ReleaseUrl!;
+                    var viewBtn = new Button { Content = "查看发布页", Style = accentStyle };
+                    viewBtn.Click += (_, _) => AboutDialog.OpenExternalUrl(relUrl);
+                    ContextInfoBar.ActionButton = viewBtn;
+                }
+                ContextInfoBar.Content = BuildUpdateSecondaryActions(u, showReveal: false);
+                break;
+            }
+            case "downloading":
+            {
+                ContextInfoBar.Severity = InfoBarSeverity.Informational;
+                ContextInfoBar.Title = string.IsNullOrEmpty(ver) ? "正在下载更新…" : $"正在下载更新 {ver}";
+                var prog = new ProgressBar { MinWidth = 260, HorizontalAlignment = HorizontalAlignment.Stretch };
+                if (u.DownloadTotalBytes is ulong total && total > 0)
+                {
+                    ulong done = u.DownloadedBytes ?? 0;
+                    prog.IsIndeterminate = false;
+                    prog.Maximum = total;
+                    prog.Value = Math.Min(done, total);
+                    double pct = Math.Min(100.0, done * 100.0 / total);
+                    ContextInfoBar.Message = $"{StudioIcons.FormatByteSize(done)} / {StudioIcons.FormatByteSize(total)} ({pct:F0}%)";
+                }
+                else
+                {
+                    prog.IsIndeterminate = true;
+                    ContextInfoBar.Message = u.DownloadedBytes is ulong doneOnly && doneOnly > 0
+                        ? $"已下载 {StudioIcons.FormatByteSize(doneOnly)}…"
+                        : "正在连接下载源…";
+                }
+                ContextInfoBar.Content = new Border { Padding = new Thickness(0, 0, 0, 8), Child = prog };
+                break;
+            }
+            case "verifying":
+            {
+                ContextInfoBar.Severity = InfoBarSeverity.Informational;
+                ContextInfoBar.Title = string.IsNullOrEmpty(ver) ? "正在校验安装包…" : $"正在校验 {ver} 安装包…";
+                ContextInfoBar.Message = "正在进行 SHA-256 完整性校验，请稍候。";
+                ContextInfoBar.Content = new Border
+                {
+                    Padding = new Thickness(0, 0, 0, 8),
+                    Child = new ProgressBar { MinWidth = 260, IsIndeterminate = true, HorizontalAlignment = HorizontalAlignment.Stretch },
+                };
+                break;
+            }
+            case "ready_to_install":
+            {
+                bool isExe = !string.IsNullOrEmpty(u.InstallerPath) && u.InstallerPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+                string capturedPath = u.InstallerPath ?? "";
+                ContextInfoBar.Severity = InfoBarSeverity.Success;
+                ContextInfoBar.Title = string.IsNullOrEmpty(ver) ? "更新已就绪" : $"新版本 {ver} 已下载就绪";
+                ContextInfoBar.Message = isExe
+                    ? "已完成 SHA-256 校验，点击「安装并重启」即可自动退出并启动安装程序。"
+                    : "已完成 SHA-256 校验，请打开安装包完成更新。";
+                var instBtn = new Button { Content = isExe ? "安装并重启" : "打开安装包", Style = accentStyle };
+                instBtn.Click += (_, _) => TriggerInstallDownloadedUpdate(capturedPath);
+                ContextInfoBar.ActionButton = instBtn;
+                ContextInfoBar.Content = BuildUpdateSecondaryActions(u, showReveal: !string.IsNullOrWhiteSpace(capturedPath));
+                break;
+            }
+            case "download_failed":
+            {
+                ContextInfoBar.Severity = InfoBarSeverity.Error;
+                ContextInfoBar.Title = string.IsNullOrEmpty(ver) ? "更新下载失败" : $"{ver} 下载失败";
+                ContextInfoBar.Message = string.IsNullOrWhiteSpace(u.Error) ? "网络异常或校验未通过，请重试。" : u.Error;
+                if (!string.IsNullOrEmpty(u.AssetName))
+                {
+                    var retryBtn = new Button { Content = "重试下载", Style = accentStyle };
+                    retryBtn.Click += (_, _) => _session.DownloadUpdate();
+                    ContextInfoBar.ActionButton = retryBtn;
+                }
+                ContextInfoBar.Content = BuildUpdateSecondaryActions(u, showReveal: false);
+                break;
+            }
+            case "failed":
+            default:
+            {
+                ContextInfoBar.Severity = InfoBarSeverity.Warning;
+                ContextInfoBar.Title = "检查更新失败";
+                ContextInfoBar.Message = string.IsNullOrWhiteSpace(u.Error) ? "无法获取最新版本信息，请稍后重试。" : u.Error;
+                var retryBtn = new Button { Content = "重试", Style = accentStyle };
+                retryBtn.Click += (_, _) => _session.CheckForUpdates();
+                ContextInfoBar.ActionButton = retryBtn;
+                ContextInfoBar.Content = BuildUpdateSecondaryActions(u, showReveal: false);
+                break;
+            }
+        }
+    }
+
+    private StackPanel BuildUpdateSecondaryActions(UpdateDto u, bool showReveal)
+    {
+        var row = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 6,
+            Margin = new Thickness(0, 0, 0, 8),
+        };
+        if (showReveal && !string.IsNullOrWhiteSpace(u.InstallerPath))
+        {
+            string path = u.InstallerPath!;
+            var revealBtn = new Button { Content = "打开所在文件夹", FontSize = 11.5, Padding = new Thickness(8, 3, 8, 3) };
+            revealBtn.Click += (_, _) => RevealFileInExplorer(path);
+            row.Children.Add(revealBtn);
+        }
+        if (!string.IsNullOrEmpty(u.ReleaseUrl))
+        {
+            string relUrl = u.ReleaseUrl!;
+            var notesBtn = new Button { Content = "更新日志", FontSize = 11.5, Padding = new Thickness(8, 3, 8, 3) };
+            notesBtn.Click += (_, _) => AboutDialog.OpenExternalUrl(relUrl);
+            row.Children.Add(notesBtn);
+        }
+        if (!string.IsNullOrEmpty(u.LatestVersion) && u.Status is "available" or "download_failed")
+        {
+            string skipVer = u.LatestVersion!;
+            var skipBtn = new Button { Content = "跳过此版本", FontSize = 11.5, Padding = new Thickness(8, 3, 8, 3) };
+            skipBtn.Click += (_, _) => _session.SkipUpdateVersion(skipVer);
+            row.Children.Add(skipBtn);
+        }
+        var settingsBtn = new Button { Content = "更新设置…", FontSize = 11.5, Padding = new Thickness(8, 3, 8, 3) };
+        settingsBtn.Click += async (_, _) => await OpenSettingsHubAsync("plugins_updates");
+        row.Children.Add(settingsBtn);
+        return row;
+    }
+
+    internal static void RevealFileInExplorer(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        try
+        {
+            if (File.Exists(path))
+            {
+                Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"") { UseShellExecute = true });
+            }
+            else
+            {
+                string? dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+                {
+                    Process.Start(new ProcessStartInfo("explorer.exe", $"\"{dir}\"") { UseShellExecute = true });
+                }
+            }
+        }
+        catch
+        {
+            // Ignore shell launch failures on restricted environments.
+        }
+    }
+
+    internal void TriggerInstallDownloadedUpdate(string? installerPath)
+    {
+        if (!string.IsNullOrWhiteSpace(installerPath) && File.Exists(installerPath))
+        {
+            if (installerPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                _pendingUpdateInstallerPath = installerPath;
+                PostMessageW(WinRT.Interop.WindowNative.GetWindowHandle(this), 0x0010, 0, 0);
+            }
+            else
+            {
+                RevealFileInExplorer(installerPath);
+            }
+            return;
+        }
+        _session.LaunchDownloadedUpdate();
     }
 
     private void ApplyTitleBarTheme(bool dark)
@@ -4965,8 +5202,10 @@ public sealed partial class MainWindow : Window
     private void OnCheckUpdatesClick(object sender, RoutedEventArgs e) => _session.CheckForUpdates();
     private void OnContextInfoBarClosed(InfoBar sender, InfoBarClosedEventArgs args)
     {
+        if (args.Reason != InfoBarCloseReason.CloseButton) return;
         string kind = _activeInfoBarKind;
         _activeInfoBarKind = "";
+        _lastUpdateBannerSignature = "";
         _lastCrashBannerSummary = "";
         if (kind == "update") _session.DismissUpdateBanner();
         else if (kind == "conflict") _session.DismissExternalConflict();
@@ -4980,7 +5219,29 @@ public sealed partial class MainWindow : Window
     }
     private async void OnSettingsHubClick(object sender, RoutedEventArgs e)
     {
-        if (_snapshot is not null) await StudioSettingsDialog.ShowAsync(this, RootGrid.XamlRoot, _snapshot, _session, IsSystemLightTheme);
+        await OpenSettingsHubAsync("input_layout");
+    }
+    private async Task OpenSettingsHubAsync(string initialSection = "input_layout")
+    {
+        if (_snapshot is null) return;
+        await StudioSettingsDialog.ShowAsync(
+            this,
+            RootGrid.XamlRoot,
+            _snapshot,
+            _session,
+            IsSystemLightTheme,
+            initialSection: initialSection,
+            fluentColoredIcons: _fluentColoredIcons,
+            onFluentColoredIconsChanged: enabled =>
+            {
+                _fluentColoredIcons = enabled;
+                _winUiPrefs.FluentColoredIcons = enabled;
+                _winUiPrefs.Save();
+                string themeMode = string.IsNullOrEmpty(_snapshot?.ThemeMode) ? "system" : _snapshot!.ThemeMode;
+                bool effectiveDark = themeMode == "system" ? !IsSystemLightTheme() : _snapshot?.DarkTheme == true;
+                ApplyAllIconStyles(effectiveDark, force: true);
+            },
+            onInstallUpdate: TriggerInstallDownloadedUpdate);
     }
     private async void OnShortcutsClick(object sender, RoutedEventArgs e) => await ShortcutsDialog.ShowAsync(RootGrid.XamlRoot);
     private async void OnAboutClick(object sender, RoutedEventArgs e) => await AboutDialog.ShowAsync(RootGrid.XamlRoot, _snapshot, _session);
@@ -4996,6 +5257,7 @@ public sealed partial class MainWindow : Window
         if (file is null) return;
         bool ok = _session.ExportDiagnosticsFile(file.Path);
         _activeInfoBarKind = "diagnostics_export";
+        _lastUpdateBannerSignature = "";
         _lastCrashBannerSummary = "";
         ContextInfoBar.ActionButton = null;
         ContextInfoBar.Content = null;
@@ -5079,6 +5341,9 @@ public sealed partial class MainWindow : Window
         if (!ok || !isClean)
         {
             _activeInfoBarKind = "save_error";
+            _lastUpdateBannerSignature = "";
+            ContextInfoBar.ActionButton = null;
+            ContextInfoBar.Content = null;
             ContextInfoBar.Severity = InfoBarSeverity.Error;
             ContextInfoBar.Title = "保存失败";
             ContextInfoBar.Message = string.IsNullOrWhiteSpace(_snapshot?.StatusMessage)
@@ -5139,7 +5404,11 @@ public sealed partial class MainWindow : Window
             {
                 if (dirtyTabs.Count == 0)
                 {
-                    if (!await SaveProjectAsync(forceSaveAs: false)) return;
+                    if (!await SaveProjectAsync(forceSaveAs: false))
+                    {
+                        _pendingUpdateInstallerPath = null;
+                        return;
+                    }
                 }
                 else
                 {
@@ -5149,6 +5418,7 @@ public sealed partial class MainWindow : Window
                         if (liveTab is null || !liveTab.Dirty) continue;
                         if (!await SaveProjectAsync(forceSaveAs: false, targetTabId: liveTab.Id, expectedGeneration: liveTab.DocumentGeneration))
                         {
+                            _pendingUpdateInstallerPath = null;
                             return;
                         }
                     }
@@ -5160,6 +5430,10 @@ public sealed partial class MainWindow : Window
             {
                 _allowClose = true;
                 Close();
+            }
+            else
+            {
+                _pendingUpdateInstallerPath = null;
             }
         }
         finally { _closingPromptOpen = false; }
@@ -5217,5 +5491,17 @@ public sealed partial class MainWindow : Window
         _wintabService.Dispose();
         _session.Dispose();
         (Application.Current as App)?.ShutdownSingleInstance();
+
+        if (!string.IsNullOrWhiteSpace(_pendingUpdateInstallerPath) && File.Exists(_pendingUpdateInstallerPath))
+        {
+            try
+            {
+                Process.Start(new ProcessStartInfo(_pendingUpdateInstallerPath) { UseShellExecute = true });
+            }
+            catch
+            {
+                // Ignore installer spawn failures during exit.
+            }
+        }
     }
 }

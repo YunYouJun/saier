@@ -502,6 +502,14 @@ internal sealed class UpdateDto
     [JsonPropertyName("auto_check_updates")] public bool AutoCheckUpdates { get; set; }
     [JsonPropertyName("status")] public string Status { get; set; } = "idle";
     [JsonPropertyName("latest_version")] public string? LatestVersion { get; set; }
+    [JsonPropertyName("tag")] public string? Tag { get; set; }
+    [JsonPropertyName("published_at")] public string? PublishedAt { get; set; }
+    [JsonPropertyName("release_url")] public string? ReleaseUrl { get; set; }
+    [JsonPropertyName("asset_name")] public string? AssetName { get; set; }
+    [JsonPropertyName("asset_size_label")] public string? AssetSizeLabel { get; set; }
+    [JsonPropertyName("downloaded_bytes")] public ulong? DownloadedBytes { get; set; }
+    [JsonPropertyName("download_total_bytes")] public ulong? DownloadTotalBytes { get; set; }
+    [JsonPropertyName("installer_path")] public string? InstallerPath { get; set; }
     [JsonPropertyName("show_banner")] public bool ShowBanner { get; set; }
     [JsonPropertyName("error")] public string? Error { get; set; }
 }

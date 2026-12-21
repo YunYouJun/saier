@@ -22,6 +22,7 @@ internal sealed class StudioSession : IDisposable
 
     public bool IsSurfaceAttached => _surfaceAttached;
     public bool HasValidHandle => _handle != 0;
+    public StudioSnapshot? LatestSnapshot { get; private set; }
 
     public event Action<StudioSnapshot>? StateChanged;
     public event Action<SaierViewportState>? ViewportChanged;
@@ -180,6 +181,7 @@ internal sealed class StudioSession : IDisposable
         var snap = JsonSerializer.Deserialize<StudioSnapshot>(json);
         if (snap is null) return;
         _lastStateRevision = rev;
+        LatestSnapshot = snap;
         StateChanged?.Invoke(snap);
     }
 
@@ -664,6 +666,7 @@ internal sealed class StudioSession : IDisposable
     public void LaunchDownloadedUpdate() => Send(new { type = "launch_downloaded_update" });
     public void DismissUpdateBanner() => Send(new { type = "dismiss_update_banner" });
     public void DismissCrashNotice() => Send(new { type = "dismiss_crash_notice" });
+    public void SkipUpdateVersion(string version) => Send(new { type = "skip_update_version", version, persist = true });
 
     public void RecordLog(string level, string source, string message)
     {

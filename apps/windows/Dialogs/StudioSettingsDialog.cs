@@ -1,31 +1,214 @@
+using Microsoft.UI;
+using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Shapes;
+using SaierWin.Controls;
 using SaierWin.Models;
 using SaierWin.Services;
+using Windows.UI;
 
 namespace SaierWin.Dialogs;
 
 /// <summary>
-/// Tabbed WinUI 3 Studio Settings & Pro Hub covering pressure/keymap/brushes,
-/// color management, AI lineart cleanup, Blender 3D bridge, plugins, and updates.
+/// Modern Fluent 2 two-pane Studio Settings & Extensions dialog with colored category
+/// badges, zero horizontal clipping, and live snapshot updates for downloads & components.
 /// </summary>
 internal static class StudioSettingsDialog
 {
-    public static async Task ShowAsync(Window owner, XamlRoot xamlRoot, StudioSnapshot snap, StudioSession session, Func<bool>? isSystemLight = null)
+    private sealed record CategorySpec(
+        string Id,
+        string Title,
+        string Subtitle,
+        string? VectorIconKey,
+        string? GlyphIcon,
+        Color LightAccent,
+        Color DarkAccent);
+
+    private static readonly CategorySpec[] Categories =
+    [
+        new(
+            "input_layout",
+            "压感与布局",
+            "数位板压感、工作区预设、外观主题与图标风格",
+            VectorIconKey: "pen",
+            GlyphIcon: null,
+            Color.FromArgb(255, 37, 99, 235),
+            Color.FromArgb(255, 96, 165, 250)),
+        new(
+            "color",
+            "色彩管理",
+            "文档色域、软打样配置与溢色预览",
+            VectorIconKey: "color_wheel",
+            GlyphIcon: null,
+            Color.FromArgb(255, 147, 51, 234),
+            Color.FromArgb(255, 192, 132, 252)),
+        new(
+            "ai",
+            "AI 辅助",
+            "AI 线稿清理、提供方与密钥配置",
+            VectorIconKey: null,
+            GlyphIcon: "\uE734",
+            Color.FromArgb(255, 13, 148, 136),
+            Color.FromArgb(255, 45, 212, 191)),
+        new(
+            "blender",
+            "Blender 桥接",
+            "本地 3D 桥接服务与场景图层同步",
+            VectorIconKey: null,
+            GlyphIcon: "\uE774",
+            Color.FromArgb(255, 234, 88, 12),
+            Color.FromArgb(255, 251, 146, 60)),
+        new(
+            "plugins_updates",
+            "插件与更新",
+            "软件更新下载安装、.saierext 扩展与按需组件",
+            VectorIconKey: null,
+            GlyphIcon: "\uE895",
+            Color.FromArgb(255, 22, 163, 74),
+            Color.FromArgb(255, 74, 222, 128)),
+    ];
+
+    public static async Task ShowAsync(
+        Window owner,
+        XamlRoot xamlRoot,
+        StudioSnapshot snap,
+        StudioSession session,
+        Func<bool>? isSystemLight = null,
+        string initialSection = "input_layout",
+        bool fluentColoredIcons = false,
+        Action<bool>? onFluentColoredIconsChanged = null,
+        Action<string?>? onInstallUpdate = null)
     {
         ContentDialog? dialog = null;
         bool openGuide = false;
         (PluginDto Plugin, PluginActionDto Action)? pendingPluginAction = null;
-        var pivot = new Pivot { MinWidth = 520, MinHeight = 360 };
+        bool isClosed = false;
+        StudioSnapshot liveSnap = snap;
+        bool currentFluentIcons = fluentColoredIcons;
+        string activeSection = Categories.Any(c => c.Id == initialSection) ? initialSection : Categories[0].Id;
 
-        // Tab 1: Brush, Pressure & Keymap
-        var inputPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 8, 0, 0) };
+        bool ResolveIsDark(StudioSnapshot s)
+        {
+            string mode = string.IsNullOrEmpty(s.ThemeMode) ? "system" : s.ThemeMode;
+            return mode == "system" && isSystemLight is not null ? !isSystemLight() : s.DarkTheme;
+        }
+
+        bool lastRenderedDark = ResolveIsDark(liveSnap);
+
+        var rootGrid = new Grid
+        {
+            Width = 716,
+            Height = 470,
+        };
+        rootGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(178) });
+        rootGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        // Left sidebar navigation
+        var sidebarBorder = new Border
+        {
+            BorderBrush = LookupBrush("StudioDividerBrush"),
+            BorderThickness = new Thickness(0, 0, 1, 0),
+            Padding = new Thickness(0, 4, 10, 4),
+        };
+        var sidebarList = new StackPanel { Spacing = 4 };
+        sidebarBorder.Child = sidebarList;
+        Grid.SetColumn(sidebarBorder, 0);
+        rootGrid.Children.Add(sidebarBorder);
+
+        // Right content pane
+        var rightGrid = new Grid();
+        rightGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        rightGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        Grid.SetColumn(rightGrid, 1);
+        rootGrid.Children.Add(rightGrid);
+
+        var headerIconHost = new ContentPresenter
+        {
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Center,
+        };
+        var headerTitle = new TextBlock
+        {
+            FontSize = 16,
+            FontWeight = FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var headerSubtitle = new TextBlock
+        {
+            FontSize = 11.5,
+            Opacity = 0.68,
+            TextWrapping = TextWrapping.Wrap,
+        };
+        var headerTextStack = new StackPanel { Spacing = 1, VerticalAlignment = VerticalAlignment.Center };
+        headerTextStack.Children.Add(headerTitle);
+        headerTextStack.Children.Add(headerSubtitle);
+
+        var headerRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 10,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        headerRow.Children.Add(headerIconHost);
+        headerRow.Children.Add(headerTextStack);
+
+        var headerContainer = new Border
+        {
+            BorderBrush = LookupBrush("StudioDividerBrush"),
+            BorderThickness = new Thickness(0, 0, 0, 1),
+            Padding = new Thickness(16, 4, 12, 12),
+            Child = headerRow,
+        };
+        Grid.SetRow(headerContainer, 0);
+        rightGrid.Children.Add(headerContainer);
+
+        var sectionHost = new Border();
+        var contentScroll = new ScrollViewer
+        {
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollMode = ScrollMode.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            HorizontalScrollMode = ScrollMode.Disabled,
+            Padding = new Thickness(16, 12, 12, 12),
+            Content = sectionHost,
+        };
+        Grid.SetRow(contentScroll, 1);
+        rightGrid.Children.Add(contentScroll);
+
+        // Build Tab 1: Input & Layout
+        var inputPanel = new StackPanel { Spacing = 10 };
         string activeCurvePreset = DetectPressureCurvePreset(snap.PressureCurvePoints);
-        inputPanel.Children.Add(MakeComboRow("压感曲线预设", ["linear", "soft", "firm", "fine_ink"], activeCurvePreset,
-            v => session.ApplyPressureCurvePreset(v)));
-        inputPanel.Children.Add(MakeComboRow("快捷键预设", ["sai2", "saier", "csp", "photoshop"], snap.KeymapPreset,
+        inputPanel.Children.Add(MakeLabeledComboRow(
+            "压感曲线预设",
+            [
+                ("linear", "线性 (linear)"),
+                ("soft", "柔和 (soft)"),
+                ("firm", "硬朗 (firm)"),
+                ("fine_ink", "精细勾线 (fine_ink)"),
+            ],
+            activeCurvePreset,
+            v => session.ApplyPressureCurvePreset(v),
+            emptyPlaceholder: "自定义曲线"));
+        inputPanel.Children.Add(MakeLabeledComboRow(
+            "快捷键预设",
+            [
+                ("sai2", "SAI2"),
+                ("saier", "云绘默认 (Saier)"),
+                ("csp", "Clip Studio Paint"),
+                ("photoshop", "Photoshop"),
+            ],
+            snap.KeymapPreset,
             v => session.SetKeymapPreset(v)));
-        inputPanel.Children.Add(MakeComboRow("数位板后端", ["auto", "windows_ink", "wintab"], snap.StylusBackend,
+        inputPanel.Children.Add(MakeLabeledComboRow(
+            "数位板后端",
+            [
+                ("auto", "自动检测"),
+                ("windows_ink", "Windows Ink"),
+                ("wintab", "Wintab"),
+            ],
+            snap.StylusBackend,
             v => session.SetStylusBackend(v)));
         inputPanel.Children.Add(MakeLabeledComboRow(
             "工作区布局",
@@ -46,7 +229,10 @@ internal static class StudioSettingsDialog
                 snap.WorkspaceLayout.ActiveCustomWorkspace ?? "",
                 v => session.ApplyCustomWorkspace(v)));
         }
-        var railRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 20 };
+
+        var railRow = new Grid { ColumnSpacing = 16, Margin = new Thickness(0, 2, 0, 2) };
+        railRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        railRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         var showRailSw = new ToggleSwitch
         {
             Header = "显示独立工具条",
@@ -63,6 +249,8 @@ internal static class StudioSettingsDialog
         };
         showRailSw.Toggled += (_, _) => session.SetShowToolStrip(showRailSw.IsOn);
         railRightSw.Toggled += (_, _) => session.SetToolStripSide(railRightSw.IsOn ? "right" : "left");
+        Grid.SetColumn(showRailSw, 0);
+        Grid.SetColumn(railRightSw, 1);
         railRow.Children.Add(showRailSw);
         railRow.Children.Add(railRightSw);
         inputPanel.Children.Add(railRow);
@@ -88,49 +276,119 @@ internal static class StudioSettingsDialog
         saveCustomRow.Children.Add(customNameBox);
         saveCustomRow.Children.Add(saveCustomBtn);
         inputPanel.Children.Add(saveCustomRow);
+
         if (isSystemLight is not null)
         {
-            inputPanel.Children.Add(MakeComboRow("外观主题", ["system", "light", "dark"], string.IsNullOrEmpty(snap.ThemeMode) ? "system" : snap.ThemeMode,
+            inputPanel.Children.Add(MakeLabeledComboRow(
+                "外观主题",
+                [
+                    ("system", "跟随系统"),
+                    ("light", "浅色中性灰"),
+                    ("dark", "深色石墨灰"),
+                ],
+                string.IsNullOrEmpty(snap.ThemeMode) ? "system" : snap.ThemeMode,
                 v => session.SetThemeMode(v, isSystemLight())));
         }
-        var brushIo = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 6, 0, 0) };
-        var impBtn = new Button { Content = "导入笔刷包…" };
+
+        if (onFluentColoredIconsChanged is not null)
+        {
+            inputPanel.Children.Add(MakeLabeledComboRow(
+                "界面图标风格",
+                [
+                    ("neutral", "中性专业（推荐，减少色彩干扰）"),
+                    ("fluent_color", "Fluent 彩色（面板与工具彩色图标）"),
+                ],
+                currentFluentIcons ? "fluent_color" : "neutral",
+                v =>
+                {
+                    currentFluentIcons = v == "fluent_color";
+                    onFluentColoredIconsChanged(currentFluentIcons);
+                }));
+        }
+
+        var brushActionGrid = new Grid
+        {
+            ColumnSpacing = 8,
+            RowSpacing = 8,
+            Margin = new Thickness(0, 6, 0, 0),
+        };
+        brushActionGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        brushActionGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        brushActionGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        brushActionGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        var impBtn = new Button { Content = "导入笔刷包…", HorizontalAlignment = HorizontalAlignment.Stretch };
         impBtn.Click += async (_, _) =>
         {
             string? path = await FileDialogService.PickOpenFileAsync(owner, ".saierbrushes", ".abr", ".json");
             if (path is not null) session.ImportBrushPackageFromPath(path);
         };
-        var expBtn = new Button { Content = "导出笔刷包…" };
+        var expBtn = new Button { Content = "导出笔刷包…", HorizontalAlignment = HorizontalAlignment.Stretch };
         expBtn.Click += async (_, _) =>
         {
             string? path = await FileDialogService.PickSaveFileAsync(owner, "brushes", "Saier Brush Pack", ".saierbrushes");
             if (path is not null) session.ExportBrushPackageToPath(path);
         };
-        var resetWs = new Button { Content = "重置工作区" };
+        var resetWs = new Button { Content = "重置工作区", HorizontalAlignment = HorizontalAlignment.Stretch };
         resetWs.Click += (_, _) => session.ResetWorkspaceLayout();
-        brushIo.Children.Add(impBtn);
-        brushIo.Children.Add(expBtn);
-        brushIo.Children.Add(resetWs);
+
+        Grid.SetRow(impBtn, 0);
+        Grid.SetColumn(impBtn, 0);
+        Grid.SetRow(expBtn, 0);
+        Grid.SetColumn(expBtn, 1);
+        Grid.SetRow(resetWs, 1);
+        Grid.SetColumn(resetWs, 0);
+        brushActionGrid.Children.Add(impBtn);
+        brushActionGrid.Children.Add(expBtn);
+        brushActionGrid.Children.Add(resetWs);
+
         if (isSystemLight is not null)
         {
-            var guideBtn = new Button { Content = "初始布局引导…" };
+            var guideBtn = new Button { Content = "初始布局引导…", HorizontalAlignment = HorizontalAlignment.Stretch };
             guideBtn.Click += (_, _) =>
             {
                 openGuide = true;
                 dialog?.Hide();
             };
-            brushIo.Children.Add(guideBtn);
+            Grid.SetRow(guideBtn, 1);
+            Grid.SetColumn(guideBtn, 1);
+            brushActionGrid.Children.Add(guideBtn);
         }
-        inputPanel.Children.Add(brushIo);
-        pivot.Items.Add(new PivotItem { Header = "压感与布局", Content = new ScrollViewer { MaxHeight = 460, Content = inputPanel } });
+        else
+        {
+            Grid.SetColumnSpan(resetWs, 2);
+        }
+        inputPanel.Children.Add(brushActionGrid);
 
-        // Tab 2: Color Management
-        var colorPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 8, 0, 0) };
-        colorPanel.Children.Add(MakeComboRow("文档色域", ["srgb", "display_p3", "adobe_rgb"], snap.DocumentGamut,
+        // Build Tab 2: Color Management
+        var colorPanel = new StackPanel { Spacing = 10 };
+        colorPanel.Children.Add(MakeLabeledComboRow(
+            "文档色域",
+            [
+                ("srgb", "sRGB"),
+                ("display_p3", "Display P3"),
+                ("adobe_rgb", "Adobe RGB"),
+            ],
+            snap.DocumentGamut,
             v => session.SetDocumentColorGamut(v, convertPixels: false)));
-        colorPanel.Children.Add(MakeComboRow("软打样配置", ["off", "japan_color_2001", "fogra39", "swop_v2", "uncoated_newsprint"], snap.SoftProofProfile,
+        colorPanel.Children.Add(MakeLabeledComboRow(
+            "软打样配置",
+            [
+                ("off", "关闭"),
+                ("japan_color_2001", "Japan Color 2001"),
+                ("fogra39", "FOGRA39"),
+                ("swop_v2", "SWOP v2"),
+                ("uncoated_newsprint", "新闻纸 (Uncoated)"),
+            ],
+            snap.SoftProofProfile,
             v => session.SetSoftProofProfile(v)));
-        colorPanel.Children.Add(MakeComboRow("渲染意图", ["perceptual", "relative_colorimetric"], snap.SoftProofRenderingIntent,
+        colorPanel.Children.Add(MakeLabeledComboRow(
+            "渲染意图",
+            [
+                ("perceptual", "感知 (Perceptual)"),
+                ("relative_colorimetric", "相对色度 (Relative)"),
+            ],
+            snap.SoftProofRenderingIntent,
             v => session.SetProofRenderingIntent(v)));
         var proofSw = new ToggleSwitch { Header = "启用软打样", IsOn = snap.SoftProofProfile != "off" };
         proofSw.Toggled += (_, _) => session.ToggleSoftProof();
@@ -141,20 +399,42 @@ internal static class StudioSettingsDialog
         colorPanel.Children.Add(proofSw);
         colorPanel.Children.Add(gamutSw);
         colorPanel.Children.Add(paperSw);
-        pivot.Items.Add(new PivotItem { Header = "色彩管理", Content = colorPanel });
 
-        // Tab 3: AI Lineart Cleanup
-        var aiPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 8, 0, 0) };
+        // Build Tab 3: AI Lineart Cleanup
+        var aiPanel = new StackPanel { Spacing = 10 };
         var aiSw = new ToggleSwitch { Header = "启用 AI 线稿辅助", IsOn = snap.AiAssistEnabled };
         aiSw.Toggled += (_, _) => session.SetAiAssistEnabled(aiSw.IsOn);
         aiPanel.Children.Add(aiSw);
-        aiPanel.Children.Add(MakeComboRow("AI 提供方", ["gemini", "codex"], snap.AiProvider, v => session.SetAiCleanupProvider(v)));
-        aiPanel.Children.Add(MakeComboRow("线稿风格", ["cel_closed", "sketch_pencil", "manga_dynamic", "keep_hand_drawn"], snap.AiLineStyle, v => session.SetAiLineStyle(v)));
-        var keyBox = new PasswordBox { Header = $"Gemini API Key（当前来源：{snap.AiGeminiKeySource}）", PlaceholderText = "输入新密钥后点击保存" };
+        aiPanel.Children.Add(MakeLabeledComboRow(
+            "AI 提供方",
+            [
+                ("gemini", "Gemini"),
+                ("codex", "Codex"),
+            ],
+            snap.AiProvider,
+            v => session.SetAiCleanupProvider(v)));
+        aiPanel.Children.Add(MakeLabeledComboRow(
+            "线稿风格",
+            [
+                ("cel_closed", "赛璐璐闭合线稿"),
+                ("sketch_pencil", "铅笔草稿质感"),
+                ("manga_dynamic", "漫画张力勾线"),
+                ("keep_hand_drawn", "保留手绘笔触"),
+            ],
+            snap.AiLineStyle,
+            v => session.SetAiLineStyle(v)));
+        var keyBox = new PasswordBox
+        {
+            Header = $"Gemini API Key（当前来源：{snap.AiGeminiKeySource}）",
+            PlaceholderText = "输入新密钥后点击保存",
+        };
         aiPanel.Children.Add(keyBox);
         var keyBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         var saveKey = new Button { Content = "保存密钥" };
-        saveKey.Click += (_, _) => { if (!string.IsNullOrWhiteSpace(keyBox.Password)) session.SaveGeminiApiKey(keyBox.Password.Trim()); };
+        saveKey.Click += (_, _) =>
+        {
+            if (!string.IsNullOrWhiteSpace(keyBox.Password)) session.SaveGeminiApiKey(keyBox.Password.Trim());
+        };
         var delKey = new Button { Content = "删除密钥" };
         delKey.Click += (_, _) => session.DeleteGeminiApiKey();
         var vecBtn = new Button { Content = "当前层矢量化" };
@@ -163,25 +443,12 @@ internal static class StudioSettingsDialog
         keyBtns.Children.Add(delKey);
         keyBtns.Children.Add(vecBtn);
         aiPanel.Children.Add(keyBtns);
-        pivot.Items.Add(new PivotItem { Header = "AI 辅助", Content = aiPanel });
 
-        // Tab 4: Blender 3D Bridge
-        var bPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 8, 0, 0) };
-        var bb = snap.BlenderBridge;
-        bPanel.Children.Add(new TextBlock { Text = $"桥接服务：{(bb.Running ? $"运行中 (:{bb.Port})" : "未启动")}  ·  同步次数：{bb.SyncCount}" });
-        bPanel.Children.Add(new TextBlock { Text = $"Blender：{(bb.BlenderDetected ? bb.BlenderVersion ?? "已检测" : "未检测到")}  ·  插件：{(bb.ExtensionInstalled ? "已安装" : "未安装")}", Opacity = 0.72 });
-        var bBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        var srvBtn = new Button { Content = bb.Running ? "停止服务" : "启动桥接服务" };
-        srvBtn.Click += (_, _) => session.ToggleBridgeServer();
-        var detBtn = new Button { Content = "重新检测" };
-        detBtn.Click += (_, _) => session.RefreshBlenderDetection();
-        var launchBtn = new Button { Content = "启动 Blender" };
-        launchBtn.Click += (_, _) => session.LaunchBlenderWithBridge();
-        bBtns.Children.Add(srvBtn);
-        bBtns.Children.Add(detBtn);
-        bBtns.Children.Add(launchBtn);
-        bPanel.Children.Add(bBtns);
-        var bLayerBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        // Build Tab 4: Blender 3D Bridge (live dynamic status + controls)
+        var blenderPanel = new StackPanel { Spacing = 10 };
+        var blenderDynamicHost = new StackPanel { Spacing = 10 };
+        blenderPanel.Children.Add(blenderDynamicHost);
+        var bLayerBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 4, 0, 0) };
         var splitBtn = new Button { Content = "按深度分层" };
         splitBtn.Click += (_, _) => session.SplitBlenderByDepth();
         var freezeBtn = new Button { Content = "冻结 3D 层" };
@@ -191,159 +458,464 @@ internal static class StudioSettingsDialog
         bLayerBtns.Children.Add(splitBtn);
         bLayerBtns.Children.Add(freezeBtn);
         bLayerBtns.Children.Add(clearBtn);
-        bPanel.Children.Add(bLayerBtns);
-        pivot.Items.Add(new PivotItem { Header = "Blender 桥接", Content = bPanel });
+        blenderPanel.Children.Add(bLayerBtns);
 
-        // Tab 5: Plugins & Updates
-        var puPanel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 8, 0, 0) };
-        puPanel.Children.Add(new TextBlock { Text = $"当前版本：v{snap.Update.CurrentVersion}  ·  状态：{snap.Update.Status}{(snap.Update.LatestVersion is not null ? $"（最新 {snap.Update.LatestVersion}）" : "")}" });
-        var autoCheckSw = new ToggleSwitch { Header = "启动时自动检查更新", IsOn = snap.Update.AutoCheckUpdates };
-        autoCheckSw.Toggled += (_, _) => session.SetAutoCheckUpdates(autoCheckSw.IsOn);
-        puPanel.Children.Add(autoCheckSw);
-        var uBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        var chkBtn = new Button { Content = "检查更新" };
-        chkBtn.Click += (_, _) => session.CheckForUpdates();
-        uBtns.Children.Add(chkBtn);
-        if (snap.Update.Status == "available")
+        string lastBlenderSig = "";
+        void RefreshBlenderDynamic(StudioSnapshot cur, bool force = false)
         {
-            var dlBtn = new Button { Content = "下载更新" };
-            dlBtn.Click += (_, _) => session.DownloadUpdate();
-            uBtns.Children.Add(dlBtn);
+            var bb = cur.BlenderBridge;
+            string sig = $"{bb.Running}|{bb.Port}|{bb.SyncCount}|{bb.BlenderDetected}|{bb.BlenderVersion}|{bb.ExtensionInstalled}";
+            if (!force && sig == lastBlenderSig) return;
+            lastBlenderSig = sig;
+            blenderDynamicHost.Children.Clear();
+
+            var card = CreateCardBorder();
+            var cardStack = new StackPanel { Spacing = 6 };
+            cardStack.Children.Add(new TextBlock
+            {
+                Text = $"桥接服务：{(bb.Running ? $"运行中 (:{bb.Port})" : "未启动")}  ·  同步次数：{bb.SyncCount}",
+                FontWeight = FontWeights.SemiBold,
+                FontSize = 12.5,
+            });
+            cardStack.Children.Add(new TextBlock
+            {
+                Text = $"Blender：{(bb.BlenderDetected ? bb.BlenderVersion ?? "已检测" : "未检测到")}  ·  插件：{(bb.ExtensionInstalled ? "已安装" : "未安装")}",
+                Opacity = 0.74,
+                FontSize = 12,
+                TextWrapping = TextWrapping.Wrap,
+            });
+            var bBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 4, 0, 0) };
+            var srvBtn = new Button { Content = bb.Running ? "停止服务" : "启动桥接服务" };
+            srvBtn.Click += (_, _) => session.ToggleBridgeServer();
+            var detBtn = new Button { Content = "重新检测" };
+            detBtn.Click += (_, _) => session.RefreshBlenderDetection();
+            var launchBtn = new Button { Content = "启动 Blender" };
+            launchBtn.Click += (_, _) => session.LaunchBlenderWithBridge();
+            bBtns.Children.Add(srvBtn);
+            bBtns.Children.Add(detBtn);
+            bBtns.Children.Add(launchBtn);
+            cardStack.Children.Add(bBtns);
+            card.Child = cardStack;
+            blenderDynamicHost.Children.Add(card);
         }
-        else if (snap.Update.Status == "ready_to_install")
+
+        // Build Tab 5: Plugins & Updates
+        var puPanel = new StackPanel { Spacing = 12 };
+
+        var updateCardHost = new Border();
+        var updateDynamicStack = new StackPanel { Spacing = 8 };
+        var updateCardOuter = CreateCardBorder();
+        var updateCardBody = new StackPanel { Spacing = 8 };
+        updateCardBody.Children.Add(updateDynamicStack);
+
+        bool suppressAutoCheck = false;
+        var autoCheckSw = new ToggleSwitch
         {
-            var instBtn = new Button { Content = "安装并重启" };
-            instBtn.Click += (_, _) => session.LaunchDownloadedUpdate();
-            uBtns.Children.Add(instBtn);
-        }
-        puPanel.Children.Add(uBtns);
-        puPanel.Children.Add(new TextBlock { Text = $"已加载插件 ({snap.Plugins.Count})", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 6, 0, 0) });
-        var pBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        var pInstall = new Button { Content = "安装 .saierext…" };
+            Header = "启动时自动检查更新",
+            OnContent = "开启",
+            OffContent = "关闭",
+            IsOn = snap.Update.AutoCheckUpdates,
+        };
+        autoCheckSw.Toggled += (_, _) =>
+        {
+            if (!suppressAutoCheck) session.SetAutoCheckUpdates(autoCheckSw.IsOn);
+        };
+        updateCardBody.Children.Add(autoCheckSw);
+        updateCardOuter.Child = updateCardBody;
+        updateCardHost.Child = updateCardOuter;
+        puPanel.Children.Add(updateCardHost);
+
+        var pluginsHeaderRow = new Grid { Margin = new Thickness(0, 2, 0, 0) };
+        pluginsHeaderRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        pluginsHeaderRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var pluginsTitleText = new TextBlock
+        {
+            Text = $"已加载插件 ({snap.Plugins.Count})",
+            FontWeight = FontWeights.SemiBold,
+            FontSize = 13,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        pluginsHeaderRow.Children.Add(pluginsTitleText);
+        puPanel.Children.Add(pluginsHeaderRow);
+
+        var pActionGrid = new Grid { ColumnSpacing = 8, RowSpacing = 8 };
+        pActionGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        pActionGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        pActionGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        pActionGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        var pInstall = new Button { Content = "安装 .saierext…", HorizontalAlignment = HorizontalAlignment.Stretch };
         pInstall.Click += async (_, _) =>
         {
             string? path = await FileDialogService.PickOpenFileAsync(owner, [".saierext", ".json", ".zip"]);
             if (path is not null) session.InstallPlugin(path);
         };
-        var pReload = new Button { Content = "重载插件" };
+        var pReload = new Button { Content = "重载插件", HorizontalAlignment = HorizontalAlignment.Stretch };
         pReload.Click += (_, _) => session.ReloadPlugins();
-        var pDir = new Button { Content = "打开插件目录" };
+        var pDir = new Button { Content = "打开插件目录", HorizontalAlignment = HorizontalAlignment.Stretch };
         pDir.Click += (_, _) => session.RevealPluginsDir();
-        var pStarter = new Button { Content = "导出模板…" };
+        var pStarter = new Button { Content = "导出模板…", HorizontalAlignment = HorizontalAlignment.Stretch };
         pStarter.Click += async (_, _) =>
         {
             string? path = await FileDialogService.PickSaveFileAsync(owner, "starter-pack", "Saier Extension", ".saierext");
             if (path is not null) session.ExportStarterPlugin(path);
         };
-        pBtns.Children.Add(pInstall);
-        pBtns.Children.Add(pReload);
-        pBtns.Children.Add(pDir);
-        pBtns.Children.Add(pStarter);
-        puPanel.Children.Add(pBtns);
-        if (snap.PluginErrors.Count > 0)
+        Grid.SetRow(pInstall, 0); Grid.SetColumn(pInstall, 0);
+        Grid.SetRow(pReload, 0); Grid.SetColumn(pReload, 1);
+        Grid.SetRow(pDir, 1); Grid.SetColumn(pDir, 0);
+        Grid.SetRow(pStarter, 1); Grid.SetColumn(pStarter, 1);
+        pActionGrid.Children.Add(pInstall);
+        pActionGrid.Children.Add(pReload);
+        pActionGrid.Children.Add(pDir);
+        pActionGrid.Children.Add(pStarter);
+        puPanel.Children.Add(pActionGrid);
+
+        var pluginsDynamicHost = new StackPanel { Spacing = 8 };
+        puPanel.Children.Add(pluginsDynamicHost);
+
+        var componentsDynamicHost = new StackPanel { Spacing = 8, Margin = new Thickness(0, 4, 0, 0) };
+        puPanel.Children.Add(componentsDynamicHost);
+
+        string lastUpdateSig = "";
+        void RefreshUpdateCard(StudioSnapshot cur, bool force = false)
         {
-            var errBox = new StackPanel { Spacing = 2, Margin = new Thickness(0, 2, 0, 4) };
-            errBox.Children.Add(new TextBlock
+            var u = cur.Update;
+            string sig = $"{u.CurrentVersion}|{u.Status}|{u.LatestVersion}|{u.AssetName}|{u.AssetSizeLabel}|{u.DownloadedBytes}|{u.DownloadTotalBytes}|{u.InstallerPath}|{u.ReleaseUrl}|{u.Error}|{u.AutoCheckUpdates}";
+            if (!force && sig == lastUpdateSig) return;
+            lastUpdateSig = sig;
+
+            if (autoCheckSw.IsOn != u.AutoCheckUpdates)
             {
-                Text = $"扩展加载异常 ({snap.PluginErrors.Count})",
-                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                FontSize = 11,
+                suppressAutoCheck = true;
+                autoCheckSw.IsOn = u.AutoCheckUpdates;
+                suppressAutoCheck = false;
+            }
+
+            updateDynamicStack.Children.Clear();
+
+            var topLine = new Grid { ColumnSpacing = 8 };
+            topLine.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            topLine.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            string statusLabel = u.Status switch
+            {
+                "checking" => "正在检查更新…",
+                "up_to_date" => "已是最新版本",
+                "available" => "发现新版本",
+                "downloading" => "正在下载更新…",
+                "verifying" => "正在校验 SHA-256 完整性…",
+                "ready_to_install" => "已下载就绪，可安装",
+                "download_failed" => "下载失败",
+                "failed" => "检查失败",
+                _ => "就绪",
+            };
+
+            var verInfoStack = new StackPanel { Spacing = 2 };
+            verInfoStack.Children.Add(new TextBlock
+            {
+                Text = $"当前版本：v{u.CurrentVersion.TrimStart('v')}",
+                FontWeight = FontWeights.SemiBold,
+                FontSize = 13,
             });
-            foreach (var err in snap.PluginErrors)
+            string detail = !string.IsNullOrWhiteSpace(u.LatestVersion) && u.Status is "available" or "downloading" or "verifying" or "ready_to_install" or "download_failed"
+                ? $"最新 v{u.LatestVersion.TrimStart('v')}{(!string.IsNullOrWhiteSpace(u.AssetSizeLabel) ? $" · {u.AssetSizeLabel}" : "")} · {statusLabel}"
+                : statusLabel;
+            verInfoStack.Children.Add(new TextBlock
             {
-                errBox.Children.Add(new TextBlock
+                Text = detail,
+                Opacity = 0.78,
+                FontSize = 12,
+                TextWrapping = TextWrapping.Wrap,
+            });
+            topLine.Children.Add(verInfoStack);
+
+            bool isDark = ResolveIsDark(cur);
+            Color badgeColor = u.Status switch
+            {
+                "available" or "ready_to_install" => isDark ? Color.FromArgb(255, 74, 222, 128) : Color.FromArgb(255, 22, 163, 74),
+                "downloading" or "verifying" or "checking" => isDark ? Color.FromArgb(255, 96, 165, 250) : Color.FromArgb(255, 37, 99, 235),
+                "failed" or "download_failed" => isDark ? Color.FromArgb(255, 248, 113, 113) : Color.FromArgb(255, 220, 38, 38),
+                _ => isDark ? Color.FromArgb(255, 148, 163, 184) : Color.FromArgb(255, 100, 116, 139),
+            };
+            var statusPill = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(8, 2, 8, 2),
+                VerticalAlignment = VerticalAlignment.Top,
+                Background = new SolidColorBrush(Color.FromArgb(isDark ? (byte)42 : (byte)26, badgeColor.R, badgeColor.G, badgeColor.B)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(isDark ? (byte)80 : (byte)55, badgeColor.R, badgeColor.G, badgeColor.B)),
+                BorderThickness = new Thickness(1),
+                Child = new TextBlock
                 {
-                    Text = $"{err.Path}: {err.Message}",
-                    Opacity = 0.78,
+                    Text = statusLabel,
                     FontSize = 11,
+                    Foreground = new SolidColorBrush(isDark ? badgeColor : DarkenAccent(badgeColor)),
+                },
+            };
+            Grid.SetColumn(statusPill, 1);
+            topLine.Children.Add(statusPill);
+            updateDynamicStack.Children.Add(topLine);
+
+            if (u.Status is "downloading" or "verifying")
+            {
+                var prog = new ProgressBar { HorizontalAlignment = HorizontalAlignment.Stretch };
+                string progText;
+                if (u.Status == "verifying")
+                {
+                    prog.IsIndeterminate = true;
+                    progText = "正在校验 SHA-256 完整性…";
+                }
+                else if (u.DownloadTotalBytes is ulong total && total > 0)
+                {
+                    ulong done = u.DownloadedBytes ?? 0;
+                    prog.IsIndeterminate = false;
+                    prog.Maximum = total;
+                    prog.Value = Math.Min(done, total);
+                    double pct = Math.Min(100.0, done * 100.0 / total);
+                    progText = $"{StudioIcons.FormatByteSize(done)} / {StudioIcons.FormatByteSize(total)} ({pct:F0}%)";
+                }
+                else
+                {
+                    prog.IsIndeterminate = true;
+                    progText = u.DownloadedBytes is ulong doneOnly && doneOnly > 0
+                        ? $"已下载 {StudioIcons.FormatByteSize(doneOnly)}…"
+                        : "正在连接下载源…";
+                }
+                updateDynamicStack.Children.Add(prog);
+                updateDynamicStack.Children.Add(new TextBlock { Text = progText, FontSize = 11, Opacity = 0.72 });
+            }
+
+            if (!string.IsNullOrWhiteSpace(u.Error) && u.Status is "failed" or "download_failed")
+            {
+                updateDynamicStack.Children.Add(new TextBlock
+                {
+                    Text = u.Error,
+                    FontSize = 11.5,
+                    Foreground = LookupBrush("StudioDangerBrush"),
                     TextWrapping = TextWrapping.Wrap,
                 });
             }
-            puPanel.Children.Add(errBox);
-        }
-        foreach (var pl in snap.Plugins)
-        {
-            var capturedPlugin = pl;
-            var row = new StackPanel { Spacing = 4, Margin = new Thickness(0, 2, 0, 4) };
-            var sw = new ToggleSwitch { Header = $"{pl.Name} v{pl.Version} ({(pl.Source == "user_installed" ? "已安装" : "内置")})", IsOn = pl.Enabled };
-            sw.Toggled += (_, _) => session.TogglePluginEnabled(capturedPlugin.Id);
-            row.Children.Add(sw);
-            if (!string.IsNullOrEmpty(pl.Description))
+
+            var btnGrid = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 2, 0, 0) };
+            var chkBtn = new Button
             {
-                row.Children.Add(new TextBlock { Text = pl.Description, Opacity = 0.72, FontSize = 11, TextWrapping = TextWrapping.Wrap });
-            }
-            if (!string.IsNullOrEmpty(pl.Sha256))
+                Content = "检查更新",
+                IsEnabled = u.Status is not ("checking" or "downloading" or "verifying"),
+            };
+            chkBtn.Click += (_, _) => session.CheckForUpdates();
+            btnGrid.Children.Add(chkBtn);
+
+            if (u.Status is "available" or "download_failed" && !string.IsNullOrEmpty(u.AssetName))
             {
-                string shortSha = pl.Sha256.Length > 16 ? $"{pl.Sha256[..16]}…" : pl.Sha256;
-                row.Children.Add(new TextBlock { Text = $"SHA-256: {shortSha}", Opacity = 0.58, FontSize = 10.5 });
-            }
-            if (pl.Capabilities.Count > 0)
-            {
-                row.Children.Add(new TextBlock { Text = $"能力：{string.Join(" · ", pl.Capabilities)}", Opacity = 0.65, FontSize = 10.5 });
-            }
-            if (pl.Actions.Count > 0)
-            {
-                var actRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
-                foreach (var act in pl.Actions)
+                var dlBtn = new Button
                 {
-                    var capturedAction = act;
-                    var actBtn = new Button
-                    {
-                        Content = act.Params.Count > 0 ? $"{act.Label}…" : act.Label,
-                        FontSize = 11,
-                        IsEnabled = pl.Enabled,
-                    };
-                    if (!string.IsNullOrEmpty(act.Description))
-                    {
-                        ToolTipService.SetToolTip(actBtn, act.Description);
-                    }
-                    actBtn.Click += (_, _) =>
-                    {
-                        if (capturedAction.Params.Count == 0)
-                        {
-                            session.RunPluginAction(capturedPlugin.Id, capturedAction.Id);
-                        }
-                        else
-                        {
-                            pendingPluginAction = (capturedPlugin, capturedAction);
-                            dialog?.Hide();
-                        }
-                    };
-                    actRow.Children.Add(actBtn);
-                }
-                row.Children.Add(actRow);
+                    Content = u.Status == "download_failed" ? "重试下载" : "下载更新",
+                    Style = LookupStyle("AccentButtonStyle"),
+                };
+                dlBtn.Click += (_, _) => session.DownloadUpdate();
+                btnGrid.Children.Add(dlBtn);
             }
-            if (pl.Source == "user_installed")
+            else if (u.Status == "ready_to_install")
             {
-                var rm = new Button { Content = "卸载", FontSize = 11 };
-                rm.Click += (_, _) => session.UninstallPlugin(capturedPlugin.Id);
-                row.Children.Add(rm);
+                bool isExe = !string.IsNullOrEmpty(u.InstallerPath) && u.InstallerPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+                string capturedPath = u.InstallerPath ?? "";
+                var instBtn = new Button
+                {
+                    Content = isExe ? "安装并重启" : "打开安装包",
+                    Style = LookupStyle("AccentButtonStyle"),
+                };
+                instBtn.Click += (_, _) =>
+                {
+                    if (onInstallUpdate is not null) onInstallUpdate(capturedPath);
+                    else session.LaunchDownloadedUpdate();
+                    dialog?.Hide();
+                };
+                btnGrid.Children.Add(instBtn);
+
+                if (!string.IsNullOrWhiteSpace(u.InstallerPath))
+                {
+                    var revealBtn = new Button { Content = "打开所在文件夹" };
+                    revealBtn.Click += (_, _) => MainWindow.RevealFileInExplorer(capturedPath);
+                    btnGrid.Children.Add(revealBtn);
+                }
             }
-            puPanel.Children.Add(row);
+
+            updateDynamicStack.Children.Add(btnGrid);
+
+            if (u.Status is "available" or "download_failed" && (!string.IsNullOrEmpty(u.ReleaseUrl) || !string.IsNullOrEmpty(u.LatestVersion)))
+            {
+                var extraRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+                if (!string.IsNullOrEmpty(u.ReleaseUrl))
+                {
+                    string relUrl = u.ReleaseUrl!;
+                    var notesBtn = new Button { Content = "更新日志", FontSize = 11.5, Padding = new Thickness(8, 3, 8, 3) };
+                    notesBtn.Click += (_, _) => AboutDialog.OpenExternalUrl(relUrl);
+                    extraRow.Children.Add(notesBtn);
+                }
+                if (!string.IsNullOrEmpty(u.LatestVersion))
+                {
+                    string skipVer = u.LatestVersion!;
+                    var skipBtn = new Button { Content = "跳过此版本", FontSize = 11.5, Padding = new Thickness(8, 3, 8, 3) };
+                    skipBtn.Click += (_, _) => session.SkipUpdateVersion(skipVer);
+                    extraRow.Children.Add(skipBtn);
+                }
+                updateDynamicStack.Children.Add(extraRow);
+            }
         }
-        if (snap.Components.Count > 0)
+
+        string lastPluginsSig = "";
+        void RefreshPluginsDynamic(StudioSnapshot cur, bool force = false)
         {
-            puPanel.Children.Add(new TextBlock { Text = "按需组件 (FFmpeg / Blender)", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 8, 0, 0) });
+            string sig = string.Join("||", cur.Plugins.Select(p => $"{p.Id}:{p.Version}:{p.Enabled}:{p.Actions.Count}"))
+                + "##ERR:" + string.Join("||", cur.PluginErrors.Select(e => $"{e.Path}:{e.Message}"));
+            if (!force && sig == lastPluginsSig) return;
+            lastPluginsSig = sig;
+            pluginsTitleText.Text = $"已加载插件 ({cur.Plugins.Count})";
+            pluginsDynamicHost.Children.Clear();
+
+            if (cur.PluginErrors.Count > 0)
+            {
+                var errCard = CreateCardBorder();
+                var errBox = new StackPanel { Spacing = 3 };
+                errBox.Children.Add(new TextBlock
+                {
+                    Text = $"扩展加载异常 ({cur.PluginErrors.Count})",
+                    FontWeight = FontWeights.SemiBold,
+                    FontSize = 11.5,
+                    Foreground = LookupBrush("StudioDangerBrush"),
+                });
+                foreach (var err in cur.PluginErrors)
+                {
+                    errBox.Children.Add(new TextBlock
+                    {
+                        Text = $"{err.Path}: {err.Message}",
+                        Opacity = 0.78,
+                        FontSize = 11,
+                        TextWrapping = TextWrapping.Wrap,
+                    });
+                }
+                errCard.Child = errBox;
+                pluginsDynamicHost.Children.Add(errCard);
+            }
+
+            foreach (var pl in cur.Plugins)
+            {
+                var capturedPlugin = pl;
+                var card = CreateCardBorder();
+                var row = new StackPanel { Spacing = 5 };
+                var sw = new ToggleSwitch
+                {
+                    Header = $"{pl.Name} v{pl.Version} ({(pl.Source == "user_installed" ? "已安装" : "内置")})",
+                    IsOn = pl.Enabled,
+                };
+                sw.Toggled += (_, _) => session.TogglePluginEnabled(capturedPlugin.Id);
+                row.Children.Add(sw);
+                if (!string.IsNullOrEmpty(pl.Description))
+                {
+                    row.Children.Add(new TextBlock { Text = pl.Description, Opacity = 0.74, FontSize = 11.5, TextWrapping = TextWrapping.Wrap });
+                }
+                if (!string.IsNullOrEmpty(pl.Sha256))
+                {
+                    string shortSha = pl.Sha256.Length > 16 ? $"{pl.Sha256[..16]}…" : pl.Sha256;
+                    row.Children.Add(new TextBlock { Text = $"SHA-256: {shortSha}", Opacity = 0.58, FontSize = 10.5 });
+                }
+                if (pl.Capabilities.Count > 0)
+                {
+                    row.Children.Add(new TextBlock { Text = $"能力：{string.Join(" · ", pl.Capabilities)}", Opacity = 0.66, FontSize = 10.5, TextWrapping = TextWrapping.Wrap });
+                }
+                if (pl.Actions.Count > 0)
+                {
+                    var actGrid = new Grid { ColumnSpacing = 6, RowSpacing = 6 };
+                    actGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    actGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    for (int i = 0; i < pl.Actions.Count; i++)
+                    {
+                        if (i % 2 == 0) actGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+                        var capturedAction = pl.Actions[i];
+                        var actBtn = new Button
+                        {
+                            Content = capturedAction.Params.Count > 0 ? $"{capturedAction.Label}…" : capturedAction.Label,
+                            FontSize = 11.5,
+                            IsEnabled = pl.Enabled,
+                            HorizontalAlignment = HorizontalAlignment.Stretch,
+                        };
+                        if (!string.IsNullOrEmpty(capturedAction.Description))
+                        {
+                            ToolTipService.SetToolTip(actBtn, capturedAction.Description);
+                        }
+                        actBtn.Click += (_, _) =>
+                        {
+                            if (capturedAction.Params.Count == 0)
+                            {
+                                session.RunPluginAction(capturedPlugin.Id, capturedAction.Id);
+                            }
+                            else
+                            {
+                                pendingPluginAction = (capturedPlugin, capturedAction);
+                                dialog?.Hide();
+                            }
+                        };
+                        Grid.SetRow(actBtn, i / 2);
+                        Grid.SetColumn(actBtn, i % 2);
+                        actGrid.Children.Add(actBtn);
+                    }
+                    row.Children.Add(actGrid);
+                }
+                if (pl.Source == "user_installed")
+                {
+                    var rm = new Button { Content = "卸载", FontSize = 11.5 };
+                    rm.Click += (_, _) => session.UninstallPlugin(capturedPlugin.Id);
+                    row.Children.Add(rm);
+                }
+                card.Child = row;
+                pluginsDynamicHost.Children.Add(card);
+            }
+        }
+
+        string lastComponentsSig = "";
+        void RefreshComponentsDynamic(StudioSnapshot cur, bool force = false)
+        {
+            string sig = string.Join("||", cur.Components.Select(c => $"{c.Id}:{c.State}:{c.Version}:{c.ProgressBytes}:{c.TotalBytes}:{c.Error}:{c.CanRollback}:{c.Managed}"));
+            if (!force && sig == lastComponentsSig) return;
+            lastComponentsSig = sig;
+            componentsDynamicHost.Children.Clear();
+
+            if (cur.Components.Count == 0) return;
+
+            componentsDynamicHost.Children.Add(new TextBlock
+            {
+                Text = "按需组件 (FFmpeg / Blender)",
+                FontWeight = FontWeights.SemiBold,
+                FontSize = 13,
+            });
             var cHeaderBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-            var cRefresh = new Button { Content = "刷新状态", FontSize = 11 };
+            var cRefresh = new Button { Content = "刷新状态", FontSize = 11.5 };
             cRefresh.Click += (_, _) => session.RefreshComponents();
-            var cReveal = new Button { Content = "打开目录", FontSize = 11 };
+            var cReveal = new Button { Content = "打开目录", FontSize = 11.5 };
             cReveal.Click += (_, _) => session.RevealComponentsDir();
             cHeaderBtns.Children.Add(cRefresh);
             cHeaderBtns.Children.Add(cReveal);
-            puPanel.Children.Add(cHeaderBtns);
-            foreach (var comp in snap.Components)
+            componentsDynamicHost.Children.Add(cHeaderBtns);
+
+            foreach (var comp in cur.Components)
             {
-                var cRow = new StackPanel { Spacing = 2 };
-                cRow.Children.Add(new TextBlock { Text = $"{comp.Name} · {comp.State}{(comp.Version is not null ? $" v{comp.Version}" : "")}", FontSize = 12 });
+                var card = CreateCardBorder();
+                var cRow = new StackPanel { Spacing = 4 };
+                cRow.Children.Add(new TextBlock
+                {
+                    Text = $"{comp.Name} · {comp.State}{(comp.Version is not null ? $" v{comp.Version}" : "")}",
+                    FontSize = 12,
+                    FontWeight = FontWeights.SemiBold,
+                });
                 if (comp.ResolvedPath is not null)
-                    cRow.Children.Add(new TextBlock { Text = comp.ResolvedPath, Opacity = 0.65, FontSize = 11 });
+                    cRow.Children.Add(new TextBlock { Text = comp.ResolvedPath, Opacity = 0.66, FontSize = 11, TextWrapping = TextWrapping.Wrap });
                 if (!string.IsNullOrEmpty(comp.Error))
-                    cRow.Children.Add(new TextBlock { Text = comp.Error, Opacity = 0.85, FontSize = 11, TextWrapping = TextWrapping.Wrap });
-                var cBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+                    cRow.Children.Add(new TextBlock { Text = comp.Error, Opacity = 0.88, FontSize = 11, Foreground = LookupBrush("StudioDangerBrush"), TextWrapping = TextWrapping.Wrap });
+
+                var cBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Margin = new Thickness(0, 2, 0, 0) };
                 if (comp.State == "installing")
                 {
-                    var prog = new ProgressBar { Width = 140, VerticalAlignment = VerticalAlignment.Center };
+                    var prog = new ProgressBar { Width = 180, VerticalAlignment = VerticalAlignment.Center };
                     if (comp.ProgressBytes is ulong done && comp.TotalBytes is ulong total && total > 0)
                     {
                         prog.IsIndeterminate = false;
@@ -355,13 +927,13 @@ internal static class StudioSettingsDialog
                         prog.IsIndeterminate = true;
                     }
                     cBtns.Children.Add(prog);
-                    var cancelBtn = new Button { Content = "取消", FontSize = 11 };
+                    var cancelBtn = new Button { Content = "取消", FontSize = 11.5 };
                     cancelBtn.Click += (_, _) => session.CancelComponentJob();
                     cBtns.Children.Add(cancelBtn);
                 }
                 else
                 {
-                    var localBtn = new Button { Content = "安装本地包…", FontSize = 11 };
+                    var localBtn = new Button { Content = "安装本地包…", FontSize = 11.5 };
                     localBtn.Click += async (_, _) =>
                     {
                         string? path = await FileDialogService.PickOpenFileAsync(owner, "*");
@@ -370,40 +942,241 @@ internal static class StudioSettingsDialog
                     cBtns.Children.Add(localBtn);
                     if (comp.CanRollback)
                     {
-                        var rb = new Button { Content = "回滚", FontSize = 11 };
+                        var rb = new Button { Content = "回滚", FontSize = 11.5 };
                         rb.Click += (_, _) => session.RollbackComponent(comp.Id);
                         cBtns.Children.Add(rb);
                     }
                     if (comp.Managed)
                     {
-                        var un = new Button { Content = "卸载", FontSize = 11 };
+                        var un = new Button { Content = "卸载", FontSize = 11.5 };
                         un.Click += (_, _) => session.UninstallComponent(comp.Id);
                         cBtns.Children.Add(un);
                     }
                 }
                 if (cBtns.Children.Count > 0) cRow.Children.Add(cBtns);
-                puPanel.Children.Add(cRow);
+                card.Child = cRow;
+                componentsDynamicHost.Children.Add(card);
             }
         }
-        pivot.Items.Add(new PivotItem { Header = "插件与更新", Content = new ScrollViewer { MaxHeight = 460, Content = puPanel } });
+
+        // Section dictionary
+        var sectionContents = new Dictionary<string, FrameworkElement>
+        {
+            ["input_layout"] = inputPanel,
+            ["color"] = colorPanel,
+            ["ai"] = aiPanel,
+            ["blender"] = blenderPanel,
+            ["plugins_updates"] = puPanel,
+        };
+
+        // Sidebar item refs for live selection & theme/update-dot updates
+        var navButtons = new Dictionary<string, (Button Btn, Border Pill, ContentPresenter IconHost, Ellipse? UpdateDot)>();
+
+        void RebuildSidebar(bool isDark)
+        {
+            sidebarList.Children.Clear();
+            navButtons.Clear();
+
+            foreach (var cat in Categories)
+            {
+                Color accent = isDark ? cat.DarkAccent : cat.LightAccent;
+                var pill = new Border
+                {
+                    Width = 3,
+                    Height = 16,
+                    CornerRadius = new CornerRadius(1.5),
+                    Background = new SolidColorBrush(accent),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Opacity = activeSection == cat.Id ? 1.0 : 0.0,
+                };
+                var iconHost = new ContentPresenter
+                {
+                    Content = CreateCategoryBadge(cat, isDark, 24),
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                var label = new TextBlock
+                {
+                    Text = cat.Title,
+                    FontSize = 12.5,
+                    FontWeight = activeSection == cat.Id ? FontWeights.SemiBold : FontWeights.Normal,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+
+                var row = new Grid { ColumnSpacing = 8 };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                Grid.SetColumn(pill, 0);
+                Grid.SetColumn(iconHost, 1);
+                Grid.SetColumn(label, 2);
+                row.Children.Add(pill);
+                row.Children.Add(iconHost);
+                row.Children.Add(label);
+
+                Ellipse? dot = null;
+                if (cat.Id == "plugins_updates")
+                {
+                    dot = new Ellipse
+                    {
+                        Width = 7,
+                        Height = 7,
+                        Fill = new SolidColorBrush(accent),
+                        VerticalAlignment = VerticalAlignment.Center,
+                        Margin = new Thickness(0, 0, 2, 0),
+                        Visibility = HasActiveUpdateBadge(liveSnap.Update.Status) ? Visibility.Visible : Visibility.Collapsed,
+                    };
+                    Grid.SetColumn(dot, 3);
+                    row.Children.Add(dot);
+                }
+
+                var btn = new Button
+                {
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                    Padding = new Thickness(6, 7, 8, 7),
+                    CornerRadius = new CornerRadius(6),
+                    BorderThickness = new Thickness(0),
+                    Background = activeSection == cat.Id
+                        ? LookupBrush("StudioTileActiveBg")
+                        : new SolidColorBrush(Colors.Transparent),
+                    Content = row,
+                };
+                string capturedId = cat.Id;
+                btn.Click += (_, _) => SelectSection(capturedId);
+                sidebarList.Children.Add(btn);
+                navButtons[cat.Id] = (btn, pill, iconHost, dot);
+            }
+        }
+
+        void SelectSection(string id)
+        {
+            activeSection = id;
+            bool isDark = ResolveIsDark(liveSnap);
+            var cat = Categories.FirstOrDefault(c => c.Id == id) ?? Categories[0];
+
+            headerIconHost.Content = CreateCategoryBadge(cat, isDark, 28);
+            headerTitle.Text = cat.Title;
+            headerSubtitle.Text = cat.Subtitle;
+            sectionHost.Child = sectionContents[cat.Id];
+            contentScroll.ChangeView(null, 0, null, disableAnimation: true);
+
+            foreach (var c in Categories)
+            {
+                if (!navButtons.TryGetValue(c.Id, out var ui)) continue;
+                bool active = c.Id == cat.Id;
+                ui.Pill.Opacity = active ? 1.0 : 0.0;
+                ui.Btn.Background = active
+                    ? LookupBrush("StudioTileActiveBg")
+                    : new SolidColorBrush(Colors.Transparent);
+                if (ui.Btn.Content is Grid g && g.Children.Count > 2 && g.Children[2] is TextBlock tb)
+                {
+                    tb.FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
+                }
+            }
+        }
+
+        // Initial render
+        RefreshBlenderDynamic(liveSnap, force: true);
+        RefreshUpdateCard(liveSnap, force: true);
+        RefreshPluginsDynamic(liveSnap, force: true);
+        RefreshComponentsDynamic(liveSnap, force: true);
+        RebuildSidebar(lastRenderedDark);
+        SelectSection(activeSection);
 
         dialog = new ContentDialog
         {
             XamlRoot = xamlRoot,
             Title = "工作室设置与扩展",
-            Content = pivot,
+            Content = rootGrid,
             CloseButtonText = "关闭",
         };
-        await dialog.ShowAsync();
+        dialog.Resources["ContentDialogMaxWidth"] = 780.0;
+        dialog.Resources["ContentDialogMinWidth"] = 680.0;
+
+        void OnStateChanged(StudioSnapshot next)
+        {
+            if (isClosed) return;
+            liveSnap = next;
+            bool isDark = ResolveIsDark(next);
+            if (isDark != lastRenderedDark)
+            {
+                lastRenderedDark = isDark;
+                RebuildSidebar(isDark);
+                var cat = Categories.FirstOrDefault(c => c.Id == activeSection) ?? Categories[0];
+                headerIconHost.Content = CreateCategoryBadge(cat, isDark, 28);
+                RefreshUpdateCard(next, force: true);
+            }
+            else
+            {
+                RefreshUpdateCard(next);
+            }
+            if (navButtons.TryGetValue("plugins_updates", out var pui) && pui.UpdateDot is not null)
+            {
+                pui.UpdateDot.Visibility = HasActiveUpdateBadge(next.Update.Status) ? Visibility.Visible : Visibility.Collapsed;
+            }
+            RefreshBlenderDynamic(next);
+            RefreshPluginsDynamic(next);
+            RefreshComponentsDynamic(next);
+        }
+
+        session.StateChanged += OnStateChanged;
+        try
+        {
+            await dialog.ShowAsync();
+        }
+        finally
+        {
+            isClosed = true;
+            session.StateChanged -= OnStateChanged;
+        }
+
         if (pendingPluginAction is { } pa)
         {
             await PluginActionDialog.ShowAsync(xamlRoot, pa.Plugin, pa.Action, session);
         }
         else if (openGuide && isSystemLight is not null)
         {
-            await WorkspaceOnboardingDialog.ShowAsync(owner, xamlRoot, snap, session, isSystemLight);
+            await WorkspaceOnboardingDialog.ShowAsync(owner, xamlRoot, liveSnap, session, isSystemLight);
         }
     }
+
+    private static bool HasActiveUpdateBadge(string status) =>
+        status is "available" or "ready_to_install" or "downloading" or "verifying";
+
+    private static FrameworkElement CreateCategoryBadge(CategorySpec cat, bool isDark, double badgeSize)
+    {
+        Color accent = isDark ? cat.DarkAccent : cat.LightAccent;
+        if (!string.IsNullOrEmpty(cat.VectorIconKey))
+        {
+            return StudioIcons.CreateFluentVectorBadge(cat.VectorIconKey, accent, isDark, badgeSize, badgeSize * 0.56, badgeSize >= 28 ? 7 : 6);
+        }
+        return StudioIcons.CreateFluentGlyphBadge(cat.GlyphIcon ?? "\uE713", accent, isDark, badgeSize, badgeSize * 0.52, badgeSize >= 28 ? 7 : 6);
+    }
+
+    private static Color DarkenAccent(Color c) => Color.FromArgb(
+        c.A,
+        (byte)Math.Clamp((int)(c.R * 0.84), 0, 255),
+        (byte)Math.Clamp((int)(c.G * 0.84), 0, 255),
+        (byte)Math.Clamp((int)(c.B * 0.84), 0, 255));
+
+    private static Border CreateCardBorder() => new()
+    {
+        Background = LookupBrush("StudioCardBg"),
+        BorderBrush = LookupBrush("StudioBorderBrush"),
+        BorderThickness = new Thickness(1),
+        CornerRadius = new CornerRadius(8),
+        Padding = new Thickness(12),
+    };
+
+    private static Brush LookupBrush(string key) =>
+        Application.Current.Resources.TryGetValue(key, out object? obj) && obj is Brush b
+            ? b
+            : new SolidColorBrush(Colors.Transparent);
+
+    private static Style? LookupStyle(string key) =>
+        Application.Current.Resources.TryGetValue(key, out object? obj) && obj is Style s ? s : null;
 
     private static string DetectPressureCurvePreset(List<float[]> pts)
     {
@@ -424,9 +1197,9 @@ internal static class StudioSettingsDialog
     private static Grid MakeComboRow(string label, string[] options, string current, Action<string> onSelect)
     {
         var grid = new Grid { ColumnSpacing = 12 };
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(120) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(116) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        grid.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center, FontSize = 12 });
+        grid.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center, FontSize = 12.5 });
         var combo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
         foreach (string opt in options) combo.Items.Add(opt);
         if (options.Contains(current))
@@ -447,22 +1220,26 @@ internal static class StudioSettingsDialog
         {
             combo.SelectedItem = options.FirstOrDefault();
         }
-        bool armed = true;
         combo.SelectionChanged += (_, _) =>
         {
-            if (armed && combo.SelectedItem is string s) onSelect(s);
+            if (combo.SelectedItem is string s) onSelect(s);
         };
         Grid.SetColumn(combo, 1);
         grid.Children.Add(combo);
         return grid;
     }
 
-    private static Grid MakeLabeledComboRow(string label, (string Id, string Label)[] options, string currentId, Action<string> onSelect)
+    private static Grid MakeLabeledComboRow(
+        string label,
+        (string Id, string Label)[] options,
+        string currentId,
+        Action<string> onSelect,
+        string? emptyPlaceholder = null)
     {
         var grid = new Grid { ColumnSpacing = 12 };
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(120) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(116) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        grid.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center, FontSize = 12 });
+        grid.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center, FontSize = 12.5 });
         var combo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
         int selectedIdx = -1;
         for (int i = 0; i < options.Length; i++)
@@ -473,7 +1250,19 @@ internal static class StudioSettingsDialog
                 selectedIdx = i;
             }
         }
-        combo.SelectedIndex = selectedIdx >= 0 ? selectedIdx : 0;
+        if (selectedIdx >= 0)
+        {
+            combo.SelectedIndex = selectedIdx;
+        }
+        else if (emptyPlaceholder is not null)
+        {
+            combo.PlaceholderText = emptyPlaceholder;
+            combo.SelectedIndex = -1;
+        }
+        else
+        {
+            combo.SelectedIndex = 0;
+        }
         combo.SelectionChanged += (_, _) =>
         {
             if (combo.SelectedItem is ComboBoxItem item && item.Tag is string id) onSelect(id);

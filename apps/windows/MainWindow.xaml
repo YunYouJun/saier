@@ -1185,6 +1185,7 @@
                     x:Name="ContextInfoBar"
                     VerticalAlignment="Top"
                     HorizontalAlignment="Center"
+                    MaxWidth="640"
                     Margin="12,10,12,0"
                     IsOpen="False"
                     IsClosable="True"

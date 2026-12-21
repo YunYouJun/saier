@@ -18,6 +18,7 @@ public sealed class StudioDockPanel : Grid
     private readonly Border _chromeBorder;
     private readonly Grid _rootGrid;
     private readonly CursorSurface _headerBar;
+    private readonly ContentPresenter _headerIconHost;
     private readonly TextBlock _titleText;
     private readonly FontIcon _collapseIcon;
     private readonly FontIcon _floatIcon;
@@ -148,6 +149,13 @@ public sealed class StudioDockPanel : Grid
             Opacity = 0.42,
             VerticalAlignment = VerticalAlignment.Center,
         });
+        _headerIconHost = new ContentPresenter
+        {
+            Visibility = Visibility.Collapsed,
+            VerticalAlignment = VerticalAlignment.Center,
+            IsHitTestVisible = false,
+        };
+        titleStack.Children.Add(_headerIconHost);
         _titleText = new TextBlock
         {
             FontSize = 11.5,
@@ -248,6 +256,20 @@ public sealed class StudioDockPanel : Grid
     public void SetDragCoordinateSpace(UIElement space) => _dragCoordSpace = space;
 
     public Point DragOffsetInPanel => _dragOffsetInPanel;
+
+    public void SetFluentIconStyle(bool colored, bool isDark)
+    {
+        if (colored && !string.IsNullOrWhiteSpace(_panelId))
+        {
+            _headerIconHost.Content = StudioIcons.CreatePanelBadge(_panelId, isDark, 16);
+            _headerIconHost.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            _headerIconHost.Content = null;
+            _headerIconHost.Visibility = Visibility.Collapsed;
+        }
+    }
 
     private static Button CreateMicroButton(UIElement content, string tooltip)
     {

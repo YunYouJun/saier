@@ -64,15 +64,35 @@ internal static class StudioIcons
 
     public static FrameworkElement CreateToolIcon(string iconKey, double size = 15, Brush? ink = null, bool flipHorizontal = false)
     {
-        string key = iconKey.Trim().ToLowerInvariant() switch
-        {
-            "gpen" => "pen",
-            "binary" => "binary_pen",
-            "vector_menu" => "vector",
-            "sidebar_right" => "sidebar_left",
-            var k => k,
-        };
+        return CreateToolIconCore(iconKey, size, ink ?? LookupPrimaryInk(), ink ?? LookupPrimaryInk(), 0.22, flipHorizontal);
+    }
 
+    public static FrameworkElement CreateToolIcon(string iconKey, double size, bool colored, bool isDark, bool flipHorizontal = false)
+    {
+        if (!colored)
+        {
+            return CreateToolIcon(iconKey, size, ink: null, flipHorizontal: flipHorizontal);
+        }
+        Color accent = ResolveIconKeyAccent(iconKey, isDark);
+        Color primary = isDark ? accent : DarkenForLightInk(accent);
+        return CreateToolIconCore(
+            iconKey,
+            size,
+            new SolidColorBrush(accent),
+            new SolidColorBrush(primary),
+            isDark ? 0.36 : 0.28,
+            flipHorizontal);
+    }
+
+    private static FrameworkElement CreateToolIconCore(
+        string iconKey,
+        double size,
+        Brush duotoneBrush,
+        Brush primaryBrush,
+        double duotoneOpacity,
+        bool flipHorizontal)
+    {
+        string key = NormalizeIconKey(iconKey);
         if (!Icons.TryGetValue(key, out var data))
         {
             data = Icons["pen"];
@@ -82,7 +102,6 @@ internal static class StudioIcons
         double scale = size / 256.0;
         double flipWidth = flip ? size : 0.0;
 
-        Brush fill = ink ?? LookupPrimaryInk();
         var host = new Grid
         {
             Width = size,
@@ -97,8 +116,8 @@ internal static class StudioIcons
             host.Children.Add(new Microsoft.UI.Xaml.Shapes.Path
             {
                 Data = ParseNormalizedPath(data.DuotoneFill, scale, flipWidth),
-                Fill = fill,
-                Opacity = 0.22,
+                Fill = duotoneBrush,
+                Opacity = duotoneOpacity,
                 IsHitTestVisible = false,
             });
         }
@@ -106,11 +125,160 @@ internal static class StudioIcons
         host.Children.Add(new Microsoft.UI.Xaml.Shapes.Path
         {
             Data = ParseNormalizedPath(data.PrimaryPath, scale, flipWidth),
-            Fill = fill,
+            Fill = primaryBrush,
             IsHitTestVisible = false,
         });
 
         return host;
+    }
+
+    private static string NormalizeIconKey(string iconKey) =>
+        iconKey.Trim().ToLowerInvariant() switch
+        {
+            "gpen" => "pen",
+            "binary" => "binary_pen",
+            "vector_menu" => "vector",
+            "sidebar_right" => "sidebar_left",
+            var k => k,
+        };
+
+    public static Color ResolveIconKeyAccent(string iconKey, bool isDark) =>
+        NormalizeIconKey(iconKey) switch
+        {
+            "pen" or "vector" or "selection_pen" =>
+                isDark ? Color.FromArgb(255, 96, 165, 250) : Color.FromArgb(255, 37, 99, 235),
+            "pencil" or "charcoal" =>
+                isDark ? Color.FromArgb(255, 251, 191, 36) : Color.FromArgb(255, 217, 119, 6),
+            "marker" or "lasso_fill" or "layer_merge" =>
+                isDark ? Color.FromArgb(255, 129, 140, 248) : Color.FromArgb(255, 79, 70, 229),
+            "watercolor" or "flood_fill" =>
+                isDark ? Color.FromArgb(255, 56, 189, 248) : Color.FromArgb(255, 2, 132, 199),
+            "airbrush" or "gradient" or "magic_wand" or "liquify" or "chalk" or "color_wheel" =>
+                isDark ? Color.FromArgb(255, 192, 132, 252) : Color.FromArgb(255, 147, 51, 234),
+            "smudge" or "blur" or "eyedropper" or "focus" =>
+                isDark ? Color.FromArgb(255, 45, 212, 191) : Color.FromArgb(255, 13, 148, 136),
+            "eraser" or "selection_eraser" or "crayon" or "layer_delete" =>
+                isDark ? Color.FromArgb(255, 244, 114, 182) : Color.FromArgb(255, 219, 39, 119),
+            "layer_add" or "foliage" =>
+                isDark ? Color.FromArgb(255, 74, 222, 128) : Color.FromArgb(255, 22, 163, 74),
+            "layer_group" or "oil" or "gouache" or "bristle" =>
+                isDark ? Color.FromArgb(255, 251, 146, 60) : Color.FromArgb(255, 234, 88, 12),
+            "layer_dup" or "color_sliders" or "color_swatches" =>
+                isDark ? Color.FromArgb(255, 34, 211, 238) : Color.FromArgb(255, 8, 145, 178),
+            "select_rect" or "select_ellipse" or "select_lasso" or "binary_pen" or "knife" or "dry_ink" or "text" or "sidebar_left" =>
+                isDark ? Color.FromArgb(255, 148, 163, 184) : Color.FromArgb(255, 71, 85, 105),
+            _ => isDark ? Color.FromArgb(255, 96, 165, 250) : Color.FromArgb(255, 37, 99, 235),
+        };
+
+    private static Color DarkenForLightInk(Color c) => Color.FromArgb(
+        c.A,
+        (byte)Math.Clamp((int)(c.R * 0.84), 0, 255),
+        (byte)Math.Clamp((int)(c.G * 0.84), 0, 255),
+        (byte)Math.Clamp((int)(c.B * 0.84), 0, 255));
+
+    public static Border CreateFluentVectorBadge(
+        string iconKey,
+        Color accent,
+        bool isDark,
+        double badgeSize = 24,
+        double iconSize = 13.5,
+        double cornerRadius = 6)
+    {
+        Color primary = isDark ? accent : DarkenForLightInk(accent);
+        return CreateFluentBadgeFrame(
+            accent,
+            isDark,
+            badgeSize,
+            cornerRadius,
+            CreateToolIconCore(
+                iconKey,
+                iconSize,
+                new SolidColorBrush(accent),
+                new SolidColorBrush(primary),
+                isDark ? 0.34 : 0.26,
+                flipHorizontal: false));
+    }
+
+    public static Border CreateFluentGlyphBadge(
+        string glyph,
+        Color accent,
+        bool isDark,
+        double badgeSize = 24,
+        double fontSize = 12.5,
+        double cornerRadius = 6)
+    {
+        Color primary = isDark ? accent : DarkenForLightInk(accent);
+        return CreateFluentBadgeFrame(
+            accent,
+            isDark,
+            badgeSize,
+            cornerRadius,
+            new FontIcon
+            {
+                Glyph = glyph,
+                FontSize = fontSize,
+                Foreground = new SolidColorBrush(primary),
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                IsHitTestVisible = false,
+            });
+    }
+
+    private static Border CreateFluentBadgeFrame(Color accent, bool isDark, double badgeSize, double cornerRadius, UIElement child)
+    {
+        var bg = new LinearGradientBrush
+        {
+            StartPoint = new Point(0, 0),
+            EndPoint = new Point(0, 1),
+        };
+        bg.GradientStops.Add(new GradientStop
+        {
+            Color = Color.FromArgb(isDark ? (byte)48 : (byte)36, accent.R, accent.G, accent.B),
+            Offset = 0,
+        });
+        bg.GradientStops.Add(new GradientStop
+        {
+            Color = Color.FromArgb(isDark ? (byte)26 : (byte)18, accent.R, accent.G, accent.B),
+            Offset = 1,
+        });
+        return new Border
+        {
+            Width = badgeSize,
+            Height = badgeSize,
+            CornerRadius = new CornerRadius(cornerRadius),
+            Background = bg,
+            BorderBrush = new SolidColorBrush(Color.FromArgb(isDark ? (byte)82 : (byte)54, accent.R, accent.G, accent.B)),
+            BorderThickness = new Thickness(1),
+            Child = child,
+            IsHitTestVisible = false,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Center,
+        };
+    }
+
+    public static Border CreatePanelBadge(string panelId, bool isDark, double badgeSize = 17)
+    {
+        (string iconKey, Color accent) = panelId.Trim().ToLowerInvariant() switch
+        {
+            "color_wheel" => ("color_wheel", isDark ? Color.FromArgb(255, 192, 132, 252) : Color.FromArgb(255, 147, 51, 234)),
+            "brush_props" => ("pen", isDark ? Color.FromArgb(255, 96, 165, 250) : Color.FromArgb(255, 37, 99, 235)),
+            "navigator" => ("focus", isDark ? Color.FromArgb(255, 45, 212, 191) : Color.FromArgb(255, 13, 148, 136)),
+            "layers" => ("layer_merge", isDark ? Color.FromArgb(255, 129, 140, 248) : Color.FromArgb(255, 79, 70, 229)),
+            _ => ("pen", isDark ? Color.FromArgb(255, 96, 165, 250) : Color.FromArgb(255, 37, 99, 235)),
+        };
+        double iconSize = Math.Max(9.5, badgeSize - 6.0);
+        return CreateFluentVectorBadge(iconKey, accent, isDark, badgeSize, iconSize, cornerRadius: 4.5);
+    }
+
+    public static string FormatByteSize(ulong bytes)
+    {
+        const double KB = 1024.0;
+        const double MB = KB * 1024.0;
+        const double GB = MB * 1024.0;
+        if (bytes >= GB) return $"{bytes / GB:F2} GB";
+        if (bytes >= MB) return $"{bytes / MB:F1} MB";
+        if (bytes >= KB) return $"{bytes / KB:F0} KB";
+        return $"{bytes} B";
     }
 
     public static Color ResolveBrushFamilyAccent(string family, bool isDark) =>

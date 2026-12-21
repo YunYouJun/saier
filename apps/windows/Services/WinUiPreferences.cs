@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using SaierWin.Models;
 
 namespace SaierWin.Services;
 
@@ -35,7 +36,7 @@ internal sealed class WinUiPreferences
             string path = ResolveFilePath();
             if (!File.Exists(path)) return new WinUiPreferences();
             string json = File.ReadAllText(path);
-            var prefs = JsonSerializer.Deserialize<WinUiPreferences>(json) ?? new WinUiPreferences();
+            var prefs = JsonSerializer.Deserialize(json, SaierJsonContext.Default.WinUiPreferences) ?? new WinUiPreferences();
             prefs.DockedPanelHeights ??= [];
             return prefs;
         }
@@ -55,7 +56,7 @@ internal sealed class WinUiPreferences
             {
                 Directory.CreateDirectory(dir);
             }
-            string json = JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
+            string json = JsonSerializer.Serialize(this, SaierIndentedJsonContext.Default.WinUiPreferences);
             File.WriteAllText(path, json);
         }
         catch

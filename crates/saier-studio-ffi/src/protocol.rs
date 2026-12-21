@@ -6221,17 +6221,19 @@ mod tests {
         );
 
         let mut checked_cmds = 0usize;
-        let mut cursor = session_src.as_str();
-        while let Some(pos) = cursor.find("type = \"") {
-            let after = &cursor[pos + "type = \"".len()..];
-            let end = after.find('"').expect("closing quote for type literal");
-            let cmd_name = &after[..end];
-            assert!(
-                valid_cmds.contains(cmd_name),
-                "StudioSession.cs emits unknown command type: {cmd_name}"
-            );
-            checked_cmds += 1;
-            cursor = &after[end + 1..];
+        for prefix in ["Send(\"", "SendCommand(\""] {
+            let mut cursor = session_src.as_str();
+            while let Some(pos) = cursor.find(prefix) {
+                let after = &cursor[pos + prefix.len()..];
+                let end = after.find('"').expect("closing quote for command literal");
+                let cmd_name = &after[..end];
+                assert!(
+                    valid_cmds.contains(cmd_name),
+                    "StudioSession.cs emits unknown command type: {cmd_name}"
+                );
+                checked_cmds += 1;
+                cursor = &after[end + 1..];
+            }
         }
         assert!(
             checked_cmds > 150,

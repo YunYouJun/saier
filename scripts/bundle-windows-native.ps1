@@ -5,6 +5,7 @@ param(
     [switch]$Zip,
     [switch]$Installer,
     [switch]$SelfContained,
+    [switch]$NoTrim,
     [switch]$Offline,
     [switch]$CanonicalName,
     [switch]$PrepareSigning,
@@ -39,6 +40,9 @@ try {
         }
     }
 
+    $rawOutDir = Join-Path $RepoRoot "apps\windows\bin\x64\$Config\net10.0-windows10.0.19041.0\win-x64"
+    $publishDir = Join-Path $rawOutDir 'publish'
+
     if (-not $NoBuild) {
         $env:SAIER_STUDIO_VERSION = $Version
         $cargoArgs = @('build', '-p', 'saier-studio-ffi')
@@ -52,15 +56,19 @@ try {
         }
 
         $verCore = ($Version -split '[-+]')[0]
+        $useTrim = $Release -and $SelfContained -and (-not $NoTrim)
         $dotnetArgs = @(
-            'build',
+            'publish',
             'apps/windows/SaierWin.csproj',
             '-c', $Config,
+            '-r', 'win-x64',
             '-p:Platform=x64',
-            "-p:Version=$verCore"
+            "-p:Version=$verCore",
+            "-p:SelfContained=$($SelfContained.IsPresent.ToString().ToLowerInvariant())",
+            '-o', $publishDir
         )
-        if ($SelfContained) {
-            $dotnetArgs += '-p:SelfContained=true'
+        if ($useTrim) {
+            $dotnetArgs += '-p:PublishTrimmed=true'
         }
         if ($Offline) {
             $localNuget = Join-Path $env:USERPROFILE '.nuget\packages'
@@ -69,14 +77,26 @@ try {
             }
             $dotnetArgs += @('--source', $localNuget)
         }
-        Write-Host "Building SaierWin WinUI 3 ($Config, SelfContained=$SelfContained)..."
+        Write-Host "Publishing SaierWin WinUI 3 ($Config, SelfContained=$SelfContained, Trimmed=$useTrim)..."
         & dotnet @dotnetArgs
         if ($LASTEXITCODE -ne 0) {
-            throw "dotnet build failed with exit code $LASTEXITCODE"
+            throw "dotnet publish failed with exit code $LASTEXITCODE"
+        }
+
+        foreach ($xamlAsset in @('SaierWin.pri', 'MainWindow.xbf')) {
+            $pubAsset = Join-Path $publishDir $xamlAsset
+            if (-not (Test-Path -LiteralPath $pubAsset -PathType Leaf)) {
+                $parentAsset = Join-Path $rawOutDir $xamlAsset
+                if (Test-Path -LiteralPath $parentAsset -PathType Leaf) {
+                    Copy-Item -LiteralPath $parentAsset -Destination $pubAsset -Force
+                } else {
+                    throw "Required WinUI 3 asset missing from publish output and build dir: $xamlAsset"
+                }
+            }
         }
     }
 
-    $buildOutDir = Join-Path $RepoRoot "apps\windows\bin\x64\$Config\net10.0-windows10.0.19041.0\win-x64"
+    $buildOutDir = $publishDir
     $exePath = Join-Path $buildOutDir 'SaierWin.exe'
     $appDll = Join-Path $buildOutDir 'SaierWin.dll'
     $ffiDll = Join-Path $buildOutDir 'saier_studio_ffi.dll'
@@ -141,6 +161,32 @@ try {
             }
         }
 
+        if ($Release) {
+            Get-ChildItem -LiteralPath $stageDir -Recurse -File -Filter '*.pdb' -ErrorAction SilentlyContinue |
+                Remove-Item -Force -ErrorAction SilentlyContinue
+            foreach ($diagPattern in @('createdump.exe', 'mscordaccore*.dll', 'mscordbi.dll', 'Microsoft.DiaSymReader.Native.amd64.dll')) {
+                Get-ChildItem -LiteralPath $stageDir -File -Filter $diagPattern -ErrorAction SilentlyContinue |
+                    Remove-Item -Force -ErrorAction SilentlyContinue
+            }
+
+            $keptLocales = @('en-US', 'en', 'zh-CN', 'zh-Hans')
+            Get-ChildItem -LiteralPath $stageDir -Directory | ForEach-Object {
+                if ($_.Name -match '^[a-z]{2,3}(-[A-Za-z0-9]+)+$' -and ($keptLocales -notcontains $_.Name)) {
+                    Remove-Item -LiteralPath $_.FullName -Recurse -Force
+                }
+            }
+
+            $dupIco = Join-Path $stageDir 'Assets\AppIcon.ico'
+            if (Test-Path -LiteralPath $dupIco -PathType Leaf) {
+                Remove-Item -LiteralPath $dupIco -Force
+            }
+            $assetsDir = Join-Path $stageDir 'Assets'
+            if ((Test-Path -LiteralPath $assetsDir -PathType Container) -and
+                ((Get-ChildItem -LiteralPath $assetsDir -Force | Measure-Object).Count -eq 0)) {
+                Remove-Item -LiteralPath $assetsDir -Force
+            }
+        }
+
         $runtimeNote = if ($SelfContained) {
             'Self-contained build: includes .NET Runtime and Windows App SDK (no prerequisites required).'
         } else {
@@ -168,7 +214,24 @@ try {
         if (Test-Path $zipOut) {
             Remove-Item -Force $zipOut
         }
-        Compress-Archive -Path "$stageDir\*" -DestinationPath $zipOut
+        $sevenZip = Get-Command '7z.exe', '7z' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
+        if (-not $sevenZip -and (Test-Path 'C:\Program Files\7-Zip\7z.exe')) {
+            $sevenZip = 'C:\Program Files\7-Zip\7z.exe'
+        }
+        if ($sevenZip) {
+            & $sevenZip 'a' '-tzip' '-mx=9' $zipOut "$stageDir\*" | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                throw "7z failed to create Windows zip archive at $zipOut (exit code $LASTEXITCODE)"
+            }
+        } else {
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [System.IO.Compression.ZipFile]::CreateFromDirectory(
+                $stageDir,
+                $zipOut,
+                [System.IO.Compression.CompressionLevel]::SmallestSize,
+                $false
+            )
+        }
         if (-not (Test-Path $zipOut)) {
             throw "Failed to create Windows zip archive at $zipOut"
         }

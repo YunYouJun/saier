@@ -1,0 +1,14 @@
+using System.Text.Json.Serialization;
+using SaierWin.Services;
+
+namespace SaierWin.Models;
+
+[JsonSourceGenerationOptions(WriteIndented = false)]
+[JsonSerializable(typeof(StudioSnapshot))]
+[JsonSerializable(typeof(SelectionOverlayDto))]
+[JsonSerializable(typeof(WinUiPreferences))]
+internal sealed partial class SaierJsonContext : JsonSerializerContext;
+
+[JsonSourceGenerationOptions(WriteIndented = true)]
+[JsonSerializable(typeof(WinUiPreferences))]
+internal sealed partial class SaierIndentedJsonContext : JsonSerializerContext;

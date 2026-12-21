@@ -33,7 +33,10 @@ try {
             '-p:Platform=x64'
         )
         $localNuget = Join-Path $env:USERPROFILE '.nuget\packages'
-        if ((Test-Path (Join-Path $localNuget 'microsoft.windowsappsdk')) -and (Test-Path (Join-Path $localNuget 'microsoft.windows.sdk.buildtools'))) {
+        if ((Test-Path (Join-Path $localNuget 'microsoft.windowsappsdk.winui')) -and
+            (Test-Path (Join-Path $localNuget 'microsoft.windowsappsdk.dwrite')) -and
+            (Test-Path (Join-Path $localNuget 'microsoft.windowsappsdk.runtime')) -and
+            (Test-Path (Join-Path $localNuget 'microsoft.windows.sdk.buildtools'))) {
             $dotnetArgs += @('--source', $localNuget)
         }
         Write-Host "Building SaierWin ($Config)..."

@@ -4,6 +4,7 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:controls="using:SaierWin.Controls"
+    xmlns:local="using:SaierWin"
     Title="云绘 · Saier Studio">
     <Grid x:Name="RootGrid" Background="{ThemeResource StudioPanelBg}" PreviewKeyDown="OnRootPreviewKeyDown" KeyDown="OnRootKeyDown" KeyUp="OnRootKeyUp">
         <Grid.RowDefinitions>
@@ -1564,12 +1565,12 @@
                                             <TransitionCollection />
                                         </ListView.ItemContainerTransitions>
                                         <ListView.ItemTemplate>
-                                            <DataTemplate>
+                                            <DataTemplate x:DataType="local:LayerRowViewModel">
                                                 <Grid HorizontalAlignment="Stretch">
                                                     <Border
                                                         CornerRadius="5"
-                                                        Background="{Binding GroupRowBackground}"
-                                                        Margin="{Binding IndentMargin}"
+                                                        Background="{x:Bind GroupRowBackground, Mode=OneWay}"
+                                                        Margin="{x:Bind IndentMargin, Mode=OneWay}"
                                                         Padding="2,3">
                                                     <Grid ColumnSpacing="5">
                                                         <Grid.ColumnDefinitions>
@@ -1587,7 +1588,7 @@
                                                             Background="{ThemeResource StudioBorderBrush}"
                                                             Opacity="0.72"
                                                             Margin="0,2,2,2"
-                                                            Visibility="{Binding IndentGuideVisibility}" />
+                                                            Visibility="{x:Bind IndentGuideVisibility, Mode=OneWay}" />
                                                         <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                                                             <Button
                                                                 Width="18" Height="17" Padding="0"
@@ -1596,10 +1597,10 @@
                                                                 BorderThickness="1"
                                                                 BorderBrush="{ThemeResource StudioBorderBrush}"
                                                                 Background="{ThemeResource StudioCardBg}"
-                                                                Tag="{Binding Id}"
+                                                                Tag="{x:Bind Id}"
                                                                 Click="OnLayerVisibleToggle"
-                                                                ToolTipService.ToolTip="{Binding VisibleTooltip}">
-                                                                <FontIcon Glyph="{Binding VisibleIconGlyph}" FontSize="10" />
+                                                                ToolTipService.ToolTip="{x:Bind VisibleTooltip, Mode=OneWay}">
+                                                                <FontIcon Glyph="{x:Bind VisibleIconGlyph, Mode=OneWay}" FontSize="10" />
                                                             </Button>
                                                             <Button
                                                                 Width="18" Height="17" Padding="0"
@@ -1608,10 +1609,10 @@
                                                                 BorderThickness="1"
                                                                 BorderBrush="{ThemeResource StudioBorderBrush}"
                                                                 Background="{ThemeResource StudioCardBg}"
-                                                                Tag="{Binding Id}"
+                                                                Tag="{x:Bind Id}"
                                                                 Click="OnLayerTargetToggle"
-                                                                ToolTipService.ToolTip="{Binding TargetTooltip}">
-                                                                <FontIcon Glyph="{Binding TargetIconGlyph}" FontSize="9.5" />
+                                                                ToolTipService.ToolTip="{x:Bind TargetTooltip, Mode=OneWay}">
+                                                                <FontIcon Glyph="{x:Bind TargetIconGlyph, Mode=OneWay}" FontSize="9.5" />
                                                             </Button>
                                                         </StackPanel>
                                                         <Button
@@ -1619,11 +1620,11 @@
                                                             Width="16" Height="20" Padding="0"
                                                             MinWidth="0" MinHeight="0"
                                                             Background="Transparent" BorderThickness="0"
-                                                            Visibility="{Binding GroupChevronVisibility}"
-                                                            Tag="{Binding Id}"
+                                                            Visibility="{x:Bind GroupChevronVisibility, Mode=OneWay}"
+                                                            Tag="{x:Bind Id}"
                                                             Click="OnLayerGroupCollapseToggle"
                                                             ToolTipService.ToolTip="折叠 / 展开图层组">
-                                                            <FontIcon Glyph="{Binding GroupChevronGlyph}" FontSize="9" />
+                                                            <FontIcon Glyph="{x:Bind GroupChevronGlyph, Mode=OneWay}" FontSize="9" />
                                                         </Button>
                                                         <FontIcon
                                                             Grid.Column="3"
@@ -1631,24 +1632,24 @@
                                                             FontSize="9"
                                                             Opacity="0.78"
                                                             VerticalAlignment="Center"
-                                                            Visibility="{Binding ClippingVisibility}" />
-                                                        <Border Grid.Column="4" Width="32" Height="32" CornerRadius="4" BorderThickness="1" BorderBrush="{ThemeResource StudioBorderBrush}" Background="{ThemeResource StudioCardBg}" Opacity="{Binding RowContentOpacity}" Visibility="{Binding ThumbnailVisibility}">
-                                                            <Image Source="{Binding Thumbnail}" Stretch="Uniform" />
+                                                            Visibility="{x:Bind ClippingVisibility, Mode=OneWay}" />
+                                                        <Border Grid.Column="4" Width="32" Height="32" CornerRadius="4" BorderThickness="1" BorderBrush="{ThemeResource StudioBorderBrush}" Background="{ThemeResource StudioCardBg}" Opacity="{x:Bind RowContentOpacity, Mode=OneWay}" Visibility="{x:Bind ThumbnailVisibility, Mode=OneWay}">
+                                                            <Image Source="{x:Bind Thumbnail, Mode=OneWay}" Stretch="Uniform" />
                                                         </Border>
-                                                        <StackPanel Grid.Column="5" VerticalAlignment="Center" Spacing="1" Opacity="{Binding RowContentOpacity}">
-                                                            <TextBlock Text="{Binding DisplayTitle}" FontSize="11.5" FontWeight="{Binding TitleFontWeight}" TextTrimming="CharacterEllipsis" />
+                                                        <StackPanel Grid.Column="5" VerticalAlignment="Center" Spacing="1" Opacity="{x:Bind RowContentOpacity, Mode=OneWay}">
+                                                            <TextBlock Text="{x:Bind DisplayTitle, Mode=OneWay}" FontSize="11.5" FontWeight="{x:Bind TitleFontWeight, Mode=OneWay}" TextTrimming="CharacterEllipsis" />
                                                             <StackPanel Orientation="Horizontal" Spacing="4">
-                                                                <TextBlock Text="{Binding BlendModeText}" FontSize="10" Foreground="{Binding BlendModeForeground}" />
+                                                                <TextBlock Text="{x:Bind BlendModeText, Mode=OneWay}" FontSize="10" Foreground="{x:Bind BlendModeForeground, Mode=OneWay}" />
                                                                 <TextBlock Text="·" FontSize="10" Opacity="0.52" />
-                                                                <TextBlock Text="{Binding OpacityText}" FontSize="10" Foreground="{Binding OpacityForeground}" />
+                                                                <TextBlock Text="{x:Bind OpacityText, Mode=OneWay}" FontSize="10" Foreground="{x:Bind OpacityForeground, Mode=OneWay}" />
                                                             </StackPanel>
                                                         </StackPanel>
                                                     </Grid>
                                                     </Border>
-                                                    <Border Height="2" CornerRadius="1" VerticalAlignment="Top" HorizontalAlignment="Stretch" IsHitTestVisible="False" Margin="{Binding IndentMargin}" Background="{ThemeResource AccentFillColorDefaultBrush}" Visibility="{Binding DropAboveVisibility}" />
-                                                    <Border Height="2" CornerRadius="1" VerticalAlignment="Bottom" HorizontalAlignment="Stretch" IsHitTestVisible="False" Margin="{Binding IndentMargin}" Background="{ThemeResource AccentFillColorDefaultBrush}" Visibility="{Binding DropBelowVisibility}" />
-                                                    <Border Height="2" CornerRadius="1" VerticalAlignment="Bottom" HorizontalAlignment="Stretch" IsHitTestVisible="False" Background="{ThemeResource AccentFillColorDefaultBrush}" Visibility="{Binding DropBelowRootVisibility}" />
-                                                    <Border CornerRadius="5" Margin="{Binding IndentMargin}" BorderThickness="1.5" BorderBrush="{ThemeResource AccentFillColorDefaultBrush}" Background="{Binding DropIntoOverlayBackground}" IsHitTestVisible="False" Visibility="{Binding DropIntoVisibility}" />
+                                                    <Border Height="2" CornerRadius="1" VerticalAlignment="Top" HorizontalAlignment="Stretch" IsHitTestVisible="False" Margin="{x:Bind IndentMargin, Mode=OneWay}" Background="{ThemeResource AccentFillColorDefaultBrush}" Visibility="{x:Bind DropAboveVisibility, Mode=OneWay}" />
+                                                    <Border Height="2" CornerRadius="1" VerticalAlignment="Bottom" HorizontalAlignment="Stretch" IsHitTestVisible="False" Margin="{x:Bind IndentMargin, Mode=OneWay}" Background="{ThemeResource AccentFillColorDefaultBrush}" Visibility="{x:Bind DropBelowVisibility, Mode=OneWay}" />
+                                                    <Border Height="2" CornerRadius="1" VerticalAlignment="Bottom" HorizontalAlignment="Stretch" IsHitTestVisible="False" Background="{ThemeResource AccentFillColorDefaultBrush}" Visibility="{x:Bind DropBelowRootVisibility, Mode=OneWay}" />
+                                                    <Border CornerRadius="5" Margin="{x:Bind IndentMargin, Mode=OneWay}" BorderThickness="1.5" BorderBrush="{ThemeResource AccentFillColorDefaultBrush}" Background="{x:Bind DropIntoOverlayBackground, Mode=OneWay}" IsHitTestVisible="False" Visibility="{x:Bind DropIntoVisibility, Mode=OneWay}" />
                                                 </Grid>
                                             </DataTemplate>
                                         </ListView.ItemTemplate>

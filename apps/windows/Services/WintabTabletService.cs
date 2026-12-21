@@ -12,7 +12,7 @@ namespace SaierWin.Services;
 ///    pixels (handling multi-monitor origins and inverted Y), reads device-specific pressure caps
 ///    and button masks, and emits unified <see cref="CanvasPointerPacket"/> structs.
 /// </summary>
-internal sealed class WintabTabletService : IDisposable
+internal sealed unsafe partial class WintabTabletService : IDisposable
 {
     private const uint LoadLibrarySearchSystem32 = 0x0000_0800;
 
@@ -111,56 +111,38 @@ internal sealed class WintabTabletService : IDisposable
         public int Y;
     }
 
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate uint WtInfoWDelegate(uint category, uint index, nint output);
+    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetPropW(nint hwnd, string lpString, nint hData);
 
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate nint WtOpenWDelegate(nint hwnd, ref LogContextW ctx, int enable);
+    [LibraryImport("user32.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial nint RemovePropW(nint hwnd, string lpString);
 
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int WtGetWDelegate(nint hctx, ref LogContextW ctx);
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool ScreenToClient(nint hwnd, ref WinPoint lpPoint);
 
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int WtCloseDelegate(nint hctx);
+    [LibraryImport("user32.dll")]
+    private static partial int GetSystemMetrics(int nIndex);
 
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int WtPacketsGetDelegate(nint hctx, int maxPackets, nint buffer);
+    [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf16, SetLastError = true)]
+    private static partial nint LoadLibraryExW(string lpFileName, nint hFile, uint dwFlags);
 
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int WtQueueSizeSetDelegate(nint hctx, int size);
+    [LibraryImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool FreeLibrary(nint hModule);
 
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int WtOverlapDelegate(nint hctx, int toTop);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern bool SetPropW(nint hwnd, string lpString, nint hData);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern nint RemovePropW(nint hwnd, string lpString);
-
-    [DllImport("user32.dll")]
-    private static extern bool ScreenToClient(nint hwnd, ref WinPoint lpPoint);
-
-    [DllImport("user32.dll")]
-    private static extern int GetSystemMetrics(int nIndex);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern nint LoadLibraryExW(string lpFileName, nint hFile, uint dwFlags);
-
-    [DllImport("kernel32.dll")]
-    private static extern bool FreeLibrary(nint hModule);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, ExactSpelling = true)]
-    private static extern nint GetProcAddress(nint hModule, string procName);
+    [LibraryImport("kernel32.dll", StringMarshalling = StringMarshalling.Utf8)]
+    private static partial nint GetProcAddress(nint hModule, string procName);
 
     private readonly nint _hwnd;
     private bool _propInstalled;
     private nint _module;
     private nint _hctx;
     private LogContextW _activeCtx;
-    private WtCloseDelegate? _wtClose;
-    private WtPacketsGetDelegate? _wtPacketsGet;
-    private WtOverlapDelegate? _wtOverlap;
+    private delegate* unmanaged[Stdcall]<nint, int> _wtClose;
+    private delegate* unmanaged[Stdcall]<nint, int, nint, int> _wtPacketsGet;
+    private delegate* unmanaged[Stdcall]<nint, int, int> _wtOverlap;
     private int _pressureMin;
     private int _pressureMax = 1024;
     private string _activePref = "auto";
@@ -201,18 +183,15 @@ internal sealed class WintabTabletService : IDisposable
         Func<double, double, (bool Inside, double X, double Y)> clientPxToCanvasDip,
         Action<CanvasPointerPacket> dispatchPacket)
     {
-        if (_hctx == 0 || _wtPacketsGet is null)
+        if (_hctx == 0 || _wtPacketsGet == null)
         {
             return;
         }
 
         int count;
-        unsafe
+        fixed (WintabPacket* ptr = _packetBuffer)
         {
-            fixed (WintabPacket* ptr = _packetBuffer)
-            {
-                count = _wtPacketsGet(_hctx, _packetBuffer.Length, (nint)ptr);
-            }
+            count = _wtPacketsGet(_hctx, _packetBuffer.Length, (nint)ptr);
         }
         if (count <= 0)
         {
@@ -336,7 +315,7 @@ internal sealed class WintabTabletService : IDisposable
     {
         if (active && _hctx != 0)
         {
-            _wtOverlap?.Invoke(_hctx, 1);
+            if (_wtOverlap != null) _ = _wtOverlap(_hctx, 1);
         }
         else if (!active)
         {
@@ -371,21 +350,18 @@ internal sealed class WintabTabletService : IDisposable
                 return;
             }
 
-            var wtInfo = Marshal.GetDelegateForFunctionPointer<WtInfoWDelegate>(pInfo);
-            var wtOpen = Marshal.GetDelegateForFunctionPointer<WtOpenWDelegate>(pOpen);
-            var wtGetCtx = pGetCtx != 0 ? Marshal.GetDelegateForFunctionPointer<WtGetWDelegate>(pGetCtx) : null;
-            _wtClose = Marshal.GetDelegateForFunctionPointer<WtCloseDelegate>(pClose);
-            _wtPacketsGet = Marshal.GetDelegateForFunctionPointer<WtPacketsGetDelegate>(pGet);
-            _wtOverlap = pOverlap != 0 ? Marshal.GetDelegateForFunctionPointer<WtOverlapDelegate>(pOverlap) : null;
+            var wtInfo = (delegate* unmanaged[Stdcall]<uint, uint, nint, uint>)pInfo;
+            var wtOpen = (delegate* unmanaged[Stdcall]<nint, LogContextW*, int, nint>)pOpen;
+            var wtGetCtx = (delegate* unmanaged[Stdcall]<nint, LogContextW*, int>)pGetCtx;
+            _wtClose = (delegate* unmanaged[Stdcall]<nint, int>)pClose;
+            _wtPacketsGet = (delegate* unmanaged[Stdcall]<nint, int, nint, int>)pGet;
+            _wtOverlap = (delegate* unmanaged[Stdcall]<nint, int, int>)pOverlap;
 
             LogContextW ctx = default;
-            unsafe
+            if (wtInfo(WtiDefSysCtx, 0, (nint)(&ctx)) == 0)
             {
-                if (wtInfo(WtiDefSysCtx, 0, (nint)(&ctx)) == 0)
-                {
-                    CloseWintab();
-                    return;
-                }
+                CloseWintab();
+                return;
             }
 
             // Explicitly configure top-down Y and virtual-screen mapping matching windows_tablet.rs.
@@ -414,18 +390,15 @@ internal sealed class WintabTabletService : IDisposable
             }
 
             // Query pressure range from the actual device assigned to this context.
-            unsafe
+            WtAxis pressureAxis = default;
+            uint devCat = WtiDevices + ctx.LcDevice;
+            if (wtInfo(devCat, DvcNPressure, (nint)(&pressureAxis)) != 0 && pressureAxis.Max > pressureAxis.Min)
             {
-                WtAxis pressureAxis = default;
-                uint devCat = WtiDevices + ctx.LcDevice;
-                if (wtInfo(devCat, DvcNPressure, (nint)(&pressureAxis)) != 0 && pressureAxis.Max > pressureAxis.Min)
-                {
-                    _pressureMin = pressureAxis.Min;
-                    _pressureMax = pressureAxis.Max;
-                }
+                _pressureMin = pressureAxis.Min;
+                _pressureMax = pressureAxis.Max;
             }
 
-            _hctx = wtOpen(_hwnd, ref ctx, 1);
+            _hctx = wtOpen(_hwnd, &ctx, 1);
             if (_hctx == 0)
             {
                 CloseWintab();
@@ -434,7 +407,7 @@ internal sealed class WintabTabletService : IDisposable
 
             // Read back the driver's effective live LogContextW so coordinate mapping matches reality.
             LogContextW liveCtx = ctx;
-            if (wtGetCtx is not null && wtGetCtx(_hctx, ref liveCtx) != 0)
+            if (wtGetCtx != null && wtGetCtx(_hctx, &liveCtx) != 0)
             {
                 _activeCtx = liveCtx;
             }
@@ -445,10 +418,10 @@ internal sealed class WintabTabletService : IDisposable
 
             if (pQSet != 0)
             {
-                var wtQueueSizeSet = Marshal.GetDelegateForFunctionPointer<WtQueueSizeSetDelegate>(pQSet);
+                var wtQueueSizeSet = (delegate* unmanaged[Stdcall]<nint, int, int>)pQSet;
                 _ = wtQueueSizeSet(_hctx, 128);
             }
-            _wtOverlap?.Invoke(_hctx, 1);
+            if (_wtOverlap != null) _ = _wtOverlap(_hctx, 1);
         }
         catch
         {
@@ -462,7 +435,7 @@ internal sealed class WintabTabletService : IDisposable
         _activeCtx = default;
         if (_hctx != 0)
         {
-            try { _wtClose?.Invoke(_hctx); } catch { /* ignore */ }
+            try { if (_wtClose != null) _ = _wtClose(_hctx); } catch { /* ignore */ }
             _hctx = 0;
         }
         _wtClose = null;

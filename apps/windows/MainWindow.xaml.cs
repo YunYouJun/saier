@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using Microsoft.UI;
 using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
@@ -25,7 +26,7 @@ using Windows.UI.ViewManagement;
 
 namespace SaierWin;
 
-internal enum LayerDropIndicator
+public enum LayerDropIndicator
 {
     None,
     Above,
@@ -34,7 +35,7 @@ internal enum LayerDropIndicator
     BelowRoot,
 }
 
-internal sealed class LayerRowViewModel : INotifyPropertyChanged
+public sealed class LayerRowViewModel : INotifyPropertyChanged
 {
     public event PropertyChangedEventHandler? PropertyChanged;
 
@@ -140,7 +141,7 @@ internal sealed class LayerRowViewModel : INotifyPropertyChanged
 
     public string MetaText => $"{BlendModeText} · {OpacityText}";
 
-    public void UpdateFrom(LayerItemDto l, WriteableBitmap? thumb, bool isDark)
+    internal void UpdateFrom(LayerItemDto l, WriteableBitmap? thumb, bool isDark)
     {
         bool titleChanged = false;
         bool metaChanged = false;
@@ -349,8 +350,8 @@ public sealed partial class MainWindow : Window
     private Point _splitDragStart;
     private Point _splitStartTranslate;
 
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
-    private static extern uint GetDpiForWindow(nint hwnd);
+    [LibraryImport("user32.dll")]
+    private static partial uint GetDpiForWindow(nint hwnd);
 
     public MainWindow(string[]? startupPaths = null)
     {
@@ -6108,17 +6109,21 @@ public sealed partial class MainWindow : Window
         finally { _closingPromptOpen = false; }
     }
 
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
-    private static extern bool ShowWindow(nint hWnd, int nCmdShow);
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool ShowWindow(nint hWnd, int nCmdShow);
 
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
-    private static extern bool IsIconic(nint hWnd);
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool IsIconic(nint hWnd);
 
-    [System.Runtime.InteropServices.DllImport("user32.dll")]
-    private static extern bool SetForegroundWindow(nint hWnd);
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool SetForegroundWindow(nint hWnd);
 
-    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
-    private static extern bool PostMessageW(nint hWnd, uint msg, nint wParam, nint lParam);
+    [LibraryImport("user32.dll", EntryPoint = "PostMessageW")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool PostMessageW(nint hWnd, uint msg, nint wParam, nint lParam);
 
     public void HandleExternalLaunchPaths(string[] paths)
     {

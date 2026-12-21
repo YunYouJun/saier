@@ -456,14 +456,28 @@ public sealed partial class MainWindow : Window
                 CanvasHost.SetCursorShape(shape);
                 _independentInput?.SetCursorShape(shape);
             },
-            OnCanvasFocused = () =>
-            {
-                if (_activeTextEditLayerId is null && FocusManager.GetFocusedElement(RootGrid.XamlRoot) is TextBox)
-                {
-                    CanvasHost.Focus(FocusState.Programmatic);
-                }
-            },
+            OnCanvasFocused = PrepareCanvasForPointerPress,
         };
+
+        foreach (var combo in GetMainComboBoxes())
+        {
+            if (combo != TextFontFamilyCombo)
+            {
+                combo.DropDownClosed += (_, _) =>
+                {
+                    if (_activeTextEditLayerId is null)
+                    {
+                        DispatcherQueue.TryEnqueue(() =>
+                        {
+                            if (_activeTextEditLayerId is null && !HasOpenModalDialog() && !HasOpenLightDismissPopup())
+                            {
+                                FocusCanvasSink();
+                            }
+                        });
+                    }
+                };
+            }
+        }
 
         _session.SyncState(force: true);
         foreach (string path in _startupPaths)
@@ -1107,6 +1121,116 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private ComboBox[] GetMainComboBoxes() =>
+    [
+        QuickStabilizerCombo,
+        FillSampleModeCombo,
+        WandSampleModeCombo,
+        LiquifyModeCombo,
+        ColorMixSpaceCombo,
+        BrushTextureCombo,
+        DualTipCombo,
+        DualTipBlendCombo,
+        TransformModeCombo,
+        TextFontFamilyCombo,
+        LayerBlendCombo,
+    ];
+
+    private bool IsTextInputFocused()
+        => RootGrid.XamlRoot is { } xamlRoot
+            && FocusManager.GetFocusedElement(xamlRoot) is TextBox or PasswordBox or RichEditBox or AutoSuggestBox;
+
+    private bool HasOpenModalDialog()
+    {
+        if (RootGrid.XamlRoot is not { } xamlRoot) return false;
+        foreach (var popup in VisualTreeHelper.GetOpenPopupsForXamlRoot(xamlRoot))
+        {
+            if (popup.IsOpen && popup.Child is ContentDialog)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private bool HasOpenLightDismissPopup()
+    {
+        foreach (var combo in GetMainComboBoxes())
+        {
+            if (combo.IsDropDownOpen)
+            {
+                return true;
+            }
+        }
+        if (RootGrid.XamlRoot is not { } xamlRoot) return false;
+        foreach (var popup in VisualTreeHelper.GetOpenPopupsForXamlRoot(xamlRoot))
+        {
+            if (popup.IsOpen && popup.IsLightDismissEnabled && popup.Child is not ContentDialog && popup.Child is not ToolTip)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void FocusCanvasSink()
+    {
+        if (_activeTextEditLayerId is null
+            && RootGrid.XamlRoot is { } xamlRoot
+            && !ReferenceEquals(FocusManager.GetFocusedElement(xamlRoot), CanvasFocusSink))
+        {
+            CanvasFocusSink.Focus(FocusState.Programmatic);
+        }
+    }
+
+    private bool PrepareCanvasForPointerPress()
+    {
+        if (RootGrid.XamlRoot is not { } xamlRoot) return true;
+        if (HasOpenModalDialog()) return false;
+
+        bool dismissedAny = false;
+        foreach (var combo in GetMainComboBoxes())
+        {
+            if (combo.IsDropDownOpen)
+            {
+                combo.IsDropDownOpen = false;
+                dismissedAny = true;
+            }
+        }
+
+        DependencyObject? node = FocusManager.GetFocusedElement(xamlRoot) as DependencyObject;
+        while (node is not null)
+        {
+            if (node is ComboBox focusedCombo && focusedCombo.IsDropDownOpen)
+            {
+                focusedCombo.IsDropDownOpen = false;
+                dismissedAny = true;
+            }
+            node = VisualTreeHelper.GetParent(node);
+        }
+
+        var openPopups = new List<Popup>(VisualTreeHelper.GetOpenPopupsForXamlRoot(xamlRoot));
+        foreach (var popup in openPopups)
+        {
+            if (popup.IsOpen && popup.IsLightDismissEnabled && popup.Child is not ContentDialog && popup.Child is not ToolTip)
+            {
+                popup.IsOpen = false;
+                dismissedAny = true;
+            }
+        }
+
+        if (_activeTextEditLayerId is null)
+        {
+            FocusCanvasSink();
+        }
+        else if (dismissedAny)
+        {
+            RestoreImeFocusIfEditing();
+        }
+
+        return !dismissedAny;
+    }
+
     private (bool Inside, double X, double Y) ClientPxToCanvasDip(double clientPxX, double clientPxY)
     {
         try
@@ -1117,6 +1241,25 @@ public sealed partial class MainWindow : Window
             var transform = RootGrid.TransformToVisual(CanvasPanel);
             var pt = transform.TransformPoint(new Point(rootX, rootY));
             bool inside = pt.X >= 0 && pt.Y >= 0 && pt.X <= CanvasPanel.ActualWidth && pt.Y <= CanvasPanel.ActualHeight;
+            if (inside && RootGrid.XamlRoot is { } xamlRoot)
+            {
+                foreach (var popup in VisualTreeHelper.GetOpenPopupsForXamlRoot(xamlRoot))
+                {
+                    if (!popup.IsOpen) continue;
+                    if (popup.Child is ContentDialog)
+                    {
+                        return (false, pt.X, pt.Y);
+                    }
+                    if (popup.Child is UIElement popupChild
+                        && popupChild is not ToolTip
+                        && popupChild.Visibility == Visibility.Visible
+                        && popupChild.IsHitTestVisible
+                        && VisualTreeHelper.FindElementsInHostCoordinates(new Point(rootX, rootY), popupChild).Any())
+                    {
+                        return (false, pt.X, pt.Y);
+                    }
+                }
+            }
             return (inside, pt.X, pt.Y);
         }
         catch
@@ -4124,9 +4267,22 @@ public sealed partial class MainWindow : Window
     private void OnCanvasPointerWheelChanged(object sender, PointerRoutedEventArgs e) => _canvasInput.HandlePointerWheelChanged(e);
 
     // Keyboard shortcuts (shell bindings + active keymap preset forwarding)
+    private void OnRootPreviewKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == VirtualKey.Space
+            && _activeTextEditLayerId is null
+            && !IsTextInputFocused()
+            && !HasOpenModalDialog()
+            && !HasOpenLightDismissPopup())
+        {
+            _canvasInput.SpaceHeld = true;
+            e.Handled = true;
+        }
+    }
+
     private void OnRootKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (FocusManager.GetFocusedElement(RootGrid.XamlRoot) is TextBox) return;
+        if (IsTextInputFocused()) return;
         // Modal on-canvas text edit: never allow Delete/Backspace or single-letter shortcuts to hit layers/tools.
         if (_activeTextEditLayerId is not null)
         {
@@ -4141,7 +4297,7 @@ public sealed partial class MainWindow : Window
         bool ctrl = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
         bool shift = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
         bool alt = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
-        if (e.Key == VirtualKey.Space) { _canvasInput.SpaceHeld = true; return; }
+        if (e.Key == VirtualKey.Space) { _canvasInput.SpaceHeld = true; e.Handled = true; return; }
         if (e.Key == VirtualKey.Tab) { ToggleFocusMode(); e.Handled = true; return; }
         if (e.Key == VirtualKey.Enter)
         {

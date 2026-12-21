@@ -61,7 +61,12 @@ internal sealed class CanvasInputController
     public Action? OnCursorLeft { get; set; }
     public Action<double, double, float, bool>? OnBrushResizeHudChanged { get; set; }
     public Action<InputSystemCursorShape?>? OnCursorShapeChanged { get; set; }
-    public Action? OnCanvasFocused { get; set; }
+    /// <summary>
+    /// Called before starting a canvas pointer-press interaction.
+    /// Returns <c>true</c> if the press should proceed, or <c>false</c> if it was
+    /// consumed (e.g. dismissing an open dropdown/flyout or blocked by a modal dialog).
+    /// </summary>
+    public Func<bool>? OnCanvasFocused { get; set; }
 
     public CanvasInputController(SwapChainPanel panel, StudioSession session)
     {
@@ -109,11 +114,16 @@ internal sealed class CanvasInputController
         {
             return;
         }
+        if (OnCanvasFocused is { } focusCheck && !focusCheck())
+        {
+            e.Handled = true;
+            return;
+        }
         if (!_panel.CapturePointer(e.Pointer))
         {
             return;
         }
-        HandlePressed(pt.PointerId, sample, e.KeyModifiers);
+        HandlePressedCore(pt.PointerId, sample, e.KeyModifiers);
         e.Handled = true;
     }
 
@@ -275,8 +285,15 @@ internal sealed class CanvasInputController
 
     private void HandlePressed(uint pointerId, CanvasPointerSample pt, VirtualKeyModifiers keyMods)
     {
-        OnCanvasFocused?.Invoke();
+        if (OnCanvasFocused is { } focusCheck && !focusCheck())
+        {
+            return;
+        }
+        HandlePressedCore(pointerId, pt, keyMods);
+    }
 
+    private void HandlePressedCore(uint pointerId, CanvasPointerSample pt, VirtualKeyModifiers keyMods)
+    {
         var (shift, alt, ctrl) = ReadModifiers(keyMods);
         SyncModifiers(shift, alt, ctrl, _spaceHeld);
 

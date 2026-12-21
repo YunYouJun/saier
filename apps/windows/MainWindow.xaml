@@ -5,7 +5,7 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:controls="using:SaierWin.Controls"
     Title="云绘 · Saier Studio">
-    <Grid x:Name="RootGrid" Background="{ThemeResource StudioPanelBg}" KeyDown="OnRootKeyDown" KeyUp="OnRootKeyUp">
+    <Grid x:Name="RootGrid" Background="{ThemeResource StudioPanelBg}" PreviewKeyDown="OnRootPreviewKeyDown" KeyDown="OnRootKeyDown" KeyUp="OnRootKeyUp">
         <Grid.RowDefinitions>
             <RowDefinition Height="40" />
             <RowDefinition Height="Auto" />
@@ -1106,6 +1106,19 @@
                     x:Name="CanvasOverlay"
                     HorizontalAlignment="Stretch"
                     VerticalAlignment="Stretch" />
+
+                <!-- Hidden programmatic focus target so clicking the canvas pulls keyboard focus off ComboBox / TextBox / Button controls -->
+                <ContentControl
+                    x:Name="CanvasFocusSink"
+                    Width="1"
+                    Height="1"
+                    Opacity="0"
+                    HorizontalAlignment="Left"
+                    VerticalAlignment="Top"
+                    IsTabStop="True"
+                    IsHitTestVisible="False"
+                    UseSystemFocusVisuals="False"
+                    TabIndex="9999" />
 
                 <!-- Inline On-Canvas IME Composition Sink (positioned at caret when editing text) -->
                 <Canvas IsHitTestVisible="False">

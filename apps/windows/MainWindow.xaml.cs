@@ -262,6 +262,7 @@ public sealed partial class MainWindow : Window
     private string? _lastDualTipsSignature;
     private string _lastSystemFontsSignature = "";
     private string _activeInfoBarKind = "";
+    private string _lastCrashBannerSummary = "";
     private bool _isDraggingLayer;
     private string _activeBrushShelfTab = "classic";
     private int _brushShelfCols = 3;
@@ -3753,6 +3754,9 @@ public sealed partial class MainWindow : Window
         if (!string.IsNullOrEmpty(snap.ExternalConflictPath))
         {
             _activeInfoBarKind = "conflict";
+            _lastCrashBannerSummary = "";
+            ContextInfoBar.ActionButton = null;
+            ContextInfoBar.Content = null;
             ContextInfoBar.Severity = InfoBarSeverity.Warning;
             ContextInfoBar.Title = "检测到外部文件修改";
             ContextInfoBar.Message = Path.GetFileName(snap.ExternalConflictPath);
@@ -3761,6 +3765,9 @@ public sealed partial class MainWindow : Window
         else if (snap.AiCleanupRunning)
         {
             _activeInfoBarKind = "ai_running";
+            _lastCrashBannerSummary = "";
+            ContextInfoBar.ActionButton = null;
+            ContextInfoBar.Content = null;
             ContextInfoBar.Severity = InfoBarSeverity.Informational;
             ContextInfoBar.Title = "AI 线稿清理运行中";
             ContextInfoBar.Message = snap.AiCleanupStatusText ?? "";
@@ -3769,14 +3776,36 @@ public sealed partial class MainWindow : Window
         else if (snap.Update.ShowBanner && snap.Update.LatestVersion is not null)
         {
             _activeInfoBarKind = "update";
+            _lastCrashBannerSummary = "";
+            ContextInfoBar.ActionButton = null;
+            ContextInfoBar.Content = null;
             ContextInfoBar.Severity = InfoBarSeverity.Informational;
             ContextInfoBar.Title = $"发现新版本 v{snap.Update.LatestVersion}";
             ContextInfoBar.Message = "可在「窗口 → 工作室设置 → 插件与更新」中下载安装。";
             ContextInfoBar.IsOpen = true;
         }
+        else if (!string.IsNullOrEmpty(snap.PendingCrashSummary))
+        {
+            if (_activeInfoBarKind != "crash" || _lastCrashBannerSummary != snap.PendingCrashSummary)
+            {
+                _activeInfoBarKind = "crash";
+                _lastCrashBannerSummary = snap.PendingCrashSummary!;
+                var reportBtn = new Button { Content = "一键反馈崩溃" };
+                reportBtn.Click += async (_, _) => await FeedbackDialog.ShowAsync(RootGrid.XamlRoot, _snapshot, _session, presetCrash: true);
+                ContextInfoBar.ActionButton = reportBtn;
+                ContextInfoBar.Content = null;
+                ContextInfoBar.Severity = InfoBarSeverity.Warning;
+                ContextInfoBar.Title = "检测到上次运行异常退出";
+                ContextInfoBar.Message = snap.PendingCrashSummary;
+            }
+            ContextInfoBar.IsOpen = true;
+        }
         else if (!string.IsNullOrEmpty(snap.AiCleanupError))
         {
             _activeInfoBarKind = "ai_error";
+            _lastCrashBannerSummary = "";
+            ContextInfoBar.ActionButton = null;
+            ContextInfoBar.Content = null;
             ContextInfoBar.Severity = InfoBarSeverity.Error;
             ContextInfoBar.Title = "AI 任务失败";
             ContextInfoBar.Message = snap.AiCleanupError;
@@ -3785,6 +3814,9 @@ public sealed partial class MainWindow : Window
         else
         {
             _activeInfoBarKind = "";
+            _lastCrashBannerSummary = "";
+            ContextInfoBar.ActionButton = null;
+            ContextInfoBar.Content = null;
             ContextInfoBar.IsOpen = false;
         }
     }
@@ -4935,8 +4967,10 @@ public sealed partial class MainWindow : Window
     {
         string kind = _activeInfoBarKind;
         _activeInfoBarKind = "";
+        _lastCrashBannerSummary = "";
         if (kind == "update") _session.DismissUpdateBanner();
         else if (kind == "conflict") _session.DismissExternalConflict();
+        else if (kind == "crash") _session.DismissCrashNotice();
     }
 
     // Dialog hubs
@@ -4951,7 +4985,25 @@ public sealed partial class MainWindow : Window
     private async void OnShortcutsClick(object sender, RoutedEventArgs e) => await ShortcutsDialog.ShowAsync(RootGrid.XamlRoot);
     private async void OnAboutClick(object sender, RoutedEventArgs e) => await AboutDialog.ShowAsync(RootGrid.XamlRoot, _snapshot, _session);
     private void OnOpenDocsClick(object sender, RoutedEventArgs e) => AboutDialog.OpenExternalUrl(AboutDialog.DocsUrl);
-    private void OnOpenGitHubIssueClick(object sender, RoutedEventArgs e) => AboutDialog.OpenExternalUrl(AboutDialog.IssuesUrl);
+    private async void OnOpenFeedbackClick(object sender, RoutedEventArgs e) => await FeedbackDialog.ShowAsync(RootGrid.XamlRoot, _snapshot, _session);
+    private async void OnExportDiagnosticsClick(object sender, RoutedEventArgs e)
+    {
+        var picker = new Windows.Storage.Pickers.FileSavePicker { SuggestedFileName = $"saier-diagnostics-{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}.json" };
+        picker.FileTypeChoices.Add("JSON 诊断包", [".json"]);
+        picker.FileTypeChoices.Add("文本诊断报告", [".txt"]);
+        WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
+        var file = await picker.PickSaveFileAsync();
+        if (file is null) return;
+        bool ok = _session.ExportDiagnosticsFile(file.Path);
+        _activeInfoBarKind = "diagnostics_export";
+        _lastCrashBannerSummary = "";
+        ContextInfoBar.ActionButton = null;
+        ContextInfoBar.Content = null;
+        ContextInfoBar.Severity = ok ? InfoBarSeverity.Success : InfoBarSeverity.Error;
+        ContextInfoBar.Title = ok ? "已导出诊断日志" : "导出诊断日志失败";
+        ContextInfoBar.Message = ok ? file.Path : "请检查目标目录写入权限。";
+        ContextInfoBar.IsOpen = true;
+    }
     private void OnOpenAppDataDirClick(object sender, RoutedEventArgs e) => AboutDialog.OpenAppDataDirectory();
     private void OnExitAppClick(object sender, RoutedEventArgs e) =>
         PostMessageW(WinRT.Interop.WindowNative.GetWindowHandle(this), 0x0010, 0, 0);

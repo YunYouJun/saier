@@ -44,6 +44,7 @@ import { parseCloudRoomLink, useYunlefunCloudRooms } from '~/composables/useYunl
 import { SITE_PAINTER_COMMANDS } from '~/constants/painterCommands'
 import { useEditorPlugins } from '~/editor-plugins/useEditorPlugins'
 import { useWatermarkDocuments } from '~/editor-plugins/watermark/useWatermarkDocuments'
+import { downloadWebDiagnosticsFile, installWebDiagnosticsCapture } from '~/utils/webDiagnostics'
 import WatermarkEditorToolbar from '~/editor-plugins/watermark/WatermarkEditorToolbar.vue'
 import WatermarkLayerList from '~/editor-plugins/watermark/WatermarkLayerList.vue'
 import { IMAGE_FILE_MESSAGES } from '~/features/image-files/messages'
@@ -582,6 +583,7 @@ watch(isCloudRoomReadOnly, (readOnly) => {
 })
 
 onMounted(() => {
+  installWebDiagnosticsCapture()
   void syncYunlefunSilently()
   void detectCloudRoomLink()
   void detectSharedBrushDeepLink()
@@ -2845,6 +2847,7 @@ installSiteCloudRoomE2eBridge()
         @command="handleMenuCommand"
         @open-about="openAboutDialog"
         @open-client-guide="openClientGuideDialog"
+        @export-diagnostics="downloadWebDiagnosticsFile()"
         @open-activity="openActivity"
         @set-active-layer-visible="setActiveLayerVisible"
         @set-color-section-visible="setColorSectionVisible"

@@ -137,6 +137,24 @@ private struct WorkspaceCommands: Commands {
                 model?.showShortcutsSheet = true
             }
             .disabled(model == nil)
+
+            Divider()
+
+            Button(L10n.pick(isZh, "在线使用文档…", "Documentation…")) {
+                if let url = URL(string: "https://docs.saier.yunle.fun/guide/getting-started") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+
+            Button(L10n.pick(isZh, "反馈问题 / 联系支持中心…", "Report Issue / Support…")) {
+                model?.openFeedbackSheet(isCrash: false)
+            }
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "导出诊断日志…", "Export Diagnostics Log…")) {
+                model?.exportDiagnosticsWithPanel()
+            }
+            .disabled(model == nil)
         }
     }
 

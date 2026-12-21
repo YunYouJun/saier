@@ -92,7 +92,7 @@ describe('site painter help menu', () => {
     const downloadItem = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')]
       .find(item => item.textContent?.trim() === labels.downloadClient)
     const manual = document.body.querySelector<HTMLAnchorElement>('a[href="https://docs.saier.yunle.fun/guide/getting-started"]')
-    const issue = document.body.querySelector<HTMLAnchorElement>('a[href="https://github.com/YunYouJun/saier/issues/new/choose"]')
+    const issue = document.body.querySelector<HTMLAnchorElement>('a[href="https://support.yunle.fun/contact?v=1&product=saier&type=ticket&source=saier-web"]')
     const aboutItem = [...document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')]
       .find(item => item.textContent?.trim() === labels.aboutSaier)
 

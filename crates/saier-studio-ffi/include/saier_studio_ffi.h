@@ -150,6 +150,22 @@ void saier_studio_draw_straight_line_to(
     float pressure,
     double timestamp_ms);
 void saier_studio_install_panic_hook(void);
+void saier_studio_record_log(
+    const char *level,
+    const char *source,
+    const char *message);
+void saier_studio_record_shell_crash(
+    const char *source,
+    const char *message,
+    const char *detail);
+/** Collects a redacted Support schema v2 diagnostics JSON string. Free with `saier_studio_free_string`. */
+char *saier_studio_collect_diagnostics_v2_json(
+    const SaierStudioHandle *handle,
+    const char *platform,
+    const char *build);
+bool saier_studio_export_diagnostics_file(
+    const SaierStudioHandle *handle,
+    const char *path);
 bool saier_studio_request_autosave_if_dirty(SaierStudioHandle *handle);
 void saier_studio_autosave_if_dirty(SaierStudioHandle *handle);
 void saier_studio_set_eyedropper_loupe(

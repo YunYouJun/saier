@@ -690,6 +690,9 @@ struct WorkspaceView: View {
         .sheet(isPresented: $model.showShortcutsSheet) {
             ShortcutsReferenceSheet(registry: registry, model: model)
         }
+        .sheet(isPresented: $model.showFeedbackSheet) {
+            SaierFeedbackSheet(model: model)
+        }
         .sheet(
             isPresented: Binding(
                 get: { model.showCloudArtworksSheet },

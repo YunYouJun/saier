@@ -1,11 +1,13 @@
-//! Lightweight diagnostics snapshot, stylus/mouse input trace ring buffer, local panic
-//! crash log capture, diagnostic bundle export, and GitHub issue pre-fill URL builder.
+//! Lightweight diagnostics snapshot, stylus/mouse input trace ring buffer, runtime error/warning
+//! log ring buffer with rotating log file, local panic/shell crash capture, privacy redaction,
+//! Support `schema: 2` bundle builder, diagnostic bundle export, and Support/GitHub URL builders.
 
 use std::backtrace::Backtrace;
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -18,16 +20,73 @@ use crate::prefs::app_data_dir;
 use crate::stylus_backend::StylusRuntimeInfo;
 use crate::updater::is_safe_http_url;
 
-/// GitHub new-issue URL used when reporting bugs or crashes from the desktop app.
+/// Canonical YunLeFun Support origin.
+pub const SUPPORT_ORIGIN: &str = "https://support.yunle.fun";
+/// Registered product slug for 云绘 Saier in YunLeFun Support.
+pub const SUPPORT_PRODUCT_ID: &str = "saier";
+/// Support contact / ticket submission web URL.
+pub const SUPPORT_CONTACT_URL: &str = "https://support.yunle.fun/contact";
+/// GitHub new-issue URL (legacy fallback / developer reference).
 pub const GITHUB_ISSUES_NEW_URL: &str = "https://github.com/YunYouJun/saier/issues/new";
 /// Maximum number of recent pointer/stylus events kept in memory.
 pub const INPUT_TRACE_CAPACITY: usize = 512;
+/// Maximum number of recent runtime log entries kept in memory.
+pub const APP_LOG_CAPACITY: usize = 200;
+/// Maximum size in bytes of `logs/saier-studio.log` before rotating to `.1.log`.
+pub const MAX_LOG_FILE_BYTES: u64 = 512 * 1024;
+/// Maximum serialized byte size of a Support `schema: 2` diagnostic attachment (leaves headroom under 64 KiB server cap).
+pub const MAX_SUPPORT_DIAGNOSTICS_BYTES: usize = 60_000;
 /// Maximum number of retained `crash-*.log` files in the crashes directory.
 pub const MAX_CRASH_REPORTS: usize = 10;
 /// Safe URL length cap (under Windows shell / `rundll32` URL limits).
 pub const MAX_ISSUE_URL_LEN: usize = 1900;
 
 const UNSEEN_MARKER_FILE: &str = "last_unseen_crash.txt";
+const APP_LOG_FILE: &str = "saier-studio.log";
+const APP_LOG_BACKUP_FILE: &str = "saier-studio.1.log";
+
+/// Severity level for structured runtime diagnostics logs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AppLogLevel {
+    Info,
+    Warn,
+    Error,
+    Fatal,
+}
+
+impl AppLogLevel {
+    /// Parses a case-insensitive log level string, defaulting to `Info`.
+    #[must_use]
+    pub fn from_label(label: &str) -> Self {
+        match label.trim().to_ascii_lowercase().as_str() {
+            "warn" | "warning" => Self::Warn,
+            "error" | "err" => Self::Error,
+            "fatal" | "critical" | "panic" => Self::Fatal,
+            _ => Self::Info,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+            Self::Fatal => "fatal",
+        }
+    }
+}
+
+/// Redacted runtime log entry retained in memory and persisted to `logs/saier-studio.log`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppLogEntry {
+    pub time: u64,
+    pub level: AppLogLevel,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub message: String,
+}
 
 /// Display, DPI scaling, and GPU backend metadata recorded by the desktop shell.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -81,7 +140,7 @@ pub struct CanvasDiagnosticState {
     pub drawing_active: bool,
 }
 
-/// Complete diagnostic snapshot exported for debugging or GitHub bug reports.
+/// Complete diagnostic snapshot exported for debugging or Support bug reports.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DiagnosticSnapshot {
     pub app_version: String,
@@ -95,6 +154,8 @@ pub struct DiagnosticSnapshot {
     pub canvas: CanvasDiagnosticState,
     pub latest_crash_summary: Option<String>,
     pub recent_input_events: Vec<InputTraceEntry>,
+    #[serde(default)]
+    pub recent_logs: Vec<AppLogEntry>,
 }
 
 /// Unacknowledged crash log discovered on startup.
@@ -114,6 +175,7 @@ struct GlobalTelemetry {
     display: RuntimeDisplayInfo,
     stylus: StylusRuntimeInfo,
     input_trace: VecDeque<InputTraceEntry>,
+    app_logs: VecDeque<AppLogEntry>,
 }
 
 impl Default for GlobalTelemetry {
@@ -122,6 +184,7 @@ impl Default for GlobalTelemetry {
             display: RuntimeDisplayInfo::default(),
             stylus: StylusRuntimeInfo::default(),
             input_trace: VecDeque::with_capacity(INPUT_TRACE_CAPACITY),
+            app_logs: VecDeque::with_capacity(APP_LOG_CAPACITY),
         }
     }
 }
@@ -129,6 +192,7 @@ impl Default for GlobalTelemetry {
 static TELEMETRY: OnceLock<Mutex<GlobalTelemetry>> = OnceLock::new();
 static PANIC_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static CRASH_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+static LOG_FILE_LOCK: Mutex<()> = Mutex::new(());
 
 fn telemetry() -> &'static Mutex<GlobalTelemetry> {
     TELEMETRY.get_or_init(|| Mutex::new(GlobalTelemetry::default()))
@@ -138,6 +202,12 @@ fn unix_timestamp_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+fn unix_timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 /// Updates the current window/DPI/GPU metadata stored in process telemetry.
@@ -201,6 +271,354 @@ pub fn clear_input_trace() {
     if let Ok(mut guard) = telemetry().lock() {
         guard.input_trace.clear();
     }
+}
+
+/// Directory where rotating runtime error/warning logs are persisted.
+#[must_use]
+pub fn logs_dir() -> PathBuf {
+    app_data_dir().join("logs")
+}
+
+/// Sanitizes a log source identifier to match Support's `schema: 2` pattern (`^[a-zA-Z0-9_.:-]+$`).
+fn sanitize_log_source(source: &str) -> Option<String> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cleaned: String = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
+        .take(48)
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// Redacts local usernames in OS paths, tokens/secrets, email addresses, and URL queries/fragments.
+#[must_use]
+pub fn redact_diagnostic_text(input: &str) -> String {
+    let mut s = input.to_owned();
+    s = redact_path_segment(&s, "\\Users\\", '\\');
+    s = redact_path_segment(&s, "/Users/", '/');
+    s = redact_path_segment(&s, "/home/", '/');
+    s = redact_bearer_tokens(&s);
+    s = redact_kv_secrets(&s);
+    s = redact_jwt_tokens(&s);
+    s = redact_url_queries(&s);
+    s = redact_emails(&s);
+    s
+}
+
+fn redact_path_segment(input: &str, marker: &str, sep: char) -> String {
+    let lower_marker = marker.to_ascii_lowercase();
+    let lower_input = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while let Some(rel) = lower_input[cursor..].find(&lower_marker) {
+        let start = cursor + rel;
+        let marker_end = start + marker.len();
+        out.push_str(&input[cursor..marker_end]);
+        let rest = &input[marker_end..];
+        let seg_end = rest
+            .find(|c: char| {
+                c == sep
+                    || c == '/'
+                    || c == '\\'
+                    || c.is_whitespace()
+                    || matches!(c, '"' | '\'' | '<' | '>' | ',' | ';' | ')' | ']')
+            })
+            .unwrap_or(rest.len());
+        if seg_end > 0 && &rest[..seg_end] != "<redacted>" {
+            out.push_str("<redacted>");
+            cursor = marker_end + seg_end;
+        } else {
+            out.push_str(&rest[..seg_end]);
+            cursor = marker_end + seg_end;
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn redact_bearer_tokens(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    let needle = "bearer ";
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while let Some(rel) = lower[cursor..].find(needle) {
+        let start = cursor + rel;
+        let tok_start = start + needle.len();
+        out.push_str(&input[cursor..tok_start]);
+        let rest = &input[tok_start..];
+        let tok_end = rest
+            .find(|c: char| {
+                !(c.is_ascii_alphanumeric() || matches!(c, '.' | '~' | '+' | '/' | '=' | '-' | '_'))
+            })
+            .unwrap_or(rest.len());
+        if tok_end > 0 {
+            out.push_str("[redacted]");
+            cursor = tok_start + tok_end;
+        } else {
+            cursor = tok_start;
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn redact_kv_secrets(input: &str) -> String {
+    const KEYS: &[&str] = &[
+        "access_token",
+        "access-token",
+        "refresh_token",
+        "refresh-token",
+        "password",
+        "passwd",
+        "secret",
+        "cookie",
+        "session",
+        "q-signature",
+        "signature",
+        "token",
+    ];
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while cursor < input.len() {
+        let mut best: Option<(usize, usize)> = None;
+        for key in KEYS {
+            if let Some(rel) = lower[cursor..].find(key) {
+                let abs = cursor + rel;
+                let end = abs + key.len();
+                let valid_prefix = abs == 0
+                    || !lower.as_bytes()[abs - 1].is_ascii_alphanumeric();
+                if !valid_prefix {
+                    continue;
+                }
+                if best.is_none_or(|(b, _)| abs < b) {
+                    best = Some((abs, end));
+                }
+            }
+        }
+        let Some((_key_start, key_end)) = best else {
+            out.push_str(&input[cursor..]);
+            break;
+        };
+        let rest = &input[key_end..];
+        let mut idx = 0;
+        let bytes = rest.as_bytes();
+        // Skip optional closing quote after key
+        if idx < bytes.len() && (bytes[idx] == b'"' || bytes[idx] == b'\'') {
+            idx += 1;
+        }
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= bytes.len() || (bytes[idx] != b'=' && bytes[idx] != b':') {
+            out.push_str(&input[cursor..key_end]);
+            cursor = key_end;
+            continue;
+        }
+        idx += 1;
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        out.push_str(&input[cursor..key_end + idx]);
+        let val_rest = &rest[idx..];
+        if val_rest.starts_with('"') || val_rest.starts_with('\'') {
+            let quote = val_rest.as_bytes()[0] as char;
+            out.push(quote);
+            let inner = &val_rest[1..];
+            if let Some(close_rel) = inner.find(quote) {
+                out.push_str("[redacted]");
+                out.push(quote);
+                cursor = key_end + idx + 1 + close_rel + 1;
+            } else {
+                out.push_str("[redacted]");
+                cursor = input.len();
+            }
+        } else {
+            let val_end = val_rest
+                .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '&' | '}' | ']' | '"' | '\''))
+                .unwrap_or(val_rest.len());
+            out.push_str("[redacted]");
+            cursor = key_end + idx + val_end;
+        }
+    }
+    out
+}
+
+fn redact_jwt_tokens(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while let Some(rel) = input[cursor..].find("eyJ") {
+        let start = cursor + rel;
+        let rest = &input[start..];
+        let tok_end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+            .unwrap_or(rest.len());
+        let candidate = &rest[..tok_end];
+        let dots = candidate.bytes().filter(|&b| b == b'.').count();
+        if dots == 2 && candidate.len() >= 36 {
+            out.push_str(&input[cursor..start]);
+            out.push_str("[redacted-token]");
+            cursor = start + tok_end;
+        } else {
+            out.push_str(&input[cursor..start + 3]);
+            cursor = start + 3;
+        }
+    }
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn redact_url_queries(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while cursor < input.len() {
+        let next_https = input[cursor..].find("https://");
+        let next_http = input[cursor..].find("http://");
+        let next = match (next_https, next_http) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let Some(rel) = next else {
+            out.push_str(&input[cursor..]);
+            break;
+        };
+        let start = cursor + rel;
+        out.push_str(&input[cursor..start]);
+        let rest = &input[start..];
+        let end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ',' | ';'))
+            .unwrap_or(rest.len());
+        let url_str = &rest[..end];
+        if let Some(q_idx) = url_str.find(['?', '#']) {
+            out.push_str(&url_str[..q_idx]);
+            out.push_str("?[redacted]");
+        } else {
+            out.push_str(url_str);
+        }
+        cursor = start + end;
+    }
+    out
+}
+
+fn redact_emails(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for token in input.split_inclusive(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '<' | '>')) {
+        let trimmed_end = token
+            .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '<' | '>'));
+        let suffix = &token[trimmed_end.len()..];
+        if let Some(at) = trimmed_end.find('@') {
+            let local = &trimmed_end[..at];
+            let domain = &trimmed_end[at + 1..];
+            if !local.is_empty()
+                && domain.contains('.')
+                && !domain.starts_with('.')
+                && !domain.ends_with('.')
+                && local.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-'))
+                && domain.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            {
+                out.push_str("[redacted-email]");
+                out.push_str(suffix);
+                continue;
+            }
+        }
+        out.push_str(token);
+    }
+    out
+}
+
+/// Records a redacted runtime log entry into memory and (when prefs are enabled) appends to `logs/saier-studio.log`.
+pub fn record_app_log(level: AppLogLevel, source: &str, message: &str) {
+    let redacted = truncate_chars(&redact_diagnostic_text(message.trim()), 480);
+    if redacted.is_empty() {
+        return;
+    }
+    let clean_source = sanitize_log_source(source);
+    let entry = AppLogEntry {
+        time: unix_timestamp_ms(),
+        level,
+        source: clean_source.clone(),
+        message: redacted.clone(),
+    };
+    if let Ok(mut guard) = telemetry().lock() {
+        while guard.app_logs.len() >= APP_LOG_CAPACITY {
+            guard.app_logs.pop_front();
+        }
+        guard.app_logs.push_back(entry);
+    }
+    if std::env::var_os("SAIER_DISABLE_PREFS").is_none() {
+        let _ = append_log_line_to_dir(&logs_dir(), level, clean_source.as_deref(), &redacted);
+    }
+}
+
+/// Appends a single log line to `dir/saier-studio.log`, rotating to `saier-studio.1.log` above [`MAX_LOG_FILE_BYTES`].
+pub fn append_log_line_to_dir(
+    dir: &Path,
+    level: AppLogLevel,
+    source: Option<&str>,
+    message: &str,
+) -> Result<(), String> {
+    let _guard = LOG_FILE_LOCK.lock().map_err(|_| "log lock poisoned".to_owned())?;
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create logs dir {}: {e}", dir.display()))?;
+    let log_path = dir.join(APP_LOG_FILE);
+    if let Ok(meta) = fs::metadata(&log_path) {
+        if meta.len() >= MAX_LOG_FILE_BYTES {
+            let backup_path = dir.join(APP_LOG_BACKUP_FILE);
+            let _ = fs::remove_file(&backup_path);
+            let _ = fs::rename(&log_path, &backup_path);
+        }
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| format!("failed to open log {}: {e}", log_path.display()))?;
+    let ts = unix_timestamp_secs();
+    let src = source.unwrap_or("studio");
+    let line = format!("[{ts}] [{}] [{src}] {message}\n", level.as_str().to_ascii_uppercase());
+    file.write_all(line.as_bytes())
+        .map_err(|e| format!("failed to write log {}: {e}", log_path.display()))?;
+    Ok(())
+}
+
+/// Returns up to `limit` most recent runtime log entries (oldest-to-newest).
+#[must_use]
+pub fn recent_app_logs(limit: usize) -> Vec<AppLogEntry> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let Ok(guard) = telemetry().lock() else {
+        return Vec::new();
+    };
+    let len = guard.app_logs.len();
+    let skip = len.saturating_sub(limit);
+    guard.app_logs.iter().skip(skip).cloned().collect()
+}
+
+/// Clears the in-memory runtime log ring buffer.
+pub fn clear_app_logs() {
+    if let Ok(mut guard) = telemetry().lock() {
+        guard.app_logs.clear();
+    }
+}
+
+/// Persists a native shell crash report (e.g. WinUI unhandled exception) into `crashes/` and records a fatal log entry.
+pub fn write_shell_crash_report(source: &str, message: &str, detail: &str) -> Result<PathBuf, String> {
+    let clean_msg = redact_diagnostic_text(message);
+    let clean_detail = redact_diagnostic_text(detail);
+    record_app_log(AppLogLevel::Fatal, source, &clean_msg);
+    if std::env::var_os("SAIER_DISABLE_PREFS").is_some() {
+        return Err("prefs disabled".to_owned());
+    }
+    let report = format_crash_report(&clean_msg, Some(source), &clean_detail);
+    write_crash_report_to_dir(&crashes_dir(), &report)
 }
 
 /// Directory where panic crash reports are persisted.
@@ -386,6 +804,11 @@ pub fn install_panic_hook() {
             let bt = Backtrace::force_capture().to_string();
             let report = format_crash_report(&msg, loc.as_deref(), &bt);
             let _ = write_crash_report_to_dir(&crashes_dir(), &report);
+            record_app_log(
+                AppLogLevel::Fatal,
+                loc.as_deref().unwrap_or("rust.panic"),
+                &msg,
+            );
         }
         prev(info);
     }));
@@ -532,6 +955,221 @@ fn truncate_str_to_byte_cap(s: &str, max_bytes: usize) -> &str {
         idx -= 1;
     }
     &s[..idx]
+}
+
+/// Builds a safe Support contact URL with public context only (no logs or secrets).
+#[must_use]
+pub fn build_support_contact_url(
+    source: &str,
+    version: &str,
+    error_code: Option<&str>,
+) -> String {
+    let mut url = format!(
+        "{SUPPORT_CONTACT_URL}?v=1&product={SUPPORT_PRODUCT_ID}&type=ticket&source={}",
+        percent_encode_query_component(source)
+    );
+    if !version.trim().is_empty() {
+        let _ = write!(
+            url,
+            "&appVersion={}",
+            percent_encode_query_component(version.trim())
+        );
+    }
+    if let Some(code) = error_code.filter(|c| !c.trim().is_empty()) {
+        let _ = write!(
+            url,
+            "&errorCode={}",
+            percent_encode_query_component(&truncate_chars(code.trim(), 64))
+        );
+    }
+    debug_assert!(is_safe_http_url(&url));
+    url
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SupportDiagnosticsV2<'a> {
+    schema: u8,
+    version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build: Option<String>,
+    platform: String,
+    environment: BTreeMap<&'static str, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    logs: Vec<AppLogEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    crash_summary: Option<String>,
+    #[serde(skip)]
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+
+fn sanitize_version_token(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .trim_start_matches('v')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '+' | '-'))
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        fallback.to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn sanitize_platform_token(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '.' | '-'))
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+    } else {
+        cleaned
+    }
+}
+
+/// Builds a redacted Support `schema: 2` diagnostics JSON payload guaranteed under [`MAX_SUPPORT_DIAGNOSTICS_BYTES`].
+#[must_use]
+pub fn build_support_diagnostics_v2_json(
+    snapshot: &DiagnosticSnapshot,
+    platform: &str,
+    build: &str,
+    latest_crash_text: Option<&str>,
+) -> String {
+    let mut env = BTreeMap::new();
+    env.insert(
+        "os_arch",
+        truncate_chars(&format!("{}/{}", snapshot.os, snapshot.arch), 240),
+    );
+    env.insert("locale", truncate_chars(&snapshot.locale, 240));
+    env.insert(
+        "gpu_backend",
+        truncate_chars(&redact_diagnostic_text(&snapshot.display.gpu_backend), 240),
+    );
+    env.insert(
+        "gpu_adapter",
+        truncate_chars(&redact_diagnostic_text(&snapshot.display.gpu_adapter), 240),
+    );
+    env.insert(
+        "display",
+        truncate_chars(
+            &format!(
+                "logical={}x{} pixel={}x{} scale={:.2}",
+                snapshot.display.window_logical_size[0],
+                snapshot.display.window_logical_size[1],
+                snapshot.display.window_pixel_size[0],
+                snapshot.display.window_pixel_size[1],
+                snapshot.display.scale_factor
+            ),
+            240,
+        ),
+    );
+    env.insert(
+        "stylus",
+        truncate_chars(&redact_diagnostic_text(&snapshot.stylus.summary_label(false)), 240),
+    );
+    env.insert(
+        "canvas",
+        truncate_chars(
+            &format!(
+                "{}x{} layers={} zoom={:.2} rot={:.1}",
+                snapshot.canvas.canvas_size[0],
+                snapshot.canvas.canvas_size[1],
+                snapshot.canvas.layer_count,
+                snapshot.canvas.zoom,
+                snapshot.canvas.rotation_deg
+            ),
+            240,
+        ),
+    );
+    env.insert(
+        "tool",
+        truncate_chars(
+            &format!(
+                "{} r={:.1} stab={}",
+                snapshot.canvas.tool, snapshot.canvas.brush_radius, snapshot.canvas.stabilizer_label
+            ),
+            240,
+        ),
+    );
+    env.insert(
+        "perf",
+        truncate_chars(
+            &format!(
+                "{:.1}fps p95={:.1}ms",
+                snapshot.canvas.fps, snapshot.canvas.p95_frame_ms
+            ),
+            240,
+        ),
+    );
+
+    let now_ms = unix_timestamp_ms();
+    let max_age_ms = 7 * 86_400_000_u64;
+    let mut logs: Vec<AppLogEntry> = snapshot
+        .recent_logs
+        .iter()
+        .filter(|entry| entry.time > 0 && entry.time <= now_ms + 300_000 && now_ms.saturating_sub(entry.time) <= max_age_ms)
+        .rev()
+        .take(120)
+        .cloned()
+        .collect();
+    logs.reverse();
+    for entry in &mut logs {
+        entry.message = truncate_chars(&redact_diagnostic_text(&entry.message), 480);
+    }
+
+    let mut crash_summary = latest_crash_text
+        .or(snapshot.latest_crash_summary.as_deref())
+        .map(|raw| truncate_chars(&redact_diagnostic_text(raw.trim()), 3500))
+        .filter(|s| !s.is_empty());
+
+    let version_clean = sanitize_version_token(&snapshot.app_version, "0.1.0");
+    let build_clean = if build.trim().is_empty() {
+        None
+    } else {
+        Some(sanitize_version_token(build, &version_clean))
+    };
+    let platform_clean = sanitize_platform_token(platform);
+
+    loop {
+        let payload = SupportDiagnosticsV2 {
+            schema: 2,
+            version: version_clean.clone(),
+            build: build_clean.clone(),
+            platform: platform_clean.clone(),
+            environment: env.clone(),
+            logs: logs.clone(),
+            crash_summary: crash_summary.clone(),
+            _phantom: std::marker::PhantomData,
+        };
+        let json = serde_json::to_string(&payload).unwrap_or_else(|_| {
+            format!(
+                r#"{{"schema":2,"version":"{version_clean}","platform":"{platform_clean}","environment":{{"os_arch":"{}/{}"}}}}"#,
+                snapshot.os, snapshot.arch
+            )
+        });
+        if json.len() <= MAX_SUPPORT_DIAGNOSTICS_BYTES {
+            return json;
+        }
+        if !logs.is_empty() {
+            let remove = (logs.len() / 4).max(1);
+            logs.drain(..remove);
+            continue;
+        }
+        if let Some(cs) = crash_summary.as_mut() {
+            if cs.chars().count() > 256 {
+                *cs = truncate_chars(cs, cs.chars().count() / 2);
+                continue;
+            }
+            crash_summary = None;
+            continue;
+        }
+        return json;
+    }
 }
 
 /// Builds a pre-filled GitHub `issues/new` URL within [`MAX_ISSUE_URL_LEN`].

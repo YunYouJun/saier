@@ -46,6 +46,34 @@ internal static partial class StudioFfi
     [LibraryImport(LibName)]
     internal static partial void saier_studio_install_panic_hook();
 
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial void saier_studio_record_log(string level, string source, string message);
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial void saier_studio_record_shell_crash(string source, string message, string detail);
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial nint saier_studio_collect_diagnostics_v2_json(nint handle, string platform, string build);
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool saier_studio_export_diagnostics_file(nint handle, string path);
+
+    internal static string CollectDiagnosticsV2Json(nint handle, string platform, string build)
+    {
+        if (handle == 0) return "";
+        nint ptr = saier_studio_collect_diagnostics_v2_json(handle, platform, build);
+        if (ptr == 0) return "";
+        try
+        {
+            return Marshal.PtrToStringUTF8(ptr) ?? "";
+        }
+        finally
+        {
+            saier_studio_free_string(ptr);
+        }
+    }
+
     [LibraryImport(LibName)]
     internal static partial nint saier_studio_create();
 

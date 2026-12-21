@@ -1368,6 +1368,152 @@ pub extern "C" fn saier_studio_install_panic_hook() {
     saier_studio::diagnostics::install_panic_hook();
 }
 
+/// Records a redacted runtime log entry from a native shell (`info`, `warn`, `error`, `fatal`).
+///
+/// # Safety
+///
+/// Pointers must be null or valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_record_log(
+    level: *const c_char,
+    source: *const c_char,
+    message: *const c_char,
+) {
+    let level_str = if level.is_null() {
+        "info"
+    } else {
+        unsafe { CStr::from_ptr(level) }.to_str().unwrap_or("info")
+    };
+    let source_str = if source.is_null() {
+        "shell"
+    } else {
+        unsafe { CStr::from_ptr(source) }.to_str().unwrap_or("shell")
+    };
+    let Some(msg_ptr) = (!message.is_null()).then_some(message) else {
+        return;
+    };
+    let msg_str = unsafe { CStr::from_ptr(msg_ptr) }.to_string_lossy();
+    let parsed = saier_studio::diagnostics::AppLogLevel::from_label(level_str);
+    saier_studio::diagnostics::record_app_log(parsed, source_str, &msg_str);
+}
+
+/// Persists a native shell crash report into `crashes/` and records a fatal log entry.
+///
+/// # Safety
+///
+/// Pointers must be null or valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_record_shell_crash(
+    source: *const c_char,
+    message: *const c_char,
+    detail: *const c_char,
+) {
+    let source_str = if source.is_null() {
+        "shell.crash"
+    } else {
+        unsafe { CStr::from_ptr(source) }
+            .to_str()
+            .unwrap_or("shell.crash")
+    };
+    let msg_str = if message.is_null() {
+        "Unhandled shell exception".to_owned()
+    } else {
+        unsafe { CStr::from_ptr(message) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let detail_str = if detail.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(detail) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let _ = saier_studio::diagnostics::write_shell_crash_report(
+        source_str,
+        &msg_str,
+        &detail_str,
+    );
+}
+
+/// Collects a redacted Support `schema: 2` diagnostics JSON string.
+/// Caller must free the returned pointer with [`saier_studio_free_string`].
+///
+/// # Safety
+///
+/// `handle` must be null or a valid pointer from [`saier_studio_create`].
+/// `platform` and `build` must be null or valid NUL-terminated UTF-8 strings.
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_collect_diagnostics_v2_json(
+    handle: *const SaierStudioHandle,
+    platform: *const c_char,
+    build: *const c_char,
+) -> *mut c_char {
+    let Some(studio) = (unsafe { handle.as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    let platform_str = if platform.is_null() {
+        format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+    } else {
+        unsafe { CStr::from_ptr(platform) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let build_str = if build.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(build) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let snapshot = studio.ctrl.build_diagnostic_snapshot();
+    let crash_text = studio.ctrl.read_latest_crash_text();
+    let json = saier_studio::diagnostics::build_support_diagnostics_v2_json(
+        &snapshot,
+        &platform_str,
+        &build_str,
+        crash_text.as_deref(),
+    );
+    CString::new(json)
+        .map(CString::into_raw)
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// Exports the current diagnostic snapshot and latest crash log to `path` (`.json`, `.txt`, or `.md`).
+///
+/// # Safety
+///
+/// `handle` must be null or a valid pointer from [`saier_studio_create`].
+/// `path` must be null or a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_export_diagnostics_file(
+    handle: *const SaierStudioHandle,
+    path: *const c_char,
+) -> bool {
+    let (Some(studio), false) = (unsafe { handle.as_ref() }, path.is_null()) else {
+        return false;
+    };
+    let path_str = unsafe { CStr::from_ptr(path) }.to_string_lossy();
+    let target = std::path::Path::new(path_str.as_ref());
+    let snapshot = studio.ctrl.build_diagnostic_snapshot();
+    let crash_text = studio.ctrl.read_latest_crash_text();
+    match saier_studio::diagnostics::export_diagnostic_bundle(
+        target,
+        &snapshot,
+        crash_text.as_deref(),
+    ) {
+        Ok(()) => true,
+        Err(err) => {
+            saier_studio::diagnostics::record_app_log(
+                saier_studio::diagnostics::AppLogLevel::Error,
+                "diagnostics.export",
+                &err,
+            );
+            false
+        }
+    }
+}
+
 /// Queue dirty tabs for background persistence.
 ///
 /// # Safety
@@ -1745,6 +1891,58 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[test]
+    fn ffi_diagnostics_log_collect_v2_and_export_roundtrip() {
+        let _lock = FFI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let data = IsolatedAppDataDirGuard::enter("diag_v2");
+        struct PrefsGuard(Option<std::ffi::OsString>);
+        impl Drop for PrefsGuard {
+            fn drop(&mut self) {
+                if let Some(value) = self.0.take() {
+                    std::env::set_var("SAIER_DISABLE_PREFS", value);
+                } else {
+                    std::env::remove_var("SAIER_DISABLE_PREFS");
+                }
+            }
+        }
+        let _prefs = PrefsGuard(std::env::var_os("SAIER_DISABLE_PREFS"));
+        std::env::set_var("SAIER_DISABLE_PREFS", "1");
+
+        saier_studio::diagnostics::clear_app_logs();
+        let lvl = CString::new("error").unwrap();
+        let src = CString::new("winui.test").unwrap();
+        let msg = CString::new("Failed C:\\Users\\Alice\\secret.saier token=topsecret").unwrap();
+        unsafe {
+            saier_studio_record_log(lvl.as_ptr(), src.as_ptr(), msg.as_ptr());
+        }
+
+        let studio = SaierStudioHandle::new_internal();
+        let plat = CString::new("windows-x86_64").unwrap();
+        let build = CString::new("0.4.0").unwrap();
+        let ptr = unsafe {
+            saier_studio_collect_diagnostics_v2_json(&studio, plat.as_ptr(), build.as_ptr())
+        };
+        assert!(!ptr.is_null());
+        let raw = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+        unsafe {
+            saier_studio_free_string(ptr);
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid v2 json");
+        assert_eq!(parsed["schema"], 2);
+        assert_eq!(parsed["platform"], "windows-x86_64");
+        assert!(!raw.contains("Alice"));
+        assert!(!raw.contains("topsecret"));
+        let logs = parsed["logs"].as_array().expect("logs array");
+        assert!(logs
+            .iter()
+            .any(|l| l["source"] == "winui.test" && l["level"] == "error"));
+
+        let out_path = data.dir.join("diag-export.json");
+        let c_out = CString::new(out_path.to_str().unwrap()).unwrap();
+        assert!(unsafe { saier_studio_export_diagnostics_file(&studio, c_out.as_ptr()) });
+        assert!(out_path.is_file());
     }
 
     #[test]

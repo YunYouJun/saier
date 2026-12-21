@@ -1634,8 +1634,8 @@ pub(crate) fn render_menu_bar(
                 if menu_cmd_button(
                     ui,
                     loc.pick(
-                        "反馈问题 / 上报 Bug (GitHub)...",
-                        "Report Issue on GitHub...",
+                        "反馈问题 / 联系支持中心...",
+                        "Report Issue / Support...",
                     ),
                     "",
                     true,
@@ -2093,7 +2093,7 @@ pub(crate) fn render_about_modal(
                         actions.push(StudioAction::ExportDiagnostics);
                         actions.push(StudioAction::ClosePopovers);
                     }
-                    if ui.button(loc.pick("GitHub 反馈", "Report Issue")).clicked() {
+                    if ui.button(loc.pick("反馈问题", "Support")).clicked() {
                         actions.push(StudioAction::OpenGitHubIssue);
                         actions.push(StudioAction::ClosePopovers);
                     }

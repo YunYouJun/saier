@@ -2020,6 +2020,8 @@ final class StudioModel {
     var showCloudArtworksSheet: Bool = false
     var showWelcomeHubSheet: Bool = false
     var showShortcutsSheet: Bool = false
+    var showFeedbackSheet: Bool = false
+    var feedbackPresetCrash: Bool = false
     var pendingPluginAction: PendingPluginAction? = nil
     var layerSearchQuery: String = "" {
         didSet { layerListState.syncFilter(layerSearchQuery) }
@@ -4544,6 +4546,57 @@ final class StudioModel {
         }
     }
     func dismissCrashNotice() { dispatch(["type": "dismiss_crash_notice"]) }
+
+    func openFeedbackSheet(isCrash: Bool = false) {
+        feedbackPresetCrash = isCrash
+        showFeedbackSheet = true
+    }
+
+    func recordLog(level: String, source: String, message: String) {
+        level.withCString { lvl in
+            source.withCString { src in
+                message.withCString { msg in
+                    saier_studio_record_log(lvl, src, msg)
+                }
+            }
+        }
+    }
+
+    func collectDiagnosticsV2Json(version: String) -> String {
+        guard let handle else { return "" }
+        #if arch(arm64)
+        let platform = "macos-arm64"
+        #else
+        let platform = "macos-x86_64"
+        #endif
+        return platform.withCString { plat in
+            version.withCString { bld in
+                guard let ptr = saier_studio_collect_diagnostics_v2_json(handle, plat, bld) else { return "" }
+                defer { saier_studio_free_string(ptr) }
+                return String(cString: ptr)
+            }
+        }
+    }
+
+    @discardableResult
+    func exportDiagnostics(to url: URL) -> Bool {
+        guard let handle else { return false }
+        return url.path.withCString { pathPtr in
+            saier_studio_export_diagnostics_file(handle, pathPtr)
+        }
+    }
+
+    func exportDiagnosticsWithPanel() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "saier-diagnostics-\(Int(Date().timeIntervalSince1970)).json"
+        panel.allowedContentTypes = [.json, .plainText]
+        panel.begin { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                self?.exportDiagnostics(to: url)
+            }
+        }
+    }
     func checkExternalFileChanges() { dispatch(["type": "check_external_file_changes"]) }
     private static func buildConflictCopyURL(for originalPath: String) -> URL {
         let original = URL(fileURLWithPath: originalPath)

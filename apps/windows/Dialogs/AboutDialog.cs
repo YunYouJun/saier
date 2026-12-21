@@ -17,7 +17,7 @@ internal static class AboutDialog
 {
     public const string DocsUrl = "https://docs.saier.yunle.fun/guide/getting-started";
     public const string RepoUrl = "https://github.com/YunYouJun/saier";
-    public const string IssuesUrl = "https://github.com/YunYouJun/saier/issues/new/choose";
+    public const string SupportUrl = "https://support.yunle.fun/contact?v=1&product=saier&type=ticket&source=saier-windows";
 
     public static BitmapImage? TryLoadBrandLogo(int decodePixelWidth)
     {
@@ -177,14 +177,20 @@ internal static class AboutDialog
         });
 
         // Quick links
+        bool openFeedbackAfterClose = false;
+        ContentDialog? dialog = null;
         var links = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         links.Children.Add(CreateQuickLinkButton("使用文档", () => OpenExternalUrl(DocsUrl)));
+        links.Children.Add(CreateQuickLinkButton("反馈问题", () =>
+        {
+            openFeedbackAfterClose = true;
+            dialog?.Hide();
+        }));
         links.Children.Add(CreateQuickLinkButton("GitHub 仓库", () => OpenExternalUrl(RepoUrl)));
-        links.Children.Add(CreateQuickLinkButton("反馈问题", () => OpenExternalUrl(IssuesUrl)));
         links.Children.Add(CreateQuickLinkButton("打开数据目录", OpenAppDataDirectory));
         root.Children.Add(links);
 
-        var dialog = new ContentDialog
+        dialog = new ContentDialog
         {
             XamlRoot = xamlRoot,
             Title = "关于云绘",
@@ -200,7 +206,11 @@ internal static class AboutDialog
         };
 
         var result = await dialog.ShowAsync();
-        if (result == ContentDialogResult.Primary)
+        if (openFeedbackAfterClose)
+        {
+            await FeedbackDialog.ShowAsync(xamlRoot, snapshot, session);
+        }
+        else if (result == ContentDialogResult.Primary)
         {
             session.CheckForUpdates();
         }

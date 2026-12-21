@@ -87,9 +87,10 @@ use crate::cursor::{
     TransformHoverZone,
 };
 use crate::diagnostics::{
-    build_github_issue_url, crashes_dir, current_display_info, detect_unseen_crash_in_dir,
-    export_diagnostic_bundle, mark_crash_seen_in_dir, recent_input_events, CanvasDiagnosticState,
-    DiagnosticSnapshot, PendingCrashReport, INPUT_TRACE_CAPACITY,
+    build_support_contact_url, crashes_dir, current_display_info, detect_unseen_crash_in_dir,
+    export_diagnostic_bundle, mark_crash_seen_in_dir, recent_app_logs, recent_input_events,
+    record_app_log, AppLogLevel, CanvasDiagnosticState, DiagnosticSnapshot, PendingCrashReport,
+    APP_LOG_CAPACITY, INPUT_TRACE_CAPACITY,
 };
 use crate::filters::{
     apply_brightness_contrast, apply_chromatic_aberration, apply_drop_shadow, apply_film_grain,
@@ -9646,10 +9647,13 @@ impl StudioController {
                 .as_ref()
                 .map(|r| r.summary.clone()),
             recent_input_events: recent_input_events(INPUT_TRACE_CAPACITY),
+            recent_logs: recent_app_logs(APP_LOG_CAPACITY),
         }
     }
 
-    fn read_latest_crash_text(&self) -> Option<String> {
+    /// Reads the most recent crash log text (pending report first, otherwise newest `crash-*.log`).
+    #[must_use]
+    pub fn read_latest_crash_text(&self) -> Option<String> {
         if let Some(report) = &self.pending_crash_report {
             if let Ok(text) = std::fs::read_to_string(&report.path) {
                 return Some(text);
@@ -13710,6 +13714,7 @@ impl StudioController {
                             let _ = reveal_path_in_file_manager(&path);
                         }
                         Err(err) => {
+                            record_app_log(AppLogLevel::Error, "diagnostics.export", &err);
                             self.status_message = format!(
                                 "{}: {err}",
                                 loc.pick("导出调试信息失败", "Diagnostics export failed")
@@ -13720,6 +13725,7 @@ impl StudioController {
             }
             StudioAction::ExportDiagnosticsTo(path) => {
                 if let Err(err) = self.export_diagnostics_to_path(&path) {
+                    record_app_log(AppLogLevel::Error, "diagnostics.export", &err);
                     self.status_message = format!(
                         "{}: {err}",
                         loc.pick("导出调试信息失败", "Diagnostics export failed")
@@ -13728,21 +13734,23 @@ impl StudioController {
             }
             StudioAction::OpenGitHubIssue => {
                 let snapshot = self.build_diagnostic_snapshot();
-                let crash_summary = self
-                    .pending_crash_report
-                    .as_ref()
-                    .map(|r| r.summary.as_str());
-                let url = build_github_issue_url(&snapshot, crash_summary);
+                let crash_code = self.pending_crash_report.as_ref().map(|_| "desktop_crash");
+                let url = build_support_contact_url(
+                    "saier-desktop",
+                    &snapshot.app_version,
+                    crash_code,
+                );
                 match open_external_url(&url) {
                     Ok(()) => {
                         self.status_message = loc
                             .pick(
-                                "已打开 GitHub 问题反馈页面",
-                                "Opened GitHub issue page in browser",
+                                "已打开云乐坊支持中心反馈页面",
+                                "Opened YunLeFun Support feedback page in browser",
                             )
                             .to_owned();
                     }
                     Err(err) => {
+                        record_app_log(AppLogLevel::Warn, "support.open_url", &err);
                         self.status_message = format!(
                             "{}: {err}",
                             loc.pick("无法打开浏览器", "Failed to open browser")
@@ -31616,6 +31624,9 @@ impl StudioController {
                 &self.autosave_session_path,
             );
             self.pending_crash_report = detect_unseen_crash_in_dir(&crashes_dir());
+            if let Some(crash) = &self.pending_crash_report {
+                record_app_log(AppLogLevel::Warn, "startup.crash_detected", &crash.summary);
+            }
             if self.prefs_loaded {
                 self.hydrate_recent_thumbnails();
             }

@@ -2555,8 +2555,8 @@ mod macos_impl {
         b.add_action_item(
             help_menu,
             loc.pick(
-                "反馈问题 / 上报 Bug (GitHub)...",
-                "Report Issue on GitHub...",
+                "反馈问题 / 联系支持中心...",
+                "Report Issue / Support...",
             ),
             NativeMenuCommand::OpenGitHubIssue,
             None,

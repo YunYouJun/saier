@@ -20,6 +20,7 @@ import {
   MenubarTrigger,
 } from 'reka-ui'
 import { computed } from 'vue'
+import { SAIER_WEB_SUPPORT_URL } from '~/utils/webDiagnostics'
 
 interface SitePainterMenubarLabels {
   file: string
@@ -52,6 +53,7 @@ interface SitePainterMenubarLabels {
   downloadClient?: string
   helpManual: string
   issueFeedback: string
+  exportDiagnostics?: string
   aboutSaier: string
   keyboardShortcuts: string
   filter: string
@@ -117,6 +119,7 @@ const emit = defineEmits<{
   command: [command: SitePainterMenuCommand]
   openAbout: []
   openClientGuide: []
+  exportDiagnostics: []
   openActivity: [pluginId: string]
   setColorSectionVisible: [sectionId: SitePainterColorSectionId, visible: boolean]
   setActiveLayerVisible: [visible: boolean]
@@ -696,7 +699,7 @@ function shortcutLabel(command: SitePainterCommand): string {
           </MenubarItem>
           <MenubarItem class="site-menubar__item" as-child>
             <a
-              href="https://github.com/YunYouJun/saier/issues/new/choose"
+              :href="SAIER_WEB_SUPPORT_URL"
               rel="noopener noreferrer"
               target="_blank"
             >
@@ -706,6 +709,12 @@ function shortcutLabel(command: SitePainterCommand): string {
               </span>
               <span class="i-ph-arrow-square-out site-menubar__external" aria-hidden="true" />
             </a>
+          </MenubarItem>
+          <MenubarItem v-if="labels.exportDiagnostics" class="site-menubar__item" @select="emit('exportDiagnostics')">
+            <span class="site-menubar__item-main">
+              <span class="i-ph-file-arrow-down" />
+              <span>{{ labels.exportDiagnostics }}</span>
+            </span>
           </MenubarItem>
           <MenubarSeparator class="site-menubar__separator" />
           <MenubarItem class="site-menubar__item" @select="emit('openAbout')">

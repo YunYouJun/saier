@@ -663,18 +663,58 @@ internal sealed class StudioSession : IDisposable
     public void DownloadUpdate() => Send(new { type = "download_update" });
     public void LaunchDownloadedUpdate() => Send(new { type = "launch_downloaded_update" });
     public void DismissUpdateBanner() => Send(new { type = "dismiss_update_banner" });
+    public void DismissCrashNotice() => Send(new { type = "dismiss_crash_notice" });
+
+    public void RecordLog(string level, string source, string message)
+    {
+        try
+        {
+            StudioFfi.saier_studio_record_log(level, source, message);
+        }
+        catch
+        {
+            // Never throw while logging.
+        }
+    }
+
+    public string CollectDiagnosticsV2Json(string build)
+    {
+        if (_handle == 0) return "";
+        try
+        {
+            return StudioFfi.CollectDiagnosticsV2Json(_handle, "windows-x86_64", build);
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    public bool ExportDiagnosticsFile(string path)
+    {
+        if (_handle == 0 || string.IsNullOrWhiteSpace(path)) return false;
+        try
+        {
+            return StudioFfi.saier_studio_export_diagnostics_file(_handle, path);
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     private bool Send(object command)
     {
         if (_handle == 0) return false;
         string json = JsonSerializer.Serialize(command);
         bool ok = StudioFfi.DispatchCommandJson(_handle, json);
-#if DEBUG
         if (!ok)
         {
+            RecordLog("warn", "winui.command", $"Rejected command: {json}");
+#if DEBUG
             System.Diagnostics.Debug.WriteLine($"[SaierWin] Rejected command: {json}");
-        }
 #endif
+        }
         SyncState(force: false);
         return ok;
     }

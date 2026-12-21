@@ -25,15 +25,30 @@ public partial class App : Application
 
     private static void OnUnhandledException(object sender, Microsoft.UI.Xaml.UnhandledExceptionEventArgs e)
     {
+        string detail = e.Exception?.ToString() ?? "";
         try
         {
-            string logPath = Path.Combine(Path.GetTempPath(), "SaierWin_crash.log");
-            string entry = $"[{DateTimeOffset.Now:O}] {e.Message}{Environment.NewLine}{e.Exception}{Environment.NewLine}{Environment.NewLine}";
-            File.AppendAllText(logPath, entry);
+            StudioFfi.saier_studio_record_shell_crash("winui.unhandled", e.Message ?? "Unhandled exception", detail);
         }
         catch
         {
-            // Ignore logging failures during crash handling.
+            try
+            {
+                string? overrideDir = Environment.GetEnvironmentVariable("SAIER_APP_DATA_DIR");
+                string appDir = !string.IsNullOrWhiteSpace(overrideDir)
+                    ? overrideDir
+                    : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Saier");
+                string crashDir = Path.Combine(appDir, "crashes");
+                Directory.CreateDirectory(crashDir);
+                string logPath = Path.Combine(crashDir, $"crash-{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}-{Environment.ProcessId}.log");
+                string entry = $"Saier Studio Crash Report\nPanic: {e.Message}\nLocation: winui.unhandled\nBacktrace:\n{detail}\n";
+                File.WriteAllText(logPath, entry);
+                File.WriteAllText(Path.Combine(crashDir, "last_unseen_crash.txt"), Path.GetFileName(logPath));
+            }
+            catch
+            {
+                // Ignore logging failures during crash handling.
+            }
         }
     }
 

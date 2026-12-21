@@ -258,7 +258,8 @@
                     <MenuFlyoutItem Text="检查更新..." Click="OnCheckUpdatesClick" />
                     <MenuFlyoutSeparator />
                     <MenuFlyoutItem Text="在线使用文档..." Click="OnOpenDocsClick" />
-                    <MenuFlyoutItem Text="反馈问题 / 上报 Bug (GitHub)..." Click="OnOpenGitHubIssueClick" />
+                    <MenuFlyoutItem Text="反馈问题 / 联系支持中心..." Click="OnOpenFeedbackClick" />
+                    <MenuFlyoutItem Text="导出诊断日志..." Click="OnExportDiagnosticsClick" />
                     <MenuFlyoutItem Text="打开数据与日志目录" Click="OnOpenAppDataDirClick" />
                     <MenuFlyoutSeparator />
                     <MenuFlyoutItem Text="关于云绘 (Saier Studio)..." Click="OnAboutClick" />

@@ -261,6 +261,7 @@ interface SiteMessages {
     downloadClient: string
     helpManual: string
     issueFeedback: string
+    exportDiagnostics: string
     aboutSaier: string
     keyboardShortcuts: string
     filter: string
@@ -774,7 +775,8 @@ const messages: Record<SiteLocale, SiteMessages> = {
       help: 'Help',
       downloadClient: 'Download Native Client...',
       helpManual: 'Help manual',
-      issueFeedback: 'Report an issue',
+      issueFeedback: 'Feedback & Support',
+      exportDiagnostics: 'Export Diagnostics Log',
       aboutSaier: 'About Saier...',
       keyboardShortcuts: 'Keyboard Shortcuts...',
       filter: 'Filter',
@@ -1468,7 +1470,8 @@ const messages: Record<SiteLocale, SiteMessages> = {
       help: '帮助',
       downloadClient: '下载原生客户端...',
       helpManual: '帮助手册',
-      issueFeedback: '问题反馈（Issue）',
+      issueFeedback: '问题反馈（支持中心）',
+      exportDiagnostics: '导出诊断日志',
       aboutSaier: '关于 Saier...',
       keyboardShortcuts: '快捷键设置...',
       filter: '滤镜',

@@ -1440,6 +1440,11 @@ struct RecoveryBannerView: View {
                     Text(crashSummary)
                         .font(MacTypography.caption)
                         .lineLimit(1)
+                    Button(L10n.pick(isZh, "一键反馈", "Report")) {
+                        model.openFeedbackSheet(isCrash: true)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
                     Button(L10n.pick(isZh, "知道了", "Dismiss")) {
                         model.dismissCrashNotice()
                     }

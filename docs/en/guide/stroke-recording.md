@@ -4,7 +4,7 @@ title: Stroke Recording & Replay
 
 # Stroke Recording & Replay
 
-Saier project files persist final pixels, whereas a stroke log (`saier.stroke-log.v1`) records _how_ the artwork was drawn: document coordinates, pressure, tilt, timestamps, brush snapshots, and target layer IDs. Use project files for reliable recovery, and stroke logs for teaching playback, bug reproduction, or collaborative replay.
+Saier project files persist final pixels, whereas a unified drawing trajectory (`saier.trajectory.v1`, extension **`.saier.trajectory.json`**) records _how_ the artwork was drawn: document-space float coordinates, pressure, tilt, timestamps, deduplicated brush/bitmap assets, hover travel, fills, and layer operations. Use `.saier` project files for reliable recovery, and `.saier.trajectory.json` for cross-platform playback, bug reproduction, AI scripting, or redraw workflows.
 
 ## Using Recording in the Web Studio
 
@@ -23,6 +23,8 @@ Across Web, native desktop apps (macOS / Windows / egui), and MCP, Saier uses th
   - **Load for replay (`replay_only`)**: loads into the recording buffer and starts isolated playback without mutating the live canvas or undo history.
   - **Redraw to canvas (`redraw_to_canvas`)**: renders the trajectory into canvas layers as a single undoable commit (and can resize a blank canvas to match `canvas.width × canvas.height`).
 - **MCP tools**: `recording_export(kind = "trajectory_json")` emits `saier.trajectory.v1`; `recording_import(path | trajectory, mode = "replay_only" | "redraw_to_canvas", append, resize_canvas)` imports or redraws headlessly.
+- **Desktop shortcuts**: macOS / Windows / egui menus and recording popovers expose all three actions; dragging or opening a `.saier.trajectory.json` file defaults safely to **Load for replay** without modifying the active canvas.
+- **Web cross-platform notice**: When importing a trajectory that includes native-only operations (such as `hover`, `fill`, or `layer:dry`), the Web studio replays standard strokes and clearly reports how many native-only ops were skipped.
 
 Because trajectory JSON does not embed full baseline pixels, keep the matching `.saier` project file for reliable final-artwork recovery.
 
@@ -63,13 +65,15 @@ painter.strokeRecording.setEnabled(true)
 // User draws here; canonical post-stabilizer events are recorded.
 painter.strokeRecording.setEnabled(false)
 
-const log = painter.strokeRecording.getLog()
+const trajectory = painter.strokeRecording.exportTrajectory()
+const parsed = parseSaierTrajectoryJson(JSON.stringify(trajectory))
+const { importedStrokes, skippedOperations } = previewPainter.strokeRecording.importTrajectory(parsed, { replace: true })
 ```
 
-Replay into a dedicated preview `Painter` rather than mutating the live editor:
+Commit imported strokes onto a canvas with `redrawToCanvas()` (recorded in undo history by default), or animate playback inside a dedicated preview `Painter`:
 
 ```ts
-previewPainter.strokeRecording.replayLog(log, { recordHistory: false })
+previewPainter.strokeRecording.redrawToCanvas()
 
 await previewPainter.strokeRecording.replayStrokeTimed(stroke, {
   speed: 1,

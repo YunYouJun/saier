@@ -81,7 +81,9 @@ Both `vector_draw_strokes` and `raster_draw_strokes` accept `keypoint_pressures`
   - `trajectory_video` — uses `max_dim`, `target_seconds`, optional `end_hold_secs` (`0..10`, final completed-canvas freeze hold; defaults to `0.5`s—set `1.2–1.8`s for X/social showcase videos), `fps`, `show_cursor`, `include_hover`, `animate_fills`, `paper_rgba`, required `output_path`.
   - `timelapse_video` — uses `target_seconds`, `fps`, required `output_path`.
   - `timelapse_png_sequence` — required directory `output_path`.
-  - `trajectory_json` / `trajectory_zstd` — optional `output_path` (omitting returns inline `strokes` / `data_base64`).
+  - `trajectory_json` — emits unified `saier.trajectory.v1` JSON (`.saier.trajectory.json`); optional `output_path` (omitting returns inline `trajectory`).
+  - `trajectory_zstd` — optional `output_path` (omitting returns inline `data_base64`).
+- `recording_import(path | trajectory, mode = "replay_only" | "redraw_to_canvas", branch = "main", append = false, resize_canvas = false)`: imports a validated `saier.trajectory.v1` document either into the branch trajectory buffer (`replay_only`) or by atomically committing rendered sparse layers onto the canvas (`redraw_to_canvas`, single undo step).
 - Exact `recording_get_status` key fields:
   - `timelapse.recorded_frames` (NOT `frame_count`), `timelapse.dropped_frames`
   - `trajectory.stroke_count`, `trajectory.hover_segment_count`, `trajectory.total_points`

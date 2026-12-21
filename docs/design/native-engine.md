@@ -121,7 +121,7 @@ saier-gpu ───────────┴───────────�
 - **Commit 驱动、零热路径开销**：绝不在 240Hz 落笔过程采集帧；仅在 `main` 分支产生新 `CommitId`（人类抬笔 `PatchRasterTiles`、图层结构变更或 `proposal_commit`）时，通过 `CommitObserver` 将 O(1) 的 `Arc<DocumentSnapshot>` 投递给低优先级后台 `TimelapseWorker` 有界队列（支持背压丢帧合并，绝不阻塞主绘制线程）。
 - **纯净画布、硬件增量编码**：后台合成器直接渲染无缩放、无旋转、无 UI 面板遮挡的整图标准帧（1080p / 2K / 4K），并交由平台硬件编码器（macOS VideoToolbox / Windows MediaFoundation / Linux VAAPI）增量追加到 `.saier` SQLite 工程容器的视频轨道（HEVC / H.264 / AV1），实现 Procreate 级“30 秒 / 完整版 MP4 秒级导出”，且不随未来笔刷算法升级而画面漂移。
 - **AI 协同天然适配**：AI 的尝试发生在 `proposal/*` 分支，默认录制流只消费 `main` 提交——被 `Reject` 的试错不会污染延时成片，只有最终 `Accept` 的结果才进入画面演变（亦可选开启分步回放或人机贡献角标）。
-- **与 ADR D15 双模互补**：后台关键帧编码负责“零损耗延时摄影与一键成片”，而语义笔迹日志（`saier.stroke-log.v1`）继续负责“教学逐笔拆解、云协作同步与确定性回归测试”。
+- **与 ADR D15 双模互补**：后台关键帧编码负责“零损耗延时摄影与一键成片”，而跨端统一的绘制轨迹格式（`saier.trajectory.v1` / `.saier.trajectory.json`）及 MCP `recording_export` / `recording_import`（`replay_only` / `redraw_to_canvas`）继续负责“教学逐笔拆解、跨端导入重绘、云协作同步与确定性回归测试”。
 
 ---
 

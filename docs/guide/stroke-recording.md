@@ -4,7 +4,7 @@ title: 笔迹录制与回放
 
 # 笔迹录制与回放
 
-Saier 的工程文件保存最终像素，笔迹日志（`saier.stroke-log.v1`）则记录“怎样画出来”：文档坐标、压感、倾角、时间、笔刷快照和目标图层。二者用途不同；需要可靠恢复作品时保存工程文件，需要教学回放、问题复现或协作操作流时再保存笔迹日志。
+Saier 的工程文件保存最终像素，统一绘制轨迹（`saier.trajectory.v1`，后缀 **`.saier.trajectory.json`**）则记录“怎样画出来”：文档空间浮点坐标、压感、倾角、时间、笔刷/位图去重资源池、抬笔悬停、填充与图层操作。需要可靠恢复作品时保存 `.saier` 工程文件；需要跨端回放、问题复现、AI 脚本生成或重绘演示时保存 `.saier.trajectory.json`。
 
 ## 在在线画板中使用
 
@@ -27,8 +27,10 @@ Saier 跨端（Web 在线画板、macOS / Windows / egui 桌面端与 MCP）统�
   - **载入回放（`replay_only`）**：仅载入录制缓存并进入隔离的逐笔回放预览，**不会**改动当前画布像素或撤销历史。
   - **重绘到画布（`redraw_to_canvas`）**：将轨迹完整重绘为图层并作为单次可撤销操作提交到当前画布（空画布下桌面端与 MCP 支持同步调整画布尺寸）。
 - **MCP 原语**：`recording_export(kind = "trajectory_json")` 导出统一格式；`recording_import(path | trajectory, mode = "replay_only" | "redraw_to_canvas", append, resize_canvas)` 支持无头导入与重绘。
+- **桌面端快捷入口**：macOS / Windows / egui 菜单与录制弹出层均提供导出/载入回放/重绘到画布；直接将 `.saier.trajectory.json` 拖放或打开到窗口默认走安全的「载入回放」模式，不会修改当前画布。
+- **Web 跨端导入提示**：在 Web 端导入包含原生专用操作（如 `hover`、`fill`、`layer:dry`）的轨迹时，会保留全部标准笔迹并明确提示跳过的操作数量。
 
-轨迹日志不包含基线像素；需要可靠恢复最终作品时，仍请保存 `.saier` 工程文件。
+轨迹 JSON 不包含基线像素；需要可靠恢复最终作品时，仍请保存 `.saier` 工程文件。
 
 ## 运行时 API
 
@@ -72,13 +74,15 @@ painter.strokeRecording.setEnabled(true)
 // 用户在这里绘制；runtime 会记录 stabilizer 之后的 canonical events。
 painter.strokeRecording.setEnabled(false)
 
-const log = painter.strokeRecording.getLog()
+const trajectory = painter.strokeRecording.exportTrajectory()
+const parsed = parseSaierTrajectoryJson(JSON.stringify(trajectory))
+const { importedStrokes, skippedOperations } = previewPainter.strokeRecording.importTrajectory(parsed, { replace: true })
 ```
 
-恢复或测试可同步重放；有可见动画的预览应使用独立 Painter 和 timed API：
+恢复或测试可同步重绘到画布（默认写入撤销历史）；有可见动画的预览应使用独立 Painter 和 timed API：
 
 ```ts
-previewPainter.strokeRecording.replayLog(log, { recordHistory: false })
+previewPainter.strokeRecording.redrawToCanvas()
 
 await previewPainter.strokeRecording.replayStrokeTimed(stroke, {
   speed: 1,

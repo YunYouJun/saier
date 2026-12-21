@@ -82,7 +82,7 @@ packages/
     brush/                 # BrushEngine 接口 + SimpleBrushEngine + (收割 shodo) CalligraphyEngine
     surface/               # SurfaceBackend 接口, DirtyRect, (P2) TiledSurface/Tile
     document/              # Document, RasterLayer, LayerGroup, Mask, Selection, UndoManager
-    format/                # 笔迹录制 / 回放（saier.stroke-log）, 工程文件
+    format/                # 绘制轨迹 / 回放（saier.trajectory.v1 / saier.stroke.v1）, 工程文件
     math/                  # 坐标变换、包围盒
 
   pixi/            # ★ core <-> Pixi 的唯一桥

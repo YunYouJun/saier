@@ -98,6 +98,7 @@ Desktop recording (`saier-timelapse`) is **commit-driven** and zero-overhead on 
    - **Tier 1 (FFmpeg)**: Uses system `PATH` or an on-demand managed `ffmpeg` in `<app_data_dir>/bin` to export **30s Highlight MP4** or **Stroke Trajectory MP4**.
    - **Tier 2 (macOS / Windows Native Hardware Encoder)**: Falls back to built-in `/usr/bin/avconvert` on macOS or zero-dependency **Windows MediaFoundation (`IMFSinkWriter`)** for `+faststart` H.264 MP4.
    - **Tier 3 (Built-in Pure-Rust Muxer)**: Outputs QuickTime Photo-JPEG `.mov` and `PNG` frame sequences offline with zero external dependencies.
+4. **Unified Trajectory JSON (`.saier.trajectory.json`)**: Export or import `saier.trajectory.v1` from the menu bar, recording menu, or via drag-and-drop with two modes: **Load for replay** (safe default, leaves live canvas untouched) and **Import & redraw to canvas** (single undoable commit, resizing blank canvases within GPU limits).
 
 ---
 

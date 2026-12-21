@@ -106,6 +106,7 @@ Saier Studio 支持在设置中一键切换 **4 套快捷键预设**（定义于
    - **Tier 1（FFmpeg）**：优先调用系统 `PATH` 或 `<app_data_dir>/bin` 中按需安装的独立 `ffmpeg`，导出 **30s 精华延时 MP4** 或 **逐笔轨迹 MP4**。
    - **Tier 2（macOS / Windows 系统原生硬件编码）**：无 FFmpeg 时，macOS 自动调用 `/usr/bin/avconvert`，Windows 自动调用零依赖系统 **MediaFoundation (`IMFSinkWriter`)** 直出 `+faststart` H.264 MP4。
    - **Tier 3（纯 Rust 内置封装）**：离线兜底直出 QuickTime Photo-JPEG `.mov` 与 `PNG` 帧序列，确保导出永不失败。
+4. **跨端统一轨迹 JSON（`.saier.trajectory.json`）**：在菜单栏、录制菜单或通过直接拖放支持 `saier.trajectory.v1` 导出与双模式导入——**载入回放**（默认，不改动当前画布）与 **重绘到画布**（单步可撤销事务，空画布下自动校验 GPU 上限并适配尺寸）。
 
 ---
 

@@ -79,7 +79,7 @@ crates/           # Rust native engine workspace (saier-{scene,brush,command,gpu
 apps/macos/       # Native macOS SwiftUI + AppKit + Metal desktop shell (links saier-studio-ffi)
 apps/windows/     # Native Windows WinUI 3 + Fluent 2 + DX12 SwapChainPanel shell (links saier-studio-ffi)
 addons/           # Blender 5.2 LTS live bridge extension (addons/blender-saier-bridge)
-schemas/          # Shared TS <-> Rust JSON schemas (MCP tools, presets, project, release manifest)
+schemas/          # Shared TS <-> Rust JSON schemas (MCP tools, presets, trajectory, project, release manifest)
 examples/         # vue / react integrations
 site/             # Nuxt landing + interactive demos
 docs/             # VitePress documentation (guide + design/roadmap)
@@ -95,6 +95,7 @@ Target packages introduced by the rewrite (see `docs/design/`): **`core`** (Pixi
 - Target **PixiJS v8** APIs (decision D3). **P0–P5 are implemented and committed** (`9152804`), and **D8 restructure / rename is complete** (`353722a`): packages now live at `packages/{core,pixi,saier,vue,shodo}` with `saier`, `@saier/core`, `@saier/pixi`, and `@saier/vue` as the active package names. The raster paint pipeline, real eraser, bbox/tile undo, headless controller, input feel (sampler / stabilizer / pressure curves), brush family (pen / pencil / marker / airbrush / calligraphy), layer stack, and shared `usePainter()` are in place. The old per-stroke `Graphics` brush/eraser are gone. Check `git status` before assuming a clean working tree.
 - All brush math in **document space**, independent of zoom / DPR (decision D2).
 - Avoid `Date.now()` / `Math.random()` in brush / stabilizer logic — use injectable seeds (determinism; see `docs/design/testing.md`).
+- Standalone JSON trajectory files across Web, Rust, Desktop, and MCP MUST follow `schemas/trajectory.v1.json` (`schema: "saier.trajectory.v1"`, extension `.saier.trajectory.json`): document-space float coordinates, brush diameter `size` (`2 * radius`), straight sRGB `color`, camelCase `blendMode`, deduplicated `assets.{brushes,bitmaps}`, and dual import modes (`replay_only` vs atomic undoable `redraw_to_canvas`). Keep `.saier` SQLite `trajectory.zstd_blob` (`Vec<RecordedStroke>`) untouched for internal storage and `SaierStrokeCommit` (`saier.stroke.v1`) for live Web runtime events / cloud rooms.
 - Native desktop (`crates/saier-studio` / `crates/saier-gpu`): always acquire a `wgpu::SurfaceTexture` and bind it via `PresentRenderer::begin_frame()` before any `queue.write_*` upload, handle every `wgpu::CurrentSurfaceTexture` variant exhaustively (never call `surface.configure()` on `Occluded` or `Timeout`), and pace occluded/minimized/idle loops through `DesktopFramePacer` + `wait_event_timeout` to avoid unsubmitted Metal staging buffer leaks and idle CPU spin.
 
 ## Code Style

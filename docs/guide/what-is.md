@@ -32,7 +32,7 @@ Saier 采用 **桌面主力旗舰 + 独立 Web 引擎** 清晰分工的双路线
 - ⚡ **双端工作台**：既可在浏览器打开即画，也可下载原生 macOS / Windows 客户端
 - 📦 **PixiJS v8 + 瓦片光栅核心**：256×256 瓦片撤销、真橡皮、锁透明、剪贴蒙版与亮度蒙版
 - 🖌️ **画意手感与混色**：压感曲线、SAI2 双模防抖、水彩湿混色、涂抹、纸纹与 `.myb` / `.abr` / `.saierbrush`
-- 🎬 **双模录制与延时**：Web `saier.stroke-log.v1` 独立回放 + 桌面端 Commit 驱动 MP4/MOV 延时导出
+- 🎬 **双模录制与延时**：统一 `saier.trajectory.v1`（`.saier.trajectory.json`）跨端回放/重绘 + 桌面端 Commit 驱动 MP4/MOV 延时导出
 - 🤖 **MCP + Blender 5.2 桥接**：JSON-RPC MCP 原语、`proposal/*` 影子分支与 Blender 相机/深度实时联动
 
 ## 下一步

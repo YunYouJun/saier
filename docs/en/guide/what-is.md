@@ -30,7 +30,7 @@ For architecture details, see the [Design Overview](/design/) and [Native Engine
 - ⚡ **Dual-Track Platform** — sketch immediately in the browser or download native macOS / Windows desktop clients
 - 📦 **PixiJS v8 + Tiled Raster Core** — 256×256 tile undo, real eraser, lock alpha, clipping layers, luminance layer masks
 - 🖌️ **Brush & Mixing Feel** — pressure curves, SAI2 dual stabilizer, wet watercolor dilution, smudge, paper grain, `.myb` / `.abr` / `.saierbrush`
-- 🎬 **Recording & Timelapse** — Web `saier.stroke-log.v1` replay + Desktop commit-driven MP4/MOV timelapse export
+- 🎬 **Recording & Timelapse** — Unified `saier.trajectory.v1` (`.saier.trajectory.json`) cross-platform replay/redraw + Desktop commit-driven MP4/MOV timelapse export
 - 🤖 **MCP + Blender 5.2 Bridge** — JSON-RPC MCP primitives, `proposal/*` shadow branches, and live Blender camera/depth sync
 
 ## Next Steps

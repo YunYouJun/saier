@@ -251,7 +251,7 @@ export function usePainter(painter: Painter) {
 4. 回放不再运行 `PointerSampler` / `Stabilizer`，而是直接喂 `BrushEngine`；airbrush 等 tickable engine 必须记录 `tick` event。
 5. 每笔固化 `brushEngine id/version`、`brushPresetSnapshot`、`brushContextSnapshot` 和可选 seed；缺失 engine 或不兼容版本时明确失败。
 6. `patchHash` 只做一致性检查。语义 replay 漂移时，优先使用 committed patch fallback；没有 fallback 时请求 checkpoint snapshot。
-7. 公共格式命名为 `saier.stroke.v1` / `saier.stroke-log.v1`；现有 `ShodoStrokeRecord` 保留为兼容 codec，不作为长期公共 API 名称。
+7. **跨端统一独立文件格式**为 `saier.trajectory.v1`（推荐后缀 `.saier.trajectory.json`，单一事实来源 [`schemas/trajectory.v1.json`](https://github.com/YunYouJun/saier/blob/main/schemas/trajectory.v1.json)），同时支持 **载入回放（`replay_only`）** 与 **原子重绘到画布（`redraw_to_canvas`）**；运行时事件与云协作房间继续复用 `saier.stroke.v1`（`SaierStrokeCommit`），`.saier` SQLite 内部仍保留紧凑 `zstd` blob，`ShodoStrokeRecord` 仅作为历史兼容 codec。
 
 **理由**：这保留了绘画软件文件的可靠性，同时给协作和回放留下语义层。录制 canonical replay events 可以避开浏览器事件差异、viewport / DPR 差异和未来 stabilizer 改动；snapshot checkpoint 则避免长会话无限重放和跨版本漂移。
 

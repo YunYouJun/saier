@@ -280,14 +280,27 @@ Timelapse playback should run in an isolated replay session:
 
 独立导出的跨端 JSON 轨迹文件统一遵循 [`schemas/trajectory.v1.json`](https://github.com/YunYouJun/saier/blob/main/schemas/trajectory.v1.json)（推荐文件后缀 **`.saier.trajectory.json`**）：
 
-- **结构对齐 Web 可读操作流，能力对齐 Rust 原生全量回放**：顶层包含 `schema: "saier.trajectory.v1"`、`canvas`（宽高与纸色）、`source`、`summary`、`layers`、去重资源池 `assets`（`brushes` / `bitmaps` RLE base64）以及按顺序排列的 `operations`（`stroke` / `hover` / `fill` / `layer:clear` / `layer:delete` / `layer:dry` / `impasto:lighting`）。
-- **单位统一**：所有坐标为文档空间浮点像素；`size` 统一表示笔刷**直径**（`2 * radius`）；`color` 统一为直通 sRGB `{ r: 0..255, g: 0..255, b: 0..255, a: 0..1 }`；图层 `blendMode` 统一为 camelCase（如 `"normal"` / `"multiply"` / `"addGlow"`）。
-- **内部紧凑编码保持不变**：`.saier` SQLite 工程文件内仍保留 `Vec<RecordedStroke>` + `zstd` 紧凑 blob，零性能与体积退化；仅在独立 JSON 导入/导出与 MCP 边界进行编解码。
-- **双模式导入**：桌面端（macOS / Windows / egui）、MCP（`recording_import`）与 Web 端均同时提供：
-  - **载入回放（`replay_only`）**：仅载入录制缓存并进入隔离预览，不修改当前画布与撤销历史；
-  - **重绘到画布（`redraw_to_canvas`）**：将轨迹渲染为稀疏图层（或按时序重绘）并作为单次可撤销事务提交到当前画布。
+### 三层格式边界
 
-运行时内部事件与云协作房间仍继续复用 `SaierStrokeCommit` / `SaierStrokeLog`（`saier.stroke.v1` / `saier.stroke-log.v1`）。
+| 层级                    | 标识符 / 容器                                     | 用途                                 | 编码特点                                            |
+| ----------------------- | ------------------------------------------------- | ------------------------------------ | --------------------------------------------------- |
+| **独立交换文件**        | `saier.trajectory.v1`（`.saier.trajectory.json`） | Web / 桌面端 / MCP / AI 脚本互通     | 可读 JSON、浮点文档坐标、去重资源池                 |
+| **运行时 / 协作事件**   | `saier.stroke.v1`（`SaierStrokeCommit`）          | Web 实时事件、云房间同步、Pictionary | 单笔 commit 载荷，含引擎快照与 `patchHash`          |
+| **`.saier` 内部持久化** | SQLite `trajectory.zstd_blob`                     | 桌面端工程自动存取与长会话压缩       | 紧凑 `Vec<RecordedStroke>` + `0.25px` 增量 + `zstd` |
+
+### 结构与单位规范
+
+- **顶层信封**：包含 `schema: "saier.trajectory.v1"`、`canvas`（宽高与可选纸色 `background`）、`source`、`summary`、`layers`、去重资源池 `assets`（`brushes` / `bitmaps`）以及有序操作流 `operations`（`stroke` / `hover` / `fill` / `layer:clear` / `layer:delete` / `layer:dry` / `impasto:lighting`）。
+- **单位统一**：所有坐标为文档空间浮点像素；`size` 统一表示笔刷**直径**（`2 * radius`）；`color` 统一为直通 sRGB `{ r: 0..255, g: 0..255, b: 0..255, a: 0..1 }`；图层 `blendMode` 统一为 camelCase（如 `"normal"` / `"multiply"` / `"addGlow"`），Rust 反序列化侧兼容大小写与下划线变体。
+- **资源池去重**：笔刷配置/覆盖参数按签名去重存入 `assets.brushes`（操作内通过 `brushRef` 引用）；自定义灰度笔尖与纸纹以 `rle-u8-base64` 编码去重存入 `assets.bitmaps`。
+- **同端无损 + 跨端优雅降级**：Rust ↔ Rust 通过 `extensions.native` 保留无损回放字段；Web ↔ Web 通过 `assets.brushes[].extensions.web` 保留完整笔刷引擎快照；跨端或手写/AI 生成的轨迹无需扩展字段即可解析，Web 端导入含原生专用操作时明确提示已跳过条数。
+
+### 校验边界与双模式导入
+
+- **严格校验上限**：`schema` 精确匹配、正整数画布尺寸、有限浮点坐标/压感/时间、`MAX_TRAJECTORY_OPERATIONS = 200_000`、位图宽高 `1..=512`。
+- **双模式导入**：桌面端（macOS / Windows / egui / 拖放打开）、MCP（`recording_import`）与 Web 端均同时提供：
+  - **载入回放（`replay_only`）**：仅载入录制缓存并进入隔离预览，不修改当前画布与撤销历史（桌面端拖放/打开 `.saier.trajectory.json` 默认走此安全模式）；
+  - **重绘到画布（`redraw_to_canvas`）**：将轨迹渲染为稀疏图层（或按时序重绘）并作为单次可撤销事务提交到当前画布；桌面端空画布自动校验 GPU 维度上限后适配轨迹尺寸，MCP 通过 `resize_canvas` 显式控制。空操作/纯悬停轨迹跳过空事务提交。
 
 ## Compression And Privacy
 

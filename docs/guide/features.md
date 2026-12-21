@@ -14,8 +14,8 @@ title: 特色功能与亮点
 | **安装包体积**        | 零安装（浏览器打开即用）                                                                         | macOS `.dmg` ~9.6 MB / Windows 自包含 WinUI 3 + DX12 / MCP CLI ~4 MB（零 Electron 臃肿）                   |
 | **核心架构**          | Pixi-agnostic 瓦片光栅核心 `@saier/core` + PixiJS v8 显示层 `@saier/pixi`                        | Rust + `wgpu`（WGSL Compute）+ macOS 原生 SwiftUI/Metal & Windows 原生 WinUI 3/DX12                        |
 | **自动保存 / 防丢稿** | 已支持 IndexedDB 本地草稿防抖落盘、误关守卫与崩溃恢复                                            | 已支持 `.saier` SQLite WAL 增量存盘、60s 自动保存与异常恢复                                                |
-| **录屏绘制 / 延时**   | 语义笔迹录制（`saier.stroke-log.v1`）与独立倍速回放                                              | Commit 驱动纯净画布后台录制 + 一键导出 `30s MP4` / 轨迹 `MP4` / `PNG`                                      |
-| **AI MCP 与 3D 联动** | 云端项目库、账号级自定义笔刷库（`auth.yunle.fun` + `storage.yunle.fun`）、云端共享房间与你画我猜 | 原生无头 MCP stdio Server（`saier-studio mcp-stdio`，22 个工具 + MVCC 影子分支）+ Blender 5.2 LTS 实时桥接 |
+| **录屏绘制 / 延时**   | 统一轨迹录制（`saier.trajectory.v1` / `.saier.trajectory.json`）、隔离倍速回放与重绘到画布       | Commit 驱动纯净画布后台录制 + 一键导出 `30s MP4` / 轨迹 `MP4` / `PNG` / `.saier.trajectory.json`           |
+| **AI MCP 与 3D 联动** | 云端项目库、账号级自定义笔刷库（`auth.yunle.fun` + `storage.yunle.fun`）、云端共享房间与你画我猜 | 原生无头 MCP stdio Server（`saier-studio mcp-stdio`，23 个工具 + MVCC 影子分支）+ Blender 5.2 LTS 实时桥接 |
 
 ---
 
@@ -34,7 +34,7 @@ title: 特色功能与亮点
 
 ### 3. 双模录屏绘制与延时成片（无需额外录屏软件）
 
-- **Web 端 · 语义笔迹录制与独立回放**：以 `saier.stroke-log.v1` 记录坐标、压感、倾角、时间戳与笔刷快照，支持倍速逐笔回放、逐笔步进，且在独立预览画布中播放，绝不污染原画布像素与撤销栈（详见[笔迹录制与回放](/guide/stroke-recording)与[录制设计文档](/design/stroke-recording)）。
+- **Web 端 · 统一轨迹录制、隔离回放与重绘**：以 `saier.trajectory.v1`（`.saier.trajectory.json`）记录坐标、压感、倾角、时间戳与去重笔刷快照，支持倍速逐笔回放、逐笔步进、跨端导入与一键重绘到画布，且预览绝不污染原画布像素与撤销栈（详见[笔迹录制与回放](/guide/stroke-recording)与[录制设计文档](/design/stroke-recording)）。
 - **原生桌面端 · Procreate 风格纯净后台延时**：
   - **Commit 驱动、零热路径负担**：落笔 240Hz 过程零截图开销，仅在 `main` 分支抬笔提交或图层变化时将只读快照投递给后台 `saier-timelapse` 线程。
   - **纯净画布无遮挡**：自动合成无缩放、无旋转、无 UI 面板遮挡的标准帧，且默认过滤被 `Reject` 的 AI 试错。
@@ -64,7 +64,7 @@ title: 特色功能与亮点
 
 ### 7. AI 原生协同（MCP + MVCC 影子分支）
 
-- **标准 MCP 原语直控画布**：桌面端内置无头 `saier-studio mcp-stdio`（JSON-RPC 2.0），开放结构感知（`scene_get_outline` / `scene_query_point`）、带坐标系标尺的视觉截图（`canvas_capture_view`）以及矢量绘制、智能封闭填色、栅格补丁与线稿矢量化（`raster_vectorize_to_layer`）等 **22 个原生工具**（详见 [MCP AI 协绘接入指南](/guide/mcp-agent) 与[原生引擎架构](/design/native-engine)）。
+- **标准 MCP 原语直控画布**：桌面端内置无头 `saier-studio mcp-stdio`（JSON-RPC 2.0），开放结构感知（`scene_get_outline` / `scene_query_point`）、带坐标系标尺的视觉截图（`canvas_capture_view`）以及矢量绘制、智能封闭填色、栅格补丁、线稿矢量化（`raster_vectorize_to_layer`）与统一轨迹导入重绘（`recording_import`）等 **23 个原生工具**（详见 [MCP AI 协绘接入指南](/guide/mcp-agent) 与[原生引擎架构](/design/native-engine)）。
 - **MVCC 影子分支隔离，绝不抢画师鼠标**：AI 始终在独立的 `proposal/*` 分支作画，人类的 `main` 主画布保持零锁、零卡顿；同区域冲突自动检测并支持安全分叉为旁路 `AiDraft` 图层。
 - **可视化验收工作流**：桌面端支持**半透明叠加对比**与**分屏卷帘对比**，提供一键 **采纳（Enter）/ 分叉草稿 / 放弃（Esc）**，采纳后如需反悔只需单步 `Cmd/Ctrl+Z` 即可整包撤回。
 

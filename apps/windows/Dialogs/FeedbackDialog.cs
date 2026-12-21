@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Text;
 using System.Text.Json;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
@@ -6,15 +8,19 @@ using Microsoft.UI.Xaml.Media;
 using SaierWin.Models;
 using SaierWin.Services;
 using Windows.ApplicationModel.DataTransfer;
+using Yunle.Support;
 
 namespace SaierWin.Dialogs;
 
 /// <summary>
 /// Fluent 2 in-app feedback dialog wired directly to YunLeFun Support private tickets
-/// with optional redacted schema v2 error logs and diagnostics attachment.
+/// via the shared Yunle.Support client with optional redacted schema v2 error logs and diagnostics attachment.
 /// </summary>
 internal static class FeedbackDialog
 {
+    private const string ProductId = "saier";
+    private const string Source = "saier-windows";
+    private static readonly SupportFeedbackClient SupportClient = new();
     public static async Task ShowAsync(
         XamlRoot xamlRoot,
         StudioSnapshot? snapshot,
@@ -151,7 +157,7 @@ internal static class FeedbackDialog
                 "logs",
                 $"saier-diagnostics-{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}.json");
             session.ExportDiagnosticsFile(exportPath);
-            AboutDialog.OpenExternalUrl(SupportFeedbackClient.BuildWebSupportUrl(version, presetCrash ? "desktop_crash" : null));
+            AboutDialog.OpenExternalUrl(SupportFeedbackClient.BuildWebSupportUrl(ProductId, Source, version, presetCrash ? "desktop_crash" : null));
         };
 
         formPanel.Children.Add(categoryBox);
@@ -237,14 +243,14 @@ internal static class FeedbackDialog
 
         openTicketBtn.Click += (_, _) =>
         {
-            if (SupportFeedbackClient.IsSafeTicketUrl(receipt?.TicketUrl))
+            if (SupportFeedbackClient.IsSafeTicketUrl(receipt?.TicketUrl, receipt?.TicketId, requiringGuestAccess: true))
             {
                 AboutDialog.OpenExternalUrl(receipt!.TicketUrl!);
             }
         };
         copyTicketBtn.Click += (_, _) =>
         {
-            if (SupportFeedbackClient.IsSafeTicketUrl(receipt?.TicketUrl))
+            if (SupportFeedbackClient.IsSafeTicketUrl(receipt?.TicketUrl, receipt?.TicketId, requiringGuestAccess: true))
             {
                 var pkg = new DataPackage();
                 pkg.SetText(receipt!.TicketUrl!);
@@ -261,7 +267,7 @@ internal static class FeedbackDialog
                 return;
             if (string.IsNullOrWhiteSpace(diagnosticsJson))
                 return;
-            await SupportFeedbackClient.AttachDiagnosticsAsync(feedbackSession, receipt.TicketId, diagnosticsJson);
+            await SupportClient.AttachDiagnosticsJsonAsync(feedbackSession, receipt.TicketId, diagnosticsJson);
             diagnosticsAttached = true;
             retryDiagBtn.Visibility = Visibility.Collapsed;
         }
@@ -332,19 +338,19 @@ internal static class FeedbackDialog
                     lastSubmitFingerprint = fingerprint;
                 }
 
-                feedbackSession ??= await SupportFeedbackClient.ConnectGuestAsync();
-                var req = new SupportFeedbackRequest(
-                    SupportFeedbackClient.ProductId,
+                feedbackSession ??= await SupportClient.ConnectGuestAsync();
+                var req = new SupportFeedbackSubmission(
+                    ProductId,
                     category,
                     desc,
                     contact,
-                    new SupportFeedbackContext(SupportFeedbackClient.Source, version));
-                receipt = await SupportFeedbackClient.SubmitPrivateFeedbackAsync(feedbackSession, req, idempotencyKey);
+                    new SupportFeedbackContext(Source, version));
+                receipt = await SupportClient.SubmitPrivateFeedbackAsync(feedbackSession, req, idempotencyKey);
 
                 if (presetCrash) session.DismissCrashNotice();
 
                 ticketIdText.Text = $"工单编号：{receipt.TicketId ?? receipt.Id}";
-                bool hasSafeUrl = SupportFeedbackClient.IsSafeTicketUrl(receipt.TicketUrl);
+                bool hasSafeUrl = SupportFeedbackClient.IsSafeTicketUrl(receipt.TicketUrl, receipt.TicketId, requiringGuestAccess: true);
                 openTicketBtn.Visibility = hasSafeUrl ? Visibility.Visible : Visibility.Collapsed;
                 copyTicketBtn.Visibility = hasSafeUrl ? Visibility.Visible : Visibility.Collapsed;
                 formPanel.Visibility = Visibility.Collapsed;
@@ -414,7 +420,12 @@ internal static class FeedbackDialog
         try
         {
             using var doc = JsonDocument.Parse(json);
-            return JsonSerializer.Serialize(doc, new JsonSerializerOptions { WriteIndented = true });
+            var buffer = new ArrayBufferWriter<byte>();
+            using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions { Indented = true }))
+            {
+                doc.WriteTo(writer);
+            }
+            return Encoding.UTF8.GetString(buffer.WrittenSpan);
         }
         catch
         {

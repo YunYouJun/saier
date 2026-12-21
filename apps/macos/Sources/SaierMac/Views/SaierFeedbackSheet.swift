@@ -1,7 +1,11 @@
 import AppKit
 import SwiftUI
+import YunleFeedback
 
 struct SaierFeedbackSheet: View {
+    private static let productId = "saier"
+    private static let source = "saier-macos"
+
     @Environment(\.dismiss) private var dismiss
     let model: StudioModel
 
@@ -11,8 +15,8 @@ struct SaierFeedbackSheet: View {
     @State private var contactValue = ""
     @State private var attachDiagnostics = true
     @State private var diagnosticsJson = ""
-    @State private var supportSession: SaierSupportSession?
-    @State private var receipt: SaierSupportReceipt?
+    @State private var supportSession: SupportFeedbackAccess?
+    @State private var receipt: SupportFeedbackReceipt?
     @State private var diagnosticsUploaded = false
     @State private var idempotencyKey = UUID().uuidString
     @State private var lastFingerprint = ""
@@ -21,7 +25,7 @@ struct SaierFeedbackSheet: View {
     @State private var statusIsError = false
     @State private var copiedLink = false
 
-    private let service = SaierSupportFeedbackService()
+    private let service = SupportFeedbackClient()
 
     private var isZh: Bool { model.isZh }
     private var appVersion: String {
@@ -58,7 +62,7 @@ struct SaierFeedbackSheet: View {
                         .font(.system(.body, design: .monospaced))
                         .textSelection(.enabled)
 
-                    if let url = SaierSupportFeedbackService.safeTicketURL(receipt.ticketUrl) {
+                    if let url = SupportFeedbackClient.ticketURL(receipt, requiringGuestAccess: true) {
                         HStack(spacing: 10) {
                             Link(L10n.pick(isZh, "打开私密工单", "Open Private Ticket"), destination: url)
                                 .buttonStyle(.borderedProminent)
@@ -140,8 +144,11 @@ struct SaierFeedbackSheet: View {
                 HStack {
                     Link(
                         L10n.pick(isZh, "改用网页支持中心", "Open Support Website"),
-                        destination: SaierSupportFeedbackService.webSupportURL(
-                            version: appVersion,
+                        destination: SupportFeedbackClient.webSupportURL(
+                            product: Self.productId,
+                            intent: "ticket",
+                            source: Self.source,
+                            appVersion: appVersion,
                             errorCode: model.feedbackPresetCrash ? "desktop_crash" : nil
                         )
                     )
@@ -188,8 +195,8 @@ struct SaierFeedbackSheet: View {
         do {
             let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
             let trimmedContact = contactValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            let contact: SaierSupportContact? = (contactChannel != "none" && !trimmedContact.isEmpty)
-                ? SaierSupportContact(channel: contactChannel, value: trimmedContact)
+            let contact: SupportFeedbackSubmission.Contact? = (contactChannel != "none" && !trimmedContact.isEmpty)
+                ? SupportFeedbackSubmission.Contact(channel: contactChannel, value: trimmedContact)
                 : nil
             let fingerprint = "\(category)|\(trimmed)|\(contactChannel)|\(trimmedContact)"
             if lastFingerprint != fingerprint {
@@ -201,14 +208,14 @@ struct SaierFeedbackSheet: View {
             }
             guard let supportSession else { return }
 
-            let payload = SaierSupportSubmission(
-                productId: SaierSupportFeedbackService.productId,
+            let payload = SupportFeedbackSubmission(
+                product: Self.productId,
                 category: category,
                 description: trimmed,
                 contact: contact,
-                context: SaierSupportContext(source: SaierSupportFeedbackService.source, version: appVersion)
+                context: .init(source: Self.source, version: appVersion)
             )
-            let created = try await service.submit(payload, idempotencyKey: idempotencyKey, session: supportSession)
+            let created = try await service.submit(payload, key: idempotencyKey, access: supportSession)
             receipt = created
             if model.feedbackPresetCrash {
                 model.dismissCrashNotice()
@@ -216,7 +223,7 @@ struct SaierFeedbackSheet: View {
 
             if attachDiagnostics, let ticketId = created.ticketId, !diagnosticsJson.isEmpty {
                 do {
-                    try await service.attachDiagnostics(diagnosticsJson, ticketId: ticketId, session: supportSession)
+                    try await service.attachDiagnosticsJSON(Data(diagnosticsJson.utf8), ticketID: ticketId, access: supportSession)
                     diagnosticsUploaded = true
                     statusMessage = L10n.pick(isZh, "反馈与脱敏诊断日志已成功发送。", "Feedback and diagnostics submitted.")
                 } catch {
@@ -239,7 +246,7 @@ struct SaierFeedbackSheet: View {
         statusIsError = false
         defer { busy = false }
         do {
-            try await service.attachDiagnostics(diagnosticsJson, ticketId: ticketId, session: supportSession)
+            try await service.attachDiagnosticsJSON(Data(diagnosticsJson.utf8), ticketID: ticketId, access: supportSession)
             diagnosticsUploaded = true
             statusMessage = L10n.pick(isZh, "诊断日志已附带至工单。", "Diagnostics attached to ticket.")
         } catch {

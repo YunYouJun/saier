@@ -163,6 +163,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
+      - name: Checkout YunLeFun/ylf (shared Windows Support SDK)
+        uses: actions/checkout@v6
+        with:
+          repository: YunLeFun/ylf
+          path: .vendor/ylf
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:

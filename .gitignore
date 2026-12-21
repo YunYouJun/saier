@@ -47,3 +47,6 @@ logs
 # Python cache
 __pycache__/
 *.py[cod]
+
+# Vendored public SDK checkouts (e.g. CI checkout of YunLeFun/ylf)
+.vendor/

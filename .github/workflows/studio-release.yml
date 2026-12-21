@@ -228,6 +228,12 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
+      - name: Checkout YunLeFun/ylf (shared Windows Support SDK)
+        uses: actions/checkout@v6
+        with:
+          repository: YunLeFun/ylf
+          path: .vendor/ylf
+
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
@@ -326,6 +332,8 @@ jobs:
                   for name in (
                       "SaierWin.exe",
                       "SaierWin.dll",
+                      "SaierWin.pri",
+                      "MainWindow.xbf",
                       "saier_studio_ffi.dll",
                       "AppIcon.ico",
                       "README.txt",
@@ -336,6 +344,15 @@ jobs:
                           portable / name, installed / name, shallow=False
                       ):
                           raise RuntimeError(f"Empty or mismatched file: {name}")
+
+                  for unwanted in (
+                      "SaierWin.pdb",
+                      "createdump.exe",
+                      "Microsoft.Windows.Widgets.dll",
+                      "Microsoft.Windows.AI.Text.dll",
+                  ):
+                      if (portable / unwanted).exists() or (installed / unwanted).exists():
+                          raise RuntimeError(f"Unexpected bloated/debug file remained in package: {unwanted}")
 
                   for name in ("SaierWin.exe", "SaierWin.dll", "saier_studio_ffi.dll", "Uninstall.exe"):
                       if not filecmp.cmp(dist / "signing" / "desktop" / name, installed / name, shallow=False):

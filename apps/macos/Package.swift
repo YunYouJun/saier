@@ -9,6 +9,23 @@ let defaultLibDir = packageDir
     .path
 let ffiLibDir = ProcessInfo.processInfo.environment["SAIER_FFI_LIB_DIR"] ?? defaultLibDir
 
+let useRemoteYlf = ProcessInfo.processInfo.environment["SAIER_YLF_REMOTE"] == "1"
+let ylfPackagePath: String? = useRemoteYlf ? nil : {
+    let envPath = ProcessInfo.processInfo.environment["SAIER_YLF_PATH"]
+    let candidates = [
+        envPath,
+        packageDir.appendingPathComponent("../../../../YunLeFun/ylf").standardizedFileURL.path,
+    ].compactMap { $0 }
+    let fm = FileManager.default
+    return candidates.first { fm.fileExists(atPath: "\($0)/Package.swift") }
+}()
+
+let ylfDependency: Package.Dependency = if let ylfPackagePath {
+    .package(path: ylfPackagePath)
+} else {
+    .package(url: "https://github.com/YunLeFun/ylf.git", from: "0.7.0")
+}
+
 let package = Package(
     name: "SaierMac",
     platforms: [
@@ -18,7 +35,7 @@ let package = Package(
         .executable(name: "SaierMac", targets: ["SaierMac"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/YunLeFun/ylf.git", exact: "0.5.0"),
+        ylfDependency,
     ],
     targets: [
         .target(
@@ -33,6 +50,7 @@ let package = Package(
                 .product(name: "YunleAuth", package: "ylf"),
                 .product(name: "YunleAuthBrowser", package: "ylf"),
                 .product(name: "YunleAccountUI", package: "ylf"),
+                .product(name: "YunleFeedback", package: "ylf"),
             ],
             path: "Sources/SaierMac",
             linkerSettings: [

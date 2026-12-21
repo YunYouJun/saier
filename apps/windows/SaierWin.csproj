@@ -22,23 +22,49 @@
     <WindowsPackageType>None</WindowsPackageType>
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
     <SelfContained Condition="'$(SelfContained)' == ''">false</SelfContained>
+    <SatelliteResourceLanguages>en-US;zh-CN</SatelliteResourceLanguages>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <LangVersion>latest</LangVersion>
   </PropertyGroup>
 
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(PublishTrimmed)' == 'true'">
+    <TrimMode>partial</TrimMode>
+    <IsTrimmable>true</IsTrimmable>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+  </PropertyGroup>
+
   <ItemGroup>
+    <Content Remove="Assets\AppIcon.ico" />
     <None Include="Assets\AppIcon.ico" Link="AppIcon.ico">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
     </None>
     <None Include="..\..\crates\saier-studio\assets\app-icon-512.png" Link="AppLogo.png">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
     </None>
   </ItemGroup>
 
+  <PropertyGroup>
+    <YunleWindowsSupportDir Condition="'$(YunleWindowsSupportDir)' == '' And Exists('$(MSBuildThisFileDirectory)..\..\..\..\YunLeFun\ylf\packages\windows-support\src\Yunle.Support\Yunle.Support.csproj')">$(MSBuildThisFileDirectory)..\..\..\..\YunLeFun\ylf\packages\windows-support</YunleWindowsSupportDir>
+    <YunleWindowsSupportDir Condition="'$(YunleWindowsSupportDir)' == ''">$(MSBuildThisFileDirectory)..\..\.vendor\ylf\packages\windows-support</YunleWindowsSupportDir>
+  </PropertyGroup>
+
   <ItemGroup>
-    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.250907003" />
+    <ProjectReference Include="$(YunleWindowsSupportDir)\src\Yunle.Support\Yunle.Support.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="1.8.250906003" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.DWrite" Version="1.8.25090401" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.Runtime" Version="1.8.250907003" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.4654" />
   </ItemGroup>
 
@@ -51,6 +77,7 @@
   <ItemGroup Condition="Exists('$(SaierFfiDllPath)')">
     <None Include="$(SaierFfiDllPath)" Link="saier_studio_ffi.dll">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
     </None>
   </ItemGroup>
 </Project>

@@ -183,14 +183,39 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Build saier-studio-ffi and SaierWin (WinUI 3 Release)
+      - name: Publish saier-studio-ffi and SaierWin (WinUI 3 Release Trimmed)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           cargo build -p saier-studio-ffi --release
-          dotnet build apps/windows/SaierWin.csproj -c Release -p:Platform=x64
-          $ffiOut = 'apps/windows/bin/x64/Release/net10.0-windows10.0.19041.0/win-x64/saier_studio_ffi.dll'
-          if (-not (Test-Path -LiteralPath $ffiOut -PathType Leaf)) {
-            throw "Expected saier_studio_ffi.dll in WinUI Release output: $ffiOut"
+          $publishOut = 'apps/windows/bin/x64/Release/net10.0-windows10.0.19041.0/win-x64/publish'
+          dotnet publish apps/windows/SaierWin.csproj -c Release -r win-x64 -p:Platform=x64 -p:SelfContained=true -p:PublishTrimmed=true -o $publishOut
+          foreach ($req in @('SaierWin.exe', 'SaierWin.dll', 'SaierWin.pri', 'MainWindow.xbf', 'saier_studio_ffi.dll')) {
+            $p = Join-Path $publishOut $req
+            if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
+              throw "Expected required file in WinUI trimmed publish output: $p"
+            }
           }
+          foreach ($unwanted in @('Microsoft.Windows.Widgets.dll', 'Microsoft.Windows.AI.Text.dll')) {
+            $p = Join-Path $publishOut $unwanted
+            if (Test-Path -LiteralPath $p -PathType Leaf) {
+              throw "Unexpected modular-excluded DLL found in WinUI publish output: $p"
+            }
+          }
+          $allFiles = Get-ChildItem -LiteralPath $publishOut -Recurse -File
+          $totalBytes = ($allFiles | Measure-Object -Property Length -Sum).Sum
+          $totalMb = [math]::Round($totalBytes / 1MB, 2)
+          $ffiBytes = (Get-Item -LiteralPath (Join-Path $publishOut 'saier_studio_ffi.dll')).Length
+          $ffiMb = [math]::Round($ffiBytes / 1MB, 2)
+          $summary = @(
+            '### WinUI 3 Trimmed Publish Size Metrics'
+            ''
+            "| Metric | Value |"
+            "| :--- | ---: |"
+            "| ``saier_studio_ffi.dll`` | $ffiMb MB ($ffiBytes bytes) |"
+            "| ``publish/`` uncompressed | $totalMb MB ($totalBytes bytes) |"
+            "| ``publish/`` file count | $($allFiles.Count) |"
+          )
+          $summary | ForEach-Object { Write-Host $_ }
+          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append

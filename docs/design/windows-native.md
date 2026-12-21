@@ -62,3 +62,17 @@ title: Windows Native Studio (WinUI 3 + DX12 SwapChainPanel)
 | **M1** | `saier_studio_ffi.dll` DX12 挂载 + `apps/windows` 最小原生壳 | `dotnet build` 通过；启动窗口实时渲染 DX12 画布；鼠标/数位笔流畅绘制、缩放、平移、明暗切换、图层增删与 `ContentDialog` 退出拦截                                                                                                            |
 | **M2** | SAI2 完整画师工作台闭环（已完成）                            | 双左列与 5 套预设、顶部快捷条、紧凑进度条滑块、笔迹预览、4×5 尺寸矩阵、笔刷圆圈与选区/防抖叠加层、单实例路由、初始引导与跟随系统主题                                                                                                       |
 | **M3** | 主力化切换与 CI/发行迁移（已完成）                           | `studio-release.yml` 已全面切换至 WinUI 3 **自包含（`-SelfContained`）** 正式包（`Saier-Studio-windows-x86_64-setup.exe` / `.zip`），支持 SignPath `-PrepareSigning` / `-UsePreparedBinaries`、ctypes FFI 校验与保留用户 `.saier` 卸载校验 |
+
+## 六、包体瘦身现状与后续待办
+
+已完成的高性价比自包含瘦身（同时覆盖安装版 `Saier-Studio-windows-x86_64-setup.exe` 与绿色便携版 `Saier-Studio-windows-x86_64.zip`）：
+
+- **Rust `wgpu` 后端按平台裁剪**：Windows `saier_studio_ffi.dll` 仅启用 `dx12` + `wgsl`，移除未使用的 Vulkan / GLES 后端。
+- **Windows App SDK 1.8 模块化**：改引 `Microsoft.WindowsAppSDK.WinUI`、`Microsoft.WindowsAppSDK.DWrite`、`Microsoft.WindowsAppSDK.Runtime`，剔除未使用的 `Widgets` / `AI` / `NpuDetect` 组件。
+- **`dotnet publish` + `PublishTrimmed=true`（`TrimMode=partial`）**：启用 `<IsTrimmable>true</IsTrimmable>` 与 `<EnableTrimAnalyzer>true</EnableTrimAnalyzer>` 裁剪 .NET BCL 与 `Microsoft.Windows.SDK.NET.dll`；同时限制 `<SatelliteResourceLanguages>en-US;zh-CN</SatelliteResourceLanguages>`、关闭 Release 调试符号、清理 `.pdb` / 诊断 DLL / 重复 `Assets/AppIcon.ico` 与多余语言目录，并将便携 ZIP 升级为 `7z -mx=9` / `SmallestSize`。
+- **`SaierWin` 零反射化**：图层列表模板改用 `{x:Bind}`，`StudioSession` 全部 329 条命令改用 `Utf8JsonWriter`，`StudioSnapshot` / `SelectionOverlayDto` / `WinUiPreferences` 改用源生成 `SaierJsonContext`，`MainWindow` / `WintabTabletService` 全部 P/Invoke 迁移至 `[LibraryImport]` 与 `delegate* unmanaged[Stdcall]`。
+
+### 后续待办
+
+- [ ] **NativeAOT（`PublishAot=true`）**：在外部仓库 `YunLeFun/ylf` 的 `Yunle.Support` 中补充 `[JsonSerializable]` 源生成 `JsonSerializerContext` 后，在 Windows 实机 / CI 上验证并启用 unpackaged `PublishAot=true`（移除 `coreclr.dll` / `clrjit.dll`，预期再省约 3–6 MB 并加快冷启动、降低内存占用；同步更新 `studio-release.yml` 对 `coreclr.dll` 的存在性断言并补充启动冒烟测试）。
+- [ ] **Microsoft Store（MSIX）分发（可选）**：若后续上架 Microsoft Store，Store 版本可关闭 `WindowsAppSDKSelfContained` 以共享系统 Windows App Runtime（包体可进一步降至 ~10–15 MB）；官网直链的 NSIS 安装版与绿色便携版继续保持全自包含零依赖。

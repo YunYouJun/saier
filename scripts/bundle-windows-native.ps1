@@ -164,7 +164,7 @@ try {
         if ($Release) {
             Get-ChildItem -LiteralPath $stageDir -Recurse -File -Filter '*.pdb' -ErrorAction SilentlyContinue |
                 Remove-Item -Force -ErrorAction SilentlyContinue
-            foreach ($diagPattern in @('createdump.exe', 'mscordaccore*.dll', 'mscordbi.dll', 'Microsoft.DiaSymReader.Native.amd64.dll')) {
+            foreach ($diagPattern in @('createdump.exe', 'mscordaccore*.dll', 'mscordbi.dll', 'Microsoft.DiaSymReader.Native.amd64.dll', 'clrgcexp.dll', 'clretwrc.dll')) {
                 Get-ChildItem -LiteralPath $stageDir -File -Filter $diagPattern -ErrorAction SilentlyContinue |
                     Remove-Item -Force -ErrorAction SilentlyContinue
             }

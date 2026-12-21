@@ -393,8 +393,7 @@ fn redact_kv_secrets(input: &str) -> String {
             if let Some(rel) = lower[cursor..].find(key) {
                 let abs = cursor + rel;
                 let end = abs + key.len();
-                let valid_prefix = abs == 0
-                    || !lower.as_bytes()[abs - 1].is_ascii_alphanumeric();
+                let valid_prefix = abs == 0 || !lower.as_bytes()[abs - 1].is_ascii_alphanumeric();
                 if !valid_prefix {
                     continue;
                 }
@@ -442,7 +441,9 @@ fn redact_kv_secrets(input: &str) -> String {
             }
         } else {
             let val_end = val_rest
-                .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '&' | '}' | ']' | '"' | '\''))
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, ',' | ';' | '&' | '}' | ']' | '"' | '\'')
+                })
                 .unwrap_or(val_rest.len());
             out.push_str("[redacted]");
             cursor = key_end + idx + val_end;
@@ -493,7 +494,9 @@ fn redact_url_queries(input: &str) -> String {
         out.push_str(&input[cursor..start]);
         let rest = &input[start..];
         let end = rest
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ',' | ';'))
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ',' | ';')
+            })
             .unwrap_or(rest.len());
         let url_str = &rest[..end];
         if let Some(q_idx) = url_str.find(['?', '#']) {
@@ -509,9 +512,12 @@ fn redact_url_queries(input: &str) -> String {
 
 fn redact_emails(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    for token in input.split_inclusive(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '<' | '>')) {
-        let trimmed_end = token
-            .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '<' | '>'));
+    for token in input.split_inclusive(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '<' | '>')
+    }) {
+        let trimmed_end = token.trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '<' | '>')
+        });
         let suffix = &token[trimmed_end.len()..];
         if let Some(at) = trimmed_end.find('@') {
             let local = &trimmed_end[..at];
@@ -520,8 +526,12 @@ fn redact_emails(input: &str) -> String {
                 && domain.contains('.')
                 && !domain.starts_with('.')
                 && !domain.ends_with('.')
-                && local.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-'))
-                && domain.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+                && local.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
+                })
+                && domain
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
             {
                 out.push_str("[redacted-email]");
                 out.push_str(suffix);
@@ -564,7 +574,9 @@ pub fn append_log_line_to_dir(
     source: Option<&str>,
     message: &str,
 ) -> Result<(), String> {
-    let _guard = LOG_FILE_LOCK.lock().map_err(|_| "log lock poisoned".to_owned())?;
+    let _guard = LOG_FILE_LOCK
+        .lock()
+        .map_err(|_| "log lock poisoned".to_owned())?;
     fs::create_dir_all(dir)
         .map_err(|e| format!("failed to create logs dir {}: {e}", dir.display()))?;
     let log_path = dir.join(APP_LOG_FILE);
@@ -582,7 +594,10 @@ pub fn append_log_line_to_dir(
         .map_err(|e| format!("failed to open log {}: {e}", log_path.display()))?;
     let ts = unix_timestamp_secs();
     let src = source.unwrap_or("studio");
-    let line = format!("[{ts}] [{}] [{src}] {message}\n", level.as_str().to_ascii_uppercase());
+    let line = format!(
+        "[{ts}] [{}] [{src}] {message}\n",
+        level.as_str().to_ascii_uppercase()
+    );
     file.write_all(line.as_bytes())
         .map_err(|e| format!("failed to write log {}: {e}", log_path.display()))?;
     Ok(())
@@ -610,7 +625,11 @@ pub fn clear_app_logs() {
 }
 
 /// Persists a native shell crash report (e.g. WinUI unhandled exception) into `crashes/` and records a fatal log entry.
-pub fn write_shell_crash_report(source: &str, message: &str, detail: &str) -> Result<PathBuf, String> {
+pub fn write_shell_crash_report(
+    source: &str,
+    message: &str,
+    detail: &str,
+) -> Result<PathBuf, String> {
     let clean_msg = redact_diagnostic_text(message);
     let clean_detail = redact_diagnostic_text(detail);
     record_app_log(AppLogLevel::Fatal, source, &clean_msg);
@@ -959,11 +978,7 @@ fn truncate_str_to_byte_cap(s: &str, max_bytes: usize) -> &str {
 
 /// Builds a safe Support contact URL with public context only (no logs or secrets).
 #[must_use]
-pub fn build_support_contact_url(
-    source: &str,
-    version: &str,
-    error_code: Option<&str>,
-) -> String {
+pub fn build_support_contact_url(source: &str, version: &str, error_code: Option<&str>) -> String {
     let mut url = format!(
         "{SUPPORT_CONTACT_URL}?v=1&product={SUPPORT_PRODUCT_ID}&type=ticket&source={}",
         percent_encode_query_component(source)
@@ -1070,7 +1085,10 @@ pub fn build_support_diagnostics_v2_json(
     );
     env.insert(
         "stylus",
-        truncate_chars(&redact_diagnostic_text(&snapshot.stylus.summary_label(false)), 240),
+        truncate_chars(
+            &redact_diagnostic_text(&snapshot.stylus.summary_label(false)),
+            240,
+        ),
     );
     env.insert(
         "canvas",
@@ -1091,7 +1109,9 @@ pub fn build_support_diagnostics_v2_json(
         truncate_chars(
             &format!(
                 "{} r={:.1} stab={}",
-                snapshot.canvas.tool, snapshot.canvas.brush_radius, snapshot.canvas.stabilizer_label
+                snapshot.canvas.tool,
+                snapshot.canvas.brush_radius,
+                snapshot.canvas.stabilizer_label
             ),
             240,
         ),
@@ -1112,7 +1132,11 @@ pub fn build_support_diagnostics_v2_json(
     let mut logs: Vec<AppLogEntry> = snapshot
         .recent_logs
         .iter()
-        .filter(|entry| entry.time > 0 && entry.time <= now_ms + 300_000 && now_ms.saturating_sub(entry.time) <= max_age_ms)
+        .filter(|entry| {
+            entry.time > 0
+                && entry.time <= now_ms + 300_000
+                && now_ms.saturating_sub(entry.time) <= max_age_ms
+        })
         .rev()
         .take(120)
         .cloned()

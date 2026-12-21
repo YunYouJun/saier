@@ -224,7 +224,8 @@ fn app_log_ring_buffer_rotates_and_builds_support_v2_payload() {
 
     let ctrl = StudioController::new();
     let snap = ctrl.build_diagnostic_snapshot();
-    let support_url = build_support_contact_url("saier-windows", &snap.app_version, Some("desktop_crash"));
+    let support_url =
+        build_support_contact_url("saier-windows", &snap.app_version, Some("desktop_crash"));
     assert!(support_url.starts_with(SUPPORT_CONTACT_URL));
     assert!(support_url.contains("product=saier"));
     assert!(support_url.contains("source=saier-windows"));

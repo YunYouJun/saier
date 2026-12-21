@@ -13735,11 +13735,8 @@ impl StudioController {
             StudioAction::OpenGitHubIssue => {
                 let snapshot = self.build_diagnostic_snapshot();
                 let crash_code = self.pending_crash_report.as_ref().map(|_| "desktop_crash");
-                let url = build_support_contact_url(
-                    "saier-desktop",
-                    &snapshot.app_version,
-                    crash_code,
-                );
+                let url =
+                    build_support_contact_url("saier-desktop", &snapshot.app_version, crash_code);
                 match open_external_url(&url) {
                     Ok(()) => {
                         self.status_message = loc

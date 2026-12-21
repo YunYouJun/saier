@@ -609,6 +609,7 @@ final class SaveRoutingTests: XCTestCase {
 
         var baseSnap = MacStudioSnapshot()
         baseSnap.customPresets = [decodedPreset]
+        baseSnap.workspaceLayout = .defaultLayout
         let baseData = try JSONEncoder().encode(baseSnap)
         var rawObj = try XCTUnwrap(JSONSerialization.jsonObject(with: baseData) as? [String: Any])
         rawObj.removeValue(forKey: "custom_textures")
@@ -617,10 +618,9 @@ final class SaveRoutingTests: XCTestCase {
         rawObj.removeValue(forKey: "brush_shelf_tabs")
         rawObj.removeValue(forKey: "brush_shelf_slots")
         rawObj.removeValue(forKey: "color_wheel_style")
-        if var layoutObj = rawObj["workspace_layout"] as? [String: Any] {
-            layoutObj.removeValue(forKey: "brush_shelf_height")
-            rawObj["workspace_layout"] = layoutObj
-        }
+        var layoutObj = try XCTUnwrap(rawObj["workspace_layout"] as? [String: Any])
+        layoutObj.removeValue(forKey: "brush_shelf_height")
+        rawObj["workspace_layout"] = layoutObj
         let legacySnapData = try JSONSerialization.data(withJSONObject: rawObj)
         let decodedSnap = try JSONDecoder().decode(MacStudioSnapshot.self, from: legacySnapData)
         XCTAssertNil(decodedSnap.customTextures)

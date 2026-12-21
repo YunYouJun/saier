@@ -1633,10 +1633,7 @@ pub(crate) fn render_menu_bar(
                 }
                 if menu_cmd_button(
                     ui,
-                    loc.pick(
-                        "反馈问题 / 联系支持中心...",
-                        "Report Issue / Support...",
-                    ),
+                    loc.pick("反馈问题 / 联系支持中心...", "Report Issue / Support..."),
                     "",
                     true,
                 ) {

@@ -1387,7 +1387,9 @@ pub unsafe extern "C" fn saier_studio_record_log(
     let source_str = if source.is_null() {
         "shell"
     } else {
-        unsafe { CStr::from_ptr(source) }.to_str().unwrap_or("shell")
+        unsafe { CStr::from_ptr(source) }
+            .to_str()
+            .unwrap_or("shell")
     };
     let Some(msg_ptr) = (!message.is_null()).then_some(message) else {
         return;
@@ -1429,11 +1431,7 @@ pub unsafe extern "C" fn saier_studio_record_shell_crash(
             .to_string_lossy()
             .into_owned()
     };
-    let _ = saier_studio::diagnostics::write_shell_crash_report(
-        source_str,
-        &msg_str,
-        &detail_str,
-    );
+    let _ = saier_studio::diagnostics::write_shell_crash_report(source_str, &msg_str, &detail_str);
 }
 
 /// Collects a redacted Support `schema: 2` diagnostics JSON string.
@@ -1925,7 +1923,9 @@ mod tests {
             saier_studio_collect_diagnostics_v2_json(&studio, plat.as_ptr(), build.as_ptr())
         };
         assert!(!ptr.is_null());
-        let raw = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+        let raw = unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
         unsafe {
             saier_studio_free_string(ptr);
         }

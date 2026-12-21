@@ -13592,10 +13592,7 @@ fn render_crash_recovery_banner(
                     }
                     ghost_scope(ui, p, |ui| {
                         if ui
-                            .button(
-                                RichText::new(loc.pick("反馈问题", "Report Issue"))
-                                    .size(12.0),
-                            )
+                            .button(RichText::new(loc.pick("反馈问题", "Report Issue")).size(12.0))
                             .clicked()
                         {
                             actions.push(StudioAction::OpenGitHubIssue);

@@ -595,7 +595,7 @@ struct MacWorkspaceLayout: Codable, Equatable, Sendable {
     var rightDockWidth: Float
     var leftSplitRatio: Float
     var rightSplitRatio: Float
-    var brushShelfHeight: Float? = 128
+    var brushShelfHeight: Float? = nil
     var panels: [MacPanelState]
 
     var resolvedBrushShelfHeight: Float {
@@ -4563,7 +4563,7 @@ final class StudioModel {
     }
 
     func collectDiagnosticsV2Json(version: String) -> String {
-        guard let handle else { return "" }
+        guard let handle = activeHandle else { return "" }
         #if arch(arm64)
         let platform = "macos-arm64"
         #else
@@ -4580,7 +4580,7 @@ final class StudioModel {
 
     @discardableResult
     func exportDiagnostics(to url: URL) -> Bool {
-        guard let handle else { return false }
+        guard let handle = activeHandle else { return false }
         return url.path.withCString { pathPtr in
             saier_studio_export_diagnostics_file(handle, pathPtr)
         }

@@ -38,8 +38,6 @@ public sealed class StudioDockPanel : Grid
     private bool _allowDockedHeightResize;
     private double? _customDockedHeight;
     private double _maxDockedResizeHeight = 760.0;
-    private ThemeShadow? _themeShadow;
-    private UIElement? _shadowReceiver;
 
     private bool _headerPressed;
     private bool _dragging;
@@ -138,7 +136,9 @@ public sealed class StudioDockPanel : Grid
 
     public void SetShadowReceiver(UIElement? receiver)
     {
-        _shadowReceiver = receiver;
+        // Intentional no-op: WinUI 3 ThemeShadow casting from inside a ScrollViewer onto a
+        // SwapChainPanel-backed receiver triggers E_UNEXPECTED (0x8000FFFF) fail-fast in Microsoft.UI.Xaml.dll.
+        _ = receiver;
         ApplyElevationState();
     }
 
@@ -178,8 +178,6 @@ public sealed class StudioDockPanel : Grid
             BorderThickness = new Thickness(1),
         };
         Children.Add(_chromeBorder);
-        ApplyThemeBrushes();
-        ActualThemeChanged += (_, _) => ApplyThemeBrushes();
 
         _rootGrid = new Grid();
         _rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(26) });
@@ -347,6 +345,7 @@ public sealed class StudioDockPanel : Grid
         _resizeGrip.PointerCanceled += OnResizePointerReleased;
         _resizeGrip.PointerCaptureLost += OnResizePointerReleased;
 
+        ActualThemeChanged += (_, _) => ApplyThemeBrushes();
         ApplyChromeState();
     }
 
@@ -427,31 +426,8 @@ public sealed class StudioDockPanel : Grid
     private void ApplyElevationState()
     {
         if (_chromeBorder is null) return;
-        if (_isFloating || _isOverlayStyle)
-        {
-            _themeShadow ??= new ThemeShadow();
-            if (_shadowReceiver is not null)
-            {
-                try
-                {
-                    if (!_themeShadow.Receivers.Contains(_shadowReceiver))
-                    {
-                        _themeShadow.Receivers.Add(_shadowReceiver);
-                    }
-                }
-                catch
-                {
-                    // Receiver may not be attached to the visual tree yet.
-                }
-            }
-            _chromeBorder.Shadow = _themeShadow;
-            _chromeBorder.Translation = new System.Numerics.Vector3(0f, 0f, _isFloating ? 28f : 16f);
-        }
-        else
-        {
-            _chromeBorder.Shadow = null;
-            _chromeBorder.Translation = System.Numerics.Vector3.Zero;
-        }
+        _chromeBorder.Shadow = null;
+        _chromeBorder.Translation = System.Numerics.Vector3.Zero;
     }
 
     private void ApplyChromeState()
@@ -470,11 +446,15 @@ public sealed class StudioDockPanel : Grid
 
     private void ApplyThemeBrushes()
     {
+        if (_chromeBorder is null) return;
         bool isDark = ActualTheme == ElementTheme.Dark;
         StudioMenuStyler.ApplyToFlyout(_panelMenu, isDark);
-        _bottomResizePill.Background = isDark
-            ? new SolidColorBrush(Color.FromArgb(200, 255, 255, 255))
-            : new SolidColorBrush(Color.FromArgb(160, 24, 26, 32));
+        if (_bottomResizePill is not null)
+        {
+            _bottomResizePill.Background = isDark
+                ? new SolidColorBrush(Color.FromArgb(200, 255, 255, 255))
+                : new SolidColorBrush(Color.FromArgb(160, 24, 26, 32));
+        }
         // Keep cards opaque Neutral Gray in both floating & overlay styles so color perception is unaffected.
         const string bgKey = "StudioCardBg";
         string themeKey = isDark ? "Dark" : "Light";

@@ -68,7 +68,7 @@ title: Windows Native Studio (WinUI 3 + DX12 SwapChainPanel)
 已完成的高性价比自包含瘦身（同时覆盖安装版 `Saier-Studio-windows-x86_64-setup.exe` 与绿色便携版 `Saier-Studio-windows-x86_64.zip`）：
 
 - **Rust `wgpu` 后端按平台裁剪**：Windows `saier_studio_ffi.dll` 仅启用 `dx12` + `wgsl`，移除未使用的 Vulkan / GLES 后端。
-- **Windows App SDK 1.8 模块化**：改引 `Microsoft.WindowsAppSDK.WinUI`、`Microsoft.WindowsAppSDK.DWrite`、`Microsoft.WindowsAppSDK.Runtime`，剔除未使用的 `Widgets` / `AI` / `NpuDetect` 组件。
+- **Windows App SDK 1.8 模块化**：改引 `Microsoft.WindowsAppSDK.WinUI`、`Microsoft.WindowsAppSDK.DWrite`（自包含模式下不引用 `Microsoft.WindowsAppSDK.Runtime`，以启用按组件打包的 `AddMicrosoftWindowsAppSDKPayloadFilesFromComponents` + `GenerateAppManifestFromAppxFragments`，避免解包完整 `Microsoft.WindowsAppRuntime.1.8.msix` 引入未使用的 `Widgets` / `AI` 组件）。
 - **`dotnet publish` + `PublishTrimmed=true`（`TrimMode=partial`）**：启用 `<IsTrimmable>true</IsTrimmable>` 与 `<EnableTrimAnalyzer>true</EnableTrimAnalyzer>` 裁剪 .NET BCL 与 `Microsoft.Windows.SDK.NET.dll`；同时限制 `<SatelliteResourceLanguages>en-US;zh-CN</SatelliteResourceLanguages>`、关闭 Release 调试符号、清理 `.pdb` / 诊断 DLL / 重复 `Assets/AppIcon.ico` 与多余语言目录，并将便携 ZIP 升级为 `7z -mx=9` / `SmallestSize`。
 - **`SaierWin` 零反射化**：图层列表模板改用 `{x:Bind}`，`StudioSession` 全部 329 条命令改用 `Utf8JsonWriter`，`StudioSnapshot` / `SelectionOverlayDto` / `WinUiPreferences` 改用源生成 `SaierJsonContext`，`MainWindow` / `WintabTabletService` 全部 P/Invoke 迁移至 `[LibraryImport]` 与 `delegate* unmanaged[Stdcall]`。
 

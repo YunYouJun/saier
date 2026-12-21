@@ -89,7 +89,7 @@
                 <Border Width="1" Height="14" Background="{ThemeResource StudioBorderBrush}" VerticalAlignment="Center" />
             </StackPanel>
 
-            <MenuBar Grid.Column="1" VerticalAlignment="Center" Height="32">
+            <MenuBar x:Name="MainMenuBar" Grid.Column="1" VerticalAlignment="Center" Height="32">
                 <MenuBarItem Title="文件">
                     <MenuFlyoutItem Text="欢迎页与最近画稿..." Click="OnWelcomeHubClick" />
                     <MenuFlyoutItem Text="新建画布标签 (1024×1024)" Click="OnNewTabClick" />
@@ -227,6 +227,7 @@
                         <MenuFlyoutSeparator />
                         <ToggleMenuFlyoutItem x:Name="DockMenuLeft" Text="显示左侧栏 (F5)" Click="OnToggleLeftDockClick" />
                         <ToggleMenuFlyoutItem x:Name="DockMenuRight" Text="显示右侧栏 (F6)" Click="OnToggleRightDockClick" />
+                        <ToggleMenuFlyoutItem x:Name="OverlayHollowDocksMenuItem" Text="悬浮镂空面板 (底部透出画布)" IsChecked="True" Click="OnToggleOverlayHollowDocksClick" />
                         <ToggleMenuFlyoutItem x:Name="ShowStandaloneToolRailMenuItem" Text="显示独立工具条" IsChecked="False" Click="OnToggleStandaloneToolRailClick" />
                         <ToggleMenuFlyoutItem x:Name="ToolRailSideMenuItem" Text="工具条靠右" Click="OnToggleToolRailSideClick" />
                     </MenuFlyoutSubItem>
@@ -281,7 +282,7 @@
                 <Button x:Name="RedoButton" Width="28" Height="28" Padding="0" Click="OnRedoClick" ToolTipService.ToolTip="重做 (Ctrl+Y)" Background="Transparent" BorderThickness="0">
                     <FontIcon Glyph="&#xE7A6;" FontSize="12" />
                 </Button>
-                <Button Width="28" Height="28" Padding="0" Click="OnWelcomeHubClick" ToolTipService.ToolTip="欢迎页与最近画稿" Background="Transparent" BorderThickness="0">
+                <Button x:Name="WelcomeHubBtn" Width="28" Height="28" Padding="0" Click="OnWelcomeHubClick" ToolTipService.ToolTip="欢迎页与最近画稿" Background="Transparent" BorderThickness="0">
                     <FontIcon Glyph="&#xE80F;" FontSize="12" />
                 </Button>
                 <Button x:Name="ToggleLeftDockBtn" Width="28" Height="28" Padding="0" Click="OnToggleLeftDockClick" ToolTipService.ToolTip="显示 / 隐藏左侧栏 (F5)" Background="Transparent" BorderThickness="0">
@@ -299,10 +300,13 @@
                 <Button x:Name="ThemeButton" Width="28" Height="28" Padding="0" ToolTipService.ToolTip="外观主题 (默认跟随系统)" Background="Transparent" BorderThickness="0">
                     <FontIcon x:Name="ThemeIcon" Glyph="&#xE770;" FontSize="12" />
                     <Button.Flyout>
-                        <MenuFlyout>
+                        <MenuFlyout x:Name="ThemeFlyout">
                             <ToggleMenuFlyoutItem x:Name="ThemeModeSystemItem" Text="跟随系统 (默认)" Tag="system" Click="OnSelectThemeModeClick" />
                             <ToggleMenuFlyoutItem x:Name="ThemeModeLightItem" Text="浅色中性灰" Tag="light" Click="OnSelectThemeModeClick" />
                             <ToggleMenuFlyoutItem x:Name="ThemeModeDarkItem" Text="深色石墨灰" Tag="dark" Click="OnSelectThemeModeClick" />
+                            <MenuFlyoutSeparator />
+                            <ToggleMenuFlyoutItem x:Name="IconStyleNeutralItem" Text="图标风格：中性专业" Tag="neutral" Click="OnSelectIconStyleClick" />
+                            <ToggleMenuFlyoutItem x:Name="IconStyleColoredItem" Text="图标风格：Fluent 彩色" Tag="fluent_color" Click="OnSelectIconStyleClick" />
                         </MenuFlyout>
                     </Button.Flyout>
                 </Button>
@@ -369,7 +373,7 @@
         </Border>
 
         <!-- Row 3: Dockable Dual-Left / Classic / Floating SAI2 Modern Studio Workspace -->
-        <Grid x:Name="WorkspaceGrid" Grid.Row="3">
+        <Grid x:Name="WorkspaceGrid" Grid.Row="3" SizeChanged="OnWorkspaceGridSizeChanged">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" />
@@ -381,6 +385,272 @@
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
+
+            <!-- Base Layer: Pure DX12 SwapChainPanel Canvas + Live Brush/Selection Overlay + Safe-Area Contextual Overlays -->
+            <!-- Placed FIRST in WorkspaceGrid so overlay hollow dock columns render on top and cast ThemeShadow onto CanvasHost -->
+            <controls:CanvasCursorHost x:Name="CanvasHost" Grid.Column="1" Grid.ColumnSpan="7" Background="{ThemeResource StudioCanvasBackdrop}" AllowDrop="True" DragOver="OnCanvasDragOver" Drop="OnCanvasDrop">
+                <SwapChainPanel
+                    x:Name="CanvasPanel"
+                    HorizontalAlignment="Stretch"
+                    VerticalAlignment="Stretch"
+                    Loaded="OnCanvasLoaded"
+                    SizeChanged="OnCanvasSizeChanged"
+                    CompositionScaleChanged="OnCanvasScaleChanged"
+                    PointerPressed="OnCanvasPointerPressed"
+                    PointerMoved="OnCanvasPointerMoved"
+                    PointerReleased="OnCanvasPointerReleased"
+                    PointerCanceled="OnCanvasPointerReleased"
+                    PointerCaptureLost="OnCanvasPointerReleased"
+                    PointerExited="OnCanvasPointerExited"
+                    PointerWheelChanged="OnCanvasPointerWheelChanged" />
+
+                <!-- 120Hz Brush Size Ring, Resize HUD, Stabilizer Tether & Selection Marching Ants -->
+                <controls:CanvasOverlayView
+                    x:Name="CanvasOverlay"
+                    HorizontalAlignment="Stretch"
+                    VerticalAlignment="Stretch" />
+
+                <!-- Hidden programmatic focus target so clicking the canvas pulls keyboard focus off ComboBox / TextBox / Button controls -->
+                <ContentControl
+                    x:Name="CanvasFocusSink"
+                    Width="1"
+                    Height="1"
+                    Opacity="0"
+                    HorizontalAlignment="Left"
+                    VerticalAlignment="Top"
+                    IsTabStop="True"
+                    IsHitTestVisible="False"
+                    UseSystemFocusVisuals="False"
+                    TabIndex="9999" />
+
+                <!-- Inline On-Canvas IME Composition Sink (positioned at caret when editing text) -->
+                <Canvas IsHitTestVisible="False">
+                    <TextBox
+                        x:Name="CanvasImeInputBox"
+                        Width="4"
+                        Height="22"
+                        MinWidth="0"
+                        MinHeight="0"
+                        Padding="0"
+                        BorderThickness="0"
+                        Opacity="0.01"
+                        Visibility="Collapsed"
+                        AcceptsReturn="False"
+                        IsSpellCheckEnabled="False"
+                        TextChanging="OnCanvasImeTextChanging"
+                        TextCompositionStarted="OnCanvasImeCompositionStarted"
+                        TextCompositionChanged="OnCanvasImeCompositionChanged"
+                        TextCompositionEnded="OnCanvasImeCompositionEnded"
+                        PreviewKeyDown="OnCanvasImePreviewKeyDown" />
+                </Canvas>
+
+                <!-- Safe-area container for contextual bars & floating viewport pill (null background passes hits to SwapChainPanel) -->
+                <Grid x:Name="CanvasSafeOverlayHost" Background="{x:Null}">
+                    <!-- Contextual Free Transform Bar -->
+                    <Border
+                        x:Name="TransformBar"
+                        Visibility="Collapsed"
+                        VerticalAlignment="Top"
+                        HorizontalAlignment="Center"
+                        Margin="0,12,0,0"
+                        Padding="8,6"
+                        CornerRadius="10"
+                        Background="{ThemeResource StudioPillBg}"
+                        BorderBrush="{ThemeResource StudioBorderBrush}"
+                        BorderThickness="1">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <TextBlock Text="自由变换" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" Margin="4,0" />
+                            <ComboBox x:Name="TransformModeCombo" Width="106" Height="28" MinHeight="28" FontSize="11.5" SelectionChanged="OnTransformModeChanged">
+                                <ComboBoxItem Content="缩放旋转" Tag="scale_rotate" />
+                                <ComboBoxItem Content="透视变形" Tag="perspective" />
+                                <ComboBoxItem Content="网格变形" Tag="mesh_warp" />
+                            </ComboBox>
+                            <Button Content="水平翻转" FontSize="11.5" Click="OnTransformFlipHClick" />
+                            <Button Content="垂直翻转" FontSize="11.5" Click="OnTransformFlipVClick" />
+                            <Button Content="旋转90°" FontSize="11.5" Click="OnTransformRotate90Click" />
+                            <Button Content="应用" Style="{ThemeResource AccentButtonStyle}" FontSize="11.5" Click="OnTransformCommitClick" />
+                            <Button Content="取消" FontSize="11.5" Click="OnTransformCancelClick" />
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Contextual On-Canvas Text Edit Bar -->
+                    <Border
+                        x:Name="TextEditBar"
+                        Visibility="Collapsed"
+                        VerticalAlignment="Top"
+                        HorizontalAlignment="Center"
+                        Margin="0,12,0,0"
+                        Padding="8,6"
+                        CornerRadius="10"
+                        Background="{ThemeResource StudioPillBg}"
+                        BorderBrush="{ThemeResource StudioBorderBrush}"
+                        BorderThickness="1">
+                        <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                            <TextBlock Text="文字编辑" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" Margin="2,0" />
+                            <ComboBox x:Name="TextFontFamilyCombo" Width="136" Height="28" MinHeight="28" FontSize="11.5" SelectionChanged="OnTextEditFontChanged" />
+                            <controls:CompactValueSlider x:Name="TextFontSizeSlider" Width="108" Label="字号" Minimum="8" Maximum="240" Value="48" Step="1" Suffix="px" ValueChanged="OnTextEditFontSizeChanged" />
+                            <ToggleButton x:Name="TextBoldToggle" Content="B" FontWeight="Bold" Width="28" Height="28" Padding="0" Click="OnTextEditStyleToggled" ToolTipService.ToolTip="粗体" />
+                            <ToggleButton x:Name="TextItalicToggle" Content="I" FontStyle="Italic" Width="28" Height="28" Padding="0" Click="OnTextEditStyleToggled" ToolTipService.ToolTip="斜体" />
+                            <ToggleButton x:Name="TextVerticalToggle" Content="竖排" Height="28" Padding="7,0" FontSize="11" Click="OnTextEditStyleToggled" ToolTipService.ToolTip="竖排文字" />
+                            <controls:CompactValueSlider x:Name="TextOutlineSlider" Width="96" Label="描边" Minimum="0" Maximum="24" Value="0" Step="1" Suffix="px" ValueChanged="OnTextEditOutlineChanged" />
+                            <Button Content="应用" Style="{ThemeResource AccentButtonStyle}" FontSize="11.5" Click="OnTextEditCommitClick" />
+                            <Button Content="取消" FontSize="11.5" Click="OnTextEditCancelClick" />
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Top Contextual Notification Bar -->
+                    <InfoBar
+                        x:Name="ContextInfoBar"
+                        VerticalAlignment="Top"
+                        HorizontalAlignment="Center"
+                        MaxWidth="640"
+                        Margin="12,10,12,0"
+                        IsOpen="False"
+                        IsClosable="True"
+                        Closed="OnContextInfoBarClosed" />
+
+                    <!-- Contextual AI Proposal Bar -->
+                    <Border
+                        x:Name="ProposalBar"
+                        Visibility="Collapsed"
+                        VerticalAlignment="Top"
+                        HorizontalAlignment="Center"
+                        Margin="0,12,0,0"
+                        Padding="8,6"
+                        CornerRadius="10"
+                        Background="{ThemeResource StudioPillBg}"
+                        BorderBrush="{ThemeResource StudioBorderBrush}"
+                        BorderThickness="1">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <TextBlock Text="AI 提案预览" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" Margin="4,0" />
+                            <Button Content="接受" Style="{ThemeResource AccentButtonStyle}" FontSize="11.5" Click="OnProposalAcceptClick" />
+                            <Button Content="分支保留" FontSize="11.5" Click="OnProposalForkClick" />
+                            <Button Content="放弃" FontSize="11.5" Click="OnProposalRejectClick" />
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Draggable Reference Image Floating Card -->
+                    <Border
+                        x:Name="ReferenceCard"
+                        Visibility="Collapsed"
+                        VerticalAlignment="Top"
+                        HorizontalAlignment="Left"
+                        Margin="14,14,0,0"
+                        Width="210"
+                        Padding="8"
+                        CornerRadius="10"
+                        Background="{ThemeResource StudioPillBg}"
+                        BorderBrush="{ThemeResource StudioBorderBrush}"
+                        BorderThickness="1">
+                        <Border.RenderTransform>
+                            <TranslateTransform x:Name="ReferenceCardTransform" />
+                        </Border.RenderTransform>
+                        <controls:CursorSurface CursorShape="Arrow">
+                            <StackPanel Spacing="6">
+                                <controls:CursorSurface
+                                    CursorShape="SizeAll"
+                                    Background="Transparent"
+                                    PointerPressed="OnRefHeaderPressed"
+                                    PointerMoved="OnRefHeaderMoved"
+                                    PointerReleased="OnRefHeaderReleased"
+                                    PointerCanceled="OnRefHeaderReleased"
+                                    PointerCaptureLost="OnRefHeaderReleased">
+                                    <TextBlock Text="参考图" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center" IsHitTestVisible="False" />
+                                    <controls:CursorSurface CursorShape="Arrow" HorizontalAlignment="Right">
+                                        <StackPanel Orientation="Horizontal" Spacing="2">
+                                            <Button Content="加载" FontSize="10.5" Padding="6,2" Click="OnLoadReferenceClick" />
+                                            <Button Content="翻转" FontSize="10.5" Padding="6,2" Click="OnRefFlipClick" />
+                                            <Button Content="灰度" FontSize="10.5" Padding="6,2" Click="OnRefGrayClick" />
+                                            <Button Content="×" FontSize="10.5" Padding="6,2" Click="OnToggleReferenceClick" />
+                                        </StackPanel>
+                                    </controls:CursorSurface>
+                                </controls:CursorSurface>
+                                <Image x:Name="ReferenceImage" MaxHeight="180" Stretch="Uniform" />
+                            </StackPanel>
+                        </controls:CursorSurface>
+                    </Border>
+
+                    <!-- Draggable Split Value Preview Card -->
+                    <Border
+                        x:Name="SplitPreviewCard"
+                        Visibility="Collapsed"
+                        VerticalAlignment="Top"
+                        HorizontalAlignment="Right"
+                        Margin="0,14,14,0"
+                        Width="196"
+                        Padding="8"
+                        CornerRadius="10"
+                        Background="{ThemeResource StudioPillBg}"
+                        BorderBrush="{ThemeResource StudioBorderBrush}"
+                        BorderThickness="1">
+                        <Border.RenderTransform>
+                            <TranslateTransform x:Name="SplitPreviewCardTransform" />
+                        </Border.RenderTransform>
+                        <controls:CursorSurface CursorShape="Arrow">
+                            <StackPanel Spacing="6">
+                                <controls:CursorSurface
+                                    CursorShape="SizeAll"
+                                    Background="Transparent"
+                                    PointerPressed="OnSplitHeaderPressed"
+                                    PointerMoved="OnSplitHeaderMoved"
+                                    PointerReleased="OnSplitHeaderReleased"
+                                    PointerCanceled="OnSplitHeaderReleased"
+                                    PointerCaptureLost="OnSplitHeaderReleased">
+                                    <TextBlock Text="明度预览" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center" IsHitTestVisible="False" />
+                                    <controls:CursorSurface CursorShape="Arrow" HorizontalAlignment="Right">
+                                        <StackPanel Orientation="Horizontal" Spacing="2">
+                                            <Button Content="灰度" FontSize="10.5" Padding="6,2" Click="OnToggleSplitGrayscaleClick" />
+                                            <Button Content="×" FontSize="10.5" Padding="6,2" Tag="off" Click="OnSplitViewModeClick" />
+                                        </StackPanel>
+                                    </controls:CursorSurface>
+                                </controls:CursorSurface>
+                                <Image x:Name="SplitPreviewImage" MaxHeight="160" Stretch="Uniform" />
+                            </StackPanel>
+                        </controls:CursorSurface>
+                    </Border>
+
+                    <!-- Contextual Animation / Replay Timeline Bar -->
+                    <Border
+                        x:Name="TimelineBar"
+                        Visibility="Collapsed"
+                        VerticalAlignment="Bottom"
+                        HorizontalAlignment="Center"
+                        Margin="0,0,0,58"
+                        Padding="10,6"
+                        CornerRadius="10"
+                        Background="{ThemeResource StudioPillBg}"
+                        BorderBrush="{ThemeResource StudioBorderBrush}"
+                        BorderThickness="1">
+                        <StackPanel Orientation="Horizontal" Spacing="6">
+                            <TextBlock x:Name="TimelineLabel" Text="时间轴" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center" />
+                            <Button Content="播放/暂停" FontSize="11" Click="OnTimelinePlayClick" />
+                            <Button x:Name="AnimAddFrameBtn" Content="+ 帧" FontSize="11" Click="OnAnimAddFrameClick" />
+                            <Button x:Name="AnimOnionBtn" Content="洋葱皮" FontSize="11" Click="OnAnimOnionClick" />
+                            <Slider x:Name="ReplaySlider" Width="140" Minimum="0" Maximum="1" StepFrequency="0.01" ValueChanged="OnReplayProgressChanged" Visibility="Collapsed" />
+                            <Button Content="关闭" FontSize="11" Click="OnTimelineCloseClick" />
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Floating Minimal Viewport Pill -->
+                    <Border
+                        VerticalAlignment="Bottom"
+                        HorizontalAlignment="Center"
+                        Margin="0,0,0,14"
+                        Padding="6,3"
+                        CornerRadius="18"
+                        Background="{ThemeResource StudioPillBg}"
+                        BorderBrush="{ThemeResource StudioBorderBrush}"
+                        BorderThickness="1">
+                        <StackPanel Orientation="Horizontal" Spacing="2">
+                            <Button x:Name="ZoomTextButton" Content="100%" FontSize="11.5" Padding="10,4" Background="Transparent" BorderThickness="0" Click="OnActualPixelsClick" ToolTipService.ToolTip="实际像素 (Ctrl+1)" />
+                            <Button x:Name="RotationTextButton" Content="0°" Visibility="Collapsed" FontSize="11" Padding="7,4" Background="Transparent" BorderThickness="0" Click="OnResetRotationClick" ToolTipService.ToolTip="角度归零 (R)" />
+                            <Button Content="适应" FontSize="11.5" Padding="8,4" Background="Transparent" BorderThickness="0" Click="OnFitCanvasClick" ToolTipService.ToolTip="适应窗口 (Ctrl+0)" />
+                            <ToggleButton x:Name="FlipHButton" Style="{StaticResource StudioSoftToggleStyle}" Content="翻转" FontSize="11.5" Padding="8,4" CornerRadius="12" Click="OnFlipHClick" ToolTipService.ToolTip="水平翻转 (H)" />
+                            <ToggleButton x:Name="TimelapseRecButton" Style="{StaticResource StudioSoftToggleStyle}" Content="录制" FontSize="11.5" Padding="8,4" CornerRadius="12" Click="OnToggleTimelapseClick" ToolTipService.ToolTip="切换延时摄影录制" />
+                        </StackPanel>
+                    </Border>
+                </Grid>
+            </controls:CanvasCursorHost>
 
             <!-- Narrow Tool Rail (moves between col 0 and col 6 per layout.tool_strip_side) -->
             <Border x:Name="ToolRail" Grid.Column="0" Width="46" Background="{ThemeResource StudioChromeBg}" BorderBrush="{ThemeResource StudioBorderBrush}" BorderThickness="0,0,1,0">
@@ -523,7 +793,7 @@
             </Border>
 
             <!-- Far-Left Outer Dock Host (SAI2 Dual-Left Column: Navigator + Layers) -->
-            <Border x:Name="LeftOuterDock" Grid.Column="1" Width="192" Visibility="Collapsed" Background="{ThemeResource StudioPanelBg}" BorderBrush="{ThemeResource StudioBorderBrush}" BorderThickness="0,0,1,0">
+            <Border x:Name="LeftOuterDock" Grid.Column="1" Width="192" Visibility="Collapsed" Background="{x:Null}" BorderThickness="0" VerticalAlignment="Top" SizeChanged="OnDockColumnSizeChanged">
                 <Grid x:Name="LeftOuterDockGrid" Padding="4" RowSpacing="2">
                     <Grid.RowDefinitions>
                         <RowDefinition x:Name="LeftOuterScrollRow" Height="Auto" />
@@ -568,7 +838,7 @@
                 PointerCaptureLost="OnLeftOuterSplitterReleased" />
 
             <!-- Inner-Left Dock Host -->
-            <Border x:Name="LeftDock" Grid.Column="3" Width="236" Background="{ThemeResource StudioPanelBg}" BorderBrush="{ThemeResource StudioBorderBrush}" BorderThickness="0,0,1,0">
+            <Border x:Name="LeftDock" Grid.Column="3" Width="236" Background="{x:Null}" BorderThickness="0" VerticalAlignment="Top" SizeChanged="OnDockColumnSizeChanged">
                 <Grid x:Name="LeftDockGrid" Padding="4" RowSpacing="2">
                     <Grid.RowDefinitions>
                         <RowDefinition x:Name="LeftScrollRow" Height="*" />
@@ -789,7 +1059,7 @@
                                                 <Button Width="22" Height="22" Padding="0" Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="笔刷包导入导出与显示选项">
                                                     <FontIcon Glyph="&#xE712;" FontSize="10.5" />
                                                     <Button.Flyout>
-                                                        <MenuFlyout>
+                                                        <MenuFlyout x:Name="BrushMoreFlyout">
                                                             <MenuFlyoutItem Text="存为自定义预设" Click="OnSaveBrushPresetClick" />
                                                             <MenuFlyoutItem Text="新建笔刷分类…" Click="OnAddBrushShelfTabClick" />
                                                             <MenuFlyoutSeparator />
@@ -1084,268 +1354,6 @@
                 PointerCanceled="OnLeftSplitterReleased"
                 PointerCaptureLost="OnLeftSplitterReleased" />
 
-            <!-- Center Pure DX12 SwapChainPanel Canvas + Live Brush/Selection Overlay + Contextual Overlays -->
-            <controls:CanvasCursorHost x:Name="CanvasHost" Grid.Column="5" Background="{ThemeResource StudioCanvasBackdrop}" AllowDrop="True" DragOver="OnCanvasDragOver" Drop="OnCanvasDrop">
-                <SwapChainPanel
-                    x:Name="CanvasPanel"
-                    HorizontalAlignment="Stretch"
-                    VerticalAlignment="Stretch"
-                    Loaded="OnCanvasLoaded"
-                    SizeChanged="OnCanvasSizeChanged"
-                    CompositionScaleChanged="OnCanvasScaleChanged"
-                    PointerPressed="OnCanvasPointerPressed"
-                    PointerMoved="OnCanvasPointerMoved"
-                    PointerReleased="OnCanvasPointerReleased"
-                    PointerCanceled="OnCanvasPointerReleased"
-                    PointerCaptureLost="OnCanvasPointerReleased"
-                    PointerExited="OnCanvasPointerExited"
-                    PointerWheelChanged="OnCanvasPointerWheelChanged" />
-
-                <!-- 120Hz Brush Size Ring, Resize HUD, Stabilizer Tether & Selection Marching Ants -->
-                <controls:CanvasOverlayView
-                    x:Name="CanvasOverlay"
-                    HorizontalAlignment="Stretch"
-                    VerticalAlignment="Stretch" />
-
-                <!-- Hidden programmatic focus target so clicking the canvas pulls keyboard focus off ComboBox / TextBox / Button controls -->
-                <ContentControl
-                    x:Name="CanvasFocusSink"
-                    Width="1"
-                    Height="1"
-                    Opacity="0"
-                    HorizontalAlignment="Left"
-                    VerticalAlignment="Top"
-                    IsTabStop="True"
-                    IsHitTestVisible="False"
-                    UseSystemFocusVisuals="False"
-                    TabIndex="9999" />
-
-                <!-- Inline On-Canvas IME Composition Sink (positioned at caret when editing text) -->
-                <Canvas IsHitTestVisible="False">
-                    <TextBox
-                        x:Name="CanvasImeInputBox"
-                        Width="4"
-                        Height="22"
-                        MinWidth="0"
-                        MinHeight="0"
-                        Padding="0"
-                        BorderThickness="0"
-                        Opacity="0.01"
-                        Visibility="Collapsed"
-                        AcceptsReturn="False"
-                        IsSpellCheckEnabled="False"
-                        TextChanging="OnCanvasImeTextChanging"
-                        TextCompositionStarted="OnCanvasImeCompositionStarted"
-                        TextCompositionChanged="OnCanvasImeCompositionChanged"
-                        TextCompositionEnded="OnCanvasImeCompositionEnded"
-                        PreviewKeyDown="OnCanvasImePreviewKeyDown" />
-                </Canvas>
-
-                <!-- Contextual Free Transform Bar -->
-                <Border
-                    x:Name="TransformBar"
-                    Visibility="Collapsed"
-                    VerticalAlignment="Top"
-                    HorizontalAlignment="Center"
-                    Margin="0,12,0,0"
-                    Padding="8,6"
-                    CornerRadius="10"
-                    Background="{ThemeResource StudioPillBg}"
-                    BorderBrush="{ThemeResource StudioBorderBrush}"
-                    BorderThickness="1">
-                    <StackPanel Orientation="Horizontal" Spacing="6">
-                        <TextBlock Text="自由变换" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" Margin="4,0" />
-                        <ComboBox x:Name="TransformModeCombo" Width="106" Height="28" MinHeight="28" FontSize="11.5" SelectionChanged="OnTransformModeChanged">
-                            <ComboBoxItem Content="缩放旋转" Tag="scale_rotate" />
-                            <ComboBoxItem Content="透视变形" Tag="perspective" />
-                            <ComboBoxItem Content="网格变形" Tag="mesh_warp" />
-                        </ComboBox>
-                        <Button Content="水平翻转" FontSize="11.5" Click="OnTransformFlipHClick" />
-                        <Button Content="垂直翻转" FontSize="11.5" Click="OnTransformFlipVClick" />
-                        <Button Content="旋转90°" FontSize="11.5" Click="OnTransformRotate90Click" />
-                        <Button Content="应用" Style="{ThemeResource AccentButtonStyle}" FontSize="11.5" Click="OnTransformCommitClick" />
-                        <Button Content="取消" FontSize="11.5" Click="OnTransformCancelClick" />
-                    </StackPanel>
-                </Border>
-
-                <!-- Contextual On-Canvas Text Edit Bar -->
-                <Border
-                    x:Name="TextEditBar"
-                    Visibility="Collapsed"
-                    VerticalAlignment="Top"
-                    HorizontalAlignment="Center"
-                    Margin="0,12,0,0"
-                    Padding="8,6"
-                    CornerRadius="10"
-                    Background="{ThemeResource StudioPillBg}"
-                    BorderBrush="{ThemeResource StudioBorderBrush}"
-                    BorderThickness="1">
-                    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
-                        <TextBlock Text="文字编辑" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" Margin="2,0" />
-                        <ComboBox x:Name="TextFontFamilyCombo" Width="136" Height="28" MinHeight="28" FontSize="11.5" SelectionChanged="OnTextEditFontChanged" />
-                        <controls:CompactValueSlider x:Name="TextFontSizeSlider" Width="108" Label="字号" Minimum="8" Maximum="240" Value="48" Step="1" Suffix="px" ValueChanged="OnTextEditFontSizeChanged" />
-                        <ToggleButton x:Name="TextBoldToggle" Content="B" FontWeight="Bold" Width="28" Height="28" Padding="0" Click="OnTextEditStyleToggled" ToolTipService.ToolTip="粗体" />
-                        <ToggleButton x:Name="TextItalicToggle" Content="I" FontStyle="Italic" Width="28" Height="28" Padding="0" Click="OnTextEditStyleToggled" ToolTipService.ToolTip="斜体" />
-                        <ToggleButton x:Name="TextVerticalToggle" Content="竖排" Height="28" Padding="7,0" FontSize="11" Click="OnTextEditStyleToggled" ToolTipService.ToolTip="竖排文字" />
-                        <controls:CompactValueSlider x:Name="TextOutlineSlider" Width="96" Label="描边" Minimum="0" Maximum="24" Value="0" Step="1" Suffix="px" ValueChanged="OnTextEditOutlineChanged" />
-                        <Button Content="应用" Style="{ThemeResource AccentButtonStyle}" FontSize="11.5" Click="OnTextEditCommitClick" />
-                        <Button Content="取消" FontSize="11.5" Click="OnTextEditCancelClick" />
-                    </StackPanel>
-                </Border>
-
-                <!-- Top Contextual Notification Bar -->
-                <InfoBar
-                    x:Name="ContextInfoBar"
-                    VerticalAlignment="Top"
-                    HorizontalAlignment="Center"
-                    MaxWidth="640"
-                    Margin="12,10,12,0"
-                    IsOpen="False"
-                    IsClosable="True"
-                    Closed="OnContextInfoBarClosed" />
-
-                <!-- Contextual AI Proposal Bar -->
-                <Border
-                    x:Name="ProposalBar"
-                    Visibility="Collapsed"
-                    VerticalAlignment="Top"
-                    HorizontalAlignment="Center"
-                    Margin="0,12,0,0"
-                    Padding="8,6"
-                    CornerRadius="10"
-                    Background="{ThemeResource StudioPillBg}"
-                    BorderBrush="{ThemeResource StudioBorderBrush}"
-                    BorderThickness="1">
-                    <StackPanel Orientation="Horizontal" Spacing="6">
-                        <TextBlock Text="AI 提案预览" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center" Margin="4,0" />
-                        <Button Content="接受" Style="{ThemeResource AccentButtonStyle}" FontSize="11.5" Click="OnProposalAcceptClick" />
-                        <Button Content="分支保留" FontSize="11.5" Click="OnProposalForkClick" />
-                        <Button Content="放弃" FontSize="11.5" Click="OnProposalRejectClick" />
-                    </StackPanel>
-                </Border>
-
-                <!-- Draggable Reference Image Floating Card -->
-                <Border
-                    x:Name="ReferenceCard"
-                    Visibility="Collapsed"
-                    VerticalAlignment="Top"
-                    HorizontalAlignment="Left"
-                    Margin="14,14,0,0"
-                    Width="210"
-                    Padding="8"
-                    CornerRadius="10"
-                    Background="{ThemeResource StudioPillBg}"
-                    BorderBrush="{ThemeResource StudioBorderBrush}"
-                    BorderThickness="1">
-                    <Border.RenderTransform>
-                        <TranslateTransform x:Name="ReferenceCardTransform" />
-                    </Border.RenderTransform>
-                    <controls:CursorSurface CursorShape="Arrow">
-                        <StackPanel Spacing="6">
-                            <controls:CursorSurface
-                                CursorShape="SizeAll"
-                                Background="Transparent"
-                                PointerPressed="OnRefHeaderPressed"
-                                PointerMoved="OnRefHeaderMoved"
-                                PointerReleased="OnRefHeaderReleased"
-                                PointerCanceled="OnRefHeaderReleased"
-                                PointerCaptureLost="OnRefHeaderReleased">
-                                <TextBlock Text="参考图" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center" IsHitTestVisible="False" />
-                                <controls:CursorSurface CursorShape="Arrow" HorizontalAlignment="Right">
-                                    <StackPanel Orientation="Horizontal" Spacing="2">
-                                        <Button Content="加载" FontSize="10.5" Padding="6,2" Click="OnLoadReferenceClick" />
-                                        <Button Content="翻转" FontSize="10.5" Padding="6,2" Click="OnRefFlipClick" />
-                                        <Button Content="灰度" FontSize="10.5" Padding="6,2" Click="OnRefGrayClick" />
-                                        <Button Content="×" FontSize="10.5" Padding="6,2" Click="OnToggleReferenceClick" />
-                                    </StackPanel>
-                                </controls:CursorSurface>
-                            </controls:CursorSurface>
-                            <Image x:Name="ReferenceImage" MaxHeight="180" Stretch="Uniform" />
-                        </StackPanel>
-                    </controls:CursorSurface>
-                </Border>
-
-                <!-- Draggable Split Value Preview Card -->
-                <Border
-                    x:Name="SplitPreviewCard"
-                    Visibility="Collapsed"
-                    VerticalAlignment="Top"
-                    HorizontalAlignment="Right"
-                    Margin="0,14,14,0"
-                    Width="196"
-                    Padding="8"
-                    CornerRadius="10"
-                    Background="{ThemeResource StudioPillBg}"
-                    BorderBrush="{ThemeResource StudioBorderBrush}"
-                    BorderThickness="1">
-                    <Border.RenderTransform>
-                        <TranslateTransform x:Name="SplitPreviewCardTransform" />
-                    </Border.RenderTransform>
-                    <controls:CursorSurface CursorShape="Arrow">
-                        <StackPanel Spacing="6">
-                            <controls:CursorSurface
-                                CursorShape="SizeAll"
-                                Background="Transparent"
-                                PointerPressed="OnSplitHeaderPressed"
-                                PointerMoved="OnSplitHeaderMoved"
-                                PointerReleased="OnSplitHeaderReleased"
-                                PointerCanceled="OnSplitHeaderReleased"
-                                PointerCaptureLost="OnSplitHeaderReleased">
-                                <TextBlock Text="明度预览" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center" IsHitTestVisible="False" />
-                                <controls:CursorSurface CursorShape="Arrow" HorizontalAlignment="Right">
-                                    <StackPanel Orientation="Horizontal" Spacing="2">
-                                        <Button Content="灰度" FontSize="10.5" Padding="6,2" Click="OnToggleSplitGrayscaleClick" />
-                                        <Button Content="×" FontSize="10.5" Padding="6,2" Tag="off" Click="OnSplitViewModeClick" />
-                                    </StackPanel>
-                                </controls:CursorSurface>
-                            </controls:CursorSurface>
-                            <Image x:Name="SplitPreviewImage" MaxHeight="160" Stretch="Uniform" />
-                        </StackPanel>
-                    </controls:CursorSurface>
-                </Border>
-
-                <!-- Contextual Animation / Replay Timeline Bar -->
-                <Border
-                    x:Name="TimelineBar"
-                    Visibility="Collapsed"
-                    VerticalAlignment="Bottom"
-                    HorizontalAlignment="Center"
-                    Margin="0,0,0,58"
-                    Padding="10,6"
-                    CornerRadius="10"
-                    Background="{ThemeResource StudioPillBg}"
-                    BorderBrush="{ThemeResource StudioBorderBrush}"
-                    BorderThickness="1">
-                    <StackPanel Orientation="Horizontal" Spacing="6">
-                        <TextBlock x:Name="TimelineLabel" Text="时间轴" FontSize="11.5" FontWeight="SemiBold" VerticalAlignment="Center" />
-                        <Button Content="播放/暂停" FontSize="11" Click="OnTimelinePlayClick" />
-                        <Button x:Name="AnimAddFrameBtn" Content="+ 帧" FontSize="11" Click="OnAnimAddFrameClick" />
-                        <Button x:Name="AnimOnionBtn" Content="洋葱皮" FontSize="11" Click="OnAnimOnionClick" />
-                        <Slider x:Name="ReplaySlider" Width="140" Minimum="0" Maximum="1" StepFrequency="0.01" ValueChanged="OnReplayProgressChanged" Visibility="Collapsed" />
-                        <Button Content="关闭" FontSize="11" Click="OnTimelineCloseClick" />
-                    </StackPanel>
-                </Border>
-
-                <!-- Floating Minimal Viewport Pill -->
-                <Border
-                    VerticalAlignment="Bottom"
-                    HorizontalAlignment="Center"
-                    Margin="0,0,0,14"
-                    Padding="6,3"
-                    CornerRadius="18"
-                    Background="{ThemeResource StudioPillBg}"
-                    BorderBrush="{ThemeResource StudioBorderBrush}"
-                    BorderThickness="1">
-                    <StackPanel Orientation="Horizontal" Spacing="2">
-                        <Button x:Name="ZoomTextButton" Content="100%" FontSize="11.5" Padding="10,4" Background="Transparent" BorderThickness="0" Click="OnActualPixelsClick" ToolTipService.ToolTip="实际像素 (Ctrl+1)" />
-                        <Button x:Name="RotationTextButton" Content="0°" Visibility="Collapsed" FontSize="11" Padding="7,4" Background="Transparent" BorderThickness="0" Click="OnResetRotationClick" ToolTipService.ToolTip="角度归零 (R)" />
-                        <Button Content="适应" FontSize="11.5" Padding="8,4" Background="Transparent" BorderThickness="0" Click="OnFitCanvasClick" ToolTipService.ToolTip="适应窗口 (Ctrl+0)" />
-                        <ToggleButton x:Name="FlipHButton" Style="{StaticResource StudioSoftToggleStyle}" Content="翻转" FontSize="11.5" Padding="8,4" CornerRadius="12" Click="OnFlipHClick" ToolTipService.ToolTip="水平翻转 (H)" />
-                        <ToggleButton x:Name="TimelapseRecButton" Style="{StaticResource StudioSoftToggleStyle}" Content="录制" FontSize="11.5" Padding="8,4" CornerRadius="12" Click="OnToggleTimelapseClick" ToolTipService.ToolTip="切换延时摄影录制" />
-                    </StackPanel>
-                </Border>
-            </controls:CanvasCursorHost>
-
             <!-- Right Dock Resize Splitter -->
             <controls:CursorSurface
                 x:Name="RightDockSplitter"
@@ -1362,7 +1370,7 @@
                 PointerCaptureLost="OnRightSplitterReleased" />
 
             <!-- Right Dock Host -->
-            <Border x:Name="RightDock" Grid.Column="7" Width="264" Background="{ThemeResource StudioPanelBg}" BorderBrush="{ThemeResource StudioBorderBrush}" BorderThickness="1,0,0,0">
+            <Border x:Name="RightDock" Grid.Column="7" Width="264" Background="{x:Null}" BorderThickness="0" VerticalAlignment="Top" SizeChanged="OnDockColumnSizeChanged">
                 <Grid x:Name="RightDockGrid" Padding="4" RowSpacing="2">
                     <Grid.RowDefinitions>
                         <RowDefinition x:Name="RightScrollRow" Height="Auto" />

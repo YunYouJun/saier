@@ -25,12 +25,21 @@ public sealed class StudioDockPanel : Grid
     private readonly Button _floatButton;
     private readonly ScrollViewer _bodyScroll;
     private readonly Border _bodyHost;
+    private readonly CursorSurface _bottomResizeGrip;
+    private readonly Border _bottomResizePill;
     private readonly CursorSurface _resizeGrip;
+    private readonly MenuFlyout? _panelMenu;
 
     private string _panelId = "";
     private string _title = "";
     private bool _isFloating;
     private bool _isCollapsed;
+    private bool _isOverlayStyle;
+    private bool _allowDockedHeightResize;
+    private double? _customDockedHeight;
+    private double _maxDockedResizeHeight = 760.0;
+    private ThemeShadow? _themeShadow;
+    private UIElement? _shadowReceiver;
 
     private bool _headerPressed;
     private bool _dragging;
@@ -38,6 +47,10 @@ public sealed class StudioDockPanel : Grid
     private Point _dragPressWorkspacePos;
     private Point _dragOffsetInPanel;
     private UIElement? _dragCoordSpace;
+
+    private bool _resizingBottom;
+    private double _bottomResizeStartY;
+    private double _bottomResizeStartHeight;
 
     private bool _resizing;
     private Point _resizeStartPos;
@@ -88,22 +101,69 @@ public sealed class StudioDockPanel : Grid
         }
     }
 
-    public bool BodyFillsHeight
+    public bool IsOverlayStyle
     {
-        get => _rootGrid.RowDefinitions[1].Height.IsStar;
+        get => _isOverlayStyle;
         set
         {
-            _rootGrid.RowDefinitions[1].Height = value
-                ? new GridLength(1, GridUnitType.Star)
-                : GridLength.Auto;
+            if (_isOverlayStyle == value) return;
+            _isOverlayStyle = value;
+            ApplyChromeState();
+        }
+    }
+
+    public bool AllowDockedHeightResize
+    {
+        get => _allowDockedHeightResize;
+        set
+        {
+            if (_allowDockedHeightResize == value) return;
+            _allowDockedHeightResize = value;
+            ApplyChromeState();
+        }
+    }
+
+    public double? CustomDockedHeight => _customDockedHeight;
+
+    private bool _bodyFillsHeight;
+    public bool BodyFillsHeight
+    {
+        get => _bodyFillsHeight;
+        set
+        {
+            _bodyFillsHeight = value;
             UpdateBodyScrollMode();
         }
+    }
+
+    public void SetShadowReceiver(UIElement? receiver)
+    {
+        _shadowReceiver = receiver;
+        ApplyElevationState();
+    }
+
+    public void SetMaxDockedResizeHeight(double maxHeight)
+    {
+        _maxDockedResizeHeight = Math.Max(180.0, maxHeight);
+    }
+
+    public void SetCustomDockedHeight(double? height)
+    {
+        _customDockedHeight = height is { } h && double.IsFinite(h) && h > 0
+            ? Math.Clamp(h, 136.0, Math.Max(180.0, _maxDockedResizeHeight))
+            : null;
+        if (!_isFloating && !_isCollapsed)
+        {
+            Height = _customDockedHeight ?? double.NaN;
+        }
+        UpdateBodyScrollMode();
     }
 
     public event Action<StudioDockPanel, Point, Point>? DragStarted;
     public event Action<StudioDockPanel, Point>? DragMoved;
     public event Action<StudioDockPanel, Point>? DragCompleted;
     public event Action<StudioDockPanel, double, double>? ResizeCompleted;
+    public event Action<StudioDockPanel, double?>? DockedHeightChanged;
     public event Action<StudioDockPanel>? CollapseToggled;
     public event Action<StudioDockPanel>? FloatToggled;
     public event Action<StudioDockPanel, string>? DockSideRequested;
@@ -185,7 +245,9 @@ public sealed class StudioDockPanel : Grid
         actionStack.Children.Add(_floatButton);
 
         var moreBtn = CreateMicroButton(new FontIcon { Glyph = "\uE712", FontSize = 10 }, "面板选项");
-        moreBtn.Flyout = BuildPanelMenu();
+        _panelMenu = BuildPanelMenu();
+        StudioMenuStyler.ApplyToFlyout(_panelMenu, ActualTheme == ElementTheme.Dark);
+        moreBtn.Flyout = _panelMenu;
         actionStack.Children.Add(moreBtn);
 
         var actionHost = new CursorSurface
@@ -211,6 +273,32 @@ public sealed class StudioDockPanel : Grid
         };
         Grid.SetRow(_bodyScroll, 1);
         _rootGrid.Children.Add(_bodyScroll);
+
+        // Docked bottom-edge resize handle (visible in overlay mode when expanded)
+        _bottomResizePill = new Border
+        {
+            Width = 28,
+            Height = 2.5,
+            CornerRadius = new CornerRadius(1.5),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            Opacity = 0.0,
+            IsHitTestVisible = false,
+        };
+        _bottomResizeGrip = new CursorSurface
+        {
+            CursorShape = InputSystemCursorShape.SizeNorthSouth,
+            Height = 7,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(12, 0, 12, 0),
+            Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0)),
+            Visibility = Visibility.Collapsed,
+        };
+        _bottomResizeGrip.Children.Add(_bottomResizePill);
+        ToolTipService.SetToolTip(_bottomResizeGrip, "拖拽调整面板高度（双击恢复自动高度）");
+        Grid.SetRow(_bottomResizeGrip, 1);
+        _rootGrid.Children.Add(_bottomResizeGrip);
 
         // Bottom-right resize grip (visible only when floating and expanded)
         _resizeGrip = new CursorSurface
@@ -243,6 +331,15 @@ public sealed class StudioDockPanel : Grid
         PointerPressed += (_, _) => Activated?.Invoke(this);
         _headerBar.PointerPressed += OnHeaderPointerPressed;
         _headerBar.DoubleTapped += (_, _) => CollapseToggled?.Invoke(this);
+
+        _bottomResizeGrip.PointerEntered += (_, _) => _bottomResizePill.Opacity = _resizingBottom ? 0.85 : 0.55;
+        _bottomResizeGrip.PointerExited += (_, _) => { if (!_resizingBottom) _bottomResizePill.Opacity = 0.0; };
+        _bottomResizeGrip.PointerPressed += OnBottomResizePointerPressed;
+        _bottomResizeGrip.PointerMoved += OnBottomResizePointerMoved;
+        _bottomResizeGrip.PointerReleased += OnBottomResizePointerReleased;
+        _bottomResizeGrip.PointerCanceled += OnBottomResizePointerReleased;
+        _bottomResizeGrip.PointerCaptureLost += OnBottomResizePointerReleased;
+        _bottomResizeGrip.DoubleTapped += OnBottomResizeDoubleTapped;
 
         _resizeGrip.PointerPressed += OnResizePointerPressed;
         _resizeGrip.PointerMoved += OnResizePointerMoved;
@@ -317,10 +414,44 @@ public sealed class StudioDockPanel : Grid
 
     private void UpdateBodyScrollMode()
     {
-        if (_bodyScroll is null) return;
-        bool enableScroll = _isFloating && !BodyFillsHeight && !_isCollapsed;
+        if (_bodyScroll is null || _rootGrid is null) return;
+        bool hasExplicitHeight = !_isCollapsed && (_isFloating || _bodyFillsHeight || _customDockedHeight.HasValue);
+        _rootGrid.RowDefinitions[1].Height = hasExplicitHeight
+            ? new GridLength(1, GridUnitType.Star)
+            : GridLength.Auto;
+        bool enableScroll = !_isCollapsed && !_bodyFillsHeight && (_isFloating || _customDockedHeight.HasValue);
         _bodyScroll.VerticalScrollBarVisibility = enableScroll ? ScrollBarVisibility.Auto : ScrollBarVisibility.Disabled;
         _bodyScroll.VerticalScrollMode = enableScroll ? ScrollMode.Auto : ScrollMode.Disabled;
+    }
+
+    private void ApplyElevationState()
+    {
+        if (_chromeBorder is null) return;
+        if (_isFloating || _isOverlayStyle)
+        {
+            _themeShadow ??= new ThemeShadow();
+            if (_shadowReceiver is not null)
+            {
+                try
+                {
+                    if (!_themeShadow.Receivers.Contains(_shadowReceiver))
+                    {
+                        _themeShadow.Receivers.Add(_shadowReceiver);
+                    }
+                }
+                catch
+                {
+                    // Receiver may not be attached to the visual tree yet.
+                }
+            }
+            _chromeBorder.Shadow = _themeShadow;
+            _chromeBorder.Translation = new System.Numerics.Vector3(0f, 0f, _isFloating ? 28f : 16f);
+        }
+        else
+        {
+            _chromeBorder.Shadow = null;
+            _chromeBorder.Translation = System.Numerics.Vector3.Zero;
+        }
     }
 
     private void ApplyChromeState()
@@ -329,16 +460,24 @@ public sealed class StudioDockPanel : Grid
         _collapseIcon.Glyph = _isCollapsed ? "\uE70D" : "\uE70E";
         _floatIcon.Glyph = _isFloating ? "\uE89F" : "\uE8A7";
         ToolTipService.SetToolTip(_floatButton, _isFloating ? "停靠回侧栏" : "弹出为浮窗");
+        _bottomResizeGrip.Visibility = !_isFloating && !_isCollapsed && _allowDockedHeightResize ? Visibility.Visible : Visibility.Collapsed;
         _resizeGrip.Visibility = _isFloating && !_isCollapsed ? Visibility.Visible : Visibility.Collapsed;
-        _chromeBorder.CornerRadius = new CornerRadius(_isFloating ? 8 : 6);
+        _chromeBorder.CornerRadius = new CornerRadius(_isFloating || _isOverlayStyle ? 8 : 6);
+        ApplyElevationState();
         UpdateBodyScrollMode();
         ApplyThemeBrushes();
     }
 
     private void ApplyThemeBrushes()
     {
-        string bgKey = _isFloating ? "StudioPillBg" : "StudioCardBg";
-        string themeKey = ActualTheme == ElementTheme.Dark ? "Dark" : "Light";
+        bool isDark = ActualTheme == ElementTheme.Dark;
+        StudioMenuStyler.ApplyToFlyout(_panelMenu, isDark);
+        _bottomResizePill.Background = isDark
+            ? new SolidColorBrush(Color.FromArgb(200, 255, 255, 255))
+            : new SolidColorBrush(Color.FromArgb(160, 24, 26, 32));
+        // Keep cards opaque Neutral Gray in both floating & overlay styles so color perception is unaffected.
+        const string bgKey = "StudioCardBg";
+        string themeKey = isDark ? "Dark" : "Light";
         if (Application.Current.Resources.ThemeDictionaries.TryGetValue(themeKey, out object? tdObj) && tdObj is ResourceDictionary td)
         {
             if (td.TryGetValue(bgKey, out object? bg) && bg is Brush bgBrush)
@@ -435,7 +574,7 @@ public sealed class StudioDockPanel : Grid
         {
             double dx = pos.X - _dragPressWorkspacePos.X;
             double dy = pos.Y - _dragPressWorkspacePos.Y;
-            double threshold = _isFloating ? 2.0 : 14.0;
+            double threshold = _isFloating ? 2.0 : 8.0;
             if (dx * dx + dy * dy < threshold * threshold)
             {
                 return;
@@ -464,6 +603,51 @@ public sealed class StudioDockPanel : Grid
             DragCompleted?.Invoke(this, pos);
             e.Handled = true;
         }
+    }
+
+    private void OnBottomResizePointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        if (_isFloating || _isCollapsed || !_allowDockedHeightResize) return;
+        var pt = e.GetCurrentPoint(_dragCoordSpace ?? this);
+        if (!pt.Properties.IsLeftButtonPressed) return;
+        Activated?.Invoke(this);
+        _resizingBottom = true;
+        _bottomResizeStartY = pt.Position.Y;
+        _bottomResizeStartHeight = double.IsNaN(Height) || Height <= 0 ? ActualHeight : Height;
+        _bottomResizePill.Opacity = 0.85;
+        _bottomResizeGrip.CapturePointer(e.Pointer);
+        e.Handled = true;
+    }
+
+    private void OnBottomResizePointerMoved(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_resizingBottom) return;
+        Point pos = e.GetCurrentPoint(_dragCoordSpace ?? this).Position;
+        double nh = Math.Clamp(_bottomResizeStartHeight + (pos.Y - _bottomResizeStartY), 136.0, Math.Max(180.0, _maxDockedResizeHeight));
+        _customDockedHeight = nh;
+        Height = nh;
+        UpdateBodyScrollMode();
+        e.Handled = true;
+    }
+
+    private void OnBottomResizePointerReleased(object sender, PointerRoutedEventArgs e)
+    {
+        if (!_resizingBottom) return;
+        _resizingBottom = false;
+        _bottomResizePill.Opacity = 0.0;
+        _bottomResizeGrip.ReleasePointerCapture(e.Pointer);
+        DockedHeightChanged?.Invoke(this, _customDockedHeight);
+        e.Handled = true;
+    }
+
+    private void OnBottomResizeDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+    {
+        if (_isFloating || _isCollapsed || !_allowDockedHeightResize) return;
+        _customDockedHeight = null;
+        Height = double.NaN;
+        UpdateBodyScrollMode();
+        DockedHeightChanged?.Invoke(this, null);
+        e.Handled = true;
     }
 
     private void OnResizePointerPressed(object sender, PointerRoutedEventArgs e)

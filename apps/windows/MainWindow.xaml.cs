@@ -246,8 +246,12 @@ public sealed partial class MainWindow : Window
     private readonly UISettings _uiSettings = new();
     private readonly WinUiPreferences _winUiPrefs = WinUiPreferences.Load();
     private bool _fluentColoredIcons;
+    private bool _overlayHollowDocks = true;
+    private bool _hasInitialSafeCentered;
+    private bool _dockMetricsQueued;
     private bool? _lastIconsDark;
     private bool? _lastIconsColored;
+    private bool? _lastMenuIconsDark;
     private readonly string[] _startupPaths;
 
     private bool _initialized;
@@ -355,7 +359,17 @@ public sealed partial class MainWindow : Window
         LayerListView.ItemsSource = _layerRows;
 
         _fluentColoredIcons = _winUiPrefs.FluentColoredIcons;
+        _overlayHollowDocks = _winUiPrefs.OverlayHollowDocks;
+        OverlayHollowDocksMenuItem.IsChecked = _overlayHollowDocks;
+        RootGrid.ActualThemeChanged += (_, _) =>
+        {
+            if (!_overlayHollowDocks)
+            {
+                ApplyDockModeStyling();
+            }
+        };
         RegisterDockPanels();
+        ApplyDockModeStyling();
         PopulateBuiltinSwatches();
         PopulateQuickBrushSizes();
         PopulateBrushSizeMatrix();
@@ -566,12 +580,17 @@ public sealed partial class MainWindow : Window
 
     private void ApplyAllIconStyles(bool effectiveDark, bool force = false)
     {
+        ApplyMenuSemanticIcons(effectiveDark, force);
+
         if (!force && _lastIconsDark == effectiveDark && _lastIconsColored == _fluentColoredIcons)
         {
             return;
         }
         _lastIconsDark = effectiveDark;
         _lastIconsColored = _fluentColoredIcons;
+
+        IconStyleNeutralItem.IsChecked = !_fluentColoredIcons;
+        IconStyleColoredItem.IsChecked = _fluentColoredIcons;
 
         ApplyCustomStudioIcons(_fluentColoredIcons, effectiveDark);
 
@@ -587,10 +606,58 @@ public sealed partial class MainWindow : Window
             _inlineVectorButton.Content = StudioIcons.CreateToolIcon("vector", 13.5, _fluentColoredIcons, effectiveDark);
         }
 
+        ApplyTitleBarQuickButtonTints(effectiveDark);
+
         ColorDockPanel.SetFluentIconStyle(_fluentColoredIcons, effectiveDark);
         BrushDockPanel.SetFluentIconStyle(_fluentColoredIcons, effectiveDark);
         NavigatorDockPanel.SetFluentIconStyle(_fluentColoredIcons, effectiveDark);
         LayersDockPanel.SetFluentIconStyle(_fluentColoredIcons, effectiveDark);
+    }
+
+    private void ApplyMenuSemanticIcons(bool effectiveDark, bool force = false)
+    {
+        if (!force && _lastMenuIconsDark == effectiveDark) return;
+        _lastMenuIconsDark = effectiveDark;
+        StudioMenuStyler.ApplyToFlyout(BrandMenuButton.Flyout, effectiveDark);
+        StudioMenuStyler.ApplyToMenuBar(MainMenuBar, effectiveDark);
+        StudioMenuStyler.ApplyToFlyout(BrushMoreFlyout, effectiveDark);
+        StudioMenuStyler.ApplyToFlyout(QuickLayoutFlyout, effectiveDark);
+    }
+
+    private void ApplyTitleBarQuickButtonTints(bool effectiveDark)
+    {
+        SetButtonGlyphTint(WelcomeHubBtn, StudioSemanticRole.Media, _fluentColoredIcons, effectiveDark);
+        SetButtonGlyphTint(WorkspaceLayoutButton, StudioSemanticRole.Layer, _fluentColoredIcons, effectiveDark);
+        SetButtonGlyphTint(ClearLayerBtn, StudioSemanticRole.Rose, _fluentColoredIcons, effectiveDark);
+        SetButtonGlyphTint(MaskLayerBtn, StudioSemanticRole.Color, _fluentColoredIcons, effectiveDark);
+        if (_fluentColoredIcons)
+        {
+            string mode = string.IsNullOrEmpty(_snapshot?.ThemeMode) ? "system" : _snapshot!.ThemeMode;
+            StudioSemanticRole themeRole = mode switch
+            {
+                "light" => StudioSemanticRole.Amber,
+                "dark" => StudioSemanticRole.Color,
+                _ => StudioSemanticRole.Primary,
+            };
+            ThemeIcon.Foreground = StudioSemanticPalette.GetInkBrush(themeRole, effectiveDark);
+        }
+        else
+        {
+            ThemeIcon.ClearValue(FontIcon.ForegroundProperty);
+        }
+    }
+
+    private static void SetButtonGlyphTint(Button? btn, StudioSemanticRole role, bool colored, bool isDark)
+    {
+        if (btn?.Content is not FontIcon icon) return;
+        if (colored)
+        {
+            icon.Foreground = StudioSemanticPalette.GetInkBrush(role, isDark);
+        }
+        else
+        {
+            icon.ClearValue(FontIcon.ForegroundProperty);
+        }
     }
 
     private void ApplyCustomStudioIcons(bool colored, bool isDark)
@@ -881,11 +948,13 @@ public sealed partial class MainWindow : Window
         {
             _panels[panel.PanelId] = panel;
             panel.SetDragCoordinateSpace(WorkspaceGrid);
+            panel.SetShadowReceiver(CanvasHost);
             panel.Activated += BringPanelToFront;
             panel.DragStarted += OnPanelDragStarted;
             panel.DragMoved += OnPanelDragMoved;
             panel.DragCompleted += OnPanelDragCompleted;
             panel.ResizeCompleted += OnPanelResizeCompleted;
+            panel.DockedHeightChanged += OnPanelDockedHeightChanged;
             panel.CollapseToggled += p => _session.TogglePanelCollapsed(p.PanelId);
             panel.FloatToggled += p =>
             {
@@ -1043,6 +1112,7 @@ public sealed partial class MainWindow : Window
     {
         var (pw, ph, lw, lh, sx, sy) = MeasureCanvas();
         _session.AttachSwapChainPanel(CanvasPanel, pw, ph, lw, lh, sx, sy);
+        TryInitialSafeCenter();
         if (_independentInput is null)
         {
             _independentInput = new IndependentCanvasInputService(CanvasPanel, DispatcherQueue, DrainIndependentInput);
@@ -1649,7 +1719,7 @@ public sealed partial class MainWindow : Window
         }
 
         // Update title-bar quick layout switcher flyout
-        string qlSig = $"{layout.Preset}|{cwSig}|{layout.ShowToolStrip}|{layout.ToolStripSide}";
+        string qlSig = $"{layout.Preset}|{cwSig}|{layout.ShowToolStrip}|{layout.ToolStripSide}|{_overlayHollowDocks}";
         if (qlSig != _lastQuickLayoutSignature)
         {
             _lastQuickLayoutSignature = qlSig;
@@ -1705,6 +1775,14 @@ public sealed partial class MainWindow : Window
             railSideItem.Click += OnToggleToolRailSideClick;
             QuickLayoutFlyout.Items.Add(railSideItem);
 
+            var overlayDocksItem = new ToggleMenuFlyoutItem
+            {
+                Text = "悬浮镂空面板 (底部透出画布)",
+                IsChecked = _overlayHollowDocks,
+            };
+            overlayDocksItem.Click += OnToggleOverlayHollowDocksClick;
+            QuickLayoutFlyout.Items.Add(overlayDocksItem);
+
             QuickLayoutFlyout.Items.Add(new MenuFlyoutSeparator());
             var saveItem = new MenuFlyoutItem { Text = "保存当前布局…" };
             saveItem.Click += OnSaveCustomWorkspaceClick;
@@ -1721,11 +1799,14 @@ public sealed partial class MainWindow : Window
             var resetItem = new MenuFlyoutItem { Text = "重置默认布局" };
             resetItem.Click += OnResetWorkspaceLayoutClick;
             QuickLayoutFlyout.Items.Add(resetItem);
+
+            bool layoutDark = _lastMenuIconsDark ?? !IsSystemLightTheme();
+            StudioMenuStyler.ApplyToFlyout(QuickLayoutFlyout, layoutDark);
         }
 
         // Compute structural signature to avoid unnecessary reparenting
         string outerSig = string.Join(",", layout.LeftOuterPanels);
-        string sig = $"{layout.ToolStripSide}|{layout.ShowToolStrip}|{layout.ShowLeftDock}|{layout.ShowRightDock}|{layout.LeftDualColumns}|{outerSig}|{_focusMode}|" +
+        string sig = $"{layout.ToolStripSide}|{layout.ShowToolStrip}|{layout.ShowLeftDock}|{layout.ShowRightDock}|{layout.LeftDualColumns}|{outerSig}|{_focusMode}|{_overlayHollowDocks}|" +
             string.Join(";", layout.Panels.Select(p => $"{p.Id}:{p.Side}:{p.Floating}:{p.Hidden}:{p.Collapsed}"));
 
         if (sig != _lastLayoutSignature && _draggingPanel is null)
@@ -1809,6 +1890,8 @@ public sealed partial class MainWindow : Window
 
     private void ApplyLayoutStructure(WorkspaceLayoutDto layout)
     {
+        ApplyDockModeStyling();
+
         // Tool rail side & inline tool matrix fallback
         bool railRight = string.Equals(layout.ToolStripSide, "right", StringComparison.OrdinalIgnoreCase);
         bool showStandaloneRail = !_focusMode && layout.ShowToolStrip;
@@ -1901,7 +1984,23 @@ public sealed partial class MainWindow : Window
         {
             p.Visibility = Visibility.Visible;
             p.Width = double.NaN;
-            p.Height = double.NaN;
+            if (_overlayHollowDocks && !p.IsCollapsed)
+            {
+                if (_winUiPrefs.DockedPanelHeights.TryGetValue(p.PanelId, out double savedH) && double.IsFinite(savedH) && savedH > 0)
+                {
+                    p.SetCustomDockedHeight(savedH);
+                }
+                else
+                {
+                    p.SetCustomDockedHeight(null);
+                    p.Height = double.NaN;
+                }
+            }
+            else
+            {
+                p.SetCustomDockedHeight(null);
+                p.Height = double.NaN;
+            }
         }
 
         // Sync floating panels incrementally without disturbing panels that are already floating.
@@ -1951,58 +2050,90 @@ public sealed partial class MainWindow : Window
         bool hasUpperRight = RightDockStack.Children.Count > 0;
         double dockH = Math.Max(420.0, WorkspaceGrid.ActualHeight - 24.0);
 
-        LeftOuterLayersSlot.Visibility = layersOnLeftOuter ? Visibility.Visible : Visibility.Collapsed;
-        LeftOuterVerticalSplitter.Visibility = layersOnLeftOuter && hasUpperLeftOuter ? Visibility.Visible : Visibility.Collapsed;
-        LeftOuterVSplitRow.Height = layersOnLeftOuter && hasUpperLeftOuter ? new GridLength(5) : new GridLength(0);
-        if (layersOnLeftOuter && hasUpperLeftOuter)
+        if (_overlayHollowDocks)
         {
+            LeftOuterLayersSlot.Visibility = layersOnLeftOuter ? Visibility.Visible : Visibility.Collapsed;
+            LeftOuterVerticalSplitter.Visibility = layersOnLeftOuter && hasUpperLeftOuter ? Visibility.Visible : Visibility.Collapsed;
+            LeftOuterVSplitRow.Height = layersOnLeftOuter && hasUpperLeftOuter ? new GridLength(5) : new GridLength(0);
             if (!_draggingLeftOuterVSplitter)
             {
-                double h = Math.Clamp(dockH * Math.Clamp(layout.RightSplitRatio, 0.2f, 0.65f), 140.0, 420.0);
-                LeftOuterScrollRow.Height = new GridLength(h);
+                LeftOuterScrollRow.Height = hasUpperLeftOuter ? GridLength.Auto : new GridLength(0);
             }
-            LeftOuterLayersRow.Height = new GridLength(1, GridUnitType.Star);
-        }
-        else
-        {
-            LeftOuterScrollRow.Height = layersOnLeftOuter ? GridLength.Auto : new GridLength(1, GridUnitType.Star);
-            LeftOuterLayersRow.Height = layersOnLeftOuter ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
-        }
+            LeftOuterLayersRow.Height = layersOnLeftOuter ? GridLength.Auto : new GridLength(0);
 
-        LeftLayersSlot.Visibility = layersOnLeft ? Visibility.Visible : Visibility.Collapsed;
-        LeftVerticalSplitter.Visibility = layersOnLeft && hasUpperLeft ? Visibility.Visible : Visibility.Collapsed;
-        LeftVSplitRow.Height = layersOnLeft && hasUpperLeft ? new GridLength(5) : new GridLength(0);
-        if (layersOnLeft && hasUpperLeft)
-        {
+            LeftLayersSlot.Visibility = layersOnLeft ? Visibility.Visible : Visibility.Collapsed;
+            LeftVerticalSplitter.Visibility = layersOnLeft && hasUpperLeft ? Visibility.Visible : Visibility.Collapsed;
+            LeftVSplitRow.Height = layersOnLeft && hasUpperLeft ? new GridLength(5) : new GridLength(0);
             if (!_draggingLeftVSplitter)
             {
-                double h = Math.Clamp(dockH * Math.Clamp(layout.LeftSplitRatio, 0.2f, 0.72f), 140.0, 520.0);
-                LeftScrollRow.Height = new GridLength(h);
+                LeftScrollRow.Height = hasUpperLeft ? GridLength.Auto : new GridLength(0);
             }
-            LeftLayersRow.Height = new GridLength(1, GridUnitType.Star);
-        }
-        else
-        {
-            LeftScrollRow.Height = layersOnLeft ? GridLength.Auto : new GridLength(1, GridUnitType.Star);
-            LeftLayersRow.Height = layersOnLeft ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
-        }
+            LeftLayersRow.Height = layersOnLeft ? GridLength.Auto : new GridLength(0);
 
-        RightLayersSlot.Visibility = layersOnRight ? Visibility.Visible : Visibility.Collapsed;
-        RightVerticalSplitter.Visibility = layersOnRight && hasUpperRight ? Visibility.Visible : Visibility.Collapsed;
-        RightVSplitRow.Height = layersOnRight && hasUpperRight ? new GridLength(5) : new GridLength(0);
-        if (layersOnRight && hasUpperRight)
-        {
+            RightLayersSlot.Visibility = layersOnRight ? Visibility.Visible : Visibility.Collapsed;
+            RightVerticalSplitter.Visibility = layersOnRight && hasUpperRight ? Visibility.Visible : Visibility.Collapsed;
+            RightVSplitRow.Height = layersOnRight && hasUpperRight ? new GridLength(5) : new GridLength(0);
             if (!_draggingRightVSplitter)
             {
-                double h = Math.Clamp(dockH * Math.Clamp(layout.RightSplitRatio, 0.18f, 0.65f), 140.0, 460.0);
-                RightScrollRow.Height = new GridLength(h);
+                RightScrollRow.Height = hasUpperRight ? GridLength.Auto : new GridLength(0);
             }
-            RightLayersRow.Height = new GridLength(1, GridUnitType.Star);
+            RightLayersRow.Height = layersOnRight ? GridLength.Auto : new GridLength(0);
         }
         else
         {
-            RightScrollRow.Height = layersOnRight ? GridLength.Auto : new GridLength(1, GridUnitType.Star);
-            RightLayersRow.Height = layersOnRight ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
+            LeftOuterLayersSlot.Visibility = layersOnLeftOuter ? Visibility.Visible : Visibility.Collapsed;
+            LeftOuterVerticalSplitter.Visibility = layersOnLeftOuter && hasUpperLeftOuter ? Visibility.Visible : Visibility.Collapsed;
+            LeftOuterVSplitRow.Height = layersOnLeftOuter && hasUpperLeftOuter ? new GridLength(5) : new GridLength(0);
+            if (layersOnLeftOuter && hasUpperLeftOuter)
+            {
+                if (!_draggingLeftOuterVSplitter)
+                {
+                    double h = Math.Clamp(dockH * Math.Clamp(layout.RightSplitRatio, 0.2f, 0.65f), 140.0, 420.0);
+                    LeftOuterScrollRow.Height = new GridLength(h);
+                }
+                LeftOuterLayersRow.Height = new GridLength(1, GridUnitType.Star);
+            }
+            else
+            {
+                LeftOuterScrollRow.Height = layersOnLeftOuter ? GridLength.Auto : new GridLength(1, GridUnitType.Star);
+                LeftOuterLayersRow.Height = layersOnLeftOuter ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
+            }
+
+            LeftLayersSlot.Visibility = layersOnLeft ? Visibility.Visible : Visibility.Collapsed;
+            LeftVerticalSplitter.Visibility = layersOnLeft && hasUpperLeft ? Visibility.Visible : Visibility.Collapsed;
+            LeftVSplitRow.Height = layersOnLeft && hasUpperLeft ? new GridLength(5) : new GridLength(0);
+            if (layersOnLeft && hasUpperLeft)
+            {
+                if (!_draggingLeftVSplitter)
+                {
+                    double h = Math.Clamp(dockH * Math.Clamp(layout.LeftSplitRatio, 0.2f, 0.72f), 140.0, 520.0);
+                    LeftScrollRow.Height = new GridLength(h);
+                }
+                LeftLayersRow.Height = new GridLength(1, GridUnitType.Star);
+            }
+            else
+            {
+                LeftScrollRow.Height = layersOnLeft ? GridLength.Auto : new GridLength(1, GridUnitType.Star);
+                LeftLayersRow.Height = layersOnLeft ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
+            }
+
+            RightLayersSlot.Visibility = layersOnRight ? Visibility.Visible : Visibility.Collapsed;
+            RightVerticalSplitter.Visibility = layersOnRight && hasUpperRight ? Visibility.Visible : Visibility.Collapsed;
+            RightVSplitRow.Height = layersOnRight && hasUpperRight ? new GridLength(5) : new GridLength(0);
+            if (layersOnRight && hasUpperRight)
+            {
+                if (!_draggingRightVSplitter)
+                {
+                    double h = Math.Clamp(dockH * Math.Clamp(layout.RightSplitRatio, 0.18f, 0.65f), 140.0, 460.0);
+                    RightScrollRow.Height = new GridLength(h);
+                }
+                RightLayersRow.Height = new GridLength(1, GridUnitType.Star);
+            }
+            else
+            {
+                RightScrollRow.Height = layersOnRight ? GridLength.Auto : new GridLength(1, GridUnitType.Star);
+                RightLayersRow.Height = layersOnRight ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
+            }
         }
 
         bool showLeftOuter = !_focusMode && layout.ShowLeftDock && leftOuterDocked > 0;
@@ -2015,7 +2146,330 @@ public sealed partial class MainWindow : Window
         RightDock.Visibility = showRight ? Visibility.Visible : Visibility.Collapsed;
         RightDockSplitter.Visibility = showRight ? Visibility.Visible : Visibility.Collapsed;
         BottomStatusBar.Visibility = _focusMode ? Visibility.Collapsed : Visibility.Visible;
+
+        SyncOverlayDockMetrics();
+        QueueSyncOverlayDockMetrics();
+        TryInitialSafeCenter();
     }
+
+    private void OnPanelDockedHeightChanged(StudioDockPanel panel, double? customHeight)
+    {
+        if (customHeight is { } h && double.IsFinite(h) && h > 0)
+        {
+            _winUiPrefs.DockedPanelHeights[panel.PanelId] = h;
+        }
+        else
+        {
+            _winUiPrefs.DockedPanelHeights.Remove(panel.PanelId);
+        }
+        _winUiPrefs.Save();
+        SyncOverlayDockMetrics();
+        QueueSyncOverlayDockMetrics();
+    }
+
+    private void ApplyDockModeStyling()
+    {
+        OverlayHollowDocksMenuItem.IsChecked = _overlayHollowDocks;
+
+        if (_overlayHollowDocks)
+        {
+            Grid.SetColumn(CanvasHost, 1);
+            Grid.SetColumnSpan(CanvasHost, 7);
+
+            foreach (var dock in new[] { LeftOuterDock, LeftDock, RightDock })
+            {
+                dock.Background = null;
+                dock.BorderThickness = new Thickness(0);
+                dock.VerticalAlignment = VerticalAlignment.Top;
+            }
+            LeftOuterDockGrid.Padding = new Thickness(6, 6, 4, 6);
+            LeftDockGrid.Padding = new Thickness(4, 6, 4, 6);
+            RightDockGrid.Padding = new Thickness(4, 6, 6, 6);
+            LeftOuterDockStack.Spacing = 8;
+            LeftDockStack.Spacing = 8;
+            RightDockStack.Spacing = 8;
+
+            LeftOuterDockScroll.VerticalAlignment = VerticalAlignment.Top;
+            LeftDockScroll.VerticalAlignment = VerticalAlignment.Top;
+            RightDockScroll.VerticalAlignment = VerticalAlignment.Top;
+            LeftOuterLayersSlot.VerticalAlignment = VerticalAlignment.Top;
+            LeftLayersSlot.VerticalAlignment = VerticalAlignment.Top;
+            RightLayersSlot.VerticalAlignment = VerticalAlignment.Top;
+            LeftOuterDockSplitter.VerticalAlignment = VerticalAlignment.Top;
+            LeftDockSplitter.VerticalAlignment = VerticalAlignment.Top;
+            RightDockSplitter.VerticalAlignment = VerticalAlignment.Top;
+        }
+        else
+        {
+            Grid.SetColumn(CanvasHost, 5);
+            Grid.SetColumnSpan(CanvasHost, 1);
+
+            var panelBg = LookupStudioBrush("StudioPanelBg");
+            var borderBg = LookupStudioBrush("StudioBorderBrush");
+            foreach (var dock in new[] { LeftOuterDock, LeftDock, RightDock })
+            {
+                dock.Background = panelBg;
+                dock.BorderBrush = borderBg;
+                dock.VerticalAlignment = VerticalAlignment.Stretch;
+                dock.MaxHeight = double.PositiveInfinity;
+            }
+            LeftOuterDock.BorderThickness = new Thickness(0, 0, 1, 0);
+            LeftDock.BorderThickness = new Thickness(0, 0, 1, 0);
+            RightDock.BorderThickness = new Thickness(1, 0, 0, 0);
+
+            LeftOuterDockGrid.Padding = new Thickness(4);
+            LeftDockGrid.Padding = new Thickness(4);
+            RightDockGrid.Padding = new Thickness(4);
+            LeftOuterDockStack.Spacing = 4;
+            LeftDockStack.Spacing = 6;
+            RightDockStack.Spacing = 6;
+
+            LeftOuterDockScroll.VerticalAlignment = VerticalAlignment.Stretch;
+            LeftDockScroll.VerticalAlignment = VerticalAlignment.Stretch;
+            RightDockScroll.VerticalAlignment = VerticalAlignment.Stretch;
+            LeftOuterDockScroll.MaxHeight = double.PositiveInfinity;
+            LeftDockScroll.MaxHeight = double.PositiveInfinity;
+            RightDockScroll.MaxHeight = double.PositiveInfinity;
+            LeftOuterLayersSlot.VerticalAlignment = VerticalAlignment.Stretch;
+            LeftLayersSlot.VerticalAlignment = VerticalAlignment.Stretch;
+            RightLayersSlot.VerticalAlignment = VerticalAlignment.Stretch;
+
+            LeftOuterDockSplitter.VerticalAlignment = VerticalAlignment.Stretch;
+            LeftDockSplitter.VerticalAlignment = VerticalAlignment.Stretch;
+            RightDockSplitter.VerticalAlignment = VerticalAlignment.Stretch;
+            LeftOuterDockSplitter.Height = double.NaN;
+            LeftDockSplitter.Height = double.NaN;
+            RightDockSplitter.Height = double.NaN;
+        }
+
+        foreach (var panel in _panels.Values)
+        {
+            panel.IsOverlayStyle = _overlayHollowDocks;
+            panel.AllowDockedHeightResize = _overlayHollowDocks;
+            panel.SetShadowReceiver(CanvasHost);
+        }
+
+        UpdateSafeOverlayMargins();
+    }
+
+    private void QueueSyncOverlayDockMetrics()
+    {
+        if (_dockMetricsQueued) return;
+        _dockMetricsQueued = true;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            _dockMetricsQueued = false;
+            SyncOverlayDockMetrics();
+        });
+    }
+
+    private void OnWorkspaceGridSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        SyncOverlayDockMetrics();
+    }
+
+    private void OnDockColumnSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (_overlayHollowDocks)
+        {
+            SyncOverlayDockMetrics();
+        }
+    }
+
+    private static void SetMaxHeightIfChanged(FrameworkElement el, double target)
+    {
+        if (double.IsNaN(el.MaxHeight) || Math.Abs(el.MaxHeight - target) > 0.5)
+        {
+            el.MaxHeight = target;
+        }
+    }
+
+    private static void SetHeightIfChanged(FrameworkElement el, double target)
+    {
+        if (double.IsNaN(el.Height) || Math.Abs(el.Height - target) > 0.5)
+        {
+            el.Height = target;
+        }
+    }
+
+    private void SyncOverlayDockMetrics()
+    {
+        double wsH = WorkspaceGrid.ActualHeight;
+        if (wsH < 120)
+        {
+            UpdateSafeOverlayMargins();
+            return;
+        }
+
+        double maxColH = Math.Max(180.0, wsH - 12.0);
+        foreach (var panel in _panels.Values)
+        {
+            panel.SetMaxDockedResizeHeight(maxColH - 24.0);
+        }
+
+        if (_overlayHollowDocks)
+        {
+            SyncOverlayColumn(LeftOuterDock, LeftOuterDockScroll, LeftOuterDockStack, LeftOuterLayersSlot, _draggingLeftOuterVSplitter, maxColH);
+            SyncOverlayColumn(LeftDock, LeftDockScroll, LeftDockStack, LeftLayersSlot, _draggingLeftVSplitter, maxColH);
+            SyncOverlayColumn(RightDock, RightDockScroll, RightDockStack, RightLayersSlot, _draggingRightVSplitter, maxColH);
+
+            double loH = LeftOuterDock.Visibility == Visibility.Visible ? Math.Max(0, LeftOuterDock.ActualHeight) : 0;
+            double lH = LeftDock.Visibility == Visibility.Visible ? Math.Max(0, LeftDock.ActualHeight) : 0;
+            double rH = RightDock.Visibility == Visibility.Visible ? Math.Max(0, RightDock.ActualHeight) : 0;
+            SetHeightIfChanged(LeftOuterDockSplitter, loH);
+            SetHeightIfChanged(LeftDockSplitter, lH);
+            SetHeightIfChanged(RightDockSplitter, rH);
+        }
+
+        UpdateSafeOverlayMargins();
+    }
+
+    private void SyncOverlayColumn(Border dock, ScrollViewer scroll, StackPanel upperStack, Grid layersSlot, bool draggingVSplit, double maxColH)
+    {
+        SetMaxHeightIfChanged(dock, maxColH);
+        bool hasUpper = upperStack.Children.Count > 0;
+        bool hasLayers = layersSlot.Visibility == Visibility.Visible && layersSlot.Children.Count > 0;
+
+        if (!hasLayers)
+        {
+            SetMaxHeightIfChanged(scroll, Math.Max(140.0, maxColH - 12.0));
+            return;
+        }
+
+        double upperMax = hasUpper ? Math.Max(120.0, maxColH - 220.0) : 0.0;
+        if (!draggingVSplit)
+        {
+            SetMaxHeightIfChanged(scroll, upperMax);
+        }
+
+        double upperH = hasUpper
+            ? (scroll.ActualHeight > 20 ? scroll.ActualHeight : Math.Min(upperMax, 240.0))
+            : 0.0;
+        double remainingH = Math.Max(160.0, maxColH - (hasUpper ? upperH + 17.0 : 12.0));
+
+        if (layersSlot.Children[0] is StudioDockPanel layersPanel && !layersPanel.IsCollapsed && !layersPanel.IsFloating)
+        {
+            double desiredH = _winUiPrefs.DockedPanelHeights.TryGetValue(layersPanel.PanelId, out double savedH) && double.IsFinite(savedH) && savedH > 0
+                ? savedH
+                : Math.Min(remainingH, 440.0);
+            double clampedH = Math.Clamp(desiredH, 160.0, remainingH);
+            SetHeightIfChanged(layersPanel, clampedH);
+        }
+    }
+
+    private (double LeftInset, double RightInset) GetOverlayDockInsets()
+    {
+        if (!_overlayHollowDocks || _focusMode)
+        {
+            return (0, 0);
+        }
+        double left = 0;
+        if (LeftOuterDock.Visibility == Visibility.Visible)
+        {
+            left += (LeftOuterDock.ActualWidth > 1 ? LeftOuterDock.ActualWidth : LeftOuterDock.Width) + 4.0;
+        }
+        if (LeftDock.Visibility == Visibility.Visible)
+        {
+            left += (LeftDock.ActualWidth > 1 ? LeftDock.ActualWidth : LeftDock.Width) + 4.0;
+        }
+        double right = 0;
+        if (RightDock.Visibility == Visibility.Visible)
+        {
+            right += (RightDock.ActualWidth > 1 ? RightDock.ActualWidth : RightDock.Width) + 4.0;
+        }
+        double hostW = CanvasHost.ActualWidth;
+        if (hostW > 240)
+        {
+            double maxSum = Math.Max(0, hostW - 240);
+            if (left + right > maxSum && left + right > 0)
+            {
+                double scale = maxSum / (left + right);
+                left *= scale;
+                right *= scale;
+            }
+        }
+        return (left, right);
+    }
+
+    private void UpdateSafeOverlayMargins()
+    {
+        var (left, right) = GetOverlayDockInsets();
+        var cur = CanvasSafeOverlayHost.Margin;
+        if (Math.Abs(cur.Left - left) > 0.5 || Math.Abs(cur.Right - right) > 0.5)
+        {
+            CanvasSafeOverlayHost.Margin = new Thickness(left, 0, right, 0);
+        }
+    }
+
+    private void FitCanvasToSafeArea()
+    {
+        _session.CenterCanvas();
+        if (!_overlayHollowDocks || _focusMode || _snapshot is null)
+        {
+            return;
+        }
+        double vw = CanvasPanel.ActualWidth;
+        double vh = CanvasPanel.ActualHeight;
+        double cw = _snapshot.CanvasWidth;
+        double ch = _snapshot.CanvasHeight;
+        if (vw < 80 || vh < 80 || cw <= 0 || ch <= 0)
+        {
+            return;
+        }
+        var (leftInset, rightInset) = GetOverlayDockInsets();
+        double fullAvailW = Math.Max(200.0, vw - 40.0);
+        double fullAvailH = Math.Max(200.0, vh - 40.0);
+        double fullFit = Math.Clamp(Math.Min(fullAvailW / cw, fullAvailH / ch), 0.01, 1.5);
+
+        double safeAvailW = Math.Max(200.0, vw - leftInset - rightInset - 40.0);
+        double safeFit = Math.Clamp(Math.Min(safeAvailW / cw, fullAvailH / ch), 0.01, 1.5);
+
+        if (fullFit > 0 && Math.Abs(safeFit - fullFit) > 0.001)
+        {
+            _session.ZoomAt((float)(vw * 0.5), (float)(vh * 0.5), (float)(safeFit / fullFit));
+        }
+        float panShiftX = (float)((leftInset - rightInset) * 0.5);
+        if (Math.Abs(panShiftX) > 0.5f)
+        {
+            _session.PanBy(panShiftX, 0f);
+        }
+    }
+
+    private void TryInitialSafeCenter()
+    {
+        if (_hasInitialSafeCentered || !_session.IsSurfaceAttached || _snapshot is null || CanvasPanel.ActualWidth < 200)
+        {
+            return;
+        }
+        _hasInitialSafeCentered = true;
+        DispatcherQueue.TryEnqueue(FitCanvasToSafeArea);
+    }
+
+    private void SetOverlayHollowDocks(bool enabled)
+    {
+        if (_overlayHollowDocks == enabled) return;
+        _overlayHollowDocks = enabled;
+        _winUiPrefs.OverlayHollowDocks = enabled;
+        _winUiPrefs.Save();
+        _lastLayoutSignature = "";
+        _lastQuickLayoutSignature = "";
+        if (_snapshot is not null)
+        {
+            ApplyLayoutStructure(_snapshot.WorkspaceLayout);
+        }
+        else
+        {
+            ApplyDockModeStyling();
+        }
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            SyncOverlayDockMetrics();
+            FitCanvasToSafeArea();
+        });
+    }
+
+    private void OnToggleOverlayHollowDocksClick(object sender, RoutedEventArgs e) =>
+        SetOverlayHollowDocks(!_overlayHollowDocks);
 
     private void DetachFromParent(FrameworkElement el)
     {
@@ -2240,6 +2694,7 @@ public sealed partial class MainWindow : Window
         if (!_draggingLeftOuterSplitter) return;
         double dx = e.GetCurrentPoint(WorkspaceGrid).Position.X - _splitterStartX;
         LeftOuterDock.Width = Math.Clamp(_splitterStartWidth + dx, 160, 320);
+        UpdateSafeOverlayMargins();
         e.Handled = true;
     }
 
@@ -2251,6 +2706,7 @@ public sealed partial class MainWindow : Window
         LeftOuterDockSplitter.Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
         LeftOuterDockSplitter.Opacity = 1.0;
         _session.SetLeftOuterDockWidth((float)LeftOuterDock.Width);
+        UpdateSafeOverlayMargins();
         e.Handled = true;
     }
 
@@ -2267,8 +2723,16 @@ public sealed partial class MainWindow : Window
     {
         if (!_draggingLeftOuterVSplitter) return;
         double dy = e.GetCurrentPoint(LeftOuterDockGrid).Position.Y - _vSplitterStartY;
-        double maxH = Math.Max(180.0, LeftOuterDockGrid.ActualHeight - 160.0);
-        LeftOuterScrollRow.Height = new GridLength(Math.Clamp(_vSplitterStartHeight + dy, 120.0, maxH));
+        double maxH = _overlayHollowDocks
+            ? Math.Max(180.0, WorkspaceGrid.ActualHeight - 220.0)
+            : Math.Max(180.0, LeftOuterDockGrid.ActualHeight - 160.0);
+        double nextH = Math.Clamp(_vSplitterStartHeight + dy, 120.0, maxH);
+        LeftOuterScrollRow.Height = new GridLength(nextH);
+        if (_overlayHollowDocks)
+        {
+            LeftOuterDockScroll.MaxHeight = nextH;
+            SyncOverlayDockMetrics();
+        }
         e.Handled = true;
     }
 
@@ -2279,8 +2743,13 @@ public sealed partial class MainWindow : Window
         LeftOuterVerticalSplitter.ReleasePointerCapture(e.Pointer);
         LeftOuterVerticalSplitter.Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
         LeftOuterVerticalSplitter.Opacity = 1.0;
-        float ratio = (float)Math.Clamp(LeftOuterDockScroll.ActualHeight / Math.Max(1.0, LeftOuterDockGrid.ActualHeight), 0.2, 0.65);
+        double denom = Math.Max(1.0, _overlayHollowDocks ? WorkspaceGrid.ActualHeight : LeftOuterDockGrid.ActualHeight);
+        float ratio = (float)Math.Clamp(LeftOuterDockScroll.ActualHeight / denom, 0.2, 0.65);
         _session.SetDockMetrics(rightSplitRatio: ratio);
+        if (_overlayHollowDocks)
+        {
+            SyncOverlayDockMetrics();
+        }
         e.Handled = true;
     }
 
@@ -2298,6 +2767,7 @@ public sealed partial class MainWindow : Window
         if (!_draggingLeftSplitter) return;
         double dx = e.GetCurrentPoint(WorkspaceGrid).Position.X - _splitterStartX;
         LeftDock.Width = Math.Clamp(_splitterStartWidth + dx, 220, 380);
+        UpdateSafeOverlayMargins();
         e.Handled = true;
     }
 
@@ -2309,6 +2779,7 @@ public sealed partial class MainWindow : Window
         LeftDockSplitter.Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
         LeftDockSplitter.Opacity = 1.0;
         _session.SetDockMetrics(leftWidth: (float)LeftDock.Width);
+        UpdateSafeOverlayMargins();
         e.Handled = true;
     }
 
@@ -2326,6 +2797,7 @@ public sealed partial class MainWindow : Window
         if (!_draggingRightSplitter) return;
         double dx = e.GetCurrentPoint(WorkspaceGrid).Position.X - _splitterStartX;
         RightDock.Width = Math.Clamp(_splitterStartWidth - dx, 220, 380);
+        UpdateSafeOverlayMargins();
         e.Handled = true;
     }
 
@@ -2337,6 +2809,7 @@ public sealed partial class MainWindow : Window
         RightDockSplitter.Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
         RightDockSplitter.Opacity = 1.0;
         _session.SetDockMetrics(rightWidth: (float)RightDock.Width);
+        UpdateSafeOverlayMargins();
         e.Handled = true;
     }
 
@@ -2354,8 +2827,16 @@ public sealed partial class MainWindow : Window
     {
         if (!_draggingLeftVSplitter) return;
         double dy = e.GetCurrentPoint(LeftDockGrid).Position.Y - _vSplitterStartY;
-        double maxH = Math.Max(180.0, LeftDockGrid.ActualHeight - 160.0);
-        LeftScrollRow.Height = new GridLength(Math.Clamp(_vSplitterStartHeight + dy, 120.0, maxH));
+        double maxH = _overlayHollowDocks
+            ? Math.Max(180.0, WorkspaceGrid.ActualHeight - 220.0)
+            : Math.Max(180.0, LeftDockGrid.ActualHeight - 160.0);
+        double nextH = Math.Clamp(_vSplitterStartHeight + dy, 120.0, maxH);
+        LeftScrollRow.Height = new GridLength(nextH);
+        if (_overlayHollowDocks)
+        {
+            LeftDockScroll.MaxHeight = nextH;
+            SyncOverlayDockMetrics();
+        }
         e.Handled = true;
     }
 
@@ -2366,8 +2847,13 @@ public sealed partial class MainWindow : Window
         LeftVerticalSplitter.ReleasePointerCapture(e.Pointer);
         LeftVerticalSplitter.Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
         LeftVerticalSplitter.Opacity = 1.0;
-        float ratio = (float)Math.Clamp(LeftDockScroll.ActualHeight / Math.Max(1.0, LeftDockGrid.ActualHeight), 0.2, 0.72);
+        double denom = Math.Max(1.0, _overlayHollowDocks ? WorkspaceGrid.ActualHeight : LeftDockGrid.ActualHeight);
+        float ratio = (float)Math.Clamp(LeftDockScroll.ActualHeight / denom, 0.2, 0.72);
         _session.SetDockMetrics(leftSplitRatio: ratio);
+        if (_overlayHollowDocks)
+        {
+            SyncOverlayDockMetrics();
+        }
         e.Handled = true;
     }
 
@@ -2384,8 +2870,16 @@ public sealed partial class MainWindow : Window
     {
         if (!_draggingRightVSplitter) return;
         double dy = e.GetCurrentPoint(RightDockGrid).Position.Y - _vSplitterStartY;
-        double maxH = Math.Max(180.0, RightDockGrid.ActualHeight - 160.0);
-        RightScrollRow.Height = new GridLength(Math.Clamp(_vSplitterStartHeight + dy, 120.0, maxH));
+        double maxH = _overlayHollowDocks
+            ? Math.Max(180.0, WorkspaceGrid.ActualHeight - 220.0)
+            : Math.Max(180.0, RightDockGrid.ActualHeight - 160.0);
+        double nextH = Math.Clamp(_vSplitterStartHeight + dy, 120.0, maxH);
+        RightScrollRow.Height = new GridLength(nextH);
+        if (_overlayHollowDocks)
+        {
+            RightDockScroll.MaxHeight = nextH;
+            SyncOverlayDockMetrics();
+        }
         e.Handled = true;
     }
 
@@ -2396,8 +2890,13 @@ public sealed partial class MainWindow : Window
         RightVerticalSplitter.ReleasePointerCapture(e.Pointer);
         RightVerticalSplitter.Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
         RightVerticalSplitter.Opacity = 1.0;
-        float ratio = (float)Math.Clamp(RightDockScroll.ActualHeight / Math.Max(1.0, RightDockGrid.ActualHeight), 0.18, 0.65);
+        double denom = Math.Max(1.0, _overlayHollowDocks ? WorkspaceGrid.ActualHeight : RightDockGrid.ActualHeight);
+        float ratio = (float)Math.Clamp(RightDockScroll.ActualHeight / denom, 0.18, 0.65);
         _session.SetDockMetrics(rightSplitRatio: ratio);
+        if (_overlayHollowDocks)
+        {
+            SyncOverlayDockMetrics();
+        }
         e.Handled = true;
     }
 
@@ -4337,7 +4836,7 @@ public sealed partial class MainWindow : Window
                 case VirtualKey.T: _session.BeginFreeTransform(); e.Handled = true; break;
                 case VirtualKey.A: _session.SelectAll(); e.Handled = true; break;
                 case VirtualKey.D: _session.Deselect(); e.Handled = true; break;
-                case VirtualKey.Number0: _session.CenterCanvas(); e.Handled = true; break;
+                case VirtualKey.Number0: FitCanvasToSafeArea(); e.Handled = true; break;
                 case VirtualKey.Number1: _session.ZoomActualPixels(); e.Handled = true; break;
             }
             return;
@@ -4345,7 +4844,7 @@ public sealed partial class MainWindow : Window
 
         switch (e.Key)
         {
-            case VirtualKey.Home: _session.CenterCanvas(); break;
+            case VirtualKey.Home: FitCanvasToSafeArea(); break;
             case VirtualKey.Delete:
             case VirtualKey.Back: _session.ClearActiveLayerOrSelection(); break;
             case (VirtualKey)219: _session.SetBrushRadius(Math.Max(0.5f, _currentBrushRadius - 1.5f)); break;
@@ -4499,6 +4998,24 @@ public sealed partial class MainWindow : Window
         {
             _session.SetThemeMode(mode, IsSystemLightTheme());
         }
+    }
+
+    private void OnSelectIconStyleClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement el && el.Tag is string style)
+        {
+            SetFluentColoredIcons(string.Equals(style, "fluent_color", StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    private void SetFluentColoredIcons(bool enabled)
+    {
+        _fluentColoredIcons = enabled;
+        _winUiPrefs.FluentColoredIcons = enabled;
+        _winUiPrefs.Save();
+        string themeMode = string.IsNullOrEmpty(_snapshot?.ThemeMode) ? "system" : _snapshot!.ThemeMode;
+        bool effectiveDark = themeMode == "system" ? !IsSystemLightTheme() : _snapshot?.DarkTheme == true;
+        ApplyAllIconStyles(effectiveDark, force: true);
     }
 
     private async void OnOpenOnboardingClick(object sender, RoutedEventArgs e)
@@ -4843,6 +5360,8 @@ public sealed partial class MainWindow : Window
     }
     private void OnResetWorkspaceLayoutClick(object sender, RoutedEventArgs e)
     {
+        _winUiPrefs.DockedPanelHeights.Clear();
+        _winUiPrefs.Save();
         _lastLayoutSignature = "";
         _session.ResetWorkspaceLayout();
     }
@@ -5321,7 +5840,7 @@ public sealed partial class MainWindow : Window
     private async void OnFilterChromaticClick(object sender, RoutedEventArgs e) => await FilterDialogs.ShowChromaticAberrationAsync(RootGrid.XamlRoot, _session);
     private async void OnFilterHalftoneClick(object sender, RoutedEventArgs e) => await FilterDialogs.ShowHalftoneDotsAsync(RootGrid.XamlRoot, _session);
 
-    private void OnFitCanvasClick(object sender, RoutedEventArgs e) => _session.CenterCanvas();
+    private void OnFitCanvasClick(object sender, RoutedEventArgs e) => FitCanvasToSafeArea();
     private void OnActualPixelsClick(object sender, RoutedEventArgs e) => _session.ZoomActualPixels();
     private void OnFlipHClick(object sender, RoutedEventArgs e) => _session.ToggleFlipHorizontal();
     private void OnResetRotationClick(object sender, RoutedEventArgs e) => _session.ResetRotation();
@@ -5388,15 +5907,9 @@ public sealed partial class MainWindow : Window
             IsSystemLightTheme,
             initialSection: initialSection,
             fluentColoredIcons: _fluentColoredIcons,
-            onFluentColoredIconsChanged: enabled =>
-            {
-                _fluentColoredIcons = enabled;
-                _winUiPrefs.FluentColoredIcons = enabled;
-                _winUiPrefs.Save();
-                string themeMode = string.IsNullOrEmpty(_snapshot?.ThemeMode) ? "system" : _snapshot!.ThemeMode;
-                bool effectiveDark = themeMode == "system" ? !IsSystemLightTheme() : _snapshot?.DarkTheme == true;
-                ApplyAllIconStyles(effectiveDark, force: true);
-            },
+            onFluentColoredIconsChanged: SetFluentColoredIcons,
+            overlayHollowDocks: _overlayHollowDocks,
+            onOverlayHollowDocksChanged: SetOverlayHollowDocks,
             onInstallUpdate: TriggerInstallDownloadedUpdate);
     }
     private async void OnShortcutsClick(object sender, RoutedEventArgs e) => await ShortcutsDialog.ShowAsync(RootGrid.XamlRoot);

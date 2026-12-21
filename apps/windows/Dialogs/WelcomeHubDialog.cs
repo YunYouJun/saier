@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using SaierWin.Controls;
 using SaierWin.Models;
 using SaierWin.Services;
 
@@ -15,10 +16,12 @@ internal static class WelcomeHubDialog
     public static async Task ShowAsync(Window owner, XamlRoot xamlRoot, StudioSnapshot snapshot, StudioSession session, Func<bool>? isSystemLight = null)
     {
         ContentDialog? dialog = null;
+        string themeMode = string.IsNullOrEmpty(snapshot.ThemeMode) ? "system" : snapshot.ThemeMode;
+        bool isDark = themeMode == "system" && isSystemLight is not null ? !isSystemLight() : snapshot.DarkTheme;
         var root = new StackPanel { Spacing = 12, MinWidth = 480, MaxWidth = 590, HorizontalAlignment = HorizontalAlignment.Stretch };
 
         // Quick Start presets
-        root.Children.Add(new TextBlock { Text = "快速新建画布", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, FontSize = 13 });
+        root.Children.Add(MakeSectionHeader("\uE710", StudioSemanticRole.Positive, "快速新建画布", isDark));
         var presets = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         foreach (var (label, w, h) in new[] { ("1024×1024", 1024u, 1024u), ("2048×2048", 2048u, 2048u), ("A4 竖版", 2480u, 3508u), ("2K 横版", 2560u, 1440u) })
         {
@@ -35,7 +38,7 @@ internal static class WelcomeHubDialog
         // Recovery items
         if (snapshot.RecoveryItems.Count > 0)
         {
-            root.Children.Add(new TextBlock { Text = "发现可恢复草稿", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, FontSize = 13 });
+            root.Children.Add(MakeSectionHeader("\uE7BA", StudioSemanticRole.Amber, "发现可恢复草稿", isDark));
             foreach (var item in snapshot.RecoveryItems)
             {
                 var row = new Grid { ColumnSpacing = 8 };
@@ -69,7 +72,7 @@ internal static class WelcomeHubDialog
 
         // Recent artworks header + actions
         var recentHeader = new Grid();
-        recentHeader.Children.Add(new TextBlock { Text = $"最近画稿 ({snapshot.RecentArtworks.Count})", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, FontSize = 13, VerticalAlignment = VerticalAlignment.Center });
+        recentHeader.Children.Add(MakeSectionHeader("\uE81C", StudioSemanticRole.Media, $"最近画稿 ({snapshot.RecentArtworks.Count})", isDark));
         var recentActions = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 6 };
         if (snapshot.RecentArtworks.Any(r => !r.Exists))
         {
@@ -200,5 +203,13 @@ internal static class WelcomeHubDialog
         {
             await WorkspaceOnboardingDialog.ShowAsync(owner, xamlRoot, snapshot, session, isSystemLight);
         }
+    }
+
+    private static StackPanel MakeSectionHeader(string glyph, StudioSemanticRole role, string title, bool isDark)
+    {
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        row.Children.Add(StudioIcons.CreateFluentGlyphBadge(glyph, role, isDark, badgeSize: 22, fontSize: 11.5, cornerRadius: 5.5));
+        row.Children.Add(new TextBlock { Text = title, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, FontSize = 13, VerticalAlignment = VerticalAlignment.Center });
+        return row;
     }
 }

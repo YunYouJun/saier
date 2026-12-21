@@ -142,39 +142,40 @@ internal static class StudioIcons
             var k => k,
         };
 
-    public static Color ResolveIconKeyAccent(string iconKey, bool isDark) =>
+    public static StudioSemanticRole ResolveIconKeyRole(string iconKey) =>
         NormalizeIconKey(iconKey) switch
         {
-            "pen" or "vector" or "selection_pen" =>
-                isDark ? Color.FromArgb(255, 96, 165, 250) : Color.FromArgb(255, 37, 99, 235),
-            "pencil" or "charcoal" =>
-                isDark ? Color.FromArgb(255, 251, 191, 36) : Color.FromArgb(255, 217, 119, 6),
-            "marker" or "lasso_fill" or "layer_merge" =>
-                isDark ? Color.FromArgb(255, 129, 140, 248) : Color.FromArgb(255, 79, 70, 229),
-            "watercolor" or "flood_fill" =>
-                isDark ? Color.FromArgb(255, 56, 189, 248) : Color.FromArgb(255, 2, 132, 199),
-            "airbrush" or "gradient" or "magic_wand" or "liquify" or "chalk" or "color_wheel" =>
-                isDark ? Color.FromArgb(255, 192, 132, 252) : Color.FromArgb(255, 147, 51, 234),
-            "smudge" or "blur" or "eyedropper" or "focus" =>
-                isDark ? Color.FromArgb(255, 45, 212, 191) : Color.FromArgb(255, 13, 148, 136),
-            "eraser" or "selection_eraser" or "crayon" or "layer_delete" =>
-                isDark ? Color.FromArgb(255, 244, 114, 182) : Color.FromArgb(255, 219, 39, 119),
-            "layer_add" or "foliage" =>
-                isDark ? Color.FromArgb(255, 74, 222, 128) : Color.FromArgb(255, 22, 163, 74),
-            "layer_group" or "oil" or "gouache" or "bristle" =>
-                isDark ? Color.FromArgb(255, 251, 146, 60) : Color.FromArgb(255, 234, 88, 12),
-            "layer_dup" or "color_sliders" or "color_swatches" =>
-                isDark ? Color.FromArgb(255, 34, 211, 238) : Color.FromArgb(255, 8, 145, 178),
-            "select_rect" or "select_ellipse" or "select_lasso" or "binary_pen" or "knife" or "dry_ink" or "text" or "sidebar_left" =>
-                isDark ? Color.FromArgb(255, 148, 163, 184) : Color.FromArgb(255, 71, 85, 105),
-            _ => isDark ? Color.FromArgb(255, 96, 165, 250) : Color.FromArgb(255, 37, 99, 235),
+            "pen" or "vector" or "selection_pen" => StudioSemanticRole.Primary,
+            "pencil" or "charcoal" or "layer_group" => StudioSemanticRole.Amber,
+            "marker" or "lasso_fill" or "layer_merge" => StudioSemanticRole.Layer,
+            "watercolor" or "flood_fill" or "layer_dup" or "color_sliders" or "color_swatches" => StudioSemanticRole.Media,
+            "airbrush" or "gradient" or "magic_wand" or "liquify" or "chalk" or "color_wheel" => StudioSemanticRole.Color,
+            "smudge" or "blur" or "eyedropper" or "focus" => StudioSemanticRole.View,
+            "eraser" or "selection_eraser" or "crayon" => StudioSemanticRole.Rose,
+            "layer_delete" => StudioSemanticRole.Danger,
+            "layer_add" or "foliage" => StudioSemanticRole.Positive,
+            "oil" or "gouache" or "bristle" => StudioSemanticRole.Orange,
+            "select_rect" or "select_ellipse" or "select_lasso" or "binary_pen" or "knife" or "dry_ink" or "text" or "sidebar_left" => StudioSemanticRole.Neutral,
+            _ => StudioSemanticRole.Primary,
         };
+
+    public static Color ResolveIconKeyAccent(string iconKey, bool isDark) =>
+        StudioSemanticPalette.GetAccent(ResolveIconKeyRole(iconKey), isDark);
 
     private static Color DarkenForLightInk(Color c) => Color.FromArgb(
         c.A,
         (byte)Math.Clamp((int)(c.R * 0.84), 0, 255),
         (byte)Math.Clamp((int)(c.G * 0.84), 0, 255),
         (byte)Math.Clamp((int)(c.B * 0.84), 0, 255));
+
+    public static Border CreateFluentVectorBadge(
+        string iconKey,
+        StudioSemanticRole role,
+        bool isDark,
+        double badgeSize = 24,
+        double iconSize = 13.5,
+        double cornerRadius = 6) =>
+        CreateFluentVectorBadge(iconKey, StudioSemanticPalette.GetAccent(role, isDark), isDark, badgeSize, iconSize, cornerRadius);
 
     public static Border CreateFluentVectorBadge(
         string iconKey,
@@ -198,6 +199,15 @@ internal static class StudioIcons
                 isDark ? 0.34 : 0.26,
                 flipHorizontal: false));
     }
+
+    public static Border CreateFluentGlyphBadge(
+        string glyph,
+        StudioSemanticRole role,
+        bool isDark,
+        double badgeSize = 24,
+        double fontSize = 12.5,
+        double cornerRadius = 6) =>
+        CreateFluentGlyphBadge(glyph, StudioSemanticPalette.GetAccent(role, isDark), isDark, badgeSize, fontSize, cornerRadius);
 
     public static Border CreateFluentGlyphBadge(
         string glyph,
@@ -258,16 +268,16 @@ internal static class StudioIcons
 
     public static Border CreatePanelBadge(string panelId, bool isDark, double badgeSize = 17)
     {
-        (string iconKey, Color accent) = panelId.Trim().ToLowerInvariant() switch
+        (string iconKey, StudioSemanticRole role) = panelId.Trim().ToLowerInvariant() switch
         {
-            "color_wheel" => ("color_wheel", isDark ? Color.FromArgb(255, 192, 132, 252) : Color.FromArgb(255, 147, 51, 234)),
-            "brush_props" => ("pen", isDark ? Color.FromArgb(255, 96, 165, 250) : Color.FromArgb(255, 37, 99, 235)),
-            "navigator" => ("focus", isDark ? Color.FromArgb(255, 45, 212, 191) : Color.FromArgb(255, 13, 148, 136)),
-            "layers" => ("layer_merge", isDark ? Color.FromArgb(255, 129, 140, 248) : Color.FromArgb(255, 79, 70, 229)),
-            _ => ("pen", isDark ? Color.FromArgb(255, 96, 165, 250) : Color.FromArgb(255, 37, 99, 235)),
+            "color_wheel" => ("color_wheel", StudioSemanticRole.Color),
+            "brush_props" => ("pen", StudioSemanticRole.Primary),
+            "navigator" => ("focus", StudioSemanticRole.View),
+            "layers" => ("layer_merge", StudioSemanticRole.Layer),
+            _ => ("pen", StudioSemanticRole.Primary),
         };
         double iconSize = Math.Max(9.5, badgeSize - 6.0);
-        return CreateFluentVectorBadge(iconKey, accent, isDark, badgeSize, iconSize, cornerRadius: 4.5);
+        return CreateFluentVectorBadge(iconKey, role, isDark, badgeSize, iconSize, cornerRadius: 4.5);
     }
 
     public static string FormatByteSize(ulong bytes)
@@ -281,26 +291,24 @@ internal static class StudioIcons
         return $"{bytes} B";
     }
 
-    public static Color ResolveBrushFamilyAccent(string family, bool isDark) =>
+    public static StudioSemanticRole ResolveBrushFamilyRole(string family) =>
         family.Trim().ToLowerInvariant() switch
         {
-            "pen" or "gpen" => isDark ? Color.FromArgb(255, 96, 165, 250) : Color.FromArgb(255, 37, 99, 235),
-            "pencil" or "sketch" => isDark ? Color.FromArgb(255, 251, 191, 36) : Color.FromArgb(255, 217, 119, 6),
-            "watercolor" => isDark ? Color.FromArgb(255, 56, 189, 248) : Color.FromArgb(255, 2, 132, 199),
-            "marker" => isDark ? Color.FromArgb(255, 129, 140, 248) : Color.FromArgb(255, 79, 70, 229),
-            "airbrush" => isDark ? Color.FromArgb(255, 192, 132, 252) : Color.FromArgb(255, 147, 51, 234),
-            "blur" or "smudge" => isDark ? Color.FromArgb(255, 45, 212, 191) : Color.FromArgb(255, 13, 148, 136),
-            "binary" => isDark ? Color.FromArgb(255, 148, 163, 184) : Color.FromArgb(255, 71, 85, 105),
-            "charcoal" => isDark ? Color.FromArgb(255, 245, 158, 11) : Color.FromArgb(255, 146, 64, 14),
-            "crayon" => isDark ? Color.FromArgb(255, 251, 113, 133) : Color.FromArgb(255, 225, 29, 72),
-            "oil" or "impasto" or "gouache" => isDark ? Color.FromArgb(255, 251, 146, 60) : Color.FromArgb(255, 194, 65, 12),
-            "knife" => isDark ? Color.FromArgb(255, 203, 213, 225) : Color.FromArgb(255, 100, 116, 139),
-            "ink" => isDark ? Color.FromArgb(255, 203, 213, 225) : Color.FromArgb(255, 51, 65, 85),
-            "effects" or "chalk" => isDark ? Color.FromArgb(255, 167, 139, 250) : Color.FromArgb(255, 124, 58, 237),
-            "foliage" => isDark ? Color.FromArgb(255, 74, 222, 128) : Color.FromArgb(255, 22, 163, 74),
-            "eraser" => isDark ? Color.FromArgb(255, 244, 114, 182) : Color.FromArgb(255, 219, 39, 119),
-            _ => isDark ? Color.FromArgb(255, 96, 165, 250) : Color.FromArgb(255, 37, 99, 235),
+            "pen" or "gpen" => StudioSemanticRole.Primary,
+            "pencil" or "sketch" or "charcoal" => StudioSemanticRole.Amber,
+            "watercolor" => StudioSemanticRole.Media,
+            "marker" => StudioSemanticRole.Layer,
+            "airbrush" or "effects" or "chalk" => StudioSemanticRole.Color,
+            "blur" or "smudge" => StudioSemanticRole.View,
+            "binary" or "knife" or "ink" => StudioSemanticRole.Neutral,
+            "crayon" or "eraser" => StudioSemanticRole.Rose,
+            "oil" or "impasto" or "gouache" => StudioSemanticRole.Orange,
+            "foliage" => StudioSemanticRole.Positive,
+            _ => StudioSemanticRole.Primary,
         };
+
+    public static Color ResolveBrushFamilyAccent(string family, bool isDark) =>
+        StudioSemanticPalette.GetAccent(ResolveBrushFamilyRole(family), isDark);
 
     public static Border CreateBrushBadge(string iconKey, string family, bool isDark, double badgeSize = 22)
     {

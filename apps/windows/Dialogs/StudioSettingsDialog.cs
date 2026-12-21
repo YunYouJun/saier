@@ -23,8 +23,7 @@ internal static class StudioSettingsDialog
         string Subtitle,
         string? VectorIconKey,
         string? GlyphIcon,
-        Color LightAccent,
-        Color DarkAccent);
+        StudioSemanticRole Role);
 
     private static readonly CategorySpec[] Categories =
     [
@@ -34,40 +33,35 @@ internal static class StudioSettingsDialog
             "数位板压感、工作区预设、外观主题与图标风格",
             VectorIconKey: "pen",
             GlyphIcon: null,
-            Color.FromArgb(255, 37, 99, 235),
-            Color.FromArgb(255, 96, 165, 250)),
+            StudioSemanticRole.Primary),
         new(
             "color",
             "色彩管理",
             "文档色域、软打样配置与溢色预览",
             VectorIconKey: "color_wheel",
             GlyphIcon: null,
-            Color.FromArgb(255, 147, 51, 234),
-            Color.FromArgb(255, 192, 132, 252)),
+            StudioSemanticRole.Color),
         new(
             "ai",
             "AI 辅助",
             "AI 线稿清理、提供方与密钥配置",
             VectorIconKey: null,
             GlyphIcon: "\uE734",
-            Color.FromArgb(255, 13, 148, 136),
-            Color.FromArgb(255, 45, 212, 191)),
+            StudioSemanticRole.View),
         new(
             "blender",
             "Blender 桥接",
             "本地 3D 桥接服务与场景图层同步",
             VectorIconKey: null,
             GlyphIcon: "\uE774",
-            Color.FromArgb(255, 234, 88, 12),
-            Color.FromArgb(255, 251, 146, 60)),
+            StudioSemanticRole.Orange),
         new(
             "plugins_updates",
             "插件与更新",
             "软件更新下载安装、.saierext 扩展与按需组件",
             VectorIconKey: null,
             GlyphIcon: "\uE895",
-            Color.FromArgb(255, 22, 163, 74),
-            Color.FromArgb(255, 74, 222, 128)),
+            StudioSemanticRole.Positive),
     ];
 
     public static async Task ShowAsync(
@@ -79,6 +73,8 @@ internal static class StudioSettingsDialog
         string initialSection = "input_layout",
         bool fluentColoredIcons = false,
         Action<bool>? onFluentColoredIconsChanged = null,
+        bool overlayHollowDocks = true,
+        Action<bool>? onOverlayHollowDocksChanged = null,
         Action<string?>? onInstallUpdate = null)
     {
         ContentDialog? dialog = null;
@@ -87,6 +83,7 @@ internal static class StudioSettingsDialog
         bool isClosed = false;
         StudioSnapshot liveSnap = snap;
         bool currentFluentIcons = fluentColoredIcons;
+        bool currentOverlayHollowDocks = overlayHollowDocks;
         string activeSection = Categories.Any(c => c.Id == initialSection) ? initialSection : Categories[0].Id;
 
         bool ResolveIsDark(StudioSnapshot s)
@@ -303,6 +300,22 @@ internal static class StudioSettingsDialog
                 {
                     currentFluentIcons = v == "fluent_color";
                     onFluentColoredIconsChanged(currentFluentIcons);
+                }));
+        }
+
+        if (onOverlayHollowDocksChanged is not null)
+        {
+            inputPanel.Children.Add(MakeLabeledComboRow(
+                "停靠面板形态",
+                [
+                    ("overlay_hollow", "悬浮镂空（推荐，面板底部透出画布）"),
+                    ("classic_solid", "经典实体分栏（通底固定侧栏）"),
+                ],
+                currentOverlayHollowDocks ? "overlay_hollow" : "classic_solid",
+                v =>
+                {
+                    currentOverlayHollowDocks = v == "overlay_hollow";
+                    onOverlayHollowDocksChanged(currentOverlayHollowDocks);
                 }));
         }
 
@@ -630,13 +643,14 @@ internal static class StudioSettingsDialog
             topLine.Children.Add(verInfoStack);
 
             bool isDark = ResolveIsDark(cur);
-            Color badgeColor = u.Status switch
+            StudioSemanticRole badgeRole = u.Status switch
             {
-                "available" or "ready_to_install" => isDark ? Color.FromArgb(255, 74, 222, 128) : Color.FromArgb(255, 22, 163, 74),
-                "downloading" or "verifying" or "checking" => isDark ? Color.FromArgb(255, 96, 165, 250) : Color.FromArgb(255, 37, 99, 235),
-                "failed" or "download_failed" => isDark ? Color.FromArgb(255, 248, 113, 113) : Color.FromArgb(255, 220, 38, 38),
-                _ => isDark ? Color.FromArgb(255, 148, 163, 184) : Color.FromArgb(255, 100, 116, 139),
+                "available" or "ready_to_install" => StudioSemanticRole.Positive,
+                "downloading" or "verifying" or "checking" => StudioSemanticRole.Primary,
+                "failed" or "download_failed" => StudioSemanticRole.Danger,
+                _ => StudioSemanticRole.Neutral,
             };
+            Color badgeColor = StudioSemanticPalette.GetAccent(badgeRole, isDark);
             var statusPill = new Border
             {
                 CornerRadius = new CornerRadius(10),
@@ -649,7 +663,7 @@ internal static class StudioSettingsDialog
                 {
                     Text = statusLabel,
                     FontSize = 11,
-                    Foreground = new SolidColorBrush(isDark ? badgeColor : DarkenAccent(badgeColor)),
+                    Foreground = StudioSemanticPalette.GetInkBrush(badgeRole, isDark),
                 },
             };
             Grid.SetColumn(statusPill, 1);
@@ -979,7 +993,7 @@ internal static class StudioSettingsDialog
 
             foreach (var cat in Categories)
             {
-                Color accent = isDark ? cat.DarkAccent : cat.LightAccent;
+                Color accent = StudioSemanticPalette.GetAccent(cat.Role, isDark);
                 var pill = new Border
                 {
                     Width = 3,
@@ -1147,19 +1161,12 @@ internal static class StudioSettingsDialog
 
     private static FrameworkElement CreateCategoryBadge(CategorySpec cat, bool isDark, double badgeSize)
     {
-        Color accent = isDark ? cat.DarkAccent : cat.LightAccent;
         if (!string.IsNullOrEmpty(cat.VectorIconKey))
         {
-            return StudioIcons.CreateFluentVectorBadge(cat.VectorIconKey, accent, isDark, badgeSize, badgeSize * 0.56, badgeSize >= 28 ? 7 : 6);
+            return StudioIcons.CreateFluentVectorBadge(cat.VectorIconKey, cat.Role, isDark, badgeSize, badgeSize * 0.56, badgeSize >= 28 ? 7 : 6);
         }
-        return StudioIcons.CreateFluentGlyphBadge(cat.GlyphIcon ?? "\uE713", accent, isDark, badgeSize, badgeSize * 0.52, badgeSize >= 28 ? 7 : 6);
+        return StudioIcons.CreateFluentGlyphBadge(cat.GlyphIcon ?? "\uE713", cat.Role, isDark, badgeSize, badgeSize * 0.52, badgeSize >= 28 ? 7 : 6);
     }
-
-    private static Color DarkenAccent(Color c) => Color.FromArgb(
-        c.A,
-        (byte)Math.Clamp((int)(c.R * 0.84), 0, 255),
-        (byte)Math.Clamp((int)(c.G * 0.84), 0, 255),
-        (byte)Math.Clamp((int)(c.B * 0.84), 0, 255));
 
     private static Border CreateCardBorder() => new()
     {

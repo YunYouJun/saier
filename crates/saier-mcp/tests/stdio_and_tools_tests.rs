@@ -161,7 +161,7 @@ fn mcp_stdio_server_full_session_and_all_tools() {
     );
     assert_eq!(
         responses[1]["result"]["tools"].as_array().unwrap().len(),
-        22
+        23
     );
 
     // Check canvas_capture_view returned a valid 128x128 PNG image block.
@@ -6453,5 +6453,131 @@ fn m12_05_codex_round15_mcp_contraction_100px_exterior_and_budget_reject() {
     assert!(
         err.to_string().contains("budget"),
         "unexpected error message: {err}"
+    );
+}
+
+#[test]
+fn recording_export_and_import_unified_trajectory_json_both_modes() {
+    let store = DocumentStore::new(128, 128, ColorProfile::default());
+    let mut router = McpToolRouter::new(store);
+    let layer_id = router
+        .dispatch(
+            "layer_mutate",
+            serde_json::json!({ "action": "create", "kind": "raster", "name": "Ink" }),
+        )
+        .unwrap()["node_id"]
+        .as_u64()
+        .unwrap();
+    router
+        .dispatch(
+            "raster_draw_strokes",
+            serde_json::json!({
+                "layer_id": layer_id,
+                "preset_id": "pen",
+                "color": [0.1, 0.2, 0.85, 1.0],
+                "radius": 5.0,
+                "keypoints": [[16.0, 20.0], [96.0, 84.0]]
+            }),
+        )
+        .unwrap();
+
+    // 1. Inline trajectory_json returns saier.trajectory.v1 document.
+    let exported = router
+        .dispatch(
+            "recording_export",
+            serde_json::json!({ "kind": "trajectory_json" }),
+        )
+        .unwrap();
+    assert_eq!(exported["trajectory"]["schema"], "saier.trajectory.v1");
+    assert_eq!(exported["trajectory"]["canvas"]["width"], 128);
+    assert_eq!(exported["trajectory"]["canvas"]["height"], 128);
+    assert!(exported["strokes"].is_null());
+    let traj_doc = exported["trajectory"].clone();
+
+    // 2. replay_only imports trajectory without creating layers or commits.
+    let mut replay_router = McpToolRouter::new(DocumentStore::new(64, 64, ColorProfile::default()));
+    let nodes_before = replay_router.store().snapshot("main").unwrap().nodes.len();
+    let replay_res = replay_router
+        .dispatch(
+            "recording_import",
+            serde_json::json!({
+                "trajectory": traj_doc,
+                "mode": "replay_only"
+            }),
+        )
+        .unwrap();
+    assert_eq!(replay_res["mode"], "replay_only");
+    assert_eq!(replay_res["imported_strokes"], 1);
+    assert_eq!(replay_res["created_layer_ids"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        replay_router.store().snapshot("main").unwrap().nodes.len(),
+        nodes_before
+    );
+    assert_eq!(replay_router.trajectory().stats().stroke_count, 1);
+
+    // 3. redraw_to_canvas creates raster layers with sparse tiles & supports undo.
+    let tmp_path = std::env::temp_dir().join(format!(
+        "saier-mcp-traj-import-{}.saier.trajectory.json",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_path, serde_json::to_string_pretty(&traj_doc).unwrap()).unwrap();
+    let mut draw_router = McpToolRouter::new(DocumentStore::new(64, 64, ColorProfile::default()));
+    let draw_res = draw_router
+        .dispatch(
+            "recording_import",
+            serde_json::json!({
+                "path": tmp_path.to_string_lossy(),
+                "mode": "redraw_to_canvas",
+                "resize_canvas": true
+            }),
+        )
+        .unwrap();
+    let _ = std::fs::remove_file(&tmp_path);
+    assert_eq!(draw_res["mode"], "redraw_to_canvas");
+    assert_eq!(draw_res["canvas_width"], 128);
+    assert_eq!(draw_res["canvas_height"], 128);
+    let created = draw_res["created_layer_ids"].as_array().unwrap();
+    assert_eq!(created.len(), 1);
+    let new_layer_id = created[0].as_u64().unwrap();
+    let snap = draw_router.store().snapshot("main").unwrap();
+    assert_eq!(snap.canvas_size, (128, 128));
+    let node = snap.node(saier_scene::NodeId(new_layer_id)).unwrap();
+    match &node.content {
+        saier_scene::NodeContent::Raster { tiles, .. } => assert!(!tiles.is_empty()),
+        _ => panic!("expected raster layer"),
+    }
+
+    // Atomic undo removes the imported layer cleanly.
+    draw_router
+        .dispatch("history_undo", serde_json::json!({ "steps": 1 }))
+        .unwrap();
+    let snap_after = draw_router.store().snapshot("main").unwrap();
+    assert!(snap_after.node(saier_scene::NodeId(new_layer_id)).is_none());
+
+    // Schema parity checks against schemas/mcp-tools.v1.json and schemas/trajectory.v1.json.
+    let mcp_contract: serde_json::Value =
+        serde_json::from_str(include_str!("../../../schemas/mcp-tools.v1.json")).unwrap();
+    let live_defs = McpToolRouter::tool_definitions();
+    let live_import = live_defs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "recording_import")
+        .expect("recording_import must be advertised in tools/list");
+    let contract_import = &mcp_contract["properties"]["recording_import"]["properties"];
+    assert_eq!(
+        live_import["inputSchema"]["properties"]["mode"]["enum"],
+        mcp_contract["$defs"]["RecordingImportMode"]["enum"]
+    );
+    assert!(contract_import["path"].is_object());
+    assert!(contract_import["trajectory"].is_object());
+    assert!(contract_import["append"].is_object());
+    assert!(contract_import["resize_canvas"].is_object());
+
+    let traj_schema: serde_json::Value =
+        serde_json::from_str(include_str!("../../../schemas/trajectory.v1.json")).unwrap();
+    assert_eq!(
+        traj_schema["properties"]["schema"]["const"],
+        "saier.trajectory.v1"
     );
 }

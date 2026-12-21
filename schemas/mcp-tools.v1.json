@@ -88,6 +88,11 @@
         "timelapse_video"
       ]
     },
+    "RecordingImportMode": {
+      "type": "string",
+      "enum": ["replay_only", "redraw_to_canvas"],
+      "default": "replay_only"
+    },
     "ProjectIoAction": {
       "type": "string",
       "enum": ["save", "load"]
@@ -470,6 +475,17 @@
         "show_cursor": { "type": "boolean", "default": true },
         "include_hover": { "type": "boolean", "default": true },
         "animate_fills": { "type": "boolean", "default": true }
+      }
+    },
+    "recording_import": {
+      "type": "object",
+      "properties": {
+        "path": { "type": "string" },
+        "trajectory": { "type": "object" },
+        "branch": { "type": "string", "default": "main" },
+        "mode": { "$ref": "#/$defs/RecordingImportMode" },
+        "append": { "type": "boolean", "default": false },
+        "resize_canvas": { "type": "boolean", "default": false }
       }
     },
     "pointer_move": {

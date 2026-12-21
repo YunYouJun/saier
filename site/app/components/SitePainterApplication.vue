@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import type { BrushMarketplaceEntry, BrushPreset, PainterLayerNodeState, SaierProjectFile, SaierStrokeCommit, SaierStrokeLog, StrokePatch, TiledSurface, TilePatch } from '@saier/core'
+import type { BrushMarketplaceEntry, BrushPreset, PainterLayerNodeState, SaierProjectFile, SaierStrokeCommit, SaierTrajectoryDocument, StrokePatch, TiledSurface, TilePatch } from '@saier/core'
+import { parseSaierTrajectoryJson, SAIER_TRAJECTORY_FILE_EXT } from '@saier/core'
 import type { Painter } from 'saier'
 import type { SiteActivityPluginType } from '~/activity-plugins/registry'
 import type { YunlefunCloudFile } from '~/composables/useYunlefunCloudFiles'
@@ -712,6 +713,9 @@ async function handleMenuCommand(command: SitePainterMenuCommand): Promise<void>
       break
     case 'recording:import-log':
       await importStrokeLog()
+      break
+    case 'recording:apply-to-canvas':
+      applyRecordedTrajectoryToCanvas()
       break
     case 'recording:play':
       await startStrokeReplay()
@@ -1574,14 +1578,27 @@ async function exportStrokeLog(): Promise<void> {
 
   try {
     const project = current.exportProject()
-    const log = current.strokeRecording.getLog({ documentId: current.getActiveDocumentId() })
-    await platformAdapter.saveText(JSON.stringify(log), {
-      suggestedName: `${safeFileName(projectFileName(project))}.saier.strokes.json`,
+    const trajectory = current.strokeRecording.exportTrajectory({
+      documentId: current.getActiveDocumentId(),
+      canvas: { width: project.width, height: project.height },
+      layers: project.layers.map((layer, index) => ({
+        id: layer.id,
+        name: layer.label,
+        z: index,
+        visible: layer.visible,
+        opacity: layer.opacity,
+        blendMode: layer.blendMode,
+        lockAlpha: layer.lockAlpha,
+        clippingMask: layer.clip,
+      })),
+    })
+    await platformAdapter.saveText(JSON.stringify(trajectory, null, 2), {
+      suggestedName: `${safeFileName(projectFileName(project))}${SAIER_TRAJECTORY_FILE_EXT}`,
       type: 'application/json',
     })
   }
   catch (error) {
-    console.error('Failed to export Saier stroke log.', error)
+    console.error('Failed to export Saier trajectory JSON.', error)
     showSiteNotice('error', text.value.recording.exportFailed, errorMessage(error))
   }
 }
@@ -1593,22 +1610,17 @@ async function importStrokeLog(): Promise<void> {
     return
 
   const file = await platformAdapter.openFile({
-    accept: '.saier.strokes.json,.json,application/json',
+    accept: '.saier.trajectory.json,.json,application/json',
   })
   if (!file)
     return
 
-  let log: SaierStrokeLog
+  let trajectory: SaierTrajectoryDocument
   try {
-    const parsed = JSON.parse(await file.text()) as unknown
-    if (!isSaierStrokeLog(parsed)) {
-      showSiteNotice('error', text.value.recording.importFailed, text.value.recording.invalidLog)
-      return
-    }
-    log = parsed
+    trajectory = parseSaierTrajectoryJson(await file.text())
   }
   catch (error) {
-    console.error('Failed to parse Saier stroke log.', error)
+    console.error('Failed to parse Saier trajectory JSON.', error)
     showSiteNotice('error', text.value.recording.importFailed, text.value.recording.invalidLog)
     return
   }
@@ -1616,17 +1628,44 @@ async function importStrokeLog(): Promise<void> {
   try {
     stopStrokeReplay()
     captureStrokeReplayBase(current)
-    const imported = current.strokeRecording.importLog(log, {
+    const { importedStrokes, skippedOperations } = current.strokeRecording.importTrajectory(trajectory, {
       documentId: current.getActiveDocumentId(),
       layerIdFallback: current.resolvePaintLayerId(layerId),
       replace: true,
     })
     strokeReplayPosition.value = 0
     syncStrokeRecordingState(current)
-    showSiteNotice('info', text.value.recording.imported, String(imported))
+    const noticeDetail = skippedOperations > 0
+      ? `${importedStrokes} (${skippedOperations} ${text.value.recording.skippedOpsSuffix})`
+      : String(importedStrokes)
+    showSiteNotice('info', text.value.recording.imported, noticeDetail)
   }
   catch (error) {
-    console.error('Failed to import Saier stroke log.', error)
+    console.error('Failed to import Saier trajectory JSON.', error)
+    showSiteNotice('error', text.value.recording.importFailed, errorMessage(error))
+  }
+}
+
+function applyRecordedTrajectoryToCanvas(): void {
+  const current = painter.value
+  if (!current)
+    return
+
+  const strokes = getReplayableRecordedStrokes(current)
+  if (strokes.length === 0)
+    return
+
+  try {
+    stopStrokeReplay()
+    closeStrokeReplayPreview()
+    current.strokeRecording.redrawToCanvas(strokes, { recordHistory: true })
+    captureStrokeReplayBase(current)
+    strokeReplayPosition.value = strokes.length
+    syncStrokeRecordingState(current)
+    showSiteNotice('info', text.value.recording.appliedToCanvas, String(strokes.length))
+  }
+  catch (error) {
+    console.error('Failed to redraw trajectory onto canvas.', error)
     showSiteNotice('error', text.value.recording.importFailed, errorMessage(error))
   }
 }
@@ -2330,6 +2369,7 @@ function isRoomWriteCommand(command: SitePainterCommand): boolean {
     || command === 'recording:clear'
     || command === 'recording:export-log'
     || command === 'recording:import-log'
+    || command === 'recording:apply-to-canvas'
     || command === 'recording:pause'
     || command === 'recording:play'
     || command === 'recording:step-forward'
@@ -2383,6 +2423,7 @@ function canRunCommand(command: SitePainterCommand): boolean {
     case 'recording:clear':
       return strokeRecordingCount.value > 0
     case 'recording:export-log':
+    case 'recording:apply-to-canvas':
       return strokeRecordingCount.value > 0
     case 'recording:play':
     case 'recording:step-forward':
@@ -2491,14 +2532,6 @@ function isSitePainterTool(tool: unknown): tool is SitePainterTool {
     || tool === 'eraser'
     || tool === 'image'
     || tool === 'selection'
-}
-
-function isSaierStrokeLog(value: unknown): value is SaierStrokeLog {
-  const record = value as Partial<SaierStrokeLog>
-  return Boolean(record
-    && record.schema === 'saier.stroke-log.v1'
-    && typeof record.documentId === 'string'
-    && Array.isArray(record.operations))
 }
 
 function clampInteger(value: number, min: number, max: number): number {

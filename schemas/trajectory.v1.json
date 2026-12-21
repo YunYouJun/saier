@@ -1,0 +1,371 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saier.yunyoujun.cn/schemas/trajectory.v1.json",
+  "title": "Saier Unified Trajectory Format v1 (.saier.trajectory.json)",
+  "description": "Cross-platform human-readable JSON drawing trajectory format shared across TypeScript (@saier/core, saier, site), Rust native engine (saier-timelapse), MCP (saier-mcp), and desktop Studio apps.",
+  "type": "object",
+  "required": ["schema", "canvas", "operations"],
+  "properties": {
+    "schema": {
+      "const": "saier.trajectory.v1"
+    },
+    "documentId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "canvas": {
+      "$ref": "#/$defs/TrajectoryCanvas"
+    },
+    "source": {
+      "$ref": "#/$defs/TrajectorySource"
+    },
+    "summary": {
+      "$ref": "#/$defs/TrajectorySummary"
+    },
+    "layers": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/TrajectoryLayerDesc" }
+    },
+    "assets": {
+      "$ref": "#/$defs/TrajectoryAssets"
+    },
+    "operations": {
+      "type": "array",
+      "maxItems": 200000,
+      "items": { "$ref": "#/$defs/TrajectoryOperation" }
+    }
+  },
+  "$defs": {
+    "TrajectoryCanvas": {
+      "type": "object",
+      "required": ["width", "height"],
+      "properties": {
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "background": {
+          "type": "array",
+          "prefixItems": [
+            { "type": "integer", "minimum": 0, "maximum": 255 },
+            { "type": "integer", "minimum": 0, "maximum": 255 },
+            { "type": "integer", "minimum": 0, "maximum": 255 },
+            { "type": "integer", "minimum": 0, "maximum": 255 }
+          ],
+          "minItems": 4,
+          "maxItems": 4,
+          "description": "Paper/background color as straight sRGB RGBA8 bytes."
+        }
+      }
+    },
+    "TrajectorySource": {
+      "type": "object",
+      "properties": {
+        "app": { "type": "string" },
+        "engine": { "type": "string" },
+        "engineVersion": { "type": "string" },
+        "createdAt": { "type": "string" }
+      }
+    },
+    "TrajectorySummary": {
+      "type": "object",
+      "required": ["operationCount", "strokeCount", "hoverCount", "fillCount", "totalPoints"],
+      "properties": {
+        "operationCount": { "type": "integer", "minimum": 0 },
+        "strokeCount": { "type": "integer", "minimum": 0 },
+        "hoverCount": { "type": "integer", "minimum": 0 },
+        "fillCount": { "type": "integer", "minimum": 0 },
+        "totalPoints": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "TrajectoryColor": {
+      "type": "object",
+      "required": ["r", "g", "b", "a"],
+      "properties": {
+        "r": { "type": "number", "minimum": 0, "maximum": 255 },
+        "g": { "type": "number", "minimum": 0, "maximum": 255 },
+        "b": { "type": "number", "minimum": 0, "maximum": 255 },
+        "a": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
+    },
+    "TrajectoryLayerDesc": {
+      "type": "object",
+      "required": ["id"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string" },
+        "z": { "type": "integer" },
+        "blendMode": { "type": "string" },
+        "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
+        "visible": { "type": "boolean" },
+        "clippingMask": { "type": "boolean" },
+        "lockAlpha": { "type": "boolean" },
+        "clipBase": { "description": "Native ClipBaseRef descriptor." },
+        "ancestorClipGroups": {
+          "type": "array",
+          "description": "Outermost-to-innermost enclosing clipping groups."
+        }
+      }
+    },
+    "TrajectoryBitmapAsset": {
+      "type": "object",
+      "required": ["id", "width", "height", "encoding", "data"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "width": { "type": "integer", "minimum": 1, "maximum": 512 },
+        "height": { "type": "integer", "minimum": 1, "maximum": 512 },
+        "encoding": { "const": "rle-u8-base64" },
+        "data": { "type": "string" }
+      }
+    },
+    "TrajectoryBrushAsset": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "engine": { "type": "string" },
+        "engineVersion": { "type": "string" },
+        "capabilities": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "preset": {
+          "description": "Optional brush-preset.v2 or engine-specific preset snapshot."
+        },
+        "extensions": {
+          "type": "object",
+          "properties": {
+            "web": { "description": "Lossless Web PainterStrokePresetSnapshot." },
+            "native": { "description": "Native brush metadata or overrides." }
+          }
+        }
+      }
+    },
+    "TrajectoryAssets": {
+      "type": "object",
+      "properties": {
+        "brushes": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/TrajectoryBrushAsset" }
+        },
+        "bitmaps": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/TrajectoryBitmapAsset" }
+        }
+      }
+    },
+    "TrajectoryPointEvent": {
+      "type": "object",
+      "required": ["kind", "t", "x", "y", "pressure"],
+      "properties": {
+        "kind": { "const": "point" },
+        "t": { "type": "number", "description": "Operation-local monotonic timestamp in ms." },
+        "x": { "type": "number", "description": "Document-space X coordinate in pixels." },
+        "y": { "type": "number", "description": "Document-space Y coordinate in pixels." },
+        "pressure": { "type": "number", "minimum": 0, "maximum": 1 },
+        "hasPressure": { "type": "boolean" },
+        "tiltX": { "type": "number", "minimum": -1, "maximum": 1 },
+        "tiltY": { "type": "number", "minimum": -1, "maximum": 1 },
+        "twist": { "type": "number" },
+        "pointerType": { "type": "string" }
+      }
+    },
+    "TrajectoryTickEvent": {
+      "type": "object",
+      "required": ["kind", "t"],
+      "properties": {
+        "kind": { "const": "tick" },
+        "t": { "type": "number", "description": "Operation-local monotonic timestamp in ms." }
+      }
+    },
+    "TrajectoryEvent": {
+      "oneOf": [
+        { "$ref": "#/$defs/TrajectoryPointEvent" },
+        { "$ref": "#/$defs/TrajectoryTickEvent" }
+      ]
+    },
+    "TrajectoryHoverPoint": {
+      "type": "object",
+      "required": ["t", "x", "y"],
+      "properties": {
+        "t": { "type": "number" },
+        "x": { "type": "number" },
+        "y": { "type": "number" }
+      }
+    },
+    "TrajectoryOperationResult": {
+      "type": "object",
+      "required": ["dirtyRect"],
+      "properties": {
+        "dirtyRect": {
+          "type": "object",
+          "required": ["x", "y", "width", "height"],
+          "properties": {
+            "x": { "type": "number" },
+            "y": { "type": "number" },
+            "width": { "type": "number" },
+            "height": { "type": "number" }
+          }
+        },
+        "patchHash": { "type": "string" }
+      }
+    },
+    "TrajectoryStrokeOperation": {
+      "type": "object",
+      "required": ["id", "type", "layerId", "tool", "presetId", "color", "size", "opacity", "hardness", "events"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "type": { "const": "stroke" },
+        "seq": { "type": "integer", "minimum": 0 },
+        "layerId": { "type": "string", "minLength": 1 },
+        "paintTarget": { "enum": ["layer", "mask"] },
+        "tool": { "enum": ["brush", "eraser"] },
+        "compositeMode": { "type": "string" },
+        "presetId": { "type": "string", "minLength": 1 },
+        "brushRef": { "type": "string", "minLength": 1 },
+        "color": { "$ref": "#/$defs/TrajectoryColor" },
+        "size": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Brush diameter in document pixels (2 * radius)."
+        },
+        "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
+        "hardness": { "type": "number", "minimum": 0, "maximum": 1 },
+        "seed": { "type": "string" },
+        "inputPipeline": { "const": "resolved-v1" },
+        "events": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/TrajectoryEvent" }
+        },
+        "layerMeta": { "type": "object" },
+        "result": { "$ref": "#/$defs/TrajectoryOperationResult" },
+        "extensions": {
+          "type": "object",
+          "properties": {
+            "native": { "type": "object" },
+            "web": { "type": "object" }
+          }
+        }
+      }
+    },
+    "TrajectoryHoverOperation": {
+      "type": "object",
+      "required": ["id", "type", "points"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "type": { "const": "hover" },
+        "seq": { "type": "integer", "minimum": 0 },
+        "layerId": { "type": "string" },
+        "points": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/TrajectoryHoverPoint" }
+        }
+      }
+    },
+    "TrajectoryFillOperation": {
+      "type": "object",
+      "required": ["id", "type", "layerId", "color", "opacity", "seeds", "tolerance"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "type": { "const": "fill" },
+        "seq": { "type": "integer", "minimum": 0 },
+        "layerId": { "type": "string", "minLength": 1 },
+        "color": { "$ref": "#/$defs/TrajectoryColor" },
+        "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
+        "erase": { "type": "boolean" },
+        "seeds": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "prefixItems": [
+              { "type": "integer", "minimum": 0 },
+              { "type": "integer", "minimum": 0 }
+            ],
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "referenceLayers": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "tolerance": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "closeGapPx": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "expandPx": { "type": "integer", "minimum": -128, "maximum": 127 },
+        "clipRoi": {
+          "type": "array",
+          "prefixItems": [
+            { "type": "integer", "minimum": 0 },
+            { "type": "integer", "minimum": 0 },
+            { "type": "integer", "minimum": 0 },
+            { "type": "integer", "minimum": 0 }
+          ],
+          "minItems": 4,
+          "maxItems": 4
+        },
+        "instant": { "type": "boolean" },
+        "layerMeta": { "type": "object" },
+        "extensions": {
+          "type": "object",
+          "properties": {
+            "native": { "type": "object" }
+          }
+        }
+      }
+    },
+    "TrajectoryLayerClearOperation": {
+      "type": "object",
+      "required": ["id", "type", "layerId"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "type": { "const": "layer:clear" },
+        "seq": { "type": "integer", "minimum": 0 },
+        "layerId": { "type": "string", "minLength": 1 },
+        "layerMeta": { "type": "object" },
+        "extensions": { "type": "object" }
+      }
+    },
+    "TrajectoryLayerDeleteOperation": {
+      "type": "object",
+      "required": ["id", "type", "layerId"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "type": { "const": "layer:delete" },
+        "seq": { "type": "integer", "minimum": 0 },
+        "layerId": { "type": "string", "minLength": 1 },
+        "extensions": { "type": "object" }
+      }
+    },
+    "TrajectoryLayerDryOperation": {
+      "type": "object",
+      "required": ["id", "type", "layerId"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "type": { "const": "layer:dry" },
+        "seq": { "type": "integer", "minimum": 0 },
+        "layerId": { "type": "string", "minLength": 1 },
+        "extensions": { "type": "object" }
+      }
+    },
+    "TrajectoryImpastoLightingOperation": {
+      "type": "object",
+      "required": ["id", "type", "lighting"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "type": { "const": "impasto:lighting" },
+        "seq": { "type": "integer", "minimum": 0 },
+        "lighting": { "type": "object" },
+        "extensions": { "type": "object" }
+      }
+    },
+    "TrajectoryOperation": {
+      "oneOf": [
+        { "$ref": "#/$defs/TrajectoryStrokeOperation" },
+        { "$ref": "#/$defs/TrajectoryHoverOperation" },
+        { "$ref": "#/$defs/TrajectoryFillOperation" },
+        { "$ref": "#/$defs/TrajectoryLayerClearOperation" },
+        { "$ref": "#/$defs/TrajectoryLayerDeleteOperation" },
+        { "$ref": "#/$defs/TrajectoryLayerDryOperation" },
+        { "$ref": "#/$defs/TrajectoryImpastoLightingOperation" }
+      ]
+    }
+  }
+}

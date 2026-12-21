@@ -64,9 +64,9 @@ use saier_storage::{
 pub use saier_timelapse::VideoEncoderBackend;
 use saier_timelapse::{
     detect_video_backend, encode_fill_alpha_rle, encode_fill_mask_rle, install_ffmpeg_on_demand,
-    resolve_ancestor_clip_groups, resolve_clip_base_ref, RecordedFillOp, RecordedLayerMeta,
-    TimelapseConfig, TimelapseFrame, TimelapseRecorder, TrajectoryRecorder,
-    TrajectoryReplayOptions,
+    remap_recorded_stroke_layers, resolve_ancestor_clip_groups, resolve_clip_base_ref,
+    rgba8_to_sparse_tiles, RecordedFillOp, RecordedLayerMeta, TimelapseConfig, TimelapseFrame,
+    TimelapseRecorder, TrajectoryDocument, TrajectoryRecorder, TrajectoryReplayOptions,
 };
 
 use crate::ai_cleanup::{
@@ -1262,6 +1262,9 @@ pub enum StudioAction {
         target_secs: Option<u32>,
     },
     ExportTrajectoryMp4To(PathBuf),
+    ExportTrajectoryJsonTo(PathBuf),
+    ImportTrajectoryJsonForReplay(PathBuf),
+    ImportTrajectoryJsonRedrawToCanvas(PathBuf),
     InstallFfmpegOnDemand,
     ToggleTimelapseRecording,
     ToggleHoverTrajectory,
@@ -12287,6 +12290,15 @@ impl StudioController {
             }
             StudioAction::ExportTrajectoryMp4To(path) => {
                 self.start_export_trajectory_mp4(path);
+            }
+            StudioAction::ExportTrajectoryJsonTo(path) => {
+                self.export_trajectory_json_to(&path);
+            }
+            StudioAction::ImportTrajectoryJsonForReplay(path) => {
+                self.import_trajectory_json_for_replay(&path);
+            }
+            StudioAction::ImportTrajectoryJsonRedrawToCanvas(path) => {
+                self.import_trajectory_json_redraw_to_canvas(&path);
             }
             StudioAction::InstallFfmpegOnDemand => {
                 self.start_install_ffmpeg_on_demand();
@@ -25989,6 +26001,303 @@ impl StudioController {
         deltas
     }
 
+    fn export_trajectory_json_to(&mut self, path: &Path) {
+        let loc = self.locale;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                self.status_message = format!(
+                    "{}: {err}",
+                    loc.pick("导出轨迹 JSON 失败", "Trajectory JSON export failed")
+                );
+                return;
+            }
+        }
+        let json = match self.trajectory.export_json(
+            self.canvas_w,
+            self.canvas_h,
+            [251, 250, 247, 255],
+            "saier-studio",
+        ) {
+            Ok(j) => j,
+            Err(err) => {
+                self.status_message = format!(
+                    "{}: {err}",
+                    loc.pick("导出轨迹 JSON 失败", "Trajectory JSON export failed")
+                );
+                return;
+            }
+        };
+        let bytes = json.len();
+        if let Err(err) = std::fs::write(path, json.as_bytes()) {
+            self.status_message = format!(
+                "{}: {err}",
+                loc.pick("导出轨迹 JSON 失败", "Trajectory JSON export failed")
+            );
+            return;
+        }
+        let stroke_count = self.trajectory.stats().stroke_count;
+        self.status_message = format!(
+            "{} {} ({stroke_count} {}, {:.1} KB)",
+            loc.pick("已导出轨迹 JSON", "Exported trajectory JSON"),
+            path.display(),
+            loc.pick("笔", "strokes"),
+            (bytes as f64) / 1024.0
+        );
+    }
+
+    fn import_trajectory_json_for_replay(&mut self, path: &Path) {
+        let loc = self.locale;
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(err) => {
+                self.status_message = format!(
+                    "{}: {err}",
+                    loc.pick("读取轨迹 JSON 失败", "Failed to read trajectory JSON")
+                );
+                return;
+            }
+        };
+        let doc = match TrajectoryDocument::parse_json(&text) {
+            Ok(d) => d,
+            Err(err) => {
+                self.status_message = format!(
+                    "{}: {err}",
+                    loc.pick("轨迹 JSON 格式无效", "Invalid trajectory JSON")
+                );
+                return;
+            }
+        };
+        if let Err(err) = self.trajectory.import_document(&doc, false) {
+            self.status_message = format!(
+                "{}: {err}",
+                loc.pick("载入轨迹回放失败", "Failed to load trajectory replay")
+            );
+            return;
+        }
+        let stroke_count = self.trajectory.stats().stroke_count;
+        self.trajectory_player = None;
+        self.replay_mode = true;
+        self.replay_source = ReplaySource::StrokeTrajectory;
+        self.replay_progress = 0.0;
+        self.replay_playing = stroke_count > 0;
+        self.committed_dirty = true;
+        self.status_message = format!(
+            "{} ({stroke_count} {})",
+            loc.pick(
+                "已载入轨迹回放（未改动当前画布）",
+                "Loaded trajectory for replay (live canvas unchanged)"
+            ),
+            loc.pick("笔", "strokes")
+        );
+    }
+
+    fn import_trajectory_json_redraw_to_canvas(&mut self, path: &Path) {
+        let loc = self.locale;
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(err) => {
+                self.status_message = format!(
+                    "{}: {err}",
+                    loc.pick("读取轨迹 JSON 失败", "Failed to read trajectory JSON")
+                );
+                return;
+            }
+        };
+        let doc = match TrajectoryDocument::parse_json(&text) {
+            Ok(d) => d,
+            Err(err) => {
+                self.status_message = format!(
+                    "{}: {err}",
+                    loc.pick("轨迹 JSON 格式无效", "Invalid trajectory JSON")
+                );
+                return;
+            }
+        };
+        let mut strokes = match doc.to_recorded_strokes() {
+            Ok(s) => s,
+            Err(err) => {
+                self.status_message = format!(
+                    "{}: {err}",
+                    loc.pick("解析轨迹失败", "Failed to decode trajectory")
+                );
+                return;
+            }
+        };
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            return;
+        };
+        let root_id = snap.root_id;
+        let is_blank = self.trajectory.is_empty()
+            && self.current_project_path.is_none()
+            && !self.has_unsaved_changes();
+        let mut should_resize = is_blank
+            && doc.canvas.width > 0
+            && doc.canvas.height > 0
+            && (doc.canvas.width, doc.canvas.height) != (self.canvas_w, self.canvas_h);
+        if should_resize
+            && !self.validate_canvas_dimensions_for_gpu(doc.canvas.width, doc.canvas.height)
+        {
+            should_resize = false;
+        }
+        let (target_w, target_h) = if should_resize {
+            (doc.canvas.width, doc.canvas.height)
+        } else {
+            (self.canvas_w, self.canvas_h)
+        };
+
+        let mut temp_rec = TrajectoryRecorder::new();
+        temp_rec.replace_strokes(strokes.clone());
+        let rendered = temp_rec.render_final_layers(target_w, target_h);
+
+        let layer_names: HashMap<u64, String> = doc
+            .layers
+            .iter()
+            .filter_map(|l| {
+                let id =
+                    l.id.parse::<u64>()
+                        .ok()
+                        .or_else(|| l.id.strip_prefix("layer-").and_then(|r| r.parse().ok()))?;
+                Some((id, l.name.clone()?))
+            })
+            .collect();
+
+        let mut cmds = Vec::new();
+        if should_resize {
+            cmds.push(KernelCommand::SetCanvasSize {
+                width: target_w,
+                height: target_h,
+            });
+        }
+        let mut id_map: HashMap<u64, u64> = HashMap::new();
+        let mut last_created_layer = None;
+        for (idx, layer) in rendered.layers.into_iter().enumerate() {
+            let new_id = self.router.store_mut().alloc_node_id();
+            id_map.insert(layer.layer_id, new_id.0);
+            last_created_layer = Some(new_id);
+            let name = layer_names
+                .get(&layer.layer_id)
+                .cloned()
+                .unwrap_or_else(|| format!("Trajectory Layer {}", idx + 1));
+            cmds.push(KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: new_id,
+                parent: root_id,
+                index: None,
+                name,
+                kind: NodeKind::Raster,
+                semantic: SemanticMeta::default(),
+            }));
+            cmds.push(KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
+                node_id: new_id,
+                patch: NodePropsPatch {
+                    visible: Some(layer.visible),
+                    opacity: Some(layer.opacity),
+                    blend_mode: Some(layer.blend_mode),
+                    clipping_mask: Some(layer.clipping_mask),
+                    lock_alpha: Some(layer.lock_alpha),
+                    ..Default::default()
+                },
+            }));
+            let sparse = rgba8_to_sparse_tiles(&layer.rgba, target_w, target_h);
+            if !sparse.is_empty() {
+                let deltas: Vec<TileDelta> = sparse
+                    .into_iter()
+                    .map(|(coord, buf)| TileDelta {
+                        coord,
+                        before: None,
+                        after: self.router.store_mut().pool_mut().insert(buf),
+                    })
+                    .collect();
+                cmds.push(KernelCommand::PatchRasterTiles {
+                    layer_id: new_id,
+                    deltas,
+                    source_meta: None,
+                });
+            }
+            if !layer.media_tiles.is_empty() {
+                let m_deltas: Vec<TileDelta> = layer
+                    .media_tiles
+                    .into_iter()
+                    .map(|(coord, buf)| TileDelta {
+                        coord,
+                        before: None,
+                        after: self.router.store_mut().pool_mut().insert(buf),
+                    })
+                    .collect();
+                cmds.push(KernelCommand::PatchLayerMediaTiles {
+                    layer_id: new_id,
+                    deltas: m_deltas,
+                });
+            }
+        }
+        if rendered.impasto_lighting != ImpastoLighting::default() {
+            cmds.push(KernelCommand::SetImpastoLighting {
+                lighting: rendered.impasto_lighting,
+            });
+        }
+
+        if cmds.is_empty() {
+            let stroke_count = strokes.iter().filter(|s| !s.hover).count();
+            self.trajectory.replace_strokes(strokes);
+            self.sync_desktop_trajectory_meta();
+            self.replay_mode = false;
+            self.replay_playing = false;
+            self.trajectory_player = None;
+            self.status_message = format!(
+                "{} ({stroke_count} {})",
+                loc.pick(
+                    "已载入轨迹（无可绘制图层）",
+                    "Loaded trajectory (no paintable layers)"
+                ),
+                loc.pick("笔", "strokes")
+            );
+            return;
+        }
+
+        let label = loc
+            .pick("导入轨迹并重绘到画布", "Import & Redraw Trajectory")
+            .to_owned();
+        let Ok(cid) = self.router.store_mut().commit(
+            "main",
+            label.clone(),
+            AuthorKind::Human,
+            KernelCommand::Transaction {
+                label,
+                author: AuthorKind::Human,
+                commands: cmds,
+            },
+        ) else {
+            self.status_message = loc
+                .pick("提交轨迹图层失败", "Failed to commit trajectory layers")
+                .to_owned();
+            return;
+        };
+
+        self.sync_canvas_dimensions_from_store();
+        remap_recorded_stroke_layers(&mut strokes, &id_map);
+        for s in &mut strokes {
+            s.commit_id = Some(cid.0);
+        }
+        let stroke_count = strokes.iter().filter(|s| !s.hover).count();
+        self.trajectory.replace_strokes(strokes);
+        self.sync_desktop_trajectory_meta();
+        self.replay_mode = false;
+        self.replay_playing = false;
+        self.trajectory_player = None;
+        if let Some(lid) = last_created_layer {
+            self.active_layer = lid;
+        }
+        self.committed_dirty = true;
+        self.refresh_layer_thumbnails();
+        self.refresh_navigator_thumbnail();
+        self.status_message = format!(
+            "{} ({stroke_count} {}, {} {})",
+            loc.pick("已重绘轨迹到画布", "Redrew trajectory onto canvas"),
+            loc.pick("笔", "strokes"),
+            id_map.len(),
+            loc.pick("个图层", "layers")
+        );
+    }
+
     fn import_image_as_layer(&mut self, path: &Path) {
         let loc = self.locale;
         let decoded = match decode_image_file_with_icc(path) {
@@ -34679,6 +34988,14 @@ impl StudioController {
     }
 
     fn handle_open_external_file(&mut self, path: &Path, viewport_w: f32, viewport_h: f32) {
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".saier.trajectory.json"))
+        {
+            self.import_trajectory_json_for_replay(path);
+            return;
+        }
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
@@ -34709,6 +35026,14 @@ impl StudioController {
     fn handle_drop_file(&mut self, path: &Path, viewport_w: f32, viewport_h: f32) {
         if path.is_dir() {
             self.import_brush_package_from_path(path);
+            return;
+        }
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".saier.trajectory.json"))
+        {
+            self.import_trajectory_json_for_replay(path);
             return;
         }
         let ext = path

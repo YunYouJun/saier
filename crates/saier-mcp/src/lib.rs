@@ -16,8 +16,9 @@ pub use tools::{
     RasterApplyPatchResult, RasterDrawStrokesParams, RasterDrawStrokesResult,
     RasterFillShapeParams, RasterFillShapeResult, RasterVectorizeToLayerParams,
     RasterVectorizeToLayerResult, RecordingConfigureParams, RecordingExportKind,
-    RecordingExportParams, RecordingExportResult, RecordingGetStatusParams, RecordingStatusResult,
-    SceneGetOutlineParams, SceneQueryPointParams, SmartFloodFillParams, SmartFloodFillResult,
-    StrokePointInput, VectorDrawStrokesParams, VectorDrawStrokesResult,
-    VectorEraseIntersectionParams, VectorEraseIntersectionResult,
+    RecordingExportParams, RecordingExportResult, RecordingGetStatusParams, RecordingImportMode,
+    RecordingImportParams, RecordingImportResult, RecordingStatusResult, SceneGetOutlineParams,
+    SceneQueryPointParams, SmartFloodFillParams, SmartFloodFillResult, StrokePointInput,
+    VectorDrawStrokesParams, VectorDrawStrokesResult, VectorEraseIntersectionParams,
+    VectorEraseIntersectionResult,
 };

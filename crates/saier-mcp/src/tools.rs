@@ -7,7 +7,9 @@ use saier_command::{CommitId, MergeStrategy, NodePropsPatch};
 use saier_scene::{
     linear_to_srgb_f32, srgb_to_linear_f32, BlendMode, NodeId, RectU32, SemanticMeta, SemanticRole,
 };
-use saier_timelapse::{RecordedStroke, TimelapseStats, TrajectoryStats, VideoEncoderBackend};
+use saier_timelapse::{
+    RecordedStroke, TimelapseStats, TrajectoryDocument, TrajectoryStats, VideoEncoderBackend,
+};
 
 /// Color space encoding of `[r, g, b, a]` color parameters passed to MCP tools.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -648,7 +650,50 @@ pub struct RecordingExportResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strokes: Option<Vec<RecordedStroke>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub trajectory: Option<TrajectoryDocument>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub png_base64: Option<String>,
+}
+
+/// Import behavior when loading a `saier.trajectory.v1` JSON document.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingImportMode {
+    #[default]
+    ReplayOnly,
+    RedrawToCanvas,
+}
+
+/// Input parameters for `recording_import`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RecordingImportParams {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub trajectory: Option<TrajectoryDocument>,
+    #[serde(default = "default_main_branch")]
+    pub branch: String,
+    #[serde(default)]
+    pub mode: RecordingImportMode,
+    #[serde(default)]
+    pub append: bool,
+    #[serde(default)]
+    pub resize_canvas: bool,
+}
+
+/// Result returned by `recording_import`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecordingImportResult {
+    pub schema: String,
+    pub mode: RecordingImportMode,
+    pub imported_operations: usize,
+    pub imported_strokes: usize,
+    pub canvas_width: u32,
+    pub canvas_height: u32,
+    pub created_layer_ids: Vec<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit_id: Option<u64>,
+    pub trajectory: TrajectoryStats,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

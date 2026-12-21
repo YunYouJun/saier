@@ -10506,6 +10506,67 @@ fn render_actions_popover(
                     if ui
                         .add_enabled(
                             !job_busy,
+                            egui::Button::new(
+                                loc.pick("导出轨迹 JSON...", "Export Trajectory JSON..."),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        if let Some(path) = pick_save_file(
+                            loc.pick(
+                                "导出统一绘制轨迹 JSON",
+                                "Export Trajectory JSON",
+                            ),
+                            "artwork.saier.trajectory.json",
+                            &["json"],
+                        ) {
+                            actions.push(StudioAction::ExportTrajectoryJsonTo(path));
+                        }
+                        actions.push(StudioAction::ClosePopovers);
+                    }
+                    if ui
+                        .add_enabled(
+                            !job_busy,
+                            egui::Button::new(
+                                loc.pick("载入轨迹回放...", "Load Trajectory Replay..."),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        if let Some(path) = pick_open_file(
+                            loc.pick(
+                                "载入轨迹 JSON 仅用于回放",
+                                "Load Trajectory JSON for Replay",
+                            ),
+                            &["json"],
+                        ) {
+                            actions.push(StudioAction::ImportTrajectoryJsonForReplay(path));
+                        }
+                        actions.push(StudioAction::ClosePopovers);
+                    }
+                    if ui
+                        .add_enabled(
+                            !job_busy,
+                            egui::Button::new(
+                                loc.pick("导入轨迹并重绘到画布...", "Import & Redraw Trajectory..."),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        if let Some(path) = pick_open_file(
+                            loc.pick(
+                                "导入轨迹 JSON 并重绘到画布",
+                                "Import Trajectory JSON & Redraw to Canvas",
+                            ),
+                            &["json"],
+                        ) {
+                            actions.push(StudioAction::ImportTrajectoryJsonRedrawToCanvas(path));
+                        }
+                        actions.push(StudioAction::ClosePopovers);
+                    }
+                    if ui
+                        .add_enabled(
+                            !job_busy,
                             egui::Button::new(loc.pick("PNG 帧序列...", "PNG Sequence...")),
                         )
                         .clicked()

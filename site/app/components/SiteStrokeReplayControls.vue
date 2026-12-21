@@ -8,6 +8,7 @@ import { computed } from 'vue'
 type SiteStrokeReplayCommand
   = | 'recording:export-log'
     | 'recording:import-log'
+    | 'recording:apply-to-canvas'
     | 'recording:pause'
     | 'recording:play'
     | 'recording:close-preview'
@@ -15,6 +16,7 @@ type SiteStrokeReplayCommand
     | 'recording:step-forward'
 
 interface SiteStrokeReplayLabels {
+  applyToCanvas: string
   exportLog: string
   closePreview: string
   emptyHint: string
@@ -115,6 +117,14 @@ function clampSpeed(value: number): number {
         @click="emit('command', 'recording:export-log')"
       >
         <span class="i-ph-download-simple" />
+      </PainterToolbarButton>
+      <PainterToolbarButton
+        class="site-stroke-replay__button"
+        :disabled="disabled || normalizedCount <= 0"
+        :title="labels.applyToCanvas"
+        @click="emit('command', 'recording:apply-to-canvas')"
+      >
+        <span class="i-ph-paint-brush-broad" />
       </PainterToolbarButton>
 
       <ToolbarSeparator class="painter-toolbar__separator" />

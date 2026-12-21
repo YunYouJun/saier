@@ -381,6 +381,53 @@ pub(crate) fn render_menu_bar(
                         }
                         if menu_cmd_button(
                             ui,
+                            loc.pick("导出绘制轨迹 JSON...", "Export Trajectory JSON..."),
+                            "",
+                            vm.trajectory_strokes > 0,
+                        ) {
+                            if let Some(path) = pick_save_file(
+                                loc.pick("导出统一绘制轨迹 JSON", "Export Trajectory JSON"),
+                                "artwork.saier.trajectory.json",
+                                &["json"],
+                            ) {
+                                actions.push(StudioAction::ExportTrajectoryJsonTo(path));
+                            }
+                        }
+                        if menu_cmd_button(
+                            ui,
+                            loc.pick("载入轨迹回放...", "Load Trajectory Replay..."),
+                            "",
+                            true,
+                        ) {
+                            if let Some(path) = pick_open_file(
+                                loc.pick(
+                                    "载入轨迹 JSON 仅用于回放",
+                                    "Load Trajectory JSON for Replay",
+                                ),
+                                &["json"],
+                            ) {
+                                actions.push(StudioAction::ImportTrajectoryJsonForReplay(path));
+                            }
+                        }
+                        if menu_cmd_button(
+                            ui,
+                            loc.pick("导入轨迹并重绘到画布...", "Import & Redraw Trajectory..."),
+                            "",
+                            true,
+                        ) {
+                            if let Some(path) = pick_open_file(
+                                loc.pick(
+                                    "导入轨迹 JSON 并重绘到画布",
+                                    "Import Trajectory JSON & Redraw to Canvas",
+                                ),
+                                &["json"],
+                            ) {
+                                actions
+                                    .push(StudioAction::ImportTrajectoryJsonRedrawToCanvas(path));
+                            }
+                        }
+                        if menu_cmd_button(
+                            ui,
                             loc.pick(
                                 "导出延时帧序列 (PNG)...",
                                 "Export Timelapse PNG Sequence...",

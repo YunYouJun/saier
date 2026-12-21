@@ -311,6 +311,8 @@ interface SiteMessages {
     title: string
   }
   recording: {
+    applyToCanvas: string
+    appliedToCanvas: string
     closePreview: string
     emptyHint: string
     exportFailed: string
@@ -319,6 +321,7 @@ interface SiteMessages {
     importLog: string
     imported: string
     invalidLog: string
+    skippedOpsSuffix: string
     pause: string
     play: string
     position: string
@@ -821,14 +824,17 @@ const messages: Record<SiteLocale, SiteMessages> = {
       title: 'Navigator',
     },
     recording: {
+      applyToCanvas: 'Redraw to canvas',
+      appliedToCanvas: 'Trajectory redrawn onto canvas',
       closePreview: 'Close replay preview',
       emptyHint: 'Start recording, then draw to create a replay',
-      exportFailed: 'Could not export the stroke log.',
-      exportLog: 'Export stroke log',
-      importFailed: 'Could not import this stroke log.',
-      importLog: 'Import stroke log',
-      imported: 'Stroke log imported',
-      invalidLog: 'The selected file is not a valid Saier stroke log.',
+      exportFailed: 'Could not export the trajectory JSON.',
+      exportLog: 'Export trajectory JSON',
+      importFailed: 'Could not import this trajectory JSON.',
+      importLog: 'Import trajectory JSON',
+      imported: 'Trajectory imported',
+      invalidLog: 'The selected file is not a valid Saier trajectory JSON (saier.trajectory.v1).',
+      skippedOpsSuffix: 'native-only ops skipped',
       pause: 'Pause replay',
       play: 'Play replay',
       position: 'Replay position',
@@ -889,8 +895,9 @@ const messages: Record<SiteLocale, SiteMessages> = {
         'recording:toggle': 'Toggle stroke recording',
         'recording:replay-last': 'Replay last stroke',
         'recording:clear': 'Clear recorded strokes',
-        'recording:export-log': 'Export stroke log',
-        'recording:import-log': 'Import stroke log',
+        'recording:export-log': 'Export trajectory JSON',
+        'recording:import-log': 'Import trajectory JSON',
+        'recording:apply-to-canvas': 'Redraw trajectory to canvas',
         'recording:pause': 'Pause replay',
         'recording:play': 'Play replay',
         'recording:close-preview': 'Close replay preview',
@@ -1510,14 +1517,17 @@ const messages: Record<SiteLocale, SiteMessages> = {
       title: '导航器',
     },
     recording: {
+      applyToCanvas: '重绘到画布',
+      appliedToCanvas: '已将轨迹重绘到画布',
       closePreview: '关闭回放预览',
       emptyHint: '先开启录制，再绘制笔迹即可回放',
-      exportFailed: '无法导出笔迹日志。',
-      exportLog: '导出笔迹日志',
-      importFailed: '无法导入这个笔迹日志。',
-      importLog: '导入笔迹日志',
-      imported: '笔迹日志已导入',
-      invalidLog: '所选文件不是有效的云绘笔迹日志。',
+      exportFailed: '无法导出轨迹 JSON。',
+      exportLog: '导出轨迹 JSON',
+      importFailed: '无法导入这个轨迹 JSON。',
+      importLog: '导入轨迹 JSON',
+      imported: '轨迹已导入',
+      invalidLog: '所选文件不是有效的云绘轨迹 JSON（saier.trajectory.v1）。',
+      skippedOpsSuffix: '条原生专用操作已跳过',
       pause: '暂停回放',
       play: '播放回放',
       position: '回放位置',
@@ -1578,8 +1588,9 @@ const messages: Record<SiteLocale, SiteMessages> = {
         'recording:toggle': '切换笔迹录制',
         'recording:replay-last': '回放上一笔',
         'recording:clear': '清空录制笔迹',
-        'recording:export-log': '导出笔迹日志',
-        'recording:import-log': '导入笔迹日志',
+        'recording:export-log': '导出轨迹 JSON',
+        'recording:import-log': '导入轨迹 JSON',
+        'recording:apply-to-canvas': '将轨迹重绘到画布',
         'recording:pause': '暂停回放',
         'recording:play': '播放回放',
         'recording:close-preview': '关闭回放预览',

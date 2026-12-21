@@ -472,6 +472,16 @@ struct WorkspaceView: View {
                             model.exportTrajectoryMp4Panel()
                         }
                         Divider()
+                        Button(L10n.pick(isZh, "导出轨迹 JSON…", "Export Trajectory JSON…")) {
+                            model.exportTrajectoryJsonPanel()
+                        }
+                        Button(L10n.pick(isZh, "载入轨迹回放…", "Load Trajectory Replay…")) {
+                            model.importTrajectoryJsonForReplayPanel()
+                        }
+                        Button(L10n.pick(isZh, "导入轨迹并重绘到画布…", "Import & Redraw Trajectory…")) {
+                            model.importTrajectoryJsonRedrawPanel()
+                        }
+                        Divider()
                         Button(L10n.pick(isZh, "清空录制缓存", "Clear Recording"), role: .destructive) {
                             model.clearTimelapseRecording()
                         }

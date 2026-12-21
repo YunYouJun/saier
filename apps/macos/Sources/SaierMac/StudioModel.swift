@@ -4148,6 +4148,37 @@ final class StudioModel {
         }
     }
 
+    func exportTrajectoryJsonPanel() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "artwork.saier.trajectory.json"
+        panel.allowedContentTypes = [.json]
+        presentPanel(panel) { [weak self] url in
+            self?.dispatch(["type": "export_trajectory_json_to", "path": url.path])
+        }
+    }
+
+    func importTrajectoryJsonForReplayPanel() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.json]
+        presentPanel(panel) { [weak self] url in
+            self?.dispatch(["type": "import_trajectory_json_for_replay", "path": url.path])
+        }
+    }
+
+    func importTrajectoryJsonRedrawPanel() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.json]
+        presentPanel(panel) { [weak self] url in
+            self?.dispatch(["type": "import_trajectory_json_redraw", "path": url.path])
+        }
+    }
+
     func toggleReferenceWindow() { dispatch(["type": "toggle_reference_window"]) }
     func clearReferenceImage() { dispatch(["type": "clear_reference_image"]) }
     func toggleReferenceFlipH() { dispatch(["type": "toggle_reference_flip_h"]) }

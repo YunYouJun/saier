@@ -5,10 +5,11 @@ import SiteStrokeReplayControls from './SiteStrokeReplayControls.vue'
 const mounted: { unmount: () => void }[] = []
 
 const labels = {
+  applyToCanvas: 'Redraw to canvas',
   closePreview: 'Close replay preview',
   emptyHint: 'Start recording, then draw to create a replay',
-  exportLog: 'Export stroke log',
-  importLog: 'Import stroke log',
+  exportLog: 'Export trajectory JSON',
+  importLog: 'Import trajectory JSON',
   pause: 'Pause replay',
   play: 'Play replay',
   position: 'Replay position',
@@ -80,8 +81,9 @@ describe('site stroke replay controls', () => {
   it('emits import/export and playback commands', async () => {
     const { commands, el } = mountControls()
 
-    buttonByTitle(el, 'Import stroke log').click()
-    buttonByTitle(el, 'Export stroke log').click()
+    buttonByTitle(el, 'Import trajectory JSON').click()
+    buttonByTitle(el, 'Export trajectory JSON').click()
+    buttonByTitle(el, 'Redraw to canvas').click()
     buttonByTitle(el, 'Play replay').click()
     buttonByTitle(el, 'Step replay').click()
     buttonByTitle(el, 'Reset replay position').click()
@@ -90,6 +92,7 @@ describe('site stroke replay controls', () => {
     expect(commands).toEqual([
       'recording:import-log',
       'recording:export-log',
+      'recording:apply-to-canvas',
       'recording:play',
       'recording:step-forward',
       'recording:seek-start',

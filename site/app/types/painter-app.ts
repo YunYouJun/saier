@@ -30,6 +30,7 @@ export type SitePainterRecordingCommand
     | 'recording:clear'
     | 'recording:export-log'
     | 'recording:import-log'
+    | 'recording:apply-to-canvas'
     | 'recording:pause'
     | 'recording:play'
     | 'recording:close-preview'

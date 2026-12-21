@@ -63,7 +63,7 @@ fn is_zero_i8(v: &i8) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_subdivided_delta(
+pub(crate) fn push_subdivided_delta(
     deltas: &mut Vec<TrajectoryPointDelta>,
     cur_x_q: &mut i32,
     cur_y_q: &mut i32,
@@ -2931,6 +2931,69 @@ impl TrajectoryRecorder {
             .to_vec()
     }
 
+    /// Replays all non-hover operations to completion and returns per-layer raster buffers
+    /// suitable for committing directly onto a live document ("redraw to canvas").
+    #[must_use]
+    pub fn render_final_layers(
+        &self,
+        canvas_w: u32,
+        canvas_h: u32,
+    ) -> crate::document::RenderedTrajectoryLayers {
+        if canvas_w == 0 || canvas_h == 0 {
+            return crate::document::RenderedTrajectoryLayers {
+                width: canvas_w,
+                height: canvas_h,
+                layers: Vec::new(),
+                impasto_lighting: ImpastoLighting::default(),
+            };
+        }
+        let mut player = TrajectoryReplayPlayer::new();
+        let _ = player.render_progress(
+            self,
+            canvas_w,
+            canvas_h,
+            1.0,
+            TrajectoryReplayOptions {
+                paper_rgba: [0, 0, 0, 0],
+                show_cursor: false,
+                include_hover: false,
+                animate_fills: false,
+            },
+        );
+        let Some(canvas) = player.canvas.take() else {
+            return crate::document::RenderedTrajectoryLayers {
+                width: canvas_w,
+                height: canvas_h,
+                layers: Vec::new(),
+                impasto_lighting: ImpastoLighting::default(),
+            };
+        };
+        let mut layers: Vec<crate::document::RenderedTrajectoryLayer> = canvas
+            .layers
+            .into_iter()
+            .map(
+                |(layer_id, layer)| crate::document::RenderedTrajectoryLayer {
+                    layer_id,
+                    z: layer.z,
+                    blend_mode: layer.blend_mode,
+                    opacity: layer.opacity,
+                    visible: layer.visible,
+                    clipping_mask: layer.clipping_mask,
+                    lock_alpha: layer.lock_alpha,
+                    rgba: layer.rgba,
+                    media_tiles: layer.media_tiles,
+                },
+            )
+            .collect();
+        layers.sort_by_key(|l| (l.z, l.layer_id));
+        crate::document::RenderedTrajectoryLayers {
+            width: canvas_w,
+            height: canvas_h,
+            layers,
+            impasto_lighting: canvas.impasto_lighting,
+        }
+    }
+
     /// Exports progressive stroke-by-stroke replay video using FFmpeg streaming when available,
     /// falling back seamlessly to macOS `avconvert` H.264 MP4 or built-in QuickTime Photo-JPEG `.mov`.
     #[allow(clippy::too_many_arguments)]
@@ -4094,6 +4157,7 @@ struct ReplayLayer {
     linear_over_paper: bool,
     blend_mode: BlendMode,
     clipping_mask: bool,
+    lock_alpha: bool,
     opacity: f32,
     visible: bool,
     clip_base: ClipBaseRef,
@@ -4553,6 +4617,7 @@ impl ReplayCanvas {
             linear_over_paper: self.pressure_mix_layers.contains(&layer_id),
             blend_mode: BlendMode::Normal,
             clipping_mask: false,
+            lock_alpha: false,
             opacity: 1.0,
             visible: true,
             clip_base: ClipBaseRef::LegacyAdjacent,
@@ -4566,6 +4631,7 @@ impl ReplayCanvas {
         if let Some(meta) = layer_meta {
             entry.blend_mode = meta.blend_mode;
             entry.clipping_mask = meta.clipping_mask;
+            entry.lock_alpha = meta.lock_alpha;
             entry.opacity = f32::from(meta.opacity_u8) / 255.0;
             entry.visible = meta.visible;
             entry.clip_base = meta.clip_base.clone();

@@ -1256,6 +1256,7 @@ dependencies = [
 name = "saier-timelapse"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "png",
  "saier-brush",
  "saier-command",

@@ -77,6 +77,9 @@ pub enum TimelapseError {
 
     #[error("ffmpeg invocation failed: {0}")]
     Ffmpeg(String),
+
+    #[error("invalid trajectory document: {0}")]
+    InvalidTrajectory(String),
 }
 
 #[derive(Default)]

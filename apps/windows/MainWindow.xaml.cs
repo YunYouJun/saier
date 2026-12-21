@@ -5052,6 +5052,21 @@ public sealed partial class MainWindow : Window
         string? path = await FileDialogService.PickSaveFileAsync(this, "timelapse", "MP4 Video", ".mp4");
         if (path is not null) _session.ExportTimelapseMp4(path);
     }
+    private async void OnExportTrajectoryJsonClick(object sender, RoutedEventArgs e)
+    {
+        string? path = await FileDialogService.PickSaveFileAsync(this, "artwork.saier.trajectory", "Saier Trajectory JSON", ".json");
+        if (path is not null) _session.ExportTrajectoryJson(path);
+    }
+    private async void OnImportTrajectoryReplayClick(object sender, RoutedEventArgs e)
+    {
+        string? path = await FileDialogService.PickOpenFileAsync(this, ".json");
+        if (path is not null) _session.ImportTrajectoryJsonForReplay(path);
+    }
+    private async void OnImportTrajectoryRedrawClick(object sender, RoutedEventArgs e)
+    {
+        string? path = await FileDialogService.PickOpenFileAsync(this, ".json");
+        if (path is not null) _session.ImportTrajectoryJsonRedraw(path);
+    }
 
     // Window lifecycle
     private async void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)

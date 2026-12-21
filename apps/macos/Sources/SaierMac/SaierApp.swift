@@ -282,6 +282,16 @@ private struct WorkspaceCommands: Commands {
                 Button(L10n.pick(isZh, "导出逐笔轨迹 MP4…", "Export Stroke Trajectory MP4…")) {
                     model?.exportTrajectoryMp4Panel()
                 }
+                Divider()
+                Button(L10n.pick(isZh, "导出轨迹 JSON…", "Export Trajectory JSON…")) {
+                    model?.exportTrajectoryJsonPanel()
+                }
+                Button(L10n.pick(isZh, "载入轨迹回放…", "Load Trajectory Replay…")) {
+                    model?.importTrajectoryJsonForReplayPanel()
+                }
+                Button(L10n.pick(isZh, "导入轨迹并重绘到画布…", "Import & Redraw Trajectory…")) {
+                    model?.importTrajectoryJsonRedrawPanel()
+                }
             }
             .disabled(model == nil)
         }

@@ -276,6 +276,19 @@ Timelapse playback should run in an isolated replay session:
 
 站点实现遵循这条边界：开启录制时捕获当前工程作为 session base；seek 会在临时 tiled Painter 中从 base 重建到目标 revision；play 使用 `replayStrokeTimed()` 按 point / tick 的 `t / speed` 推进。预览画布覆盖在编辑画布上，并提供明确的“关闭回放预览”入口，播放、步进和拖动位置都不会写入当前文档或 undo stack。操作步骤见[用户指引](/guide/stroke-recording)。
 
+## Unified File Format (`saier.trajectory.v1`)
+
+独立导出的跨端 JSON 轨迹文件统一遵循 [`schemas/trajectory.v1.json`](https://github.com/YunYouJun/saier/blob/main/schemas/trajectory.v1.json)（推荐文件后缀 **`.saier.trajectory.json`**）：
+
+- **结构对齐 Web 可读操作流，能力对齐 Rust 原生全量回放**：顶层包含 `schema: "saier.trajectory.v1"`、`canvas`（宽高与纸色）、`source`、`summary`、`layers`、去重资源池 `assets`（`brushes` / `bitmaps` RLE base64）以及按顺序排列的 `operations`（`stroke` / `hover` / `fill` / `layer:clear` / `layer:delete` / `layer:dry` / `impasto:lighting`）。
+- **单位统一**：所有坐标为文档空间浮点像素；`size` 统一表示笔刷**直径**（`2 * radius`）；`color` 统一为直通 sRGB `{ r: 0..255, g: 0..255, b: 0..255, a: 0..1 }`；图层 `blendMode` 统一为 camelCase（如 `"normal"` / `"multiply"` / `"addGlow"`）。
+- **内部紧凑编码保持不变**：`.saier` SQLite 工程文件内仍保留 `Vec<RecordedStroke>` + `zstd` 紧凑 blob，零性能与体积退化；仅在独立 JSON 导入/导出与 MCP 边界进行编解码。
+- **双模式导入**：桌面端（macOS / Windows / egui）、MCP（`recording_import`）与 Web 端均同时提供：
+  - **载入回放（`replay_only`）**：仅载入录制缓存并进入隔离预览，不修改当前画布与撤销历史；
+  - **重绘到画布（`redraw_to_canvas`）**：将轨迹渲染为稀疏图层（或按时序重绘）并作为单次可撤销事务提交到当前画布。
+
+运行时内部事件与云协作房间仍继续复用 `SaierStrokeCommit` / `SaierStrokeLog`（`saier.stroke.v1` / `saier.stroke-log.v1`）。
+
 ## Compression And Privacy
 
 The canonical schema is readable JSON. Storage codecs can be compact without changing semantics:

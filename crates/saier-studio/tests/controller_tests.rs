@@ -18949,3 +18949,106 @@ fn brush_shelf_dynamic_tabs_quick_add_delete_and_reset_all() {
         .iter()
         .all(|s| s.as_deref() != Some(custom_ref.as_str())));
 }
+
+#[test]
+fn controller_exports_and_imports_unified_trajectory_json_both_modes() {
+    let mut ctrl = StudioController::new();
+    ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 128,
+            height: 128,
+        },
+        1440.0,
+        900.0,
+    );
+    let p0 = ctrl.doc_to_screen(20.0, 20.0);
+    let p1 = ctrl.doc_to_screen(90.0, 80.0);
+    ctrl.begin_pointer(p0[0], p0[1], 0.8, 0.0);
+    ctrl.move_pointer(p1[0], p1[1], 0.9, 16.0);
+    ctrl.end_pointer();
+    assert_eq!(ctrl.trajectory_strokes_for_test().len(), 1);
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "saier-studio-traj-{}.saier.trajectory.json",
+        std::process::id()
+    ));
+    ctrl.apply_action(
+        StudioAction::ExportTrajectoryJsonTo(tmp_path.clone()),
+        1440.0,
+        900.0,
+    );
+    assert!(tmp_path.is_file());
+    let text = std::fs::read_to_string(&tmp_path).unwrap();
+    let doc = saier_timelapse::TrajectoryDocument::parse_json(&text).unwrap();
+    assert_eq!(doc.schema, saier_timelapse::SAIER_TRAJECTORY_SCHEMA);
+
+    // Import for replay on a fresh controller does not alter live canvas or layer count.
+    let mut replay_ctrl = StudioController::new();
+    replay_ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 64,
+            height: 64,
+        },
+        1440.0,
+        900.0,
+    );
+    let layers_before = replay_ctrl.view_model().layers.len();
+    replay_ctrl.apply_action(
+        StudioAction::ImportTrajectoryJsonForReplay(tmp_path.clone()),
+        1440.0,
+        900.0,
+    );
+    let vm_replay = replay_ctrl.view_model();
+    assert!(vm_replay.replay_mode);
+    assert_eq!(vm_replay.replay_source, ReplaySource::StrokeTrajectory);
+    assert_eq!(vm_replay.trajectory_strokes, 1);
+    assert_eq!(vm_replay.layers.len(), layers_before);
+
+    // Import and redraw to canvas creates layer(s), resizes blank canvas, and can undo.
+    let mut draw_ctrl = StudioController::new();
+    draw_ctrl.apply_action(
+        StudioAction::NewCanvas {
+            width: 64,
+            height: 64,
+        },
+        1440.0,
+        900.0,
+    );
+    let initial_layers = draw_ctrl.view_model().layers.len();
+    draw_ctrl.apply_action(
+        StudioAction::ImportTrajectoryJsonRedrawToCanvas(tmp_path.clone()),
+        1440.0,
+        900.0,
+    );
+    let _ = std::fs::remove_file(&tmp_path);
+    let vm_drawn = draw_ctrl.view_model();
+    assert!(!vm_drawn.replay_mode);
+    assert_eq!(vm_drawn.canvas_width, 128);
+    assert_eq!(vm_drawn.canvas_height, 128);
+    assert!(vm_drawn.layers.len() > initial_layers);
+    assert_eq!(vm_drawn.trajectory_strokes, 1);
+
+    // Single undo reverts the import, canvas size, and trajectory entries.
+    draw_ctrl.apply_action(StudioAction::Undo, 1440.0, 900.0);
+    let vm_undone = draw_ctrl.view_model();
+    assert_eq!(vm_undone.layers.len(), initial_layers);
+    assert_eq!(vm_undone.canvas_width, 64);
+    assert_eq!(vm_undone.canvas_height, 64);
+    assert_eq!(vm_undone.trajectory_strokes, 0);
+
+    // Dropping a .saier.trajectory.json file loads it non-destructively into replay mode.
+    let drop_path = std::env::temp_dir().join(format!(
+        "saier-studio-traj-drop-{}.saier.trajectory.json",
+        std::process::id()
+    ));
+    std::fs::write(&drop_path, &text).unwrap();
+    let mut drop_ctrl = StudioController::new();
+    let drop_layers_before = drop_ctrl.view_model().layers.len();
+    drop_ctrl.apply_action(StudioAction::DropFile(drop_path.clone()), 1440.0, 900.0);
+    let _ = std::fs::remove_file(&drop_path);
+    let vm_drop = drop_ctrl.view_model();
+    assert!(vm_drop.replay_mode);
+    assert_eq!(vm_drop.replay_source, ReplaySource::StrokeTrajectory);
+    assert_eq!(vm_drop.trajectory_strokes, 1);
+    assert_eq!(vm_drop.layers.len(), drop_layers_before);
+}

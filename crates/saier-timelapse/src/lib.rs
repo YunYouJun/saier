@@ -1,10 +1,21 @@
 //! Procreate-style commit-driven background timelapse + ultra-compact trajectory recorder.
 
+pub mod document;
 pub mod recorder;
 pub mod trajectory;
 pub mod video_io;
 #[cfg(target_os = "windows")]
 pub mod windows_mf;
+
+pub use document::{
+    remap_clip_base_ref, remap_recorded_stroke_layers, rgba8_to_sparse_tiles, NativeFillExtension,
+    NativeStrokeExtension, RenderedTrajectoryLayer, RenderedTrajectoryLayers, TrajectoryAssets,
+    TrajectoryBitmapAsset, TrajectoryBrushAsset, TrajectoryCanvas, TrajectoryColor,
+    TrajectoryDirtyRect, TrajectoryDocument, TrajectoryEvent, TrajectoryFillExtensions,
+    TrajectoryHoverPoint, TrajectoryLayerDesc, TrajectoryOperation, TrajectoryOperationResult,
+    TrajectorySource, TrajectoryStrokeExtensions, TrajectorySummary, MAX_TRAJECTORY_OPERATIONS,
+    SAIER_TRAJECTORY_FILE_EXT, SAIER_TRAJECTORY_SCHEMA,
+};
 
 pub use recorder::{
     ExportVideoReport, TimelapseConfig, TimelapseError, TimelapseFrame, TimelapseRecorder,

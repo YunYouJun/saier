@@ -9,6 +9,10 @@ import type {
   SaierStrokeLog,
   SaierStrokeReplayEvent,
   SaierStrokeTool,
+  SaierTrajectoryCanvas,
+  SaierTrajectoryDocument,
+  SaierTrajectoryLayerDesc,
+  SaierTrajectorySource,
   StrokePatch,
   TiledSurface,
 } from '@saier/core'
@@ -29,6 +33,8 @@ import {
   SAIER_STROKE_LOG_SCHEMA,
   SAIER_STROKE_SCHEMA,
   SimpleBrushEngine,
+  strokeCommitsToTrajectoryDocument,
+  trajectoryDocumentToStrokeCommits,
   union,
 } from '@saier/core'
 import { toLayerLocalDab } from './utils/transform'
@@ -77,6 +83,24 @@ export interface ImportPainterStrokeLogOptions {
   documentId?: string
   layerIdFallback?: string
   replace?: boolean
+}
+
+export interface ExportPainterTrajectoryOptions {
+  documentId?: string
+  canvas?: Partial<SaierTrajectoryCanvas>
+  layers?: SaierTrajectoryLayerDesc[]
+  source?: SaierTrajectorySource
+}
+
+export interface ImportPainterTrajectoryOptions {
+  documentId?: string
+  layerIdFallback?: string
+  replace?: boolean
+}
+
+export interface ImportPainterTrajectoryResult {
+  importedStrokes: number
+  skippedOperations: number
 }
 
 interface ActivePainterStroke {
@@ -131,6 +155,60 @@ export class PainterStrokeRecording {
         payload: cloneStrokeCommit(stroke),
       })),
     }
+  }
+
+  exportTrajectory(options: ExportPainterTrajectoryOptions = {}): SaierTrajectoryDocument {
+    const documentId = options.documentId ?? this.painter.getActiveDocumentId()
+    const strokes = options.documentId
+      ? this.strokes.filter(stroke => stroke.documentId === options.documentId)
+      : this.strokes
+    const width = this.painter.document.width
+    const height = this.painter.document.height
+    return strokeCommitsToTrajectoryDocument(strokes, {
+      documentId,
+      canvas: {
+        width: options.canvas?.width ?? width,
+        height: options.canvas?.height ?? height,
+        ...(options.canvas?.background ? { background: options.canvas.background } : {}),
+      },
+      layers: options.layers,
+      source: options.source,
+    })
+  }
+
+  importTrajectory(
+    doc: SaierTrajectoryDocument,
+    options: ImportPainterTrajectoryOptions = {},
+  ): ImportPainterTrajectoryResult {
+    if (options.replace)
+      this.clear()
+
+    const documentId = options.documentId ?? this.painter.getActiveDocumentId()
+    const { commits, skippedOperations } = trajectoryDocumentToStrokeCommits(doc, {
+      documentId,
+      layerIdFallback: options.layerIdFallback,
+      resolveLayerExists: id => Boolean(this.painter.document.getLayer(id)),
+    })
+
+    this.strokes.push(...commits.map(cloneStrokeCommit))
+    this.strokeCounter += commits.length
+    return {
+      importedStrokes: commits.length,
+      skippedOperations,
+    }
+  }
+
+  redrawToCanvas(
+    strokes?: SaierStrokeCommit[],
+    options: ReplayPainterStrokeOptions = {},
+  ): StrokePatch[] {
+    const targets = strokes ?? this.getStrokes()
+    const recordHistory = options.recordHistory ?? true
+    const patches: StrokePatch[] = []
+    for (const stroke of targets)
+      patches.push(this.replayStroke(stroke, { recordHistory }))
+    this.painter.flushSurfaceUploads()
+    return patches
   }
 
   clear(): void {

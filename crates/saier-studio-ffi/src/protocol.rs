@@ -1339,6 +1339,15 @@ pub enum MacStudioCommand {
     ExportTrajectoryMp4To {
         path: String,
     },
+    ExportTrajectoryJsonTo {
+        path: String,
+    },
+    ImportTrajectoryJsonForReplay {
+        path: String,
+    },
+    ImportTrajectoryJsonRedraw {
+        path: String,
+    },
     // M3: Reference Image
     ToggleReferenceWindow,
     LoadReferenceImage {
@@ -3365,6 +3374,15 @@ pub fn apply_mac_command(
         }
         MacStudioCommand::ExportTrajectoryMp4To { path } => {
             StudioAction::ExportTrajectoryMp4To(PathBuf::from(path))
+        }
+        MacStudioCommand::ExportTrajectoryJsonTo { path } => {
+            StudioAction::ExportTrajectoryJsonTo(PathBuf::from(path))
+        }
+        MacStudioCommand::ImportTrajectoryJsonForReplay { path } => {
+            StudioAction::ImportTrajectoryJsonForReplay(PathBuf::from(path))
+        }
+        MacStudioCommand::ImportTrajectoryJsonRedraw { path } => {
+            StudioAction::ImportTrajectoryJsonRedrawToCanvas(PathBuf::from(path))
         }
         // M3: Reference Image
         MacStudioCommand::ToggleReferenceWindow => StudioAction::ToggleReferenceWindow,

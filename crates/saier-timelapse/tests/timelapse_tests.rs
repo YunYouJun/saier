@@ -6131,3 +6131,200 @@ fn watercolor_trajectory_replay_incremental_speed_smoke() {
         "[perf] watercolor trajectory replay (24 strokes, 1024x1024, {frames} frames): total={total_ms:.2} ms | avg={avg_ms:.2} ms/frame | max={max_ms:.2} ms"
     );
 }
+
+#[test]
+fn trajectory_document_round_trip_preserves_pixels_and_dedups_bitmaps() {
+    use saier_brush::CustomBrushTip;
+    use saier_timelapse::{
+        rgba8_to_sparse_tiles, RecordedBrushOverrides, RecordedFillOp, RecordedTipBitmap,
+        TrajectoryDocument, TrajectoryReplayOptions, SAIER_TRAJECTORY_SCHEMA,
+    };
+
+    let mut traj = TrajectoryRecorder::new();
+    let tip_alpha = vec![255u8; 8 * 8];
+    let tip = CustomBrushTip::new("sq-tip", "Square", 8, 8, tip_alpha).unwrap();
+    let tip_bmp = RecordedTipBitmap::from_tip(&tip);
+
+    let pts = vec![
+        StrokePoint {
+            x: 20.25,
+            y: 24.5,
+            pressure: 0.4,
+            tilt_x: 0.1,
+            tilt_y: -0.2,
+            time_ms: 0.0,
+        },
+        StrokePoint {
+            x: 80.75,
+            y: 60.0,
+            pressure: 0.85,
+            tilt_x: 0.05,
+            tilt_y: -0.1,
+            time_ms: 16.5,
+        },
+    ];
+    traj.record_hover_path(&[pts[0], pts[1]]);
+    traj.record_stroke_complete(
+        10,
+        Some(1),
+        Some(1),
+        "pen",
+        [0.1, 0.2, 0.8, 1.0],
+        6.0,
+        0.9,
+        0.8,
+        false,
+        &pts,
+        None,
+        Some(RecordedBrushOverrides {
+            custom_primary_tip: Some(tip_bmp.clone()),
+            ..Default::default()
+        }),
+    );
+    traj.record_stroke_complete(
+        10,
+        Some(1),
+        Some(2),
+        "pen",
+        [0.8, 0.2, 0.1, 1.0],
+        4.0,
+        0.95,
+        0.9,
+        false,
+        &[pts[1], pts[0]],
+        None,
+        Some(RecordedBrushOverrides {
+            custom_primary_tip: Some(tip_bmp),
+            ..Default::default()
+        }),
+    );
+    traj.record_flood_fill(
+        10,
+        Some(1),
+        Some(3),
+        [0.2, 0.9, 0.3, 1.0],
+        RecordedFillOp {
+            seeds: vec![[10, 10]],
+            reference_layers: vec![10],
+            tolerance_u8: 24,
+            close_gap_px: 0,
+            expand_px: 0,
+            expand_px_signed: Some(0),
+            clip_roi: None,
+            mask_bounds: None,
+            mask_rle: None,
+            mask_alpha_rle: None,
+            instant: false,
+        },
+    );
+    traj.record_stroke_complete(
+        10,
+        Some(1),
+        Some(4),
+        "eraser",
+        [0.0, 0.0, 0.0, 1.0],
+        3.0,
+        1.0,
+        1.0,
+        true,
+        &pts[..2],
+        None,
+        None,
+    );
+    traj.record_dry_layer(10, Some(5));
+
+    let json = traj
+        .export_json(128, 128, [251, 250, 247, 255], "test-suite")
+        .unwrap();
+    let doc = TrajectoryDocument::parse_json(&json).unwrap();
+    assert_eq!(doc.schema, SAIER_TRAJECTORY_SCHEMA);
+    assert_eq!(doc.canvas.width, 128);
+    assert_eq!(doc.canvas.height, 128);
+    let summary = doc.summary.unwrap();
+    assert_eq!(summary.stroke_count, 3);
+    assert_eq!(summary.hover_count, 1);
+    assert_eq!(summary.fill_count, 1);
+    assert_eq!(doc.assets.as_ref().unwrap().bitmaps.len(), 1);
+    assert_eq!(doc.assets.as_ref().unwrap().brushes.len(), 1);
+
+    let mut reimported = TrajectoryRecorder::new();
+    let (_, count) = reimported.import_json(&json, false).unwrap();
+    assert_eq!(count, traj.strokes().len());
+
+    let opts = TrajectoryReplayOptions {
+        paper_rgba: [251, 250, 247, 255],
+        show_cursor: false,
+        include_hover: false,
+        animate_fills: false,
+    };
+    let orig_rgba = traj.render_replay_rgba_with_options(128, 128, 1.0, opts);
+    let round_rgba = reimported.render_replay_rgba_with_options(128, 128, 1.0, opts);
+    assert_eq!(orig_rgba, round_rgba);
+
+    let rendered = reimported.render_final_layers(128, 128);
+    assert_eq!(rendered.layers.len(), 1);
+    let sparse = rgba8_to_sparse_tiles(&rendered.layers[0].rgba, 128, 128);
+    assert!(!sparse.is_empty());
+}
+
+#[test]
+fn trajectory_document_imports_web_authored_json_and_validates_errors() {
+    use saier_timelapse::{rgba8_to_sparse_tiles, TrajectoryDocument};
+
+    let web_json = r#"{
+        "schema": "saier.trajectory.v1",
+        "canvas": { "width": 128, "height": 128 },
+        "layers": [{ "id": "layer-sketch", "opacity": 0.9, "blendMode": "normal" }],
+        "operations": [
+            {
+                "id": "s-1",
+                "type": "stroke",
+                "layerId": "layer-sketch",
+                "tool": "brush",
+                "presetId": "pen",
+                "color": { "r": 30, "g": 40, "b": 180, "a": 1 },
+                "size": 10,
+                "opacity": 1,
+                "hardness": 0.85,
+                "events": [
+                    { "kind": "point", "t": 0, "x": 16, "y": 20, "pressure": 0.6 },
+                    { "kind": "tick", "t": 8 },
+                    { "kind": "point", "t": 16, "x": 90, "y": 72, "pressure": 0.9 }
+                ]
+            }
+        ]
+    }"#;
+
+    let mut rec = TrajectoryRecorder::new();
+    let (doc, count) = rec.import_json(web_json, false).unwrap();
+    assert_eq!(doc.operations.len(), 1);
+    assert_eq!(count, 1);
+
+    let rendered = rec.render_final_layers(128, 128);
+    assert_eq!(rendered.layers.len(), 1);
+    let tiles = rgba8_to_sparse_tiles(&rendered.layers[0].rgba, 128, 128);
+    assert!(!tiles.is_empty());
+
+    // Wrong schema
+    assert!(TrajectoryDocument::parse_json(
+        r#"{"schema":"wrong.v1","canvas":{"width":16,"height":16},"operations":[]}"#
+    )
+    .is_err());
+
+    // Zero canvas dimension
+    assert!(TrajectoryDocument::parse_json(
+        r#"{"schema":"saier.trajectory.v1","canvas":{"width":0,"height":16},"operations":[]}"#
+    )
+    .is_err());
+
+    // Invalid bitmap dimensions
+    assert!(TrajectoryDocument::parse_json(
+        r#"{
+            "schema":"saier.trajectory.v1",
+            "canvas":{"width":16,"height":16},
+            "assets":{"bitmaps":{"bad":{"id":"bad","width":0,"height":8,"encoding":"rle-u8-base64","data":""}}},
+            "operations":[]
+        }"#
+    )
+    .is_err());
+}

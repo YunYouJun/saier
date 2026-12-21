@@ -103,6 +103,9 @@
                     <MenuFlyoutItem Text="导出 PNG..." Click="OnExportPngClick" />
                     <MenuFlyoutItem Text="导出 PSD..." Click="OnExportPsdClick" />
                     <MenuFlyoutItem Text="导出延时摄影 MP4..." Click="OnExportTimelapseClick" />
+                    <MenuFlyoutItem Text="导出绘制轨迹 JSON..." Click="OnExportTrajectoryJsonClick" />
+                    <MenuFlyoutItem Text="载入绘制轨迹回放..." Click="OnImportTrajectoryReplayClick" />
+                    <MenuFlyoutItem Text="导入轨迹并重绘到画布..." Click="OnImportTrajectoryRedrawClick" />
                     <MenuFlyoutSeparator />
                     <MenuFlyoutItem Text="退出 (Alt+F4)" Click="OnExitAppClick" />
                 </MenuBarItem>

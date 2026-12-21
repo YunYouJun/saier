@@ -14,10 +14,17 @@ Saier project files persist final pixels, whereas a stroke log (`saier.stroke-lo
 4. On the replay bar, click **Seek to start** then **Play**, or scrub/step stroke-by-stroke and adjust playback speed.
 5. Replay renders inside an isolated preview canvas using the original point timestamps without mutating your working canvas or undo stack. Click **Close preview** to return to editing.
 
-## Export & Import
+## Export & Import (Unified `.saier.trajectory.json`)
 
-- **Export stroke log** writes `.saier.strokes.json`. Because logs record deltas rather than full baseline pixels, keep the matching `.saier` project snapshot from when recording started for faithful cross-device replay.
-- **Import stroke log** uses your currently open project as the baseline and falls back missing layer targets to the active drawable layer.
+Across Web, native desktop apps (macOS / Windows / egui), and MCP, Saier uses the unified **`saier.trajectory.v1`** JSON format (**`.saier.trajectory.json`**):
+
+- **Export trajectory JSON** writes canvas size, paper background, layer metadata, deduplicated brush/bitmap assets, and the ordered operation stream (strokes, hover travel, fills, layer clear/delete/dry, impasto lighting).
+- **Dual import modes**:
+  - **Load for replay (`replay_only`)**: loads into the recording buffer and starts isolated playback without mutating the live canvas or undo history.
+  - **Redraw to canvas (`redraw_to_canvas`)**: renders the trajectory into canvas layers as a single undoable commit (and can resize a blank canvas to match `canvas.width × canvas.height`).
+- **MCP tools**: `recording_export(kind = "trajectory_json")` emits `saier.trajectory.v1`; `recording_import(path | trajectory, mode = "replay_only" | "redraw_to_canvas", append, resize_canvas)` imports or redraws headlessly.
+
+Because trajectory JSON does not embed full baseline pixels, keep the matching `.saier` project file for reliable final-artwork recovery.
 
 ## Runtime API
 

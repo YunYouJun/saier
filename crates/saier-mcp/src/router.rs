@@ -28,10 +28,11 @@ use saier_storage::{
     StorageError, StoredTimelapseFrame,
 };
 use saier_timelapse::{
-    encode_fill_alpha_rle, encode_fill_mask_rle, resolve_ancestor_clip_groups,
-    resolve_clip_base_ref, RecordedBrushOverrides, RecordedFillOp, RecordedLayerMeta,
-    RecordedStroke, TimelapseConfig, TimelapseError, TimelapseFrame, TimelapseRecorder,
-    TrajectoryRecorder, TrajectoryReplayOptions,
+    encode_fill_alpha_rle, encode_fill_mask_rle, remap_recorded_stroke_layers,
+    resolve_ancestor_clip_groups, resolve_clip_base_ref, rgba8_to_sparse_tiles,
+    RecordedBrushOverrides, RecordedFillOp, RecordedLayerMeta, RecordedStroke, TimelapseConfig,
+    TimelapseError, TimelapseFrame, TimelapseRecorder, TrajectoryDocument, TrajectoryRecorder,
+    TrajectoryReplayOptions, SAIER_TRAJECTORY_SCHEMA,
 };
 
 use crate::render::{
@@ -46,8 +47,9 @@ use crate::tools::{
     RasterDrawStrokesParams, RasterDrawStrokesResult, RasterFillShapeParams, RasterFillShapeResult,
     RasterVectorizeToLayerParams, RasterVectorizeToLayerResult, RecordingConfigureParams,
     RecordingExportKind, RecordingExportParams, RecordingExportResult, RecordingGetStatusParams,
-    RecordingStatusResult, SceneGetOutlineParams, SceneQueryPointParams, SmartFloodFillParams,
-    SmartFloodFillResult, StrokePointInput, VectorDrawStrokesParams, VectorDrawStrokesResult,
+    RecordingImportMode, RecordingImportParams, RecordingImportResult, RecordingStatusResult,
+    SceneGetOutlineParams, SceneQueryPointParams, SmartFloodFillParams, SmartFloodFillResult,
+    StrokePointInput, VectorDrawStrokesParams, VectorDrawStrokesResult,
     VectorEraseIntersectionParams, VectorEraseIntersectionResult,
 };
 
@@ -557,7 +559,7 @@ impl McpToolRouter {
             },
             {
                 "name": "recording_export",
-                "description": "Exports recorded trajectories (writes file when output_path is set; otherwise returns inline strokes / data_base64 / png_base64) or commit-driven timelapse (PNG sequence/video).",
+                "description": "Exports recorded trajectories as unified saier.trajectory.v1 JSON (writes file when output_path is set; otherwise returns inline trajectory / data_base64 / png_base64) or commit-driven timelapse (PNG sequence/video).",
                 "inputSchema": {
                     "type": "object",
                     "required": ["kind"],
@@ -585,6 +587,25 @@ impl McpToolRouter {
                         "show_cursor": { "type": "boolean", "default": true },
                         "include_hover": { "type": "boolean", "default": true },
                         "animate_fills": { "type": "boolean", "default": true }
+                    }
+                }
+            },
+            {
+                "name": "recording_import",
+                "description": "Imports a unified saier.trajectory.v1 JSON file or inline trajectory document either for replay only (replay_only) or by atomically redrawing its layers onto the canvas (redraw_to_canvas).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "trajectory": { "type": "object" },
+                        "branch": { "type": "string", "default": "main" },
+                        "mode": {
+                            "type": "string",
+                            "enum": ["replay_only", "redraw_to_canvas"],
+                            "default": "replay_only"
+                        },
+                        "append": { "type": "boolean", "default": false },
+                        "resize_canvas": { "type": "boolean", "default": false }
                     }
                 }
             },
@@ -737,6 +758,10 @@ impl McpToolRouter {
             "recording_export" => {
                 let p: RecordingExportParams = serde_json::from_value(params)?;
                 Ok(serde_json::to_value(self.recording_export(p)?)?)
+            }
+            "recording_import" => {
+                let p: RecordingImportParams = serde_json::from_value(params)?;
+                Ok(serde_json::to_value(self.recording_import(p)?)?)
             }
             "pointer_move" => {
                 let p: PointerMoveParams = serde_json::from_value(params)?;
@@ -2617,8 +2642,17 @@ impl McpToolRouter {
         match params.kind {
             RecordingExportKind::TrajectoryJson => {
                 let traj = self.trajectory_for_branch(&params.branch)?;
-                let strokes = traj.strokes().to_vec();
-                let bytes = serde_json::to_vec_pretty(&strokes)?;
+                let (cw, ch) = self
+                    .store
+                    .snapshot(&params.branch)
+                    .map(|s| s.canvas_size)
+                    .unwrap_or((1024, 1024));
+                let paper = params.paper_rgba.unwrap_or([251, 250, 247, 255]);
+                let doc = traj.export_document(cw, ch, paper, "saier-mcp");
+                let stroke_count = doc
+                    .summary
+                    .map_or_else(|| traj.stats().stroke_count, |s| s.stroke_count);
+                let bytes = serde_json::to_vec_pretty(&doc)?;
                 let bytes_written = bytes.len();
                 if let Some(ref path) = params.output_path {
                     ensure_parent_dir(Path::new(path))?;
@@ -2628,13 +2662,14 @@ impl McpToolRouter {
                         output_path: Some(path.clone()),
                         backend: None,
                         frame_count: None,
-                        stroke_count: Some(strokes.len()),
-                        width: None,
-                        height: None,
+                        stroke_count: Some(stroke_count),
+                        width: Some(doc.canvas.width),
+                        height: Some(doc.canvas.height),
                         duration_secs: None,
                         bytes_written,
                         data_base64: None,
                         strokes: None,
+                        trajectory: None,
                         png_base64: None,
                     })
                 } else {
@@ -2643,13 +2678,14 @@ impl McpToolRouter {
                         output_path: None,
                         backend: None,
                         frame_count: None,
-                        stroke_count: Some(strokes.len()),
-                        width: None,
-                        height: None,
+                        stroke_count: Some(stroke_count),
+                        width: Some(doc.canvas.width),
+                        height: Some(doc.canvas.height),
                         duration_secs: None,
                         bytes_written,
                         data_base64: None,
-                        strokes: Some(strokes),
+                        strokes: None,
+                        trajectory: Some(doc),
                         png_base64: None,
                     })
                 }
@@ -2674,6 +2710,7 @@ impl McpToolRouter {
                         bytes_written,
                         data_base64: None,
                         strokes: None,
+                        trajectory: None,
                         png_base64: None,
                     })
                 } else {
@@ -2689,6 +2726,7 @@ impl McpToolRouter {
                         bytes_written,
                         data_base64: Some(BASE64.encode(blob)),
                         strokes: None,
+                        trajectory: None,
                         png_base64: None,
                     })
                 }
@@ -2735,6 +2773,7 @@ impl McpToolRouter {
                     bytes_written,
                     data_base64: None,
                     strokes: None,
+                    trajectory: None,
                     png_base64,
                 })
             }
@@ -2785,6 +2824,7 @@ impl McpToolRouter {
                     bytes_written: report.file_bytes as usize,
                     data_base64: None,
                     strokes: None,
+                    trajectory: None,
                     png_base64: None,
                 })
             }
@@ -2810,6 +2850,7 @@ impl McpToolRouter {
                     bytes_written: 0,
                     data_base64: None,
                     strokes: None,
+                    trajectory: None,
                     png_base64: None,
                 })
             }
@@ -2835,10 +2876,207 @@ impl McpToolRouter {
                     bytes_written: report.file_bytes as usize,
                     data_base64: None,
                     strokes: None,
+                    trajectory: None,
                     png_base64: None,
                 })
             }
         }
+    }
+
+    pub fn recording_import(
+        &mut self,
+        params: RecordingImportParams,
+    ) -> Result<RecordingImportResult, McpError> {
+        let doc = match (params.path.as_deref(), params.trajectory) {
+            (Some(path), None) => {
+                let text = std::fs::read_to_string(path)?;
+                TrajectoryDocument::parse_json(&text)?
+            }
+            (None, Some(doc)) => {
+                doc.validate()?;
+                doc
+            }
+            (Some(_), Some(_)) => {
+                return Err(McpError::Validation(
+                    "pass either 'path' or 'trajectory', not both".to_owned(),
+                ));
+            }
+            (None, None) => {
+                return Err(McpError::Validation(
+                    "either 'path' or 'trajectory' is required".to_owned(),
+                ));
+            }
+        };
+
+        let mut strokes = doc.to_recorded_strokes()?;
+        let imported_operations = doc.operations.len();
+        let imported_strokes = strokes.iter().filter(|s| !s.hover).count();
+
+        let (canvas_width, canvas_height, created_layer_ids, commit_id) = match params.mode {
+            RecordingImportMode::ReplayOnly => {
+                let is_main = params.branch == self.record_branch();
+                let traj = self.trajectory_mut_for_branch(&params.branch);
+                if params.append {
+                    traj.append_strokes(strokes);
+                } else {
+                    traj.replace_strokes(strokes);
+                }
+                if is_main {
+                    self.dirty_since_last_project_io = true;
+                }
+                (doc.canvas.width, doc.canvas.height, Vec::new(), None)
+            }
+            RecordingImportMode::RedrawToCanvas => {
+                let snap = self.store.snapshot(&params.branch)?;
+                let root_id = snap.root_id;
+                let (target_w, target_h) = if params.resize_canvas {
+                    (doc.canvas.width.max(1), doc.canvas.height.max(1))
+                } else {
+                    snap.canvas_size
+                };
+                let mut temp_rec = TrajectoryRecorder::new();
+                temp_rec.replace_strokes(strokes.clone());
+                let rendered = temp_rec.render_final_layers(target_w, target_h);
+
+                let layer_names: HashMap<u64, String> =
+                    doc.layers
+                        .iter()
+                        .filter_map(|l| {
+                            let id = l.id.parse::<u64>().ok().or_else(|| {
+                                l.id.strip_prefix("layer-").and_then(|r| r.parse().ok())
+                            })?;
+                            Some((id, l.name.clone()?))
+                        })
+                        .collect();
+
+                let mut cmds = Vec::new();
+                if params.resize_canvas && (target_w, target_h) != snap.canvas_size {
+                    cmds.push(KernelCommand::SetCanvasSize {
+                        width: target_w,
+                        height: target_h,
+                    });
+                }
+                let mut id_map: HashMap<u64, u64> = HashMap::new();
+                let mut created_ids: Vec<u64> = Vec::with_capacity(rendered.layers.len());
+                for (idx, layer) in rendered.layers.into_iter().enumerate() {
+                    let new_id = self.store.alloc_node_id();
+                    id_map.insert(layer.layer_id, new_id.0);
+                    created_ids.push(new_id.0);
+                    let name = layer_names
+                        .get(&layer.layer_id)
+                        .cloned()
+                        .unwrap_or_else(|| format!("Trajectory Layer {}", idx + 1));
+                    cmds.push(KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: new_id,
+                        parent: root_id,
+                        index: None,
+                        name,
+                        kind: NodeKind::Raster,
+                        semantic: SemanticMeta::default(),
+                    }));
+                    cmds.push(KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
+                        node_id: new_id,
+                        patch: NodePropsPatch {
+                            visible: Some(layer.visible),
+                            opacity: Some(layer.opacity),
+                            blend_mode: Some(layer.blend_mode),
+                            clipping_mask: Some(layer.clipping_mask),
+                            lock_alpha: Some(layer.lock_alpha),
+                            ..Default::default()
+                        },
+                    }));
+                    let sparse = rgba8_to_sparse_tiles(&layer.rgba, target_w, target_h);
+                    if !sparse.is_empty() {
+                        let deltas: Vec<TileDelta> = sparse
+                            .into_iter()
+                            .map(|(coord, buf)| TileDelta {
+                                coord,
+                                before: None,
+                                after: self.store.pool_mut().insert(buf),
+                            })
+                            .collect();
+                        cmds.push(KernelCommand::PatchRasterTiles {
+                            layer_id: new_id,
+                            deltas,
+                            source_meta: None,
+                        });
+                    }
+                    if !layer.media_tiles.is_empty() {
+                        let m_deltas: Vec<TileDelta> = layer
+                            .media_tiles
+                            .into_iter()
+                            .map(|(coord, buf)| TileDelta {
+                                coord,
+                                before: None,
+                                after: self.store.pool_mut().insert(buf),
+                            })
+                            .collect();
+                        cmds.push(KernelCommand::PatchLayerMediaTiles {
+                            layer_id: new_id,
+                            deltas: m_deltas,
+                        });
+                    }
+                }
+                if rendered.impasto_lighting != saier_scene::ImpastoLighting::default() {
+                    cmds.push(KernelCommand::SetImpastoLighting {
+                        lighting: rendered.impasto_lighting,
+                    });
+                }
+
+                if cmds.is_empty() {
+                    let is_main = params.branch == self.record_branch();
+                    let traj = self.trajectory_mut_for_branch(&params.branch);
+                    if params.append {
+                        traj.append_strokes(strokes);
+                    } else {
+                        traj.replace_strokes(strokes);
+                    }
+                    if is_main {
+                        self.dirty_since_last_project_io = true;
+                    }
+                    (target_w, target_h, Vec::new(), None)
+                } else {
+                    let author = AuthorKind::Agent {
+                        agent_id: "saier-mcp".to_owned(),
+                    };
+                    let cid = self.store.commit(
+                        &params.branch,
+                        format!("Import trajectory ({imported_strokes} strokes)"),
+                        author.clone(),
+                        KernelCommand::Transaction {
+                            label: format!("Import trajectory ({imported_strokes} strokes)"),
+                            author,
+                            commands: cmds,
+                        },
+                    )?;
+                    remap_recorded_stroke_layers(&mut strokes, &id_map);
+                    for s in &mut strokes {
+                        s.commit_id = Some(cid.0);
+                    }
+                    let traj = self.trajectory_mut_for_branch(&params.branch);
+                    if params.append {
+                        traj.append_strokes(strokes);
+                    } else {
+                        traj.replace_strokes(strokes);
+                    }
+                    self.dirty_since_last_project_io = true;
+                    (target_w, target_h, created_ids, Some(cid.0))
+                }
+            }
+        };
+
+        let trajectory = self.trajectory_for_branch(&params.branch)?.stats();
+        Ok(RecordingImportResult {
+            schema: SAIER_TRAJECTORY_SCHEMA.to_owned(),
+            mode: params.mode,
+            imported_operations,
+            imported_strokes,
+            canvas_width,
+            canvas_height,
+            created_layer_ids,
+            commit_id,
+            trajectory,
+        })
     }
 
     fn save_project_inner(

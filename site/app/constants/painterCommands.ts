@@ -48,6 +48,7 @@ export const SITE_PAINTER_COMMANDS = [
   { id: 'recording:clear', category: 'recording' },
   { id: 'recording:export-log', category: 'recording' },
   { id: 'recording:import-log', category: 'recording' },
+  { id: 'recording:apply-to-canvas', category: 'recording' },
   { id: 'recording:pause', category: 'recording' },
   { id: 'recording:play', category: 'recording' },
   { id: 'recording:close-preview', category: 'recording' },

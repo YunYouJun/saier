@@ -18,11 +18,17 @@ Saier 的工程文件保存最终像素，笔迹日志（`saier.stroke-log.v1`�
 
 录制关闭期间发生的绘制、图层增删或滤镜操作不会进入 stroke log。若中途做了这类编辑，请先清空上一段录制，再重新开启录制，让界面以最新工程建立新的基线；仅暂停观看、未修改工程时可以继续沿用当前录制段。
 
-## 导出与导入
+## 导出与导入（统一 `.saier.trajectory.json`）
 
-“导出笔迹日志”生成 `.saier.strokes.json`。日志不是完整工程文件；要在另一台设备或以后准确重放，请同时保存录制开始时对应的 `.saier` 工程快照。
+Saier 跨端（Web 在线画板、macOS / Windows / egui 桌面端与 MCP）统一使用 `saier.trajectory.v1` 格式（文件后缀 **`.saier.trajectory.json`**）：
 
-导入时先打开对应的基线工程，再导入笔迹日志。界面会把当前工程作为回放基线，并将日志中的缺失图层目标回退到当前可绘制图层。笔刷引擎 major 版本不兼容、缺少自定义 engine，或 sampler 笔刷没有可读 surface 时，语义回放可能失败；最终作品仍应以工程快照为准。
+- **导出轨迹 JSON**：保存画布尺寸、纸色、图层属性、去重后的笔刷/笔尖资源池以及完整操作流（笔刷、橡皮、抬笔移动、填充、清层/删层、干湿烘干等）。独立 JSON 轨迹可读且便于 AI / 脚本生成或版本对比。
+- **双模式导入**：
+  - **载入回放（`replay_only`）**：仅载入录制缓存并进入隔离的逐笔回放预览，**不会**改动当前画布像素或撤销历史。
+  - **重绘到画布（`redraw_to_canvas`）**：将轨迹完整重绘为图层并作为单次可撤销操作提交到当前画布（空画布下桌面端与 MCP 支持同步调整画布尺寸）。
+- **MCP 原语**：`recording_export(kind = "trajectory_json")` 导出统一格式；`recording_import(path | trajectory, mode = "replay_only" | "redraw_to_canvas", append, resize_canvas)` 支持无头导入与重绘。
+
+轨迹日志不包含基线像素；需要可靠恢复最终作品时，仍请保存 `.saier` 工程文件。
 
 ## 运行时 API
 

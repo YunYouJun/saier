@@ -252,6 +252,10 @@ internal sealed class StudioSession : IDisposable
     public void ExportPng(string path) => Send(new { type = "export_png_to", path });
     public void ExportPsd(string path) => Send(new { type = "export_psd_to", path });
     public void ExportTimelapseMp4(string path) => Send(new { type = "export_timelapse_mp4_to", path, target_secs = (uint?)null });
+    public void ExportTrajectoryMp4(string path) => Send(new { type = "export_trajectory_mp4_to", path });
+    public void ExportTrajectoryJson(string path) => Send(new { type = "export_trajectory_json_to", path });
+    public void ImportTrajectoryJsonForReplay(string path) => Send(new { type = "import_trajectory_json_for_replay", path });
+    public void ImportTrajectoryJsonRedraw(string path) => Send(new { type = "import_trajectory_json_redraw", path });
     public void RestoreAutosave() => Send(new { type = "restore_autosave" });
     public void RestoreRecoveryItem(string id) => Send(new { type = "restore_recovery_item", id });
     public void DiscardRecoveryItem(string id) => Send(new { type = "discard_recovery_item", id });

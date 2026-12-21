@@ -8,6 +8,7 @@ authors.workspace = true
 description = "Procreate-style commit-driven background timelapse recorder for Saier."
 
 [dependencies]
+base64.workspace = true
 png.workspace = true
 saier-brush.workspace = true
 saier-command.workspace = true

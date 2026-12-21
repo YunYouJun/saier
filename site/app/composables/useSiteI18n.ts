@@ -245,6 +245,7 @@ interface SiteMessages {
     importImage: string
     exportPreview: string
     download: string
+    replayViewer: string
     edit: string
     undo: string
     redo: string
@@ -758,6 +759,7 @@ const messages: Record<SiteLocale, SiteMessages> = {
       importImage: 'Place image as layer…',
       exportPreview: 'Preview export',
       download: 'Export image…',
+      replayViewer: 'Trajectory replay viewer…',
       edit: 'Edit',
       undo: 'Undo',
       redo: 'Redo',
@@ -1451,6 +1453,7 @@ const messages: Record<SiteLocale, SiteMessages> = {
       importImage: '置入图片为图层…',
       exportPreview: '预览导出',
       download: '导出图片…',
+      replayViewer: '轨迹复现预览…',
       edit: '编辑',
       undo: '撤销',
       redo: '重做',

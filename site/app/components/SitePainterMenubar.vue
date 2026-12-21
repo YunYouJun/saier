@@ -36,6 +36,7 @@ interface SitePainterMenubarLabels {
   importImage: string
   exportPreview: string
   download: string
+  replayViewer?: string
   edit: string
   undo: string
   redo: string
@@ -252,6 +253,15 @@ function shortcutLabel(command: SitePainterCommand): string {
               <span class="i-ph-download" />
               <span>{{ labels.download }}</span>
             </span>
+          </MenubarItem>
+          <MenubarSeparator class="site-menubar__separator" />
+          <MenubarItem as-child class="site-menubar__item">
+            <NuxtLink to="/replay">
+              <span class="site-menubar__item-main">
+                <span class="i-ph-play-circle" />
+                <span>{{ labels.replayViewer ?? 'Trajectory Replay Viewer…' }}</span>
+              </span>
+            </NuxtLink>
           </MenubarItem>
         </MenubarContent>
       </MenubarPortal>

@@ -28,7 +28,8 @@ Saier 跨端（Web 在线画板、macOS / Windows / egui 桌面端与 MCP）统�
   - **重绘到画布（`redraw_to_canvas`）**：将轨迹完整重绘为图层并作为单次可撤销操作提交到当前画布（空画布下桌面端与 MCP 支持同步调整画布尺寸）。
 - **MCP 原语**：`recording_export(kind = "trajectory_json")` 导出统一格式；`recording_import(path | trajectory, mode = "replay_only" | "redraw_to_canvas", append, resize_canvas)` 支持无头导入与重绘。
 - **桌面端快捷入口**：macOS / Windows / egui 菜单与录制弹出层均提供导出/载入回放/重绘到画布；直接将 `.saier.trajectory.json` 拖放或打开到窗口默认走安全的「载入回放」模式，不会修改当前画布。
-- **Web 跨端导入提示**：在 Web 端导入包含原生专用操作（如 `hover`、`fill`、`layer:dry`）的轨迹时，会保留全部标准笔迹并明确提示跳过的操作数量。
+- **Web 跨端导入提示**：在 Web 端导入包含原生专用操作（如 `hover`、`fill`、`layer:dry`）的轨迹时，会保留全部标准笔迹并明确提示跳过的操作数量；直接将 `.saier.trajectory.json` 拖放进主画板即可自动开启隔离回放预览。
+- **独立复现预览页（`/replay`）**：可在主菜单「文件 → 轨迹复现预览…」打开独立预览页，支持拖放文件、`?url=` 远程加载与内置示例，在浏览器中纯前端逐笔复现多图层混合模式、剪贴蒙版、闭口填充、抬笔悬停轨迹/笔尖圆环，并支持导出当前帧 PNG。
 
 轨迹 JSON 不包含基线像素；需要可靠恢复最终作品时，仍请保存 `.saier` 工程文件。
 

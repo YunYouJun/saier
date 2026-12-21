@@ -585,9 +585,13 @@ onMounted(() => {
   void syncYunlefunSilently()
   void detectCloudRoomLink()
   void detectSharedBrushDeepLink()
+  window.addEventListener('dragover', onWindowTrajectoryDragOver)
+  window.addEventListener('drop', onWindowTrajectoryDrop)
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('dragover', onWindowTrajectoryDragOver)
+  window.removeEventListener('drop', onWindowTrajectoryDrop)
   removeProjectDraftListeners?.()
   removeProjectDraftListeners = undefined
   removeStrokeRecordingListeners?.()
@@ -1603,16 +1607,45 @@ async function exportStrokeLog(): Promise<void> {
   }
 }
 
-async function importStrokeLog(): Promise<void> {
+function isTrajectoryFileName(name: string): boolean {
+  return name.toLowerCase().endsWith(SAIER_TRAJECTORY_FILE_EXT)
+}
+
+function canHandleTrajectoryDrop(): boolean {
+  return Boolean(painter.value)
+    && !watermarkActive.value
+    && !activityActive.value
+    && !cloudRoomSession.value
+}
+
+function onWindowTrajectoryDragOver(event: DragEvent): void {
+  if (!canHandleTrajectoryDrop())
+    return
+  const items = event.dataTransfer?.items
+  if (!items || items.length === 0)
+    return
+  for (const item of items) {
+    if (item.kind === 'file') {
+      event.preventDefault()
+      return
+    }
+  }
+}
+
+function onWindowTrajectoryDrop(event: DragEvent): void {
+  if (!canHandleTrajectoryDrop())
+    return
+  const file = event.dataTransfer?.files?.[0]
+  if (!file || !isTrajectoryFileName(file.name))
+    return
+  event.preventDefault()
+  void importTrajectoryFile(file)
+}
+
+async function importTrajectoryFile(file: { text: () => Promise<string> }): Promise<void> {
   const current = painter.value
   const layerId = activeLayerId.value
   if (!current || !layerId)
-    return
-
-  const file = await platformAdapter.openFile({
-    accept: '.saier.trajectory.json,.json,application/json',
-  })
-  if (!file)
     return
 
   let trajectory: SaierTrajectoryDocument
@@ -1639,11 +1672,29 @@ async function importStrokeLog(): Promise<void> {
       ? `${importedStrokes} (${skippedOperations} ${text.value.recording.skippedOpsSuffix})`
       : String(importedStrokes)
     showSiteNotice('info', text.value.recording.imported, noticeDetail)
+    if (importedStrokes > 0) {
+      await seekStrokeReplay(0)
+      await startStrokeReplay()
+    }
   }
   catch (error) {
     console.error('Failed to import Saier trajectory JSON.', error)
     showSiteNotice('error', text.value.recording.importFailed, errorMessage(error))
   }
+}
+
+async function importStrokeLog(): Promise<void> {
+  const current = painter.value
+  if (!current || !activeLayerId.value)
+    return
+
+  const file = await platformAdapter.openFile({
+    accept: '.saier.trajectory.json,.json,application/json',
+  })
+  if (!file)
+    return
+
+  await importTrajectoryFile(file)
 }
 
 function applyRecordedTrajectoryToCanvas(): void {

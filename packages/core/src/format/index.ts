@@ -149,3 +149,12 @@ export {
   type TrajectoryToStrokeCommitsOptions,
   type TrajectoryToStrokeCommitsResult,
 } from './trajectory'
+
+export {
+  createDemoTrajectoryDocument,
+  type TrajectoryCursorState,
+  type TrajectoryCursorTrailPoint,
+  type TrajectoryReplayFrame,
+  type TrajectoryReplayOptions,
+  TrajectoryReplayPlayer,
+} from './trajectoryReplay'

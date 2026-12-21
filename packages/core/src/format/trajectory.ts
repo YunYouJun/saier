@@ -350,9 +350,9 @@ export function strokeCommitsToTrajectoryDocument(
       presetId: commit.brushPresetId,
       brushRef,
       color: {
-        r: clamp(color.r, 0, 255),
-        g: clamp(color.g, 0, 255),
-        b: clamp(color.b, 0, 255),
+        r: clamp(color.r * 255, 0, 255),
+        g: clamp(color.g * 255, 0, 255),
+        b: clamp(color.b * 255, 0, 255),
         a: clamp(color.a, 0, 1),
       },
       size: Math.max(0.5, commit.brushContextSnapshot.baseSize),
@@ -457,10 +457,10 @@ export function trajectoryDocumentToStrokeCommits(
             }
           : {
               color: {
-                r: op.color.r,
-                g: op.color.g,
-                b: op.color.b,
-                a: op.color.a,
+                r: clamp(op.color.r / 255, 0, 1),
+                g: clamp(op.color.g / 255, 0, 1),
+                b: clamp(op.color.b / 255, 0, 1),
+                a: clamp(op.color.a, 0, 1),
               },
               baseSize: op.size,
             },
@@ -511,9 +511,9 @@ export function trajectoryDocumentToStrokeCommits(
       brushPresetSnapshot: presetSnapshot,
       brushContextSnapshot: {
         color: {
-          r: clamp(op.color.r, 0, 255),
-          g: clamp(op.color.g, 0, 255),
-          b: clamp(op.color.b, 0, 255),
+          r: clamp(op.color.r / 255, 0, 1),
+          g: clamp(op.color.g / 255, 0, 1),
+          b: clamp(op.color.b / 255, 0, 1),
           a: clamp(op.color.a, 0, 1),
         },
         baseSize: Math.max(0.5, op.size),

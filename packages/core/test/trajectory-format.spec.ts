@@ -39,7 +39,7 @@ describe('saier.trajectory.v1 format', () => {
       brushPresetId: 'pen',
       brushPresetSnapshot: { kind: 'brush', preset, options: {} },
       brushContextSnapshot: {
-        color: { r: 20, g: 30, b: 180, a: 1 },
+        color: { r: 20 / 255, g: 30 / 255, b: 180 / 255, a: 1 },
         baseSize: 12,
       },
       inputPipeline: 'resolved-v1',
@@ -74,6 +74,13 @@ describe('saier.trajectory.v1 format', () => {
       totalPoints: 3,
     })
     expect(Object.keys(doc.assets?.brushes ?? {})).toHaveLength(1)
+    expect(doc.operations[0]?.type).toBe('stroke')
+    if (doc.operations[0]?.type === 'stroke') {
+      expect(doc.operations[0].color.r).toBeCloseTo(20, 5)
+      expect(doc.operations[0].color.g).toBeCloseTo(30, 5)
+      expect(doc.operations[0].color.b).toBeCloseTo(180, 5)
+      expect(doc.operations[0].color.a).toBe(1)
+    }
 
     const reparsed = parseSaierTrajectoryJson(JSON.stringify(doc))
     const { commits, skippedOperations } = trajectoryDocumentToStrokeCommits(reparsed)
@@ -128,6 +135,10 @@ describe('saier.trajectory.v1 format', () => {
     expect(commits[0]?.layerId).toBe('fallback-layer')
     expect(commits[0]?.documentId).toBe('live-doc')
     expect(commits[0]?.brushContextSnapshot.baseSize).toBe(8)
+    expect(commits[0]?.brushContextSnapshot.color.r).toBeCloseTo(24 / 255, 5)
+    expect(commits[0]?.brushContextSnapshot.color.g).toBeCloseTo(24 / 255, 5)
+    expect(commits[0]?.brushContextSnapshot.color.b).toBeCloseTo(28 / 255, 5)
+    expect(commits[0]?.brushContextSnapshot.color.a).toBe(1)
   })
 
   it('rejects malformed documents and non-finite coordinates', () => {

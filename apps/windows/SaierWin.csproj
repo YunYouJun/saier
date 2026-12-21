@@ -70,9 +70,8 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- Omit Microsoft.WindowsAppSDK.Runtime in self-contained mode so MSBuild uses modular component payloads (AddMicrosoftWindowsAppSDKPayloadFilesFromComponents + GenerateAppManifestFromAppxFragments) instead of unpacking monolithic Microsoft.WindowsAppRuntime.1.8.msix (which bundles unused Widgets / AI DLLs). -->
+    <!-- Omit Microsoft.WindowsAppSDK.Runtime (unpacks monolithic MSIX with unused Widgets/AI DLLs) and Microsoft.WindowsAppSDK.DWrite (unused by SaierWin and missing runtimes-framework/package.appxfragment in 1.8.25090401) so MSBuild uses clean modular component payloads. -->
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="1.8.250906003" />
-    <PackageReference Include="Microsoft.WindowsAppSDK.DWrite" Version="1.8.25090401" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.4654" />
   </ItemGroup>
 

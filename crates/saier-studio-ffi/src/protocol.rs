@@ -6129,14 +6129,25 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing ']' after {label}"));
             let body = &after_open[..close];
             let mut values = Vec::new();
-            let mut cursor = body;
-            while let Some(q1) = cursor.find('"') {
-                let after_q1 = &cursor[q1 + 1..];
-                if let Some(q2) = after_q1.find('"') {
-                    values.push(after_q1[..q2].to_string());
-                    cursor = &after_q1[q2 + 1..];
-                } else {
-                    break;
+            for line in body.lines() {
+                let trimmed = line.trim();
+                let target = trimmed.strip_prefix('(').unwrap_or(trimmed);
+                if let Some(after_q1) = target.strip_prefix('"') {
+                    if let Some(q2) = after_q1.find('"') {
+                        values.push(after_q1[..q2].to_string());
+                    }
+                }
+            }
+            if values.is_empty() {
+                let mut cursor = body;
+                while let Some(q1) = cursor.find('"') {
+                    let after_q1 = &cursor[q1 + 1..];
+                    if let Some(q2) = after_q1.find('"') {
+                        values.push(after_q1[..q2].to_string());
+                        cursor = &after_q1[q2 + 1..];
+                    } else {
+                        break;
+                    }
                 }
             }
             values

@@ -190,6 +190,7 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
             ensureDisplayLink()
             syncLayerMetricsAndAttach(renderImmediately: true)
         } else {
+            model.isCanvasPointerActive = false
             detach()
         }
     }
@@ -493,6 +494,7 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         guard let handle = model.activeHandle else { return }
+        model.isCanvasPointerActive = true
         if spacePressed && !CGEventSource.keyState(.combinedSessionState, key: 49) {
             spacePressed = false
             isPanning = false
@@ -673,6 +675,7 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
     }
 
     override func mouseUp(with event: NSEvent) {
+        model.isCanvasPointerActive = false
         if isScrubZooming {
             isScrubZooming = false
             finishViewportSettle()
@@ -1038,6 +1041,8 @@ final class MetalCanvasNSView: NSView, @preconcurrency NSTextInputClient {
                 requestRender()
             } else if model.snapshot.hasSelection || model.selectionOverlay.hasSelection {
                 model.deselect()
+            } else if model.isImmersive {
+                model.toggleImmersive()
             }
             return
         }

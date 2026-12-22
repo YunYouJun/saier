@@ -76,26 +76,16 @@ struct WorkspaceView: View {
 
                         if model.isImmersive {
                             VStack {
-                                HStack {
-                                    Spacer()
-                                    Button {
-                                        model.toggleImmersive()
-                                    } label: {
-                                        Label(
-                                            L10n.pick(isZh, "退出沉浸 (Tab)", "Exit Immersive (Tab)"),
-                                            systemImage: "arrow.down.right.and.arrow.up.left"
-                                        )
-                                        .font(MacTypography.captionMedium)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 6)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .macFloatingSurface(in: Capsule())
-                                    .accessibilityLabel(L10n.pick(isZh, "退出沉浸画布模式", "Exit Immersive Canvas Mode"))
+                                ImmersiveExitPill(
+                                    isZh: isZh,
+                                    isDrawing: model.isCanvasPointerActive || snap.isDrawing,
+                                    reduceMotion: reduceMotion
+                                ) {
+                                    model.toggleImmersive()
                                 }
+                                .padding(.top, snap.springLoadedLabel != nil ? 44 : 12)
                                 Spacer()
                             }
-                            .padding(14)
                         }
 
                         if snap.autosaveAvailable || snap.pendingCrashSummary != nil || snap.externalConflictPath != nil || snap.backgroundJobLabel != nil || model.cloudTransferStatus != nil || model.cloudTransferError != nil || registry.currentUpdateState.showBanner {
@@ -977,6 +967,53 @@ private struct StatusFooterViewportReadout: View {
             Text("·")
                 .foregroundStyle(.quaternary)
             Text("\(viewportHud.rotationWholeDeg)°")
+        }
+    }
+}
+
+private struct ImmersiveExitPill: View {
+    let isZh: Bool
+    let isDrawing: Bool
+    let reduceMotion: Bool
+    let onExit: () -> Void
+
+    @State private var showFullIntro: Bool = true
+    @State private var isHovered: Bool = false
+
+    private var isExpanded: Bool {
+        !isDrawing && (showFullIntro || isHovered)
+    }
+
+    var body: some View {
+        Button(action: onExit) {
+            HStack(spacing: isExpanded ? 6 : 0) {
+                Image(systemName: "arrow.down.right.and.arrow.up.left")
+                    .font(MacTypography.captionMedium)
+                if isExpanded {
+                    Text(L10n.pick(isZh, "退出专注模式 (Tab / Esc)", "Exit Focus Mode (Tab / Esc)"))
+                        .font(MacTypography.captionMedium)
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, isExpanded ? 11 : 8)
+            .padding(.vertical, isExpanded ? 6 : 5)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .macFloatingSurface(in: Capsule())
+        .opacity(isDrawing ? 0.16 : (isExpanded ? 1.0 : 0.30))
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .allowsHitTesting(!isDrawing)
+        .accessibilityLabel(L10n.pick(isZh, "退出专注模式", "Exit Focus Mode"))
+        .help(L10n.pick(isZh, "退出专注模式 (Tab / Esc)", "Exit Focus Mode (Tab / Esc)"))
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isExpanded)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: isDrawing)
+        .task {
+            showFullIntro = true
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            showFullIntro = false
         }
     }
 }

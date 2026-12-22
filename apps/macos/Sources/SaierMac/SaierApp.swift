@@ -918,8 +918,14 @@ private struct WorkspaceCommands: Commands {
             }
             .disabled(model == nil)
 
-            Button(L10n.pick(isZh, "沉浸画布模式", "Toggle Immersive Mode")) {
+            Button {
                 model?.toggleImmersive()
+            } label: {
+                if model?.isImmersive == true {
+                    Label(L10n.pick(isZh, "专注模式 (Tab)", "Focus Mode (Tab)"), systemImage: "checkmark")
+                } else {
+                    Text(L10n.pick(isZh, "专注模式 (Tab)", "Focus Mode (Tab)"))
+                }
             }
             .disabled(model == nil)
 

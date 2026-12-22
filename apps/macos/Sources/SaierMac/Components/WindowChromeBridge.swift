@@ -57,6 +57,7 @@ struct WindowChromeBridge: NSViewRepresentable {
         private weak var observedWindow: NSWindow?
         private var keyObserver: NSObjectProtocol?
         private var closeObserver: NSObjectProtocol?
+        private var keyDownMonitor: Any?
         private weak var hookedCloseButton: NSButton?
         private weak var originalCloseTarget: AnyObject?
         private var originalCloseAction: Selector?
@@ -118,11 +119,63 @@ struct WindowChromeBridge: NSViewRepresentable {
                             self.registry?.unregister(id: id)
                         }
                     }
+                    keyDownMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                        guard let self else { return event }
+                        let keyCode = event.keyCode
+                        if keyCode != 48 && keyCode != 53 {
+                            return event
+                        }
+                        if event.isARepeat || !event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty {
+                            return event
+                        }
+                        let eventWindowNumber = event.windowNumber
+                        let consume = MainActor.assumeIsolated {
+                            self.handleWindowKeyDown(keyCode: keyCode, windowNumber: eventWindowNumber)
+                        }
+                        return consume ? nil : event
+                    }
                 }
             }
         }
 
+        private func handleWindowKeyDown(keyCode: UInt16, windowNumber: Int) -> Bool {
+            guard let observedWindow,
+                  observedWindow.windowNumber == windowNumber,
+                  observedWindow.attachedSheet == nil,
+                  let model,
+                  model.snapshot.textEditOverlay == nil,
+                  !model.hasModalSheetOrPopoverOpen
+            else {
+                return false
+            }
+            if let responder = observedWindow.firstResponder {
+                if responder is MetalCanvasNSView || responder is NSTextView || responder is NSTextField {
+                    return false
+                }
+            }
+            if keyCode == 48 { // Tab
+                model.toggleImmersive()
+                return true
+            }
+            if keyCode == 53, // Esc
+               model.isImmersive,
+               !model.snapshot.freeTransformActive,
+               !model.snapshot.isVectorCurveActive,
+               !model.selectionOverlay.selectionDragActive,
+               !model.snapshot.hasSelection,
+               !model.selectionOverlay.hasSelection
+            {
+                model.toggleImmersive()
+                return true
+            }
+            return false
+        }
+
         func tearDownObservers() {
+            if let keyDownMonitor {
+                NSEvent.removeMonitor(keyDownMonitor)
+                self.keyDownMonitor = nil
+            }
             if let hookedCloseButton {
                 hookedCloseButton.target = originalCloseTarget
                 hookedCloseButton.action = originalCloseAction

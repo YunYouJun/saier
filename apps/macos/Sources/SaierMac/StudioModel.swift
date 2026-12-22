@@ -2006,6 +2006,13 @@ final class StudioModel {
     var isImmersive: Bool = false {
         didSet { notifyPanelSyncIfNeeded() }
     }
+    var isCanvasPointerActive: Bool = false
+    var hasModalSheetOrPopoverOpen: Bool {
+        showResizeSheet || showBlenderPopover || showQuickAccessMenu || showOperationAssistant
+            || showSaveWorkspaceSheet || showAiCleanupSheet || showCloudArtworksSheet
+            || showWelcomeHubSheet || showShortcutsSheet || showFeedbackSheet
+            || pendingPluginAction != nil
+    }
     var showFilterPanel: Bool = false {
         didSet { notifyPanelSyncIfNeeded() }
     }
@@ -2729,18 +2736,36 @@ final class StudioModel {
     }
 
     func setWorkspacePreset(_ preset: WorkspacePresetID) {
+        if isImmersive { isImmersive = false }
         dispatch(["type": "set_workspace_preset", "preset": preset.rawValue])
     }
 
     func toggleLeftDock() {
+        if isImmersive {
+            isImmersive = false
+            if !workspaceLayout.showLeftDock {
+                setDockVisibility(left: true, right: nil)
+            }
+            return
+        }
         dispatch(["type": "toggle_left_dock"])
     }
 
     func toggleRightDock() {
+        if isImmersive {
+            isImmersive = false
+            if !workspaceLayout.showRightDock {
+                setDockVisibility(left: nil, right: true)
+            }
+            return
+        }
         dispatch(["type": "toggle_right_dock"])
     }
 
     func setDockVisibility(left: Bool? = nil, right: Bool? = nil) {
+        if isImmersive && (left == true || right == true) {
+            isImmersive = false
+        }
         var cmd: [String: Any] = ["type": "set_dock_visibility"]
         if let left { cmd["left"] = left }
         if let right { cmd["right"] = right }
@@ -2768,6 +2793,9 @@ final class StudioModel {
     }
 
     func setPanelHidden(_ id: StudioPanelID, hidden: Bool) {
+        if isImmersive && !hidden {
+            isImmersive = false
+        }
         dispatch(["type": "set_panel_hidden", "panel": id.rawValue, "hidden": hidden])
     }
 
@@ -2807,6 +2835,7 @@ final class StudioModel {
     }
 
     func applyCustomWorkspace(name: String) {
+        if isImmersive { isImmersive = false }
         dispatch(["type": "apply_custom_workspace", "name": name])
     }
 
@@ -2815,10 +2844,12 @@ final class StudioModel {
     }
 
     func resetWorkspaceLayout() {
+        if isImmersive { isImmersive = false }
         dispatch(["type": "reset_workspace_layout"])
     }
 
     func focusPanel(_ id: StudioPanelID) {
+        if isImmersive { isImmersive = false }
         let state = panelState(id)
         if state.hidden {
             setPanelHidden(id, hidden: false)

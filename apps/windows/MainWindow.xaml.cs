@@ -261,6 +261,7 @@ public sealed partial class MainWindow : Window
     private bool _renderingHooked;
     private bool _suppressUiEvents = true;
     private bool _focusMode;
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _focusToastTimer;
     private bool _allowClose;
     private bool _shutdownPrepared;
     private bool _closingPromptOpen;
@@ -1946,14 +1947,18 @@ public sealed partial class MainWindow : Window
                     Text = name,
                     IsChecked = layout.ActiveCustomWorkspace == name,
                 };
-                item.Click += (_, _) => _session.ApplyCustomWorkspace(captured);
+                item.Click += (_, _) =>
+                {
+                    if (_focusMode) SetFocusMode(false);
+                    _session.ApplyCustomWorkspace(captured);
+                };
                 CustomWorkspacesMenu.Items.Add(item);
                 _dynamicCustomWorkspaceItems.Add(item);
             }
         }
 
         // Update title-bar quick layout switcher flyout
-        string qlSig = $"{layout.Preset}|{cwSig}|{layout.ShowToolStrip}|{layout.ToolStripSide}|{_overlayHollowDocks}";
+        string qlSig = $"{layout.Preset}|{cwSig}|{layout.ShowToolStrip}|{layout.ToolStripSide}|{_overlayHollowDocks}|{_focusMode}";
         if (qlSig != _lastQuickLayoutSignature)
         {
             _lastQuickLayoutSignature = qlSig;
@@ -1988,7 +1993,11 @@ public sealed partial class MainWindow : Window
                         Text = name,
                         IsChecked = layout.ActiveCustomWorkspace == name,
                     };
-                    cItem.Click += (_, _) => _session.ApplyCustomWorkspace(captured);
+                    cItem.Click += (_, _) =>
+                    {
+                        if (_focusMode) SetFocusMode(false);
+                        _session.ApplyCustomWorkspace(captured);
+                    };
                     QuickLayoutFlyout.Items.Add(cItem);
                 }
             }
@@ -2016,6 +2025,14 @@ public sealed partial class MainWindow : Window
             };
             overlayDocksItem.Click += OnToggleOverlayHollowDocksClick;
             QuickLayoutFlyout.Items.Add(overlayDocksItem);
+
+            var focusModeItem = new ToggleMenuFlyoutItem
+            {
+                Text = "专注模式 (Tab)",
+                IsChecked = _focusMode,
+            };
+            focusModeItem.Click += OnToggleFocusClick;
+            QuickLayoutFlyout.Items.Add(focusModeItem);
 
             QuickLayoutFlyout.Items.Add(new MenuFlyoutSeparator());
             var saveItem = new MenuFlyoutItem { Text = "保存当前布局…" };
@@ -2379,7 +2396,10 @@ public sealed partial class MainWindow : Window
         LeftDockSplitter.Visibility = showLeft ? Visibility.Visible : Visibility.Collapsed;
         RightDock.Visibility = showRight ? Visibility.Visible : Visibility.Collapsed;
         RightDockSplitter.Visibility = showRight ? Visibility.Visible : Visibility.Collapsed;
+        TabsBar.Visibility = _focusMode ? Visibility.Collapsed : Visibility.Visible;
         BottomStatusBar.Visibility = _focusMode ? Visibility.Collapsed : Visibility.Visible;
+        FocusModeMenuItem.IsChecked = _focusMode;
+        TitleExitFocusButton.Visibility = _focusMode ? Visibility.Visible : Visibility.Collapsed;
 
         SyncOverlayDockMetrics();
         QueueSyncOverlayDockMetrics();
@@ -5002,13 +5022,44 @@ public sealed partial class MainWindow : Window
     // Keyboard shortcuts (shell bindings + active keymap preset forwarding)
     private void OnRootPreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (e.Key == VirtualKey.Space
-            && _activeTextEditLayerId is null
-            && !IsTextInputFocused()
-            && !HasOpenModalDialog()
-            && !HasOpenLightDismissPopup())
+        if (_activeTextEditLayerId is not null
+            || IsTextInputFocused()
+            || HasOpenModalDialog()
+            || HasOpenLightDismissPopup())
+        {
+            return;
+        }
+
+        if (e.Key == VirtualKey.Space)
         {
             _canvasInput.SpaceHeld = true;
+            e.Handled = true;
+            return;
+        }
+
+        bool ctrl = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+        bool shift = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+        bool alt = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+
+        if (e.Key == VirtualKey.Tab && !ctrl && !shift && !alt)
+        {
+            if (!e.KeyStatus.WasKeyDown)
+            {
+                ToggleFocusMode();
+            }
+            e.Handled = true;
+            return;
+        }
+
+        if (e.Key == VirtualKey.Escape
+            && !ctrl && !shift && !alt
+            && !e.KeyStatus.WasKeyDown
+            && _focusMode
+            && _snapshot?.FreeTransformActive != true
+            && _snapshot?.HasActiveVectorCurve != true
+            && _snapshot?.HasSelection != true)
+        {
+            SetFocusMode(false);
             e.Handled = true;
         }
     }
@@ -5031,7 +5082,6 @@ public sealed partial class MainWindow : Window
         bool shift = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
         bool alt = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
         if (e.Key == VirtualKey.Space) { _canvasInput.SpaceHeld = true; e.Handled = true; return; }
-        if (e.Key == VirtualKey.Tab) { ToggleFocusMode(); e.Handled = true; return; }
         if (e.Key == VirtualKey.Enter)
         {
             if (_snapshot?.FreeTransformActive == true) { _session.CommitFreeTransform(); e.Handled = true; return; }
@@ -5041,6 +5091,8 @@ public sealed partial class MainWindow : Window
         {
             if (_snapshot?.FreeTransformActive == true) { _session.CancelFreeTransform(); e.Handled = true; return; }
             if (_snapshot?.HasActiveVectorCurve == true) { _session.CancelActiveVectorCurve(); e.Handled = true; return; }
+            if (_snapshot?.HasSelection == true) { _session.Deselect(); e.Handled = true; return; }
+            if (_focusMode) { SetFocusMode(false); e.Handled = true; return; }
         }
 
         // Shell-owned save dialog binding
@@ -5050,8 +5102,8 @@ public sealed partial class MainWindow : Window
             e.Handled = true;
             return;
         }
-        if (!ctrl && e.Key == VirtualKey.F5) { _session.ToggleLeftDock(); e.Handled = true; return; }
-        if (!ctrl && e.Key == VirtualKey.F6) { _session.ToggleRightDock(); e.Handled = true; return; }
+        if (!ctrl && e.Key == VirtualKey.F5) { ToggleLeftDockOrExitFocus(); e.Handled = true; return; }
+        if (!ctrl && e.Key == VirtualKey.F6) { ToggleRightDockOrExitFocus(); e.Handled = true; return; }
 
         // Forward to Rust keymap engine so SAI2 / Saier / CSP / Photoshop presets take effect.
         string? code = MapVirtualKeyToCode(e.Key);
@@ -5112,15 +5164,77 @@ public sealed partial class MainWindow : Window
         _ => null,
     };
 
-    private void ToggleFocusMode()
+    private void ToggleFocusMode() => SetFocusMode(!_focusMode);
+
+    private void SetFocusMode(bool enabled)
     {
-        _focusMode = !_focusMode;
+        _focusMode = enabled;
         QuickFocusButton.IsChecked = _focusMode;
+        FocusModeMenuItem.IsChecked = _focusMode;
+        TitleExitFocusButton.Visibility = _focusMode ? Visibility.Visible : Visibility.Collapsed;
+        if (_focusMode)
+        {
+            ShowFocusModeToast();
+        }
+        else
+        {
+            HideFocusModeToast();
+        }
+        _lastLayoutSignature = "";
+        _lastQuickLayoutSignature = "";
         if (_snapshot is not null)
         {
-            _lastLayoutSignature = "";
             SyncWorkspaceLayout(_snapshot.WorkspaceLayout);
         }
+        FocusCanvasSink();
+    }
+
+    private void ShowFocusModeToast()
+    {
+        FocusModeToast.Visibility = Visibility.Visible;
+        if (_focusToastTimer is null)
+        {
+            _focusToastTimer = DispatcherQueue.CreateTimer();
+            _focusToastTimer.IsRepeating = false;
+            _focusToastTimer.Interval = TimeSpan.FromSeconds(2.5);
+            _focusToastTimer.Tick += (_, _) => HideFocusModeToast();
+        }
+        _focusToastTimer.Stop();
+        _focusToastTimer.Start();
+    }
+
+    private void HideFocusModeToast()
+    {
+        _focusToastTimer?.Stop();
+        FocusModeToast.Visibility = Visibility.Collapsed;
+    }
+
+    private void ToggleLeftDockOrExitFocus()
+    {
+        if (_focusMode)
+        {
+            SetFocusMode(false);
+            if (_snapshot?.WorkspaceLayout.ShowLeftDock != true)
+            {
+                _session.ToggleLeftDock();
+            }
+            return;
+        }
+        _session.ToggleLeftDock();
+    }
+
+    private void ToggleRightDockOrExitFocus()
+    {
+        if (_focusMode)
+        {
+            SetFocusMode(false);
+            if (_snapshot?.WorkspaceLayout.ShowRightDock != true)
+            {
+                _session.ToggleRightDock();
+            }
+            return;
+        }
+        _session.ToggleRightDock();
     }
 
     // Tool, color & brush handlers
@@ -5561,15 +5675,23 @@ public sealed partial class MainWindow : Window
     {
         if (sender is ToggleMenuFlyoutItem item && item.Tag is string panelId)
         {
+            if (_focusMode && item.IsChecked)
+            {
+                SetFocusMode(false);
+            }
             _session.SetPanelHidden(panelId, !item.IsChecked);
         }
     }
-    private void OnToggleLeftDockClick(object sender, RoutedEventArgs e) => _session.ToggleLeftDock();
-    private void OnToggleRightDockClick(object sender, RoutedEventArgs e) => _session.ToggleRightDock();
+    private void OnToggleLeftDockClick(object sender, RoutedEventArgs e) => ToggleLeftDockOrExitFocus();
+    private void OnToggleRightDockClick(object sender, RoutedEventArgs e) => ToggleRightDockOrExitFocus();
     private void OnWorkspacePresetClick(object sender, RoutedEventArgs e)
     {
         if (sender is FrameworkElement el && el.Tag is string preset)
         {
+            if (_focusMode)
+            {
+                SetFocusMode(false);
+            }
             _lastLayoutSignature = "";
             _session.SetWorkspacePreset(preset);
         }
@@ -5594,6 +5716,10 @@ public sealed partial class MainWindow : Window
     }
     private void OnResetWorkspaceLayoutClick(object sender, RoutedEventArgs e)
     {
+        if (_focusMode)
+        {
+            SetFocusMode(false);
+        }
         _winUiPrefs.DockedPanelHeights.Clear();
         _winUiPrefs.Save();
         _lastLayoutSignature = "";
@@ -6080,6 +6206,7 @@ public sealed partial class MainWindow : Window
     private void OnResetRotationClick(object sender, RoutedEventArgs e) => _session.ResetRotation();
     private void OnToggleGridClick(object sender, RoutedEventArgs e) => _session.ToggleGrid();
     private void OnToggleFocusClick(object sender, RoutedEventArgs e) => ToggleFocusMode();
+    private void OnExitFocusClick(object sender, RoutedEventArgs e) => SetFocusMode(false);
     private void OnToggleThemeClick(object sender, RoutedEventArgs e) => _session.ToggleTheme();
     private void OnSymmetryModeClick(object sender, RoutedEventArgs e) { if (sender is FrameworkElement el && el.Tag is string m) _session.SetSymmetryMode(m); }
     private void OnSplitViewModeClick(object sender, RoutedEventArgs e) { if (sender is FrameworkElement el && el.Tag is string m) _session.SetSplitViewMode(m); }
@@ -6407,6 +6534,7 @@ public sealed partial class MainWindow : Window
             return;
         }
         _shutdownPrepared = true;
+        _focusToastTimer?.Stop();
         SmokeTestRunner.Trace(_smokeOptions, "prepare_shutdown_start");
         _uiSettings.ColorValuesChanged -= OnSystemColorValuesChanged;
         Activated -= OnWindowActivated;

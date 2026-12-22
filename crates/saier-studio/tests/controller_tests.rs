@@ -19052,3 +19052,68 @@ fn controller_exports_and_imports_unified_trajectory_json_both_modes() {
     assert_eq!(vm_drop.trajectory_strokes, 1);
     assert_eq!(vm_drop.layers.len(), drop_layers_before);
 }
+
+#[test]
+fn immersive_mode_exits_via_escape_and_layout_actions() {
+    use saier_studio::keymap::{KeyChord, KeyCodeName};
+    use saier_studio::prefs::WorkspacePreset;
+
+    let mut ctrl = StudioController::new();
+    let vw = 1280.0;
+    let vh = 800.0;
+
+    // Entering immersive mode sets flag.
+    ctrl.apply_action(StudioAction::ToggleImmersive, vw, vh);
+    assert!(ctrl.view_model().immersive_mode);
+
+    // Esc exits immersive mode when no selection is active.
+    assert!(ctrl.handle_key_chord(KeyChord::plain(KeyCodeName::Escape), vw, vh));
+    assert!(!ctrl.view_model().immersive_mode);
+
+    // When a selection is active, first Esc deselects, second Esc exits immersive mode.
+    ctrl.apply_action(StudioAction::SelectAll, vw, vh);
+    assert!(ctrl.view_model().has_selection);
+    ctrl.apply_action(StudioAction::ToggleImmersive, vw, vh);
+    assert!(ctrl.view_model().immersive_mode);
+
+    assert!(ctrl.handle_key_chord(KeyChord::plain(KeyCodeName::Escape), vw, vh));
+    assert!(!ctrl.view_model().has_selection);
+    assert!(ctrl.view_model().immersive_mode);
+
+    assert!(ctrl.handle_key_chord(KeyChord::plain(KeyCodeName::Escape), vw, vh));
+    assert!(!ctrl.view_model().immersive_mode);
+
+    // ToggleLeftDock exits immersive mode and ensures left dock is visible.
+    ctrl.apply_action(StudioAction::ToggleImmersive, vw, vh);
+    assert!(ctrl.view_model().immersive_mode);
+    ctrl.apply_action(StudioAction::ToggleLeftDock, vw, vh);
+    assert!(!ctrl.view_model().immersive_mode);
+    assert!(ctrl.view_model().show_left_dock);
+
+    // ToggleRightDock exits immersive mode and ensures right dock is visible.
+    ctrl.apply_action(StudioAction::ToggleImmersive, vw, vh);
+    assert!(ctrl.view_model().immersive_mode);
+    ctrl.apply_action(StudioAction::ToggleRightDock, vw, vh);
+    assert!(!ctrl.view_model().immersive_mode);
+    assert!(ctrl.view_model().show_right_dock);
+
+    // SetWorkspacePreset exits immersive mode.
+    ctrl.apply_action(StudioAction::ToggleImmersive, vw, vh);
+    assert!(ctrl.view_model().immersive_mode);
+    ctrl.apply_action(
+        StudioAction::SetWorkspacePreset(WorkspacePreset::Sai2Classic),
+        vw,
+        vh,
+    );
+    assert!(!ctrl.view_model().immersive_mode);
+    assert!(ctrl.view_model().show_left_dock);
+    assert!(ctrl.view_model().show_right_dock);
+
+    // ResetWorkspaceLayout exits immersive mode.
+    ctrl.apply_action(StudioAction::ToggleImmersive, vw, vh);
+    assert!(ctrl.view_model().immersive_mode);
+    ctrl.apply_action(StudioAction::ResetWorkspaceLayout, vw, vh);
+    assert!(!ctrl.view_model().immersive_mode);
+    assert!(ctrl.view_model().show_left_dock);
+    assert!(ctrl.view_model().show_right_dock);
+}

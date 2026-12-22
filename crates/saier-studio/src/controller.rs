@@ -11166,8 +11166,8 @@ impl StudioController {
                 self.immersive_mode = !self.immersive_mode;
                 self.status_message = if self.immersive_mode {
                     loc.pick(
-                        "纯画布沉浸模式 (按 Tab 退出)",
-                        "Immersive canvas mode (Tab to exit)",
+                        "专注模式 (按 Tab 或 Esc 退出)",
+                        "Focus mode (Tab or Esc to exit)",
                     )
                     .to_owned()
                 } else {
@@ -11176,11 +11176,21 @@ impl StudioController {
                 };
             }
             StudioAction::ToggleLeftDock => {
-                self.show_left_dock = !self.show_left_dock;
+                if self.immersive_mode {
+                    self.immersive_mode = false;
+                    self.show_left_dock = true;
+                } else {
+                    self.show_left_dock = !self.show_left_dock;
+                }
                 self.save_user_preferences_if_loaded();
             }
             StudioAction::ToggleRightDock | StudioAction::ToggleLayersPanel => {
-                self.show_right_dock = !self.show_right_dock;
+                if self.immersive_mode {
+                    self.immersive_mode = false;
+                    self.show_right_dock = true;
+                } else {
+                    self.show_right_dock = !self.show_right_dock;
+                }
                 self.save_user_preferences_if_loaded();
             }
             StudioAction::TogglePopover(pop) => {
@@ -13823,6 +13833,7 @@ impl StudioController {
                 self.save_user_preferences_if_loaded();
             }
             StudioAction::SetWorkspacePreset(preset) => {
+                self.immersive_mode = false;
                 let split_view = self.workspace_layout.split_view;
                 let split_grayscale = self.workspace_layout.split_grayscale;
                 let (mut layout, show_left, show_right) = WorkspaceLayout::from_preset(preset);
@@ -13849,6 +13860,9 @@ impl StudioController {
                 self.save_user_preferences_if_loaded();
             }
             StudioAction::SetDockVisibility { left, right } => {
+                if left == Some(true) || right == Some(true) {
+                    self.immersive_mode = false;
+                }
                 if let Some(show) = left {
                     self.show_left_dock = show;
                 }
@@ -14018,6 +14032,7 @@ impl StudioController {
                     .find(|c| c.name == trimmed)
                     .cloned()
                 {
+                    self.immersive_mode = false;
                     self.workspace_layout = preset.layout.sanitized();
                     self.show_left_dock = preset.show_left_dock;
                     self.show_right_dock = preset.show_right_dock;
@@ -14040,6 +14055,7 @@ impl StudioController {
                 }
             }
             StudioAction::ResetWorkspaceLayout => {
+                self.immersive_mode = false;
                 let split_view = self.workspace_layout.split_view;
                 let split_grayscale = self.workspace_layout.split_grayscale;
                 let (mut layout, show_left, show_right) =
@@ -21876,6 +21892,10 @@ impl StudioController {
                     StudioAction::ProposalReject
                 } else if self.active_popover != ActivePopover::None {
                     StudioAction::ClosePopovers
+                } else if !self.selection.is_empty() {
+                    StudioAction::Deselect
+                } else if self.immersive_mode {
+                    StudioAction::ToggleImmersive
                 } else {
                     StudioAction::Deselect
                 }

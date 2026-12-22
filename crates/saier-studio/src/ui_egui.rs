@@ -233,6 +233,8 @@ pub struct UiRuntimeState {
     pub pending_psd_export_confirm: bool,
     pub pending_plugin_action: Option<(String, String, serde_json::Map<String, serde_json::Value>)>,
     pub component_install_version_input: String,
+    pub immersive_entered_at: Option<std::time::Instant>,
+    pub immersive_pill_hovered: bool,
 }
 
 impl Default for UiRuntimeState {
@@ -318,6 +320,8 @@ impl Default for UiRuntimeState {
             pending_psd_export_confirm: false,
             pending_plugin_action: None,
             component_install_version_input: "7.1.0".to_owned(),
+            immersive_entered_at: None,
+            immersive_pill_hovered: false,
         }
     }
 }
@@ -886,21 +890,75 @@ pub fn render_ui(
         draw_eyedropper_loupe(&ctx, &p, vm);
         draw_canvas_hud_badge(&ctx, &p, vm, canvas_rect);
 
+        let entered_at = *state
+            .immersive_entered_at
+            .get_or_insert_with(std::time::Instant::now);
+        let elapsed = entered_at.elapsed().as_secs_f32();
+        let intro_active = elapsed < 2.5;
+        if intro_active {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f32(
+                (2.5 - elapsed).max(0.05),
+            ));
+        }
+        let pointer_down = ctx.input(|i| i.pointer.any_down());
+        let peek_rect = Rect::from_min_max(
+            Pos2::new(canvas_rect.center().x - 110.0, canvas_rect.top()),
+            Pos2::new(canvas_rect.center().x + 110.0, canvas_rect.top() + 52.0),
+        );
+        let pointer_in_zone = !pointer_down
+            && ctx.input(|i| {
+                i.pointer
+                    .hover_pos()
+                    .is_some_and(|pos| peek_rect.contains(pos))
+            });
+        let expanded = !pointer_down
+            && (intro_active || state.immersive_pill_hovered || pointer_in_zone);
+
         Area::new(Id::unique("immersive_exit_pill"))
             .order(Order::Foreground)
-            .anchor(Align2::RIGHT_TOP, Vec2::new(-16.0, 14.0))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 12.0))
+            .interactable(!pointer_down)
             .show(&ctx, |ui| {
-                floating_pill_frame(&p, (10, 6), 14).show(ui, |ui| {
-                    if ui
-                        .button(
-                            RichText::new(loc.pick("退出沉浸 (Tab)", "Exit Immersive (Tab)"))
-                                .size(12.0),
-                        )
-                        .clicked()
-                    {
-                        actions.push(StudioAction::ToggleImmersive);
-                    }
+                ui.multiply_opacity(if pointer_down {
+                    0.18
+                } else if expanded {
+                    1.0
+                } else {
+                    0.32
                 });
+                if expanded {
+                    floating_pill_frame(&p, (10, 5), 14).show(ui, |ui| {
+                        let resp = ui.button(
+                            RichText::new(loc.pick(
+                                "退出专注模式 (Tab / Esc)",
+                                "Exit Focus Mode (Tab / Esc)",
+                            ))
+                            .size(12.0),
+                        );
+                        state.immersive_pill_hovered = resp.hovered();
+                        if resp.clicked() {
+                            actions.push(StudioAction::ToggleImmersive);
+                        }
+                    });
+                } else {
+                    floating_pill_frame(&p, (5, 4), 14).show(ui, |ui| {
+                        let resp = icon_pill_button(
+                            ui,
+                            Vec2::splat(22.0),
+                            IconKind::Immersive,
+                            false,
+                            p.text_primary,
+                            p.control_hover,
+                            p.accent_fill,
+                            p.accent,
+                            loc.pick("退出专注模式 (Tab / Esc)", "Exit Focus Mode (Tab / Esc)"),
+                        );
+                        state.immersive_pill_hovered = resp.hovered();
+                        if resp.clicked() {
+                            actions.push(StudioAction::ToggleImmersive);
+                        }
+                    });
+                }
             });
         if vm.psd_export_warnings.is_empty() {
             state.pending_psd_export_confirm = false;
@@ -915,6 +973,9 @@ pub fn render_ui(
             render_psd_export_confirm_modal(&ctx, &p, vm, state, &mut actions);
         }
         return actions;
+    } else {
+        state.immersive_entered_at = None;
+        state.immersive_pill_hovered = false;
     }
 
     let ppp = ctx.pixels_per_point();

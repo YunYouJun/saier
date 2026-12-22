@@ -239,7 +239,7 @@ struct ShortcutsReferenceSheet: View {
             ("适应屏幕居中", "Fit to Window", "⌘1"),
             ("水平镜像预览", "Flip View Horizontal", "H"),
             ("参考网格", "Toggle Grid", "⌘'"),
-            ("专注模式", "Immersive Focus", "Tab"),
+            ("专注模式", "Immersive Focus", "Tab / Esc"),
             ("参考图浮窗", "Reference Panel", "⌥⌘R"),
             ("左 / 右停靠栏", "Left / Right Dock", "⌥⌘1 / ⌥⌘2"),
         ]

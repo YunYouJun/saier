@@ -260,4 +260,44 @@ final class WorkspaceLayoutTests: XCTestCase {
             XCTAssertEqual(vp.rotation_deg, 30.0, accuracy: 0.25)
         }
     }
+
+    func testExitingImmersiveModeViaDockAndLayoutActions() throws {
+        try withIsolatedEnvironment {
+            let model = StudioModel()
+            defer { model.shutdown() }
+
+            model.toggleImmersive()
+            XCTAssertTrue(model.isImmersive)
+            model.toggleLeftDock()
+            XCTAssertFalse(model.isImmersive)
+            XCTAssertTrue(model.workspaceLayout.showLeftDock)
+
+            model.toggleImmersive()
+            XCTAssertTrue(model.isImmersive)
+            model.toggleRightDock()
+            XCTAssertFalse(model.isImmersive)
+            XCTAssertTrue(model.workspaceLayout.showRightDock)
+
+            model.toggleImmersive()
+            XCTAssertTrue(model.isImmersive)
+            model.setWorkspacePreset(.sai2Classic)
+            XCTAssertFalse(model.isImmersive)
+            XCTAssertTrue(model.workspaceLayout.showLeftDock)
+            XCTAssertTrue(model.workspaceLayout.showRightDock)
+
+            model.toggleImmersive()
+            XCTAssertTrue(model.isImmersive)
+            model.resetWorkspaceLayout()
+            XCTAssertFalse(model.isImmersive)
+            XCTAssertTrue(model.workspaceLayout.showLeftDock)
+            XCTAssertTrue(model.workspaceLayout.showRightDock)
+
+            model.setPanelHidden(.layers, hidden: true)
+            model.toggleImmersive()
+            XCTAssertTrue(model.isImmersive)
+            model.focusPanel(.layers)
+            XCTAssertFalse(model.isImmersive)
+            XCTAssertFalse(model.panelState(.layers).hidden)
+        }
+    }
 }

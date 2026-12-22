@@ -17,7 +17,7 @@ const GUIDES_ZH: DefaultTheme.NavItemWithLink[] = [
   { text: '客户端下载 (Saier Studio)', link: '/guide/download' },
   { text: 'Saier Studio 桌面端指南', link: '/guide/studio-guide' },
   { text: 'MCP AI 协绘接入指南', link: '/guide/mcp-agent' },
-  { text: 'Blender 5.2 实时桥接', link: '/guide/blender-bridge' },
+  { text: 'Blender 联动与 3D 样机', link: '/guide/blender-bridge' },
   { text: '特色功能与亮点', link: '/guide/features' },
   { text: '自定义笔刷', link: '/guide/custom-brushes' },
   { text: '笔迹录制与回放', link: '/guide/stroke-recording' },
@@ -36,7 +36,7 @@ const GUIDES_EN: DefaultTheme.NavItemWithLink[] = [
   { text: 'Download Saier Studio', link: '/en/guide/download' },
   { text: 'Saier Studio Desktop Guide', link: '/en/guide/studio-guide' },
   { text: 'MCP AI Collaboration Guide', link: '/en/guide/mcp-agent' },
-  { text: 'Blender 5.2 Live Bridge', link: '/en/guide/blender-bridge' },
+  { text: 'Blender Bridge & 3D Mockups', link: '/en/guide/blender-bridge' },
   { text: 'Features & Highlights', link: '/en/guide/features' },
   { text: 'Custom Brushes', link: '/en/guide/custom-brushes' },
   { text: 'Stroke Recording & Replay', link: '/en/guide/stroke-recording' },
@@ -54,7 +54,7 @@ const DESIGN_EN: DefaultTheme.NavItemWithLink[] = [
   { text: 'Overview', link: '/design/' },
   { text: 'Roadmap (P0–P15)', link: '/design/roadmap' },
   { text: 'Core Interfaces', link: '/design/interfaces' },
-  { text: 'Decisions (ADR D1–D19)', link: '/design/decisions' },
+  { text: 'Decisions (ADR D1–D20)', link: '/design/decisions' },
   { text: 'UI Design Guidelines', link: '/design/ui-guidelines' },
   { text: 'Brand & Color', link: '/design/brand' },
   { text: 'Testing & Determinism', link: '/design/testing' },
@@ -202,7 +202,7 @@ export default defineConfig({
       label: '简体中文',
       lang: 'zh-CN',
       title: '云绘 Saier',
-      description: '云绘（Saier）—— 约 9 MB 纯 Rust + wgpu 原生桌面绘画旗舰（内置 21 工具 MCP 与 0.25px 轨迹录制），及独立 PixiJS v8 Web 工作台与开源 SDK',
+      description: '云绘（Saier）—— 约 9 MB 纯 Rust + wgpu 原生桌面绘画旗舰（内置 23 工具 MCP 与 0.25px 轨迹录制），及独立 PixiJS v8 Web 工作台与开源 SDK',
       themeConfig: {
         nav: [
           {
@@ -253,7 +253,7 @@ export default defineConfig({
       lang: 'en-US',
       link: '/en/',
       title: 'Saier',
-      description: 'Saier Studio — ~9 MB pure-Rust + wgpu native painting flagship with 21-tool MCP & 0.25px trajectory recording, plus an independent PixiJS v8 Web engine & npm SDK',
+      description: 'Saier Studio — ~9 MB pure-Rust + wgpu native painting flagship with 23-tool MCP & 0.25px trajectory recording, plus an independent PixiJS v8 Web engine & npm SDK',
       themeConfig: {
         nav: [
           {

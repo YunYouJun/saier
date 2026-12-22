@@ -18,6 +18,7 @@ title: Design Overview
 > - 想知道**云端房间协作怎么做** → 看 [Cloud Rooms](./cloud-rooms)。
 > - 想知道**原生极致引擎（Rust + wgpu + MCP）怎么搭** → 看 [Native Engine](./native-engine)。
 > - 想知道 **Windows 原生极简壳（WinUI 3 + DX12 SwapChainPanel）怎么搭** → 看 [Windows Native Studio](./windows-native)。
+> - 想知道 **Blender 3D 联动与 3D 烫金印刷样机怎么做** → 看 [3D Reference & Blender Bridge](./3d-reference-and-blender)。
 > - 想知道 **Saier Studio M5–M8 专业深度打磨待办（SAI2 级手感/性能/生态）** → 看 [Studio Pro Roadmap (M5–M8)](./studio-pro-roadmap)。
 > - 想知道**云乐坊统一登录、跨端 SDK 和会员权益如何接入** → 看 [云乐坊统一账号与客户端登录](./yunlefun-account)。
 > - 想知道**YunLeFun 测试账号怎么建、怎么标记、怎么清理** → 看 [YunLeFun Test Accounts](./test-accounts)。
@@ -29,7 +30,9 @@ title: Design Overview
 - 不确定的架构决策见 [Decisions](./decisions)，与维护者意见冲突时**先问再写**。
 - 术语：**document space** = 画布文档像素坐标（与缩放 / 旋转无关）；**screen space** = 屏幕 / stage 坐标。**所有笔刷运算一律在 document space。**
 
-## 现状诊断（基于当前代码，逐文件核对）
+## 现状诊断（历史基线，P0 重构前记录）
+
+> ℹ️ 以下表格保留作为 P0 启动前的历史问题诊断背景；当前代码已演进至 `packages/{core,pixi,saier,vue,shodo}` + `crates/saier-*`，最新进度见 [Roadmap](./roadmap) 与 [Studio Pro Roadmap](./studio-pro-roadmap)。
 
 | 维度       | 现状                                                                                                                               | 文件                                           | 问题                                                                                                                                     |
 | ---------- | ---------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |

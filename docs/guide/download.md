@@ -29,7 +29,7 @@ title: 客户端下载 (Saier Studio)
 | **Windows (`x86_64`)**            | `Saier-Studio-windows-x86_64-setup.exe` / `Saier-Studio-windows-x86_64.zip` | 原生自包含 WinUI 3 + DX12（`SaierWin.exe` + `saier_studio_ffi.dll`）。NSIS 安装包注册 `.saier` / `.saierbrush` / `.psd` / `.sai2` 文件关联。便携版请完整解压到同一目录后运行 `SaierWin.exe`。 |
 | **Linux 无头 CLI / MCP**          | `saier-studio-cli-linux-x86_64.tar.gz`                                      | 命令行引擎，运行 `saier-studio mcp-stdio` 可使用 23 个原生 MCP 工具。                                                                                                                         |
 | **Windows 无头 CLI / MCP**        | `saier-studio-cli-windows-x86_64.zip`                                       | Windows 命令行引擎与无头 MCP 服务。                                                                                                                                                           |
-| **Blender Bridge**                | `saier-studio-blender-bridge.zip`                                           | Blender 5.2 LTS 桥接扩展，可实时同步相机透视与深度、遮罩通道。                                                                                                                                |
+| **Blender 桥接与 3D 样机**        | `saier-studio-blender-bridge.zip`                                           | 约 10 KB 纯 Python 扩展（相机/通道实时同步 + 3D 烫金印刷样机渲染）。客户端内置一键按平台安装最新 Blender LTS，亦支持手动安装。                                                                |
 
 桌面安装包均使用 Rust 绘画引擎，不打包 Electron 或静态 FFmpeg。各版本的大小和校验值以下载页与发行清单为准。
 

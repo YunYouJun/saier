@@ -309,7 +309,7 @@ export function usePainter(painter: Painter) {
 1. **仓内 Polyglot Monorepo 并行演进**：在现有 pnpm monorepo 下新增 Rust Cargo Workspace（`crates/saier-{scene,brush,command,gpu,mcp,studio}`）与共享协议目录 `schemas/`，**不破坏、不替换**既有 Web / Pixi 包与站点交付。
 2. **核心架构锁定**：采用「不可变混合场景图（`Arc` 元数据树 + 256×256 CoW Linear 16-bit `TilePool`）+ 冷热双轨 Command Bus（瞬态热路径与抬笔原子指令）+ MVCC 影子分支与 3-Way 瓦片合并 + 进程内原生 MCP Server」。
 3. **混合执行与读隔离**：高频印章与合成走 WGSL Compute（M2）；强顺序混色/水彩/封闭填色走 CPU SIMD + `rayon`；AI 后台渲染与截图自检走无头 CPU 合成器读取不可变 `DocumentSnapshot`，避免 `wgpu` 单队列争抢主渲染帧时间。
-4. **工程隔离**：ESLint / `lint-staged` 忽略 `crates/**` 与 `Cargo.*`；CI 使用路径过滤的独立 `.github/workflows/rust.yml`。
+4. **工程隔离**：ESLint / `lint-staged` 忽略 `crates/**` 与 `Cargo.*`；CI 统一由 `.github/workflows/ci.yml` 通过 `scripts/ci-detect-changes.py` 按模块分流并调用可复用的 `.github/workflows/rust.yml`。
 5. **拆仓退出条件**：当桌面端需要独立的安装包发布流水线与发版节奏时，再通过 `git subtree` 拆分。
 
 **非目标**：M1 阶段不引入 `SDL3` / `wgpu` / GUI 窗口绑定，先在纯 Rust 核心完成 CoW 瓦片、MVCC 三方合并与无头 MCP 路由的 100% 确定性验证；不要求现有 `@saier/*` npm 包同步改写为 Rust。

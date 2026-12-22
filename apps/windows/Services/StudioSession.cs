@@ -13,7 +13,7 @@ namespace SaierWin.Services;
 /// revision-gated snapshot synchronization, and typed command dispatch covering the full
 /// <c>crates/saier-studio-ffi/src/protocol.rs</c> contract.
 /// </summary>
-internal sealed class StudioSession : IDisposable
+internal sealed partial class StudioSession : IDisposable
 {
     private nint _handle;
     private SwapChainPanelDpiProxy? _dpiProxy;

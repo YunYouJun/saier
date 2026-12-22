@@ -80,7 +80,7 @@ internal sealed record SmokeTestReport(
     double ElapsedMs,
     string Error);
 
-internal static class SmokeTestRunner
+internal static partial class SmokeTestRunner
 {
     public static SmokeTestOptions EnsureIsolatedAppData(SmokeTestOptions options)
     {
@@ -121,7 +121,7 @@ internal static class SmokeTestRunner
             // Ignore best-effort temp cleanup failures on shutdown.
         }
     }
-    private sealed class SmokeMockSupportHandler : HttpMessageHandler
+    private sealed partial class SmokeMockSupportHandler : HttpMessageHandler
     {
         public string? CapturedBody { get; private set; }
 

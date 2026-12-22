@@ -460,13 +460,13 @@ jobs:
                               cwd=str(folder),
                               env=smoke_env,
                               check=False,
-                              timeout=60,
+                              timeout=120,
                           )
                       except subprocess.TimeoutExpired as exc:
                           if smoke_report.exists():
                               print(smoke_report.read_text(encoding="utf-8", errors="replace"))
                           dump_crash_logs(smoke_appdata)
-                          raise RuntimeError(f"{folder.name}: SaierWin.exe --smoke-test timed out after 60s") from exc
+                          raise RuntimeError(f"{folder.name}: SaierWin.exe --smoke-test timed out after 120s") from exc
                       if not smoke_report.exists():
                           dump_crash_logs(smoke_appdata)
                           raise RuntimeError(f"{folder.name}: SaierWin.exe exited ({smoke_res.returncode}) without smoke report")

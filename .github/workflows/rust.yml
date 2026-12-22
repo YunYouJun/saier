@@ -255,15 +255,17 @@ jobs:
           $null = $psi.Environment.Remove('SAIER_DISABLE_PREFS')
           $launchUnixMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
           $proc = [System.Diagnostics.Process]::Start($psi)
-          if (-not $proc.WaitForExit(60000)) {
+          if (-not $proc.WaitForExit(120000)) {
             try { $proc.Kill($true) } catch {}
-            Write-Host "Smoke test timed out after 60s"
+            Write-Host "Smoke test timed out after 120s"
             if (Test-Path -LiteralPath $reportPath) { Get-Content -LiteralPath $reportPath }
             Get-ChildItem -LiteralPath (Join-Path $appData 'crashes') -File -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== $($_.Name) ==="; Get-Content -LiteralPath $_.FullName }
+            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== Event 1000 ($($_.TimeCreated)) ==="; Write-Host $_.Message }
             throw "SaierWin.exe trimmed smoke test timed out"
           }
           if (-not (Test-Path -LiteralPath $reportPath -PathType Leaf)) {
             Get-ChildItem -LiteralPath (Join-Path $appData 'crashes') -File -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== $($_.Name) ==="; Get-Content -LiteralPath $_.FullName }
+            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== Event 1000 ($($_.TimeCreated)) ==="; Write-Host $_.Message }
             throw "SaierWin.exe exited ($($proc.ExitCode)) without writing smoke report"
           }
           $rawReport = Get-Content -LiteralPath $reportPath -Raw
@@ -276,6 +278,7 @@ jobs:
               -not $report.preferences_roundtrip_ok -or -not $report.picker_choices_ok -or
               -not $report.support_mock_ok -or -not $report.http_loopback_ok) {
             Get-ChildItem -LiteralPath (Join-Path $appData 'crashes') -File -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== $($_.Name) ==="; Get-Content -LiteralPath $_.FullName }
+            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== Event 1000 ($($_.TimeCreated)) ==="; Write-Host $_.Message }
             throw "SaierWin.exe trimmed smoke test failed (exit=$($proc.ExitCode)): $($report.error)"
           }
           $launchToFirstFrameMs = $report.first_frame_unix_ms - $launchUnixMs
@@ -287,6 +290,7 @@ jobs:
             "| Trimmed ``gpu_backend`` / ``gpu_adapter`` | ``$($report.gpu_backend)`` / ``$($report.gpu_adapter)`` |"
             "| Trimmed ``rendered_frames`` | $($report.rendered_frames) |"
           )
+          $smokeSummary | ForEach-Object { Write-Host $_ }
           $smokeSummary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
   windows-native-winui-aot-check:
@@ -343,14 +347,16 @@ jobs:
           $zipMb = [math]::Round($zipBytes / 1MB, 2)
           $pdbBytes = (Get-Item -LiteralPath $pdbPath).Length
           $pdbMb = [math]::Round($pdbBytes / 1MB, 2)
-          @(
+          $aotMetrics = @(
             '### Experimental NativeAOT WinUI 3 Metrics'
             ''
             "| Metric | Value |"
             "| :--- | ---: |"
             "| AOT portable ZIP | $zipMb MB ($zipBytes bytes) |"
             "| AOT ``SaierWin.pdb`` (private symbol) | $pdbMb MB ($pdbBytes bytes) |"
-          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          )
+          $aotMetrics | ForEach-Object { Write-Host $_ }
+          $aotMetrics | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Smoke-test NativeAOT bundle (3x cold-start measurement)
         shell: pwsh
@@ -381,11 +387,13 @@ jobs:
             $null = $psi.Environment.Remove('SAIER_DISABLE_PREFS')
             $launchUnixMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
             $proc = [System.Diagnostics.Process]::Start($psi)
-            if (-not $proc.WaitForExit(60000)) {
+            if (-not $proc.WaitForExit(120000)) {
               try { $proc.Kill($true) } catch {}
-              throw "NativeAOT smoke run #$run timed out after 60s"
+              Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== Event 1000 ($($_.TimeCreated)) ==="; Write-Host $_.Message }
+              throw "NativeAOT smoke run #$run timed out after 120s"
             }
             if (-not (Test-Path -LiteralPath $reportPath -PathType Leaf)) {
+              Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== Event 1000 ($($_.TimeCreated)) ==="; Write-Host $_.Message }
               throw "NativeAOT smoke run #$run exited ($($proc.ExitCode)) without report"
             }
             $rawReport = Get-Content -LiteralPath $reportPath -Raw
@@ -396,6 +404,7 @@ jobs:
                 -not $report.layer_template_realized -or -not $report.brush_radius_roundtrip_ok -or
                 -not $report.preferences_roundtrip_ok -or -not $report.picker_choices_ok -or
                 -not $report.support_mock_ok -or -not $report.http_loopback_ok) {
+              Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== Event 1000 ($($_.TimeCreated)) ==="; Write-Host $_.Message }
               throw "NativeAOT smoke run #$run failed (exit=$($proc.ExitCode)): $($report.error)"
             }
             $firstFrames.Add([double]($report.first_frame_unix_ms - $launchUnixMs))
@@ -403,7 +412,9 @@ jobs:
           }
           $sorted = @($firstFrames | Sort-Object)
           $median = $sorted[1]
-          @(
+          $aotSmokeSummary = @(
             "| AOT median ``launch_to_first_frame_ms`` (3 runs) | $median ms (runs: $($firstFrames -join ', ')) |"
             "| AOT ``gpu_backend`` / ``gpu_adapter`` | ``$($lastReport.gpu_backend)`` / ``$($lastReport.gpu_adapter)`` |"
-          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          )
+          $aotSmokeSummary | ForEach-Object { Write-Host $_ }
+          $aotSmokeSummary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append

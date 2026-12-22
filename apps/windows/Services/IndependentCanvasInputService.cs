@@ -49,7 +49,7 @@ internal readonly struct CanvasPointerPacket
 /// queuing chronological intermediate samples for coalesced UI/engine draining.
 /// Uses generation-guarded async startup (no disposed-event timeout race) and caches cursor objects.
 /// </summary>
-internal sealed class IndependentCanvasInputService : IDisposable
+internal sealed partial class IndependentCanvasInputService : IDisposable
 {
     private readonly SwapChainPanel _panel;
     private readonly DispatcherQueue _uiDispatcher;
@@ -349,6 +349,76 @@ internal sealed class IndependentCanvasInputService : IDisposable
         _source = null;
     }
 
+    public async Task DisposeAsync()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        _disposed = true;
+        Interlocked.Increment(ref _generation);
+        IsActive = false;
+
+        var source = _source;
+        var controller = _inputController;
+        _inputController = null;
+        _source = null;
+        var cursor = _ownedCursor;
+        _ownedCursor = null;
+
+        if (controller is not null)
+        {
+            var detachDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            bool queued = controller.DispatcherQueue.TryEnqueue(() =>
+            {
+                try
+                {
+                    if (source is not null)
+                    {
+                        DetachHandlers(source);
+                        try { source.Cursor = null; } catch { /* ignore */ }
+                    }
+                    cursor?.Dispose();
+                }
+                finally
+                {
+                    detachDone.TrySetResult(true);
+                }
+            });
+            if (queued)
+            {
+                try
+                {
+                    await detachDone.Task.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Proceed to shutdown if the input thread timed out.
+                }
+            }
+            else
+            {
+                cursor?.Dispose();
+            }
+
+            try
+            {
+                var shutdownDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var op = controller.ShutdownQueueAsync();
+                op.Completed = (_, _) => shutdownDone.TrySetResult(true);
+                await shutdownDone.Task.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Ignore shutdown exceptions or timeouts during teardown.
+            }
+        }
+        else
+        {
+            cursor?.Dispose();
+        }
+    }
+
     public void Dispose()
     {
         if (_disposed)
@@ -361,24 +431,56 @@ internal sealed class IndependentCanvasInputService : IDisposable
 
         var source = _source;
         var controller = _inputController;
+        _inputController = null;
+        _source = null;
         var cursor = _ownedCursor;
         _ownedCursor = null;
         if (controller is not null)
         {
-            controller.DispatcherQueue.TryEnqueue(() =>
+            var detachDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            bool queued = controller.DispatcherQueue.TryEnqueue(() =>
             {
-                if (source is not null)
+                try
                 {
-                    DetachHandlers(source);
-                    try { source.Cursor = null; } catch { /* ignore */ }
+                    if (source is not null)
+                    {
+                        DetachHandlers(source);
+                        try { source.Cursor = null; } catch { /* ignore */ }
+                    }
+                    cursor?.Dispose();
                 }
-                cursor?.Dispose();
+                finally
+                {
+                    detachDone.TrySetResult(true);
+                }
             });
+            if (queued)
+            {
+                try
+                {
+                    _ = detachDone.Task.Wait(TimeSpan.FromMilliseconds(500));
+                }
+                catch
+                {
+                    // Ignore wait timeout during synchronous teardown.
+                }
+            }
+            else
+            {
+                cursor?.Dispose();
+            }
+            try
+            {
+                _ = controller.ShutdownQueueAsync();
+            }
+            catch
+            {
+                // Ignore shutdown exceptions.
+            }
         }
         else
         {
             cursor?.Dispose();
         }
-        CleanupController();
     }
 }

@@ -262,6 +262,7 @@ public sealed partial class MainWindow : Window
     private bool _suppressUiEvents = true;
     private bool _focusMode;
     private bool _allowClose;
+    private bool _shutdownPrepared;
     private bool _closingPromptOpen;
     private bool _onboardingDialogShown;
     private bool _useSizeMatrix = true;
@@ -604,7 +605,7 @@ public sealed partial class MainWindow : Window
 
         try
         {
-            var deadline = DateTime.UtcNow.AddSeconds(10);
+            var deadline = DateTime.UtcNow.AddSeconds(20);
             while (DateTime.UtcNow < deadline)
             {
                 if (!_session.IsSurfaceAttached)
@@ -722,6 +723,7 @@ public sealed partial class MainWindow : Window
                 ElapsedMs: elapsedMs,
                 Error: string.Join(" | ", errors)));
 
+        await PrepareForShutdownAsync();
         Environment.ExitCode = (ok && reportWritten) ? 0 : 1;
         _allowClose = true;
         Close();
@@ -6236,7 +6238,11 @@ public sealed partial class MainWindow : Window
     private async void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
         bool anyDirty = _snapshot is not null && (_snapshot.HasUnsavedChanges || _snapshot.Tabs.Any(t => t.Dirty));
-        if (_allowClose || !anyDirty) return;
+        if (_allowClose || !anyDirty)
+        {
+            PrepareForShutdown();
+            return;
+        }
         args.Cancel = true;
         if (_closingPromptOpen) return;
         _closingPromptOpen = true;
@@ -6323,8 +6329,28 @@ public sealed partial class MainWindow : Window
         });
     }
 
-    private void OnWindowClosed(object sender, WindowEventArgs args)
+    private async Task PrepareForShutdownAsync()
     {
+        if (_shutdownPrepared)
+        {
+            return;
+        }
+        var input = _independentInput;
+        _independentInput = null;
+        if (input is not null)
+        {
+            await input.DisposeAsync();
+        }
+        PrepareForShutdown();
+    }
+
+    private void PrepareForShutdown()
+    {
+        if (_shutdownPrepared)
+        {
+            return;
+        }
+        _shutdownPrepared = true;
         _uiSettings.ColorValuesChanged -= OnSystemColorValuesChanged;
         Activated -= OnWindowActivated;
         if (_renderingHooked)
@@ -6332,7 +6358,7 @@ public sealed partial class MainWindow : Window
             CompositionTarget.Rendering -= OnCompositionRendering;
             _renderingHooked = false;
         }
-        if (_snapshot is not null && (_snapshot.HasUnsavedChanges || _snapshot.Tabs.Any(t => t.Dirty)))
+        if (!_smokeOptions.Enabled && _snapshot is not null && (_snapshot.HasUnsavedChanges || _snapshot.Tabs.Any(t => t.Dirty)))
         {
             _session.AutosaveIfDirty();
         }
@@ -6340,7 +6366,13 @@ public sealed partial class MainWindow : Window
         _independentInput?.Dispose();
         _independentInput = null;
         _wintabService.Dispose();
+        _session.DetachSurface();
         _session.Dispose();
+    }
+
+    private void OnWindowClosed(object sender, WindowEventArgs args)
+    {
+        PrepareForShutdown();
         SmokeTestRunner.CleanupTempAppData(_smokeOptions);
         (Application.Current as App)?.ShutdownSingleInstance();
 

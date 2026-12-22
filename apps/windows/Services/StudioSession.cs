@@ -639,6 +639,8 @@ internal sealed partial class StudioSession : IDisposable
     public void ClearBlenderLayers() => SendCommand("clear_blender_layers");
     public void SplitBlenderByDepth(float threshold = 0.5f) => Send("split_blender_by_depth", "threshold", threshold);
     public void RefreshBlenderDetection() => SendCommand("refresh_blender_detection");
+    public void InstallBlenderOnDemand() => SendCommand("install_blender_on_demand");
+    public void InstallBlenderBridgeExtension() => SendCommand("install_blender_bridge_extension");
     public void LaunchBlenderWithBridge() => SendCommand("launch_blender_with_bridge", w => WriteNullableString(w, "blend_path", null));
     public void SetWorkspacePreset(string preset) => Send("set_workspace_preset", "preset", preset);
     public void SetToolStripSide(string side) => Send("set_tool_strip_side", "side", side);

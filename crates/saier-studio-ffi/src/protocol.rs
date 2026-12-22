@@ -6451,6 +6451,29 @@ mod tests {
             main_cs_src.contains("RunPluginAction") && main_cs_src.contains("PluginActionDialog"),
             "MainWindow.xaml.cs must wire PluginActionsMenu to RunPluginAction and PluginActionDialog"
         );
+
+        // 6. One-click Blender LTS install buttons on Windows & macOS.
+        let session_cs_src =
+            std::fs::read_to_string(manifest.join("../../apps/windows/Services/StudioSession.cs"))
+                .expect("read StudioSession.cs");
+        assert!(
+            session_cs_src.contains("InstallBlenderOnDemand")
+                && session_cs_src.contains("install_blender_on_demand"),
+            "StudioSession.cs must expose InstallBlenderOnDemand"
+        );
+        assert!(
+            settings_src.contains("InstallBlenderOnDemand")
+                && settings_src.contains("InstallInProgress"),
+            "StudioSettingsDialog.cs must wire one-click Blender LTS install and progress indicator"
+        );
+        let mac_plugin_views = std::fs::read_to_string(
+            manifest.join("../../apps/macos/Sources/SaierMac/Views/PluginAndComponentViews.swift"),
+        )
+        .expect("read PluginAndComponentViews.swift");
+        assert!(
+            mac_plugin_views.contains("installBlenderOnDemand"),
+            "PluginAndComponentViews.swift must expose one-click Blender LTS install button"
+        );
     }
 
     #[test]

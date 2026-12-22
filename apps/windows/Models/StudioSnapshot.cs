@@ -303,8 +303,10 @@ internal sealed class BlenderBridgeDto
     [JsonPropertyName("sync_count")] public ulong SyncCount { get; set; }
     [JsonPropertyName("status_note")] public string StatusNote { get; set; } = "";
     [JsonPropertyName("blender_detected")] public bool BlenderDetected { get; set; }
+    [JsonPropertyName("blender_path")] public string? BlenderPath { get; set; }
     [JsonPropertyName("blender_version")] public string? BlenderVersion { get; set; }
     [JsonPropertyName("extension_installed")] public bool ExtensionInstalled { get; set; }
+    [JsonPropertyName("install_in_progress")] public bool InstallInProgress { get; set; }
 }
 
 internal sealed class AnimationDto

@@ -455,7 +455,9 @@ struct ExtensionsAndComponentsSettingsSection: View {
                     .textSelection(.enabled)
             }
 
-            if comp.state == "installing" {
+            let isInstalling = comp.state == "installing"
+                || (comp.id == "blender" && model.snapshot.blenderBridge.installInProgress)
+            if isInstalling {
                 HStack(spacing: MacSpacing.sm) {
                     if let done = comp.progressBytes, let total = comp.totalBytes, total > 0 {
                         ProgressView(value: Double(done), total: Double(total))
@@ -464,13 +466,23 @@ struct ExtensionsAndComponentsSettingsSection: View {
                         ProgressView()
                             .controlSize(.small)
                     }
-                    Button(L10n.pick(isZh, "取消", "Cancel")) {
-                        model.cancelComponentJob()
+                    if comp.state == "installing" {
+                        Button(L10n.pick(isZh, "取消", "Cancel")) {
+                            model.cancelComponentJob()
+                        }
+                        .controlSize(.small)
                     }
-                    .controlSize(.small)
                 }
             } else {
                 HStack(spacing: MacSpacing.xs) {
+                    if comp.id == "blender" && (comp.state == "not_installed" || comp.state == "failed") {
+                        Button(L10n.pick(isZh, "一键下载安装 LTS", "Install Blender LTS")) {
+                            model.installBlenderOnDemand()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+
                     Button(L10n.pick(isZh, "安装本地包…", "Install File…")) {
                         model.installComponentFromPathPanel(componentId: comp.id)
                     }

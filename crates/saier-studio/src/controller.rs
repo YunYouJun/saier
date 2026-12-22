@@ -77,7 +77,10 @@ use crate::ai_cleanup::{
     CodexCleanupProvider, CredentialSource, GeminiCleanupProvider, GeminiImageSize,
     ProposalCompareMode, SystemCurlTransport,
 };
-use crate::blender_runtime::{self, BlenderInstallation};
+use crate::blender_runtime::{
+    self, BlenderInstallation, BlenderMockupFoilSide, BlenderMockupJobConfig,
+    BlenderMockupOutputMode,
+};
 use crate::bridge::{
     configured_bridge_port, BridgeDecodedSync, BridgeExportSnapshot, BridgePassKind, BridgeServer,
 };
@@ -110,8 +113,9 @@ use crate::perspective::{
 };
 use crate::plugin::{
     install_package_from_path, make_layer_paper_texture, register_builtin_plugins,
-    uninstall_plugin, write_starter_extension_template, PluginControllerEffect, PluginHost,
-    PluginLoadError, PluginManifest, PluginRecordInfo, PluginRegistry,
+    uninstall_plugin, write_starter_extension_template, BlenderMockupRenderRequest,
+    PluginControllerEffect, PluginHost, PluginLoadError, PluginManifest, PluginRecordInfo,
+    PluginRegistry,
 };
 use crate::prefs::{
     add_brush_ref_to_slots, autosave_dir, autosave_project_path, builtin_brush_tab_preset_ids,
@@ -1926,11 +1930,73 @@ pub enum ReplaySource {
     StrokeTrajectory,
 }
 
+struct MockupLayerClassification {
+    back_color: Vec<NodeId>,
+    front_foil: Vec<NodeId>,
+    back_foil: Vec<NodeId>,
+    generic_foil: Vec<NodeId>,
+    spot_uv: Vec<NodeId>,
+}
+
+/// Classifies document layers for 3D print mockup texture & mask extraction by name convention.
+fn classify_mockup_layers(snap: &DocumentSnapshot) -> MockupLayerClassification {
+    let mut out = MockupLayerClassification {
+        back_color: Vec::new(),
+        front_foil: Vec::new(),
+        back_foil: Vec::new(),
+        generic_foil: Vec::new(),
+        spot_uv: Vec::new(),
+    };
+    let Some(root) = snap.node(snap.root_id) else {
+        return out;
+    };
+    for &id in &root.children {
+        let Some(node) = snap.node(id) else {
+            continue;
+        };
+        let lower = node.name.to_ascii_lowercase();
+        let raw = node.name.as_str();
+        if lower.contains("mockup back") || raw.contains("背面画面") {
+            out.back_color.push(id);
+        } else if lower.contains("front foil") || raw.contains("正面烫金") {
+            out.front_foil.push(id);
+        } else if lower.contains("back foil") || raw.contains("背面烫金") {
+            out.back_foil.push(id);
+        } else if lower.contains("foil mask") || raw.contains("烫金工艺") || raw.contains("烫金")
+        {
+            out.generic_foil.push(id);
+        } else if lower.contains("spot uv") || lower.contains("局部uv") || raw.contains("局部UV")
+        {
+            out.spot_uv.push(id);
+        }
+    }
+    out
+}
+
+fn rgba_has_visible_pixels(rgba: &[u8]) -> bool {
+    rgba.as_chunks::<4>().0.iter().any(|px| px[3] > 0)
+}
+
 struct BgJobResult {
     message: String,
     refresh_backend: bool,
     refresh_blender: bool,
     adopted_ffmpeg: Option<(PathBuf, PathBuf)>,
+    reveal_path: Option<PathBuf>,
+    open_blend_path: Option<PathBuf>,
+}
+
+impl BgJobResult {
+    fn simple(message: String, refresh_backend: bool, refresh_blender: bool) -> Self {
+        Self {
+            message,
+            refresh_backend,
+            refresh_blender,
+            adopted_ffmpeg: None,
+            reveal_path: None,
+            open_blend_path: None,
+        }
+    }
 }
 
 enum AiCleanupEvent {
@@ -7394,6 +7460,16 @@ impl StudioController {
                     if res.refresh_backend || res.refresh_blender {
                         self.components.refresh();
                     }
+                    if let Some(blend_path) = res.open_blend_path {
+                        self.launch_blender_with_bridge(blend_path.to_str());
+                    } else if let Some(reveal_path) = res.reveal_path {
+                        #[cfg(not(test))]
+                        if std::env::var("SAIER_DISABLE_FILE_REVEAL").is_err() {
+                            let _ = reveal_path_in_file_manager(&reveal_path);
+                        }
+                        #[cfg(test)]
+                        let _ = reveal_path;
+                    }
                     changed = true;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -12015,6 +12091,7 @@ impl StudioController {
                 let final_active_layer = host.final_active_layer();
                 let committed = host.did_commit_tiles();
                 let committed_doc = host.did_commit_document();
+                let mut effect_set_status = false;
                 if res.is_ok() {
                     if let Some(new_active) = final_active_layer {
                         self.active_layer = new_active;
@@ -12022,9 +12099,11 @@ impl StudioController {
                     if let Some(pack) = staged_pack {
                         self.apply_plugin_brush_preset(pack);
                     }
+                    let status_before = self.status_message.clone();
                     for eff in staged_effects {
                         self.apply_plugin_controller_effect(eff);
                     }
+                    effect_set_status = self.status_message != status_before;
                 }
                 if committed || committed_doc {
                     self.committed_dirty = true;
@@ -12032,14 +12111,16 @@ impl StudioController {
                 }
                 match res {
                     Ok(msg) => {
-                        self.status_message = if loc == Locale::En {
-                            format!(
-                                "Executed plugin action: {}",
-                                plugin_action_label(loc, &plugin_id, &action_id, &action_id)
-                            )
-                        } else {
-                            msg
-                        };
+                        if !effect_set_status {
+                            self.status_message = if loc == Locale::En {
+                                format!(
+                                    "Executed plugin action: {}",
+                                    plugin_action_label(loc, &plugin_id, &action_id, &action_id)
+                                )
+                            } else {
+                                msg
+                            };
+                        }
                     }
                     Err(err) => {
                         self.status_message =
@@ -24205,26 +24286,24 @@ impl StudioController {
         self.spawn_background_job(
             label,
             move || match blender_runtime::install_blender_on_demand() {
-                Ok(inst) => BgJobResult {
-                    message: format!(
+                Ok(inst) => BgJobResult::simple(
+                    format!(
                         "{}: {} ({})",
                         loc.pick("Blender 按需安装完成", "Blender installed on demand"),
                         inst.executable.display(),
                         inst.version.as_deref().unwrap_or("LTS")
                     ),
-                    refresh_backend: false,
-                    refresh_blender: true,
-                    adopted_ffmpeg: None,
-                },
-                Err(err) => BgJobResult {
-                    message: format!(
+                    false,
+                    true,
+                ),
+                Err(err) => BgJobResult::simple(
+                    format!(
                         "{}: {err}",
                         loc.pick("按需安装 Blender 失败", "On-demand Blender install failed")
                     ),
-                    refresh_backend: false,
-                    refresh_blender: true,
-                    adopted_ffmpeg: None,
-                },
+                    false,
+                    true,
+                ),
             },
         );
     }
@@ -24250,32 +24329,348 @@ impl StudioController {
         self.spawn_background_job(
             label,
             move || match blender_runtime::install_bridge_extension(&exe) {
-                Ok(msg) => BgJobResult {
-                    message: format!(
+                Ok(msg) => BgJobResult::simple(
+                    format!(
                         "{} ({msg})",
                         loc.pick(
                             "已安装 Blender 桥接扩展",
                             "Installed Blender bridge extension"
                         )
                     ),
-                    refresh_backend: false,
-                    refresh_blender: true,
-                    adopted_ffmpeg: None,
-                },
-                Err(err) => BgJobResult {
-                    message: format!(
+                    false,
+                    true,
+                ),
+                Err(err) => BgJobResult::simple(
+                    format!(
                         "{}: {err}",
                         loc.pick(
                             "安装 Blender 桥接扩展失败",
                             "Bridge extension install failed"
                         )
                     ),
-                    refresh_backend: false,
-                    refresh_blender: true,
-                    adopted_ffmpeg: None,
-                },
+                    false,
+                    true,
+                ),
             },
         );
+    }
+
+    fn start_render_blender_mockup(&mut self, req: BlenderMockupRenderRequest) {
+        let loc = self.locale;
+        if self.blender_install.is_none() {
+            self.refresh_blender_detection();
+        }
+        let existing_exe = self.blender_install.as_ref().map(|i| i.executable.clone());
+        let need_install = existing_exe.is_none();
+        if need_install && !req.auto_install_blender {
+            self.status_message = loc
+                .pick(
+                    "未检测到本地 Blender，请先点击「一键下载安装 Blender LTS」或开启自动安装",
+                    "Blender not found; click 'One-Click Install Blender LTS' or enable auto-install",
+                )
+                .to_owned();
+            return;
+        }
+
+        let Ok(snap) = self.router.store().snapshot("main") else {
+            self.status_message = loc
+                .pick(
+                    "无法读取当前画布快照",
+                    "Failed to snapshot current document",
+                )
+                .to_owned();
+            return;
+        };
+
+        let mut excluded_from_front: HashSet<NodeId> = self
+            .bridge_slot_layers
+            .iter()
+            .filter(|(k, _)| k.starts_with("blender:"))
+            .map(|(_, &id)| id)
+            .collect();
+        let classes = classify_mockup_layers(&snap);
+        for &id in classes
+            .back_color
+            .iter()
+            .chain(classes.front_foil.iter())
+            .chain(classes.back_foil.iter())
+            .chain(classes.generic_foil.iter())
+            .chain(classes.spot_uv.iter())
+        {
+            excluded_from_front.insert(id);
+        }
+
+        let cw = self.canvas_w.max(1);
+        let ch = self.canvas_h.max(1);
+        let front_rgba = self
+            .composite_excluding_layers(&excluded_from_front)
+            .or_else(|| self.composite_committed_rgba())
+            .unwrap_or_else(|| vec![255u8; (cw as usize) * (ch as usize) * 4]);
+
+        let back_rgba = (!classes.back_color.is_empty())
+            .then(|| self.composite_only_layers(&snap, &classes.back_color))
+            .flatten()
+            .filter(|buf| rgba_has_visible_pixels(buf));
+
+        let front_foil_ids: Vec<NodeId> = {
+            let mut ids = classes.front_foil.clone();
+            let include_generic = match req.foil_side {
+                BlenderMockupFoilSide::Front | BlenderMockupFoilSide::Both => true,
+                BlenderMockupFoilSide::Back => false,
+                BlenderMockupFoilSide::Auto => {
+                    classes.front_foil.is_empty() && classes.back_foil.is_empty()
+                }
+            };
+            if include_generic {
+                ids.extend(classes.generic_foil.iter().copied());
+            }
+            ids
+        };
+        let back_foil_ids: Vec<NodeId> = {
+            let mut ids = classes.back_foil.clone();
+            let include_generic = matches!(
+                req.foil_side,
+                BlenderMockupFoilSide::Back | BlenderMockupFoilSide::Both
+            );
+            if include_generic {
+                ids.extend(classes.generic_foil.iter().copied());
+            }
+            ids
+        };
+
+        let front_foil_rgba = (!front_foil_ids.is_empty())
+            .then(|| self.composite_only_layers(&snap, &front_foil_ids))
+            .flatten()
+            .filter(|buf| rgba_has_visible_pixels(buf));
+        let back_foil_rgba = (!back_foil_ids.is_empty())
+            .then(|| self.composite_only_layers(&snap, &back_foil_ids))
+            .flatten()
+            .filter(|buf| rgba_has_visible_pixels(buf));
+
+        let uv_rgba = (!classes.spot_uv.is_empty())
+            .then(|| self.composite_only_layers(&snap, &classes.spot_uv))
+            .flatten()
+            .filter(|buf| rgba_has_visible_pixels(buf));
+        let front_uv_rgba = uv_rgba.clone();
+        let back_uv_rgba = if back_rgba.is_some()
+            && matches!(
+                req.foil_side,
+                BlenderMockupFoilSide::Back | BlenderMockupFoilSide::Both
+            ) {
+            uv_rgba
+        } else {
+            None
+        };
+
+        let aspect_ratio = (cw as f32 / ch as f32).clamp(0.25, 4.0);
+        let long_edge = req.resolution_long_edge.clamp(480, 1920);
+        let (out_w, out_h) = if aspect_ratio >= 1.0 {
+            let h = ((long_edge as f32) / aspect_ratio).round() as u32;
+            (long_edge, h.max(256))
+        } else {
+            let w = ((long_edge as f32) * aspect_ratio).round() as u32;
+            (w.max(256), long_edge)
+        };
+        let out_w = (out_w & !1).max(256);
+        let out_h = (out_h & !1).max(256);
+        let output_path =
+            blender_runtime::default_mockup_output_path(req.template, req.output_mode);
+
+        let label = if need_install {
+            self.blender_install_in_progress = true;
+            loc.pick(
+                "正在自动下载安装 Blender LTS 并渲染 3D 样机…",
+                "Installing Blender LTS and rendering 3D mockup…",
+            )
+            .to_owned()
+        } else {
+            loc.pick(
+                "正在调用 Blender 后台渲染 3D 样机…",
+                "Rendering 3D print mockup via Blender…",
+            )
+            .to_owned()
+        };
+
+        self.spawn_background_job(label, move || {
+            let blender_exe = match existing_exe {
+                Some(exe) => exe,
+                None => match blender_runtime::install_blender_on_demand() {
+                    Ok(inst) => inst.executable,
+                    Err(err) => {
+                        return BgJobResult::simple(
+                            format!(
+                                "{}: {err}",
+                                loc.pick(
+                                    "自动安装 Blender LTS 失败",
+                                    "Automatic Blender LTS install failed"
+                                )
+                            ),
+                            false,
+                            true,
+                        );
+                    }
+                },
+            };
+
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let stage_dir = std::env::temp_dir()
+                .join(format!("saier-mockup-tex-{}-{nanos}", std::process::id()));
+            if let Err(err) = std::fs::create_dir_all(&stage_dir) {
+                return BgJobResult::simple(
+                    format!("create mockup texture dir failed: {err}"),
+                    false,
+                    need_install,
+                );
+            }
+            struct TexGuard(PathBuf);
+            impl Drop for TexGuard {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let _tex_guard = TexGuard(stage_dir.clone());
+
+            let write_layer_png = |name: &str, rgba: &[u8]| -> Result<PathBuf, String> {
+                let bytes = encode_rgba_to_png_bytes(cw, ch, rgba)
+                    .ok_or_else(|| format!("encode PNG failed for {name}"))?;
+                let p = stage_dir.join(name);
+                std::fs::write(&p, bytes).map_err(|e| format!("write {name} failed: {e}"))?;
+                Ok(p)
+            };
+
+            let front_color = match write_layer_png("front_color.png", &front_rgba) {
+                Ok(p) => p,
+                Err(err) => return BgJobResult::simple(err, false, need_install),
+            };
+            let back_color = match back_rgba
+                .as_deref()
+                .map(|buf| write_layer_png("back_color.png", buf))
+                .transpose()
+            {
+                Ok(p) => p,
+                Err(err) => return BgJobResult::simple(err, false, need_install),
+            };
+            let front_foil_mask = match front_foil_rgba
+                .as_deref()
+                .map(|buf| write_layer_png("front_foil.png", buf))
+                .transpose()
+            {
+                Ok(p) => p,
+                Err(err) => return BgJobResult::simple(err, false, need_install),
+            };
+            let back_foil_mask = match back_foil_rgba
+                .as_deref()
+                .map(|buf| write_layer_png("back_foil.png", buf))
+                .transpose()
+            {
+                Ok(p) => p,
+                Err(err) => return BgJobResult::simple(err, false, need_install),
+            };
+            let front_uv_mask = match front_uv_rgba
+                .as_deref()
+                .map(|buf| write_layer_png("front_uv.png", buf))
+                .transpose()
+            {
+                Ok(p) => p,
+                Err(err) => return BgJobResult::simple(err, false, need_install),
+            };
+            let back_uv_mask = match back_uv_rgba
+                .as_deref()
+                .map(|buf| write_layer_png("back_uv.png", buf))
+                .transpose()
+            {
+                Ok(p) => p,
+                Err(err) => return BgJobResult::simple(err, false, need_install),
+            };
+
+            let cfg = BlenderMockupJobConfig {
+                template: req.template,
+                output_mode: req.output_mode,
+                output_path,
+                front_color,
+                back_color,
+                front_foil_mask,
+                back_foil_mask,
+                front_uv_mask,
+                back_uv_mask,
+                aspect_ratio,
+                foil_finish: req.foil_finish,
+                paper_stock: req.paper_stock,
+                fold_angle_deg: req.fold_angle_deg,
+                width: out_w,
+                height: out_h,
+                fps: 24,
+                duration_sec: req.duration_sec,
+            };
+
+            match blender_runtime::run_blender_mockup_render(&blender_exe, &cfg) {
+                Ok(out_path) => {
+                    let is_blend = req.output_mode == BlenderMockupOutputMode::OpenBlender;
+                    BgJobResult {
+                        message: format!(
+                            "{}: {}",
+                            loc.pick(
+                                "Blender 3D 样机渲染完成",
+                                "Blender 3D mockup render complete"
+                            ),
+                            out_path.display()
+                        ),
+                        refresh_backend: false,
+                        refresh_blender: need_install,
+                        adopted_ffmpeg: None,
+                        reveal_path: (!is_blend).then(|| out_path.clone()),
+                        open_blend_path: is_blend.then_some(out_path),
+                    }
+                }
+                Err(err) => BgJobResult::simple(
+                    format!(
+                        "{}: {err}",
+                        loc.pick("Blender 3D 样机渲染失败", "Blender 3D mockup render failed")
+                    ),
+                    false,
+                    need_install,
+                ),
+            }
+        });
+    }
+
+    fn composite_only_layers(
+        &self,
+        snap: &DocumentSnapshot,
+        layer_ids: &[NodeId],
+    ) -> Option<Vec<u8>> {
+        let include: HashSet<NodeId> = layer_ids.iter().copied().collect();
+        let mut nodes = (*snap.nodes).clone();
+        let filtered_children: Vec<NodeId> = layer_ids
+            .iter()
+            .copied()
+            .filter(|id| nodes.contains_key(id))
+            .collect();
+        if let Some(root_mut) = nodes.get_mut(&snap.root_id) {
+            let mut r = (**root_mut).clone();
+            r.children = filtered_children;
+            *root_mut = Arc::new(r);
+        }
+        for id in &include {
+            if let Some(target_mut) = nodes.get_mut(id) {
+                let mut n = (**target_mut).clone();
+                n.visible = true;
+                n.clipping_mask = false;
+                *target_mut = Arc::new(n);
+            }
+        }
+        let filtered = DocumentSnapshot {
+            nodes: Arc::new(nodes),
+            impasto_lighting: self.effective_impasto_lighting(snap),
+            ..snap.clone()
+        };
+        Some(composite_roi(
+            &filtered,
+            self.router.store().pool(),
+            RectU32::new(0, 0, self.canvas_w, self.canvas_h),
+        ))
     }
 
     fn launch_blender_with_bridge(&mut self, blend_path: Option<&str>) {
@@ -24482,26 +24877,24 @@ impl StudioController {
             out_dir.display()
         );
         self.spawn_background_job(label, move || match tl.export_png_sequence(&out_dir) {
-            Ok(n) => BgJobResult {
-                message: format!(
+            Ok(n) => BgJobResult::simple(
+                format!(
                     "{} {n} {} {}",
                     loc.pick("已导出", "Exported"),
                     loc.pick("帧延时摄影至", "timelapse PNG frames to"),
                     out_dir.display()
                 ),
-                refresh_backend: false,
-                refresh_blender: false,
-                adopted_ffmpeg: None,
-            },
-            Err(err) => BgJobResult {
-                message: format!(
+                false,
+                false,
+            ),
+            Err(err) => BgJobResult::simple(
+                format!(
                     "{}: {err}",
                     loc.pick("导出 PNG 帧序列失败", "PNG sequence export failed")
                 ),
-                refresh_backend: false,
-                refresh_blender: false,
-                adopted_ffmpeg: None,
-            },
+                false,
+                false,
+            ),
         });
     }
 
@@ -24519,8 +24912,8 @@ impl StudioController {
         );
         self.spawn_background_job(label, move || {
             match tl.export_mp4_smart(&out_path, target_secs, 30) {
-                Ok(rep) => BgJobResult {
-                    message: format!(
+                Ok(rep) => BgJobResult::simple(
+                    format!(
                         "{} ({dur_label}) -> {} [{}] ({} {}, {:.1} KB)",
                         loc.pick("已导出延时视频", "Exported timelapse"),
                         rep.output_path.display(),
@@ -24529,19 +24922,17 @@ impl StudioController {
                         loc.pick("帧", "frames"),
                         (rep.file_bytes as f64) / 1024.0
                     ),
-                    refresh_backend: true,
-                    refresh_blender: false,
-                    adopted_ffmpeg: None,
-                },
-                Err(err) => BgJobResult {
-                    message: format!(
+                    true,
+                    false,
+                ),
+                Err(err) => BgJobResult::simple(
+                    format!(
                         "{}: {err}",
                         loc.pick("导出延时视频失败", "Timelapse export failed")
                     ),
-                    refresh_backend: false,
-                    refresh_blender: false,
-                    adopted_ffmpeg: None,
-                },
+                    false,
+                    false,
+                ),
             }
         });
     }
@@ -24566,8 +24957,8 @@ impl StudioController {
             .to_owned();
         self.spawn_background_job(label, move || {
             match traj.export_trajectory_mp4_with_options(&out_path, cw, ch, 1024, 15, 30, opts) {
-                Ok(rep) => BgJobResult {
-                    message: format!(
+                Ok(rep) => BgJobResult::simple(
+                    format!(
                         "{} -> {} [{}] ({} {}, {:.1} KB)",
                         loc.pick("已导出逐笔轨迹视频", "Exported trajectory video"),
                         rep.output_path.display(),
@@ -24576,19 +24967,17 @@ impl StudioController {
                         loc.pick("帧", "frames"),
                         (rep.file_bytes as f64) / 1024.0
                     ),
-                    refresh_backend: true,
-                    refresh_blender: false,
-                    adopted_ffmpeg: None,
-                },
-                Err(err) => BgJobResult {
-                    message: format!(
+                    true,
+                    false,
+                ),
+                Err(err) => BgJobResult::simple(
+                    format!(
                         "{}: {err}",
                         loc.pick("导出轨迹视频失败", "Trajectory export failed")
                     ),
-                    refresh_backend: false,
-                    refresh_blender: false,
-                    adopted_ffmpeg: None,
-                },
+                    false,
+                    false,
+                ),
             }
         });
     }
@@ -24627,22 +25016,23 @@ impl StudioController {
                         refresh_backend: true,
                         refresh_blender: false,
                         adopted_ffmpeg,
+                        reveal_path: None,
+                        open_blend_path: None,
                     }
                 }
                 Err(err) => {
                     let _ = std::fs::remove_dir_all(&stage_dir);
-                    BgJobResult {
-                        message: format!(
+                    BgJobResult::simple(
+                        format!(
                             "{}: {err}",
                             loc.pick(
                                 "按需安装 FFmpeg 失败（仍可使用内置视频导出）",
                                 "On-demand FFmpeg install failed (built-in export still works)"
                             )
                         ),
-                        refresh_backend: true,
-                        refresh_blender: false,
-                        adopted_ffmpeg: None,
-                    }
+                        true,
+                        false,
+                    )
                 }
             }
         });
@@ -32824,6 +33214,32 @@ impl StudioController {
                         ..Default::default()
                     },
                 );
+            }
+            PluginControllerEffect::InstallBlenderOnDemand => {
+                if self.blender_install.is_none() {
+                    self.refresh_blender_detection();
+                }
+                if let Some(inst) = self.blender_install.clone() {
+                    if !blender_runtime::is_bridge_extension_up_to_date(&inst.executable) {
+                        self.start_install_blender_bridge_extension();
+                    } else {
+                        self.status_message = format!(
+                            "{}: {} ({})",
+                            self.locale
+                                .pick("已检测到本地 Blender", "Blender already ready"),
+                            inst.executable.display(),
+                            inst.version.as_deref().unwrap_or("LTS")
+                        );
+                    }
+                } else {
+                    self.start_install_blender_on_demand();
+                }
+            }
+            PluginControllerEffect::LaunchBlenderBridge => {
+                self.launch_blender_with_bridge(None);
+            }
+            PluginControllerEffect::RenderBlenderMockup(req) => {
+                self.start_render_blender_mockup(*req);
             }
         }
     }

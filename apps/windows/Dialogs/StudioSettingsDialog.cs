@@ -477,7 +477,7 @@ internal static class StudioSettingsDialog
         void RefreshBlenderDynamic(StudioSnapshot cur, bool force = false)
         {
             var bb = cur.BlenderBridge;
-            string sig = $"{bb.Running}|{bb.Port}|{bb.SyncCount}|{bb.BlenderDetected}|{bb.BlenderVersion}|{bb.ExtensionInstalled}";
+            string sig = $"{bb.Running}|{bb.Port}|{bb.SyncCount}|{bb.BlenderDetected}|{bb.BlenderVersion}|{bb.ExtensionInstalled}|{bb.InstallInProgress}";
             if (!force && sig == lastBlenderSig) return;
             lastBlenderSig = sig;
             blenderDynamicHost.Children.Clear();
@@ -497,17 +497,41 @@ internal static class StudioSettingsDialog
                 FontSize = 12,
                 TextWrapping = TextWrapping.Wrap,
             });
-            var bBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 4, 0, 0) };
-            var srvBtn = new Button { Content = bb.Running ? "停止服务" : "启动桥接服务" };
-            srvBtn.Click += (_, _) => session.ToggleBridgeServer();
-            var detBtn = new Button { Content = "重新检测" };
-            detBtn.Click += (_, _) => session.RefreshBlenderDetection();
-            var launchBtn = new Button { Content = "启动 Blender" };
-            launchBtn.Click += (_, _) => session.LaunchBlenderWithBridge();
-            bBtns.Children.Add(srvBtn);
-            bBtns.Children.Add(detBtn);
-            bBtns.Children.Add(launchBtn);
-            cardStack.Children.Add(bBtns);
+            if (bb.InstallInProgress)
+            {
+                var installRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 4, 0, 0) };
+                installRow.Children.Add(new ProgressBar { Width = 160, IsIndeterminate = true, VerticalAlignment = VerticalAlignment.Center });
+                installRow.Children.Add(new TextBlock { Text = "正在后台下载安装 Blender LTS…", FontSize = 11.5, Opacity = 0.8, VerticalAlignment = VerticalAlignment.Center });
+                cardStack.Children.Add(installRow);
+            }
+            else
+            {
+                var bBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 4, 0, 0) };
+                var srvBtn = new Button { Content = bb.Running ? "停止服务" : "启动桥接服务" };
+                srvBtn.Click += (_, _) => session.ToggleBridgeServer();
+                var detBtn = new Button { Content = "重新检测" };
+                detBtn.Click += (_, _) => session.RefreshBlenderDetection();
+                bBtns.Children.Add(srvBtn);
+                bBtns.Children.Add(detBtn);
+                if (!bb.BlenderDetected)
+                {
+                    var installBtn = new Button { Content = "一键下载安装 Blender LTS" };
+                    if (Application.Current.Resources.TryGetValue("AccentButtonStyle", out object? accentStyleObj) && accentStyleObj is Style accentStyle)
+                        installBtn.Style = accentStyle;
+                    installBtn.Click += (_, _) => session.InstallBlenderOnDemand();
+                    bBtns.Children.Add(installBtn);
+                }
+                else
+                {
+                    var launchBtn = new Button { Content = "启动 Blender" };
+                    launchBtn.Click += (_, _) => session.LaunchBlenderWithBridge();
+                    var extBtn = new Button { Content = bb.ExtensionInstalled ? "更新桥接插件" : "安装桥接插件" };
+                    extBtn.Click += (_, _) => session.InstallBlenderBridgeExtension();
+                    bBtns.Children.Add(launchBtn);
+                    bBtns.Children.Add(extBtn);
+                }
+                cardStack.Children.Add(bBtns);
+            }
             card.Child = cardStack;
             blenderDynamicHost.Children.Add(card);
         }
@@ -889,7 +913,7 @@ internal static class StudioSettingsDialog
         string lastComponentsSig = "";
         void RefreshComponentsDynamic(StudioSnapshot cur, bool force = false)
         {
-            string sig = string.Join("||", cur.Components.Select(c => $"{c.Id}:{c.State}:{c.Version}:{c.ProgressBytes}:{c.TotalBytes}:{c.Error}:{c.CanRollback}:{c.Managed}"));
+            string sig = $"{cur.BlenderBridge.InstallInProgress}||" + string.Join("||", cur.Components.Select(c => $"{c.Id}:{c.State}:{c.Version}:{c.ProgressBytes}:{c.TotalBytes}:{c.Error}:{c.CanRollback}:{c.Managed}"));
             if (!force && sig == lastComponentsSig) return;
             lastComponentsSig = sig;
             componentsDynamicHost.Children.Clear();
@@ -927,7 +951,9 @@ internal static class StudioSettingsDialog
                     cRow.Children.Add(new TextBlock { Text = comp.Error, Opacity = 0.88, FontSize = 11, Foreground = LookupBrush("StudioDangerBrush"), TextWrapping = TextWrapping.Wrap });
 
                 var cBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Margin = new Thickness(0, 2, 0, 0) };
-                if (comp.State == "installing")
+                bool isInstalling = comp.State == "installing"
+                    || (comp.Id == "blender" && cur.BlenderBridge.InstallInProgress);
+                if (isInstalling)
                 {
                     var prog = new ProgressBar { Width = 180, VerticalAlignment = VerticalAlignment.Center };
                     if (comp.ProgressBytes is ulong done && comp.TotalBytes is ulong total && total > 0)
@@ -941,12 +967,23 @@ internal static class StudioSettingsDialog
                         prog.IsIndeterminate = true;
                     }
                     cBtns.Children.Add(prog);
-                    var cancelBtn = new Button { Content = "取消", FontSize = 11.5 };
-                    cancelBtn.Click += (_, _) => session.CancelComponentJob();
-                    cBtns.Children.Add(cancelBtn);
+                    if (comp.State == "installing")
+                    {
+                        var cancelBtn = new Button { Content = "取消", FontSize = 11.5 };
+                        cancelBtn.Click += (_, _) => session.CancelComponentJob();
+                        cBtns.Children.Add(cancelBtn);
+                    }
                 }
                 else
                 {
+                    if (comp.Id == "blender" && comp.State is "not_installed" or "failed")
+                    {
+                        var installLtsBtn = new Button { Content = "一键下载安装 LTS", FontSize = 11.5 };
+                        if (Application.Current.Resources.TryGetValue("AccentButtonStyle", out object? accentStyleObj) && accentStyleObj is Style accentStyle)
+                            installLtsBtn.Style = accentStyle;
+                        installLtsBtn.Click += (_, _) => session.InstallBlenderOnDemand();
+                        cBtns.Children.Add(installLtsBtn);
+                    }
                     var localBtn = new Button { Content = "安装本地包…", FontSize = 11.5 };
                     localBtn.Click += async (_, _) =>
                     {

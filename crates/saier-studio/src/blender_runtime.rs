@@ -7,11 +7,13 @@ use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use saier_storage::sha256_hex;
 use serde::{Deserialize, Serialize};
 
 use crate::prefs::blender_install_dir;
 use crate::updater::{
-    configure_silent_command, download_url_to_path_with_timeout, is_safe_http_url, TargetPlatform,
+    configure_silent_command, download_url_to_path_with_timeout, fetch_url_text, is_safe_http_url,
+    TargetPlatform,
 };
 
 const EMBEDDED_ADDON_FILES: &[(&str, &[u8])] = &[
@@ -35,7 +37,15 @@ const EMBEDDED_ADDON_FILES: &[(&str, &[u8])] = &[
         "saier_studio_bridge/render_passes.py",
         include_bytes!("../../../addons/blender-saier-bridge/render_passes.py"),
     ),
+    (
+        "saier_studio_bridge/mockup_render.py",
+        include_bytes!("../../../addons/blender-saier-bridge/mockup_render.py"),
+    ),
 ];
+
+/// Embedded pure-Python procedural 3D print mockup renderer executed headlessly by Blender.
+pub const EMBEDDED_MOCKUP_SCRIPT: &str =
+    include_str!("../../../addons/blender-saier-bridge/mockup_render.py");
 
 /// Provenance of a detected Blender executable.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -940,27 +950,241 @@ pub fn install_bridge_extension(blender_exe: &Path) -> Result<String, String> {
     ))
 }
 
-/// Official Blender LTS download archive URL for `platform`.
-#[must_use]
-pub fn default_blender_download_url(platform: TargetPlatform) -> Option<&'static str> {
-    match platform {
-        TargetPlatform::MacosArm64 => {
-            Some("https://download.blender.org/release/Blender4.5/blender-4.5.0-macos-arm64.dmg")
+/// Supported desktop platforms for automatic latest Blender LTS resolution and download.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlenderPlatform {
+    MacosArm64,
+    MacosX64,
+    WindowsX64,
+    WindowsArm64,
+    LinuxX64,
+}
+
+impl BlenderPlatform {
+    #[must_use]
+    pub const fn current() -> Option<Self> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            Some(Self::MacosArm64)
         }
-        TargetPlatform::MacosX64 => {
-            Some("https://download.blender.org/release/Blender4.5/blender-4.5.0-macos-x64.dmg")
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            Some(Self::MacosX64)
         }
-        TargetPlatform::WindowsX64 => {
-            Some("https://download.blender.org/release/Blender4.5/blender-4.5.0-windows-x64.zip")
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        {
+            Some(Self::WindowsX64)
         }
-        TargetPlatform::LinuxX64 => {
-            Some("https://download.blender.org/release/Blender4.5/blender-4.5.0-linux-x64.tar.xz")
+        #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+        {
+            Some(Self::WindowsArm64)
         }
-        TargetPlatform::Other => None,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            Some(Self::LinuxX64)
+        }
+        #[cfg(not(any(
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "macos", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "aarch64"),
+            all(target_os = "linux", target_arch = "x86_64"),
+        )))]
+        {
+            None
+        }
+    }
+
+    #[must_use]
+    pub const fn from_target_platform(platform: TargetPlatform) -> Option<Self> {
+        match platform {
+            TargetPlatform::MacosArm64 => Some(Self::MacosArm64),
+            TargetPlatform::MacosX64 => Some(Self::MacosX64),
+            TargetPlatform::WindowsX64 => Some(Self::WindowsX64),
+            TargetPlatform::LinuxX64 => Some(Self::LinuxX64),
+            TargetPlatform::Other => None,
+        }
+    }
+
+    /// Official LTS branch series supported on this platform.
+    /// Intel macOS (`macos-x64`) stays on 4.5 LTS because Blender 5.x requires Apple Silicon.
+    #[must_use]
+    pub const fn lts_series(self) -> &'static str {
+        match self {
+            Self::MacosX64 => "4.5",
+            Self::MacosArm64 | Self::WindowsX64 | Self::WindowsArm64 | Self::LinuxX64 => "5.2",
+        }
+    }
+
+    /// Verified fallback LTS patch version used when mirror directory listings are unreachable.
+    #[must_use]
+    pub const fn fallback_lts_version(self) -> &'static str {
+        match self {
+            Self::MacosX64 => "4.5.18",
+            Self::MacosArm64 | Self::WindowsX64 | Self::WindowsArm64 | Self::LinuxX64 => "5.2.6",
+        }
+    }
+
+    /// Archive filename suffix matching the official Blender release directory layout.
+    #[must_use]
+    pub const fn archive_suffix(self) -> &'static str {
+        match self {
+            Self::MacosArm64 => "-macos-arm64.dmg",
+            Self::MacosX64 => "-macos-x64.dmg",
+            Self::WindowsX64 => "-windows-x64.zip",
+            Self::WindowsArm64 => "-windows-arm64.zip",
+            Self::LinuxX64 => "-linux-x64.tar.xz",
+        }
     }
 }
 
-fn resolve_blender_download_url() -> Result<String, String> {
+/// Official Blender Foundation release mirrors serving direct HTTPS downloads without JS challenges.
+pub const BLENDER_RELEASE_MIRRORS: &[&str] = &[
+    "https://ftp.nluug.nl/pub/graphics/blender/release",
+    "https://mirrors.ocf.berkeley.edu/blender/release",
+    "https://mirrors.aliyun.com/blender/release",
+];
+
+/// Resolved download attempt (direct mirror archive URL + optional SHA-256 manifest URL).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlenderDownloadCandidate {
+    pub version: Option<String>,
+    pub filename: String,
+    pub url: String,
+    pub sha256_url: Option<String>,
+}
+
+/// Parses the highest numeric patch archive matching `blender-<series>.<patch><suffix>` from an HTML index.
+#[must_use]
+pub fn parse_latest_blender_archive_from_index(
+    html: &str,
+    series: &str,
+    suffix: &str,
+) -> Option<(String, String)> {
+    let prefix = format!("blender-{series}.");
+    let mut best: Option<(u32, String, String)> = None;
+    let mut search_start = 0;
+
+    while let Some(rel_idx) = html[search_start..].find(&prefix) {
+        let abs_start = search_start + rel_idx;
+        let after_prefix = &html[abs_start + prefix.len()..];
+        let digit_len = after_prefix
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        search_start = abs_start + prefix.len();
+
+        if digit_len == 0 {
+            continue;
+        }
+        let patch_str = &after_prefix[..digit_len];
+        let rest = &after_prefix[digit_len..];
+        if !rest.starts_with(suffix) {
+            continue;
+        }
+        // Ensure suffix is cleanly delimited (not e.g. `.dmg.sig`).
+        let trailing = &rest[suffix.len()..];
+        if trailing
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'_' || *b == b'-')
+        {
+            continue;
+        }
+        let Ok(patch_num) = patch_str.parse::<u32>() else {
+            continue;
+        };
+        let version = format!("{series}.{patch_str}");
+        let filename = format!("{prefix}{patch_str}{suffix}");
+        if best.as_ref().is_none_or(|(b, _, _)| patch_num > *b) {
+            best = Some((patch_num, version, filename));
+        }
+    }
+
+    best.map(|(_, version, filename)| (version, filename))
+}
+
+/// Parses the lowercase 64-char SHA-256 hex digest for an exact `filename` from a `.sha256` manifest.
+#[must_use]
+pub fn parse_sha256_for_filename(checksum_text: &str, filename: &str) -> Option<String> {
+    for line in checksum_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(digest) = parts.next() else {
+            continue;
+        };
+        let Some(entry_name) = parts.next() else {
+            continue;
+        };
+        let normalized_name = entry_name.strip_prefix('*').unwrap_or(entry_name);
+        if normalized_name == filename
+            && digest.len() == 64
+            && digest.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some(digest.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Official fallback Blender LTS download archive URL for `platform` (includes Windows ARM64).
+#[must_use]
+pub const fn default_blender_download_url_for_platform(platform: BlenderPlatform) -> &'static str {
+    match platform {
+        BlenderPlatform::MacosArm64 => {
+            "https://ftp.nluug.nl/pub/graphics/blender/release/Blender5.2/blender-5.2.6-macos-arm64.dmg"
+        }
+        BlenderPlatform::MacosX64 => {
+            "https://ftp.nluug.nl/pub/graphics/blender/release/Blender4.5/blender-4.5.18-macos-x64.dmg"
+        }
+        BlenderPlatform::WindowsX64 => {
+            "https://ftp.nluug.nl/pub/graphics/blender/release/Blender5.2/blender-5.2.6-windows-x64.zip"
+        }
+        BlenderPlatform::WindowsArm64 => {
+            "https://ftp.nluug.nl/pub/graphics/blender/release/Blender5.2/blender-5.2.6-windows-arm64.zip"
+        }
+        BlenderPlatform::LinuxX64 => {
+            "https://ftp.nluug.nl/pub/graphics/blender/release/Blender5.2/blender-5.2.6-linux-x64.tar.xz"
+        }
+    }
+}
+
+/// Official Blender LTS download archive URL for `platform`.
+#[must_use]
+pub fn default_blender_download_url(platform: TargetPlatform) -> Option<&'static str> {
+    BlenderPlatform::from_target_platform(platform).map(default_blender_download_url_for_platform)
+}
+
+fn active_blender_mirrors() -> Vec<String> {
+    if let Ok(custom_base) = std::env::var("SAIER_BLENDER_MIRROR_BASE") {
+        let trimmed = custom_base.trim().trim_end_matches('/');
+        if !trimmed.is_empty() && is_safe_http_url(trimmed) {
+            return vec![trimmed.to_owned()];
+        }
+    }
+    BLENDER_RELEASE_MIRRORS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
+fn extract_url_filename(url: &str) -> String {
+    url.split('?')
+        .next()
+        .and_then(|s| s.rsplit('/').next())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("blender-package")
+        .to_owned()
+}
+
+/// Dynamically resolves the latest Blender LTS patch archive candidates across official mirrors.
+pub fn resolve_blender_download_candidates(
+    platform: Option<BlenderPlatform>,
+) -> Result<Vec<BlenderDownloadCandidate>, String> {
     if let Ok(custom) = std::env::var("SAIER_BLENDER_DOWNLOAD_URL") {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
@@ -969,12 +1193,68 @@ fn resolve_blender_download_url() -> Result<String, String> {
                     "refused unsafe SAIER_BLENDER_DOWNLOAD_URL: {trimmed}"
                 ));
             }
-            return Ok(trimmed.to_owned());
+            return Ok(vec![BlenderDownloadCandidate {
+                version: None,
+                filename: extract_url_filename(trimmed),
+                url: trimmed.to_owned(),
+                sha256_url: None,
+            }]);
         }
     }
-    default_blender_download_url(TargetPlatform::current())
-        .map(str::to_owned)
-        .ok_or_else(|| "unsupported OS/architecture for automatic Blender download".to_owned())
+
+    let plat = platform
+        .ok_or_else(|| "unsupported OS/architecture for automatic Blender download".to_owned())?;
+    let series = plat.lts_series();
+    let suffix = plat.archive_suffix();
+    let mirrors = active_blender_mirrors();
+
+    let mut discovered: Option<(String, String)> = None;
+    for base in &mirrors {
+        let index_url = format!("{base}/Blender{series}/");
+        if let Ok(html) = fetch_url_text(&index_url) {
+            if let Some(found) = parse_latest_blender_archive_from_index(&html, series, suffix) {
+                discovered = Some(found);
+                break;
+            }
+        }
+    }
+
+    let (version, filename) = discovered.unwrap_or_else(|| {
+        let v = plat.fallback_lts_version().to_owned();
+        let f = format!("blender-{v}{suffix}");
+        (v, f)
+    });
+
+    Ok(mirrors
+        .into_iter()
+        .map(|base| BlenderDownloadCandidate {
+            version: Some(version.clone()),
+            filename: filename.clone(),
+            url: format!("{base}/Blender{series}/{filename}"),
+            sha256_url: Some(format!("{base}/Blender{series}/blender-{version}.sha256")),
+        })
+        .collect())
+}
+
+fn cleanup_stale_blender_extract_dirs(install_root: &Path) {
+    let Ok(entries) = fs::read_dir(install_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("downloads") {
+            continue;
+        }
+        if name.to_ascii_lowercase().starts_with("blender-") {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -995,33 +1275,66 @@ impl Drop for DmgMountGuard {
     }
 }
 
-/// Downloads and installs Blender locally into `app_data_dir()/blender/` without admin privileges,
-/// then installs the bundled `saier_studio_bridge` extension.
+/// Downloads and installs the latest Blender LTS for the current platform into
+/// `app_data_dir()/blender/` without admin privileges (with multi-mirror fallback and SHA-256
+/// verification), then installs the bundled `saier_studio_bridge` extension.
 pub fn install_blender_on_demand() -> Result<BlenderInstallation, String> {
-    let url = resolve_blender_download_url()?;
+    let candidates = resolve_blender_download_candidates(BlenderPlatform::current())?;
     let install_root = blender_install_dir();
     let downloads_dir = install_root.join("downloads");
     fs::create_dir_all(&downloads_dir).map_err(|e| format!("create downloads dir failed: {e}"))?;
 
-    let filename = url
-        .split('?')
-        .next()
-        .and_then(|s| s.rsplit('/').next())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("blender-package");
-    let archive_path = downloads_dir.join(filename);
-    let part_path = downloads_dir.join(format!("{filename}.part"));
-    let _ = fs::remove_file(&part_path);
+    let mut last_err = String::from("no Blender download mirrors available");
+    let mut downloaded: Option<(String, PathBuf)> = None;
 
-    if let Err(err) = download_url_to_path_with_timeout(&url, &part_path, 900) {
+    for candidate in &candidates {
+        let archive_path = downloads_dir.join(&candidate.filename);
+        let part_path = downloads_dir.join(format!("{}.part", candidate.filename));
         let _ = fs::remove_file(&part_path);
-        return Err(format!("download Blender failed: {err}"));
+
+        if let Err(err) = download_url_to_path_with_timeout(&candidate.url, &part_path, 900) {
+            let _ = fs::remove_file(&part_path);
+            last_err = format!("{} ({err})", candidate.url);
+            continue;
+        }
+
+        if let Some(sha_url) = &candidate.sha256_url {
+            if let Ok(checksum_text) = fetch_url_text(sha_url) {
+                if let Some(expected_sha) =
+                    parse_sha256_for_filename(&checksum_text, &candidate.filename)
+                {
+                    let bytes = match fs::read(&part_path) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            let _ = fs::remove_file(&part_path);
+                            last_err = format!("read downloaded archive failed: {e}");
+                            continue;
+                        }
+                    };
+                    let actual_sha = sha256_hex(&bytes);
+                    if actual_sha != expected_sha {
+                        let _ = fs::remove_file(&part_path);
+                        last_err = format!(
+                            "SHA-256 mismatch for {} from {} (expected {expected_sha}, got {actual_sha})",
+                            candidate.filename, candidate.url
+                        );
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if archive_path.exists() {
+            let _ = fs::remove_file(&archive_path);
+        }
+        fs::rename(&part_path, &archive_path)
+            .map_err(|e| format!("finalize downloaded Blender archive failed: {e}"))?;
+        downloaded = Some((candidate.filename.clone(), archive_path));
+        break;
     }
-    if archive_path.exists() {
-        let _ = fs::remove_file(&archive_path);
-    }
-    fs::rename(&part_path, &archive_path)
-        .map_err(|e| format!("finalize downloaded Blender archive failed: {e}"))?;
+
+    let (filename, archive_path) =
+        downloaded.ok_or_else(|| format!("download Blender failed: {last_err}"))?;
 
     let lower = filename.to_ascii_lowercase();
     if lower.ends_with(".dmg") {
@@ -1072,6 +1385,7 @@ pub fn install_blender_on_demand() -> Result<BlenderInstallation, String> {
             return Err(".dmg installer is only supported on macOS".to_owned());
         }
     } else if lower.ends_with(".zip") {
+        cleanup_stale_blender_extract_dirs(&install_root);
         #[cfg(target_os = "windows")]
         {
             let mut ps = Command::new("powershell");
@@ -1107,6 +1421,7 @@ pub fn install_blender_on_demand() -> Result<BlenderInstallation, String> {
             }
         }
     } else if lower.ends_with(".tar.xz") || lower.ends_with(".tar.gz") {
+        cleanup_stale_blender_extract_dirs(&install_root);
         let mut cmd = Command::new("tar");
         configure_silent_command(&mut cmd);
         let flag = if lower.ends_with(".tar.xz") {
@@ -1219,6 +1534,322 @@ bpy.app.timers.register(_saier_bootstrap, first_interval=0.45)
         .spawn()
         .map_err(|e| format!("failed to launch Blender: {e}"))?;
     Ok(())
+}
+
+/// Supported procedural 3D print mockup templates rendered headlessly by Blender.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlenderMockupTemplate {
+    #[default]
+    FoldedCard,
+    DoubleSidedCard,
+    AcrylicStand,
+}
+
+impl BlenderMockupTemplate {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FoldedCard => "folded_card",
+            Self::DoubleSidedCard => "double_sided_card",
+            Self::AcrylicStand => "acrylic_stand",
+        }
+    }
+
+    #[must_use]
+    pub fn from_wire(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "double_sided_card" | "card" => Self::DoubleSidedCard,
+            "acrylic_stand" | "acrylic" => Self::AcrylicStand,
+            _ => Self::FoldedCard,
+        }
+    }
+}
+
+/// Output artifact produced by the headless Blender mockup renderer.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlenderMockupOutputMode {
+    #[default]
+    TurntableMp4,
+    PreviewPng,
+    Usdz3d,
+    OpenBlender,
+}
+
+impl BlenderMockupOutputMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TurntableMp4 => "turntable_mp4",
+            Self::PreviewPng => "preview_png",
+            Self::Usdz3d => "usdz_3d",
+            Self::OpenBlender => "open_blender",
+        }
+    }
+
+    #[must_use]
+    pub const fn file_extension(self) -> &'static str {
+        match self {
+            Self::TurntableMp4 => "mp4",
+            Self::PreviewPng => "png",
+            Self::Usdz3d => "usdz",
+            Self::OpenBlender => "blend",
+        }
+    }
+
+    #[must_use]
+    pub fn from_wire(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "preview_png" | "png" => Self::PreviewPng,
+            "usdz_3d" | "usdz" => Self::Usdz3d,
+            "open_blender" | "blend" => Self::OpenBlender,
+            _ => Self::TurntableMp4,
+        }
+    }
+}
+
+/// Metallic foil finish applied to masked regions in the Blender PBR shader.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlenderMockupFoilFinish {
+    #[default]
+    Gold,
+    Silver,
+    RoseGold,
+    Holographic,
+}
+
+impl BlenderMockupFoilFinish {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gold => "gold",
+            Self::Silver => "silver",
+            Self::RoseGold => "rose_gold",
+            Self::Holographic => "holographic",
+        }
+    }
+
+    #[must_use]
+    pub fn from_wire(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "silver" => Self::Silver,
+            "rose_gold" | "rosegold" => Self::RoseGold,
+            "holographic" | "holo" => Self::Holographic,
+            _ => Self::Gold,
+        }
+    }
+}
+
+/// Target surface(s) for generic foil/UV mask layers when not explicitly front/back named.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlenderMockupFoilSide {
+    #[default]
+    Auto,
+    Front,
+    Back,
+    Both,
+}
+
+impl BlenderMockupFoilSide {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Front => "front",
+            Self::Back => "back",
+            Self::Both => "both",
+        }
+    }
+
+    #[must_use]
+    pub fn from_wire(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "front" => Self::Front,
+            "back" => Self::Back,
+            "both" => Self::Both,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Paper stock PBR preset controlling base roughness, paper bump, and clearcoat.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlenderMockupPaperStock {
+    #[default]
+    MatteArt,
+    TexturedCotton,
+    GlossyCoated,
+}
+
+impl BlenderMockupPaperStock {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MatteArt => "matte_art",
+            Self::TexturedCotton => "textured_cotton",
+            Self::GlossyCoated => "glossy_coated",
+        }
+    }
+
+    #[must_use]
+    pub fn from_wire(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "textured_cotton" | "cotton" => Self::TexturedCotton,
+            "glossy_coated" | "glossy" => Self::GlossyCoated,
+            _ => Self::MatteArt,
+        }
+    }
+}
+
+/// Serialized job config passed to `mockup_render.py -- --config <job.json>`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BlenderMockupJobConfig {
+    pub template: BlenderMockupTemplate,
+    pub output_mode: BlenderMockupOutputMode,
+    pub output_path: PathBuf,
+    pub front_color: PathBuf,
+    pub back_color: Option<PathBuf>,
+    pub front_foil_mask: Option<PathBuf>,
+    pub back_foil_mask: Option<PathBuf>,
+    pub front_uv_mask: Option<PathBuf>,
+    pub back_uv_mask: Option<PathBuf>,
+    pub aspect_ratio: f32,
+    pub foil_finish: BlenderMockupFoilFinish,
+    pub paper_stock: BlenderMockupPaperStock,
+    pub fold_angle_deg: f32,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub duration_sec: f32,
+}
+
+/// Returns a timestamped output path under `<app_data_dir>/exports/mockups/`.
+#[must_use]
+pub fn default_mockup_output_path(
+    template: BlenderMockupTemplate,
+    mode: BlenderMockupOutputMode,
+) -> PathBuf {
+    static MOCKUP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = MOCKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    crate::prefs::app_data_dir()
+        .join("exports")
+        .join("mockups")
+        .join(format!(
+            "saier-mockup-{}-{ts}-{seq}.{}",
+            template.as_str(),
+            mode.file_extension()
+        ))
+}
+
+fn truncate_log_tail(bytes: &[u8], max_chars: usize) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_owned()
+    } else {
+        let start = trimmed
+            .char_indices()
+            .rev()
+            .nth(max_chars.saturating_sub(1))
+            .map_or(0, |(idx, _)| idx);
+        format!("…{}", &trimmed[start..])
+    }
+}
+
+/// Executes the embedded procedural 3D mockup renderer headlessly in Blender.
+pub fn run_blender_mockup_render(
+    blender_exe: &Path,
+    config: &BlenderMockupJobConfig,
+) -> Result<PathBuf, String> {
+    if !blender_exe.is_file() {
+        return Err(format!(
+            "Blender executable not found: {}",
+            blender_exe.display()
+        ));
+    }
+    if !config.front_color.is_file() {
+        return Err(format!(
+            "Mockup front texture not found: {}",
+            config.front_color.display()
+        ));
+    }
+    if let Some(parent) = config.output_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create mockup output dir failed: {e}"))?;
+    }
+
+    static JOB_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let work_dir = std::env::temp_dir().join(format!(
+        "saier-mockup-job-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&work_dir).map_err(|e| format!("create mockup scratch dir failed: {e}"))?;
+
+    struct ScratchGuard(PathBuf);
+    impl Drop for ScratchGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = ScratchGuard(work_dir.clone());
+
+    let script_path = work_dir.join("mockup_render.py");
+    let config_path = work_dir.join("job.json");
+    fs::write(&script_path, EMBEDDED_MOCKUP_SCRIPT.as_bytes())
+        .map_err(|e| format!("write mockup_render.py failed: {e}"))?;
+    let json = serde_json::to_vec_pretty(config)
+        .map_err(|e| format!("serialize mockup job config failed: {e}"))?;
+    fs::write(&config_path, json).map_err(|e| format!("write mockup job.json failed: {e}"))?;
+
+    let mut cmd = Command::new(blender_exe);
+    configure_silent_command(&mut cmd);
+    let output: Output = cmd
+        .args(["--background", "--factory-startup", "--python"])
+        .arg(&script_path)
+        .args(["--", "--config"])
+        .arg(&config_path)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("failed to execute Blender mockup renderer: {e}"))?;
+
+    if !output.status.success() {
+        let stderr_tail = truncate_log_tail(&output.stderr, 800);
+        let stdout_tail = truncate_log_tail(&output.stdout, 400);
+        let detail = if !stderr_tail.is_empty() {
+            stderr_tail
+        } else {
+            stdout_tail
+        };
+        return Err(format!(
+            "Blender mockup render exited with {}: {detail}",
+            output.status
+        ));
+    }
+
+    let meta = fs::metadata(&config.output_path).map_err(|e| {
+        format!(
+            "Blender finished but output file is missing ({}): {e}",
+            config.output_path.display()
+        )
+    })?;
+    if meta.len() == 0 {
+        return Err(format!(
+            "Blender produced an empty output file: {}",
+            config.output_path.display()
+        ));
+    }
+
+    Ok(config.output_path.clone())
 }
 
 #[cfg(test)]
@@ -1418,5 +2049,156 @@ mod tests {
             !alive,
             "timed-out probe must terminate descendant processes in the probe process group"
         );
+    }
+
+    #[test]
+    fn mockup_job_config_serializes_expected_fields() {
+        let cfg = BlenderMockupJobConfig {
+            template: BlenderMockupTemplate::FoldedCard,
+            output_mode: BlenderMockupOutputMode::TurntableMp4,
+            output_path: PathBuf::from("/tmp/out.mp4"),
+            front_color: PathBuf::from("/tmp/front.png"),
+            back_color: Some(PathBuf::from("/tmp/back.png")),
+            front_foil_mask: None,
+            back_foil_mask: Some(PathBuf::from("/tmp/foil.png")),
+            front_uv_mask: None,
+            back_uv_mask: None,
+            aspect_ratio: 1.333,
+            foil_finish: BlenderMockupFoilFinish::RoseGold,
+            paper_stock: BlenderMockupPaperStock::TexturedCotton,
+            fold_angle_deg: 28.0,
+            width: 960,
+            height: 720,
+            fps: 24,
+            duration_sec: 7.0,
+        };
+        let v = serde_json::to_value(&cfg).expect("serialize");
+        assert_eq!(v["template"], "folded_card");
+        assert_eq!(v["output_mode"], "turntable_mp4");
+        assert_eq!(v["foil_finish"], "rose_gold");
+        assert_eq!(v["paper_stock"], "textured_cotton");
+        assert_eq!(BlenderMockupOutputMode::Usdz3d.file_extension(), "usdz");
+        assert!(EMBEDDED_MOCKUP_SCRIPT.contains("SAIER_MOCKUP_OK"));
+    }
+
+    #[test]
+    fn run_blender_mockup_render_rejects_missing_executable() {
+        let cfg = BlenderMockupJobConfig {
+            template: BlenderMockupTemplate::DoubleSidedCard,
+            output_mode: BlenderMockupOutputMode::PreviewPng,
+            output_path: std::env::temp_dir().join("saier_should_not_exist.png"),
+            front_color: PathBuf::from("/tmp/missing_front.png"),
+            back_color: None,
+            front_foil_mask: None,
+            back_foil_mask: None,
+            front_uv_mask: None,
+            back_uv_mask: None,
+            aspect_ratio: 1.0,
+            foil_finish: BlenderMockupFoilFinish::Gold,
+            paper_stock: BlenderMockupPaperStock::MatteArt,
+            fold_angle_deg: 0.0,
+            width: 640,
+            height: 640,
+            fps: 24,
+            duration_sec: 4.0,
+        };
+        let err = run_blender_mockup_render(Path::new("/nonexistent/blender-bin"), &cfg)
+            .expect_err("must fail for missing binary");
+        assert!(err.contains("Blender executable not found"));
+    }
+
+    #[test]
+    fn parse_latest_blender_archive_picks_numeric_highest_patch_per_platform() {
+        let html_52 = r#"
+            <a href="blender-5.2.0-macos-arm64.dmg">blender-5.2.0-macos-arm64.dmg</a>
+            <a href="blender-5.2.6-macos-arm64.dmg">blender-5.2.6-macos-arm64.dmg</a>
+            <a href="blender-5.2.10-macos-arm64.dmg">blender-5.2.10-macos-arm64.dmg</a>
+            <a href="blender-5.2.12-macos-arm64.dmg.sig">sig</a>
+            <a href="blender-5.2.6-windows-arm64.zip">win-arm</a>
+            <a href="blender-5.3.0-macos-arm64.dmg">non-lts</a>
+        "#;
+        assert_eq!(
+            parse_latest_blender_archive_from_index(html_52, "5.2", "-macos-arm64.dmg"),
+            Some((
+                "5.2.10".to_owned(),
+                "blender-5.2.10-macos-arm64.dmg".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_latest_blender_archive_from_index(html_52, "5.2", "-windows-arm64.zip"),
+            Some((
+                "5.2.6".to_owned(),
+                "blender-5.2.6-windows-arm64.zip".to_owned()
+            ))
+        );
+
+        let html_45 = r#"
+            <a href="blender-4.5.14-macos-x64.dmg">4.5.14</a>
+            <a href="blender-4.5.18-macos-x64.dmg">4.5.18</a>
+            <a href="blender-4.5.2-macos-x64.dmg">4.5.2</a>
+        "#;
+        assert_eq!(
+            parse_latest_blender_archive_from_index(html_45, "4.5", "-macos-x64.dmg"),
+            Some((
+                "4.5.18".to_owned(),
+                "blender-4.5.18-macos-x64.dmg".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_latest_blender_archive_from_index(html_52, "5.2", "-macos-x64.dmg"),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_sha256_for_filename_matches_exact_entry_and_validates_hex() {
+        let valid_a = "443a85db32d012141f7420a656f6eea6199a93e29fa32d306de087bb4b48abde";
+        let valid_b = "005457c5228eb777adadc3587a8d8eef864cac730b92001f6cffd1918c1f033e";
+        let text = format!(
+            "{valid_a}  blender-5.2.6-macos-arm64.dmg\n\
+             {valid_b} *blender-5.2.6-windows-x64.zip\n\
+             not-a-hash  blender-5.2.6-linux-x64.tar.xz\n"
+        );
+        assert_eq!(
+            parse_sha256_for_filename(&text, "blender-5.2.6-macos-arm64.dmg"),
+            Some(valid_a.to_owned())
+        );
+        assert_eq!(
+            parse_sha256_for_filename(&text, "blender-5.2.6-windows-x64.zip"),
+            Some(valid_b.to_owned())
+        );
+        assert_eq!(
+            parse_sha256_for_filename(&text, "blender-5.2.6-linux-x64.tar.xz"),
+            None
+        );
+        assert_eq!(
+            parse_sha256_for_filename(&text, "blender-5.2.6-macos-arm64.dmg.sig"),
+            None
+        );
+    }
+
+    #[test]
+    fn per_platform_lts_fallback_urls_select_right_series() {
+        for plat in [
+            BlenderPlatform::MacosArm64,
+            BlenderPlatform::WindowsX64,
+            BlenderPlatform::WindowsArm64,
+            BlenderPlatform::LinuxX64,
+        ] {
+            let url = default_blender_download_url_for_platform(plat);
+            assert!(is_safe_http_url(url));
+            assert!(
+                url.contains("/Blender5.2/"),
+                "expected 5.2 LTS for {plat:?}: {url}"
+            );
+            assert!(url.ends_with(plat.archive_suffix()));
+        }
+        let intel_url = default_blender_download_url_for_platform(BlenderPlatform::MacosX64);
+        assert!(is_safe_http_url(intel_url));
+        assert!(
+            intel_url.contains("/Blender4.5/"),
+            "Intel macOS must target 4.5 LTS: {intel_url}"
+        );
+        assert!(intel_url.ends_with("-macos-x64.dmg"));
     }
 }

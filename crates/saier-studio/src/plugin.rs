@@ -20,6 +20,10 @@ use saier_storage::sha256_hex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::blender_runtime::{
+    BlenderMockupFoilFinish, BlenderMockupFoilSide, BlenderMockupOutputMode,
+    BlenderMockupPaperStock, BlenderMockupTemplate,
+};
 use crate::filters::{
     apply_brightness_contrast, apply_chromatic_aberration, apply_drop_shadow, apply_film_grain,
     apply_gaussian_blur, apply_gradient_map, apply_halftone_dots, apply_hue_saturation,
@@ -35,10 +39,11 @@ pub const MAX_EXT_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_EXT_TEXTURE_DIM: u32 = 2048;
 pub const MAX_EXT_TEXTURE_PIXELS_BYTES: usize = 8 * 1024 * 1024;
 
-pub const BUILTIN_PLUGIN_IDS: [&str; 3] = [
+pub const BUILTIN_PLUGIN_IDS: [&str; 4] = [
     "sai2_line_extract",
     "saier_studio_pack",
     "saier_workflow_macros",
+    "saier_print_mockup",
 ];
 
 static INSTALL_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -107,6 +112,20 @@ impl BrushPackPresetRequest {
     }
 }
 
+/// Declarative request staged by the built-in 3D print mockup plugin for headless Blender rendering.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BlenderMockupRenderRequest {
+    pub template: BlenderMockupTemplate,
+    pub output_mode: BlenderMockupOutputMode,
+    pub foil_finish: BlenderMockupFoilFinish,
+    pub foil_side: BlenderMockupFoilSide,
+    pub paper_stock: BlenderMockupPaperStock,
+    pub fold_angle_deg: f32,
+    pub resolution_long_edge: u32,
+    pub duration_sec: f32,
+    pub auto_install_blender: bool,
+}
+
 /// Controller-level side effects staged by a plugin and applied only *after* document commits succeed.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PluginControllerEffect {
@@ -122,6 +141,9 @@ pub enum PluginControllerEffect {
         scale: f32,
         strength: f32,
     },
+    InstallBlenderOnDemand,
+    LaunchBlenderBridge,
+    RenderBlenderMockup(Box<BlenderMockupRenderRequest>),
 }
 
 /// Capability class declared by a [`StudioPlugin`] manifest.
@@ -1943,6 +1965,7 @@ fn register_builtin_plugins_with_disabled(
         Box::new(Sai2LineExtractPlugin),
         Box::new(SaierStudioPackPlugin),
         Box::new(SaierWorkflowMacrosPlugin),
+        Box::new(SaierPrintMockupPlugin),
     ];
     for plugin in builtins {
         let id = plugin.manifest().id;
@@ -4055,6 +4078,432 @@ impl StudioPlugin for SaierWorkflowMacrosPlugin {
     }
 }
 
+struct SaierPrintMockupPlugin;
+
+impl StudioPlugin for SaierPrintMockupPlugin {
+    fn manifest(&self) -> PluginManifest {
+        PluginManifest {
+            id: "saier_print_mockup".to_owned(),
+            name: "3D 印刷样机与烫金预览 (Blender)".to_owned(),
+            version: "1.0.0".to_owned(),
+            author: "Saier Built-in".to_owned(),
+            description: "通过本地 Blender 后台渲染对折纸页、双面小卡与亚克力立牌 3D 样机（支持烫金/烫银/镭射与局部 UV，零主包体积膨胀）".to_owned(),
+            capabilities: vec![PluginCapability::CommandMacro],
+            actions: vec![
+                PluginActionSpec {
+                    id: "setup_print_mockup_stack".to_owned(),
+                    label: "一键建立正反面+烫金层组".to_owned(),
+                    description: "在单步撤销内创建「正面画面」「背面画面(默认隐藏)」「烫金工艺」「局部UV亮膜」四个标准样机图层".to_owned(),
+                    category: Some("macro".to_owned()),
+                    params: vec![
+                        PluginParamSpec {
+                            id: "template".to_owned(),
+                            label: "样机模板".to_owned(),
+                            description: "目标 3D 实物样机类型".to_owned(),
+                            kind: PluginParamKind::Enum,
+                            min: None,
+                            max: None,
+                            step: None,
+                            unit: None,
+                            options: vec![
+                                PluginEnumOption {
+                                    value: "folded_card".to_owned(),
+                                    label: "双面对折折页".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "double_sided_card".to_owned(),
+                                    label: "双面明信片/小卡".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "acrylic_stand".to_owned(),
+                                    label: "亚克力立牌".to_owned(),
+                                },
+                            ],
+                            default_value: json!("folded_card"),
+                        },
+                        PluginParamSpec {
+                            id: "foil_finish".to_owned(),
+                            label: "默认烫金工艺".to_owned(),
+                            description: "预期的金属箔工艺参考".to_owned(),
+                            kind: PluginParamKind::Enum,
+                            min: None,
+                            max: None,
+                            step: None,
+                            unit: None,
+                            options: vec![
+                                PluginEnumOption {
+                                    value: "gold".to_owned(),
+                                    label: "烫金 (Gold)".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "silver".to_owned(),
+                                    label: "烫银 (Silver)".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "rose_gold".to_owned(),
+                                    label: "玫瑰金 (Rose Gold)".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "holographic".to_owned(),
+                                    label: "镭射幻彩 (Holographic)".to_owned(),
+                                },
+                            ],
+                            default_value: json!("gold"),
+                        },
+                    ],
+                },
+                PluginActionSpec {
+                    id: "render_blender_mockup".to_owned(),
+                    label: "Blender 渲染 3D 样机".to_owned(),
+                    description: "导出当前画布正反面与烫金/UV 遮罩，调用本地 Blender 后台渲染静帧、旋转 MP4、USDZ 3D 或打开 .blend".to_owned(),
+                    category: Some("render".to_owned()),
+                    params: vec![
+                        PluginParamSpec {
+                            id: "template".to_owned(),
+                            label: "样机模板".to_owned(),
+                            description: "选择 3D 实物样机几何体".to_owned(),
+                            kind: PluginParamKind::Enum,
+                            min: None,
+                            max: None,
+                            step: None,
+                            unit: None,
+                            options: vec![
+                                PluginEnumOption {
+                                    value: "folded_card".to_owned(),
+                                    label: "双面对折折页".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "double_sided_card".to_owned(),
+                                    label: "双面明信片/小卡".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "acrylic_stand".to_owned(),
+                                    label: "亚克力立牌".to_owned(),
+                                },
+                            ],
+                            default_value: json!("folded_card"),
+                        },
+                        PluginParamSpec {
+                            id: "output_mode".to_owned(),
+                            label: "输出形式".to_owned(),
+                            description: "旋转展示视频、高清静帧预览、Quick Look USDZ 或在 Blender 中编辑".to_owned(),
+                            kind: PluginParamKind::Enum,
+                            min: None,
+                            max: None,
+                            step: None,
+                            unit: None,
+                            options: vec![
+                                PluginEnumOption {
+                                    value: "turntable_mp4".to_owned(),
+                                    label: "翻面旋转展示视频 (.mp4)".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "preview_png".to_owned(),
+                                    label: "高清静帧预览 (.png)".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "usdz_3d".to_owned(),
+                                    label: "交互 3D 模型 (.usdz)".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "open_blender".to_owned(),
+                                    label: "生成并在 Blender 中打开 (.blend)".to_owned(),
+                                },
+                            ],
+                            default_value: json!("turntable_mp4"),
+                        },
+                        PluginParamSpec {
+                            id: "foil_finish".to_owned(),
+                            label: "金属烫印工艺".to_owned(),
+                            description: "驱动烫金工艺层 Alpha 区域的 PBR 金属材质".to_owned(),
+                            kind: PluginParamKind::Enum,
+                            min: None,
+                            max: None,
+                            step: None,
+                            unit: None,
+                            options: vec![
+                                PluginEnumOption {
+                                    value: "gold".to_owned(),
+                                    label: "烫金 (Gold)".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "silver".to_owned(),
+                                    label: "烫银 (Silver)".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "rose_gold".to_owned(),
+                                    label: "玫瑰金 (Rose Gold)".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "holographic".to_owned(),
+                                    label: "镭射幻彩 (Holographic)".to_owned(),
+                                },
+                            ],
+                            default_value: json!("gold"),
+                        },
+                        PluginParamSpec {
+                            id: "foil_side".to_owned(),
+                            label: "通用烫金层归属面".to_owned(),
+                            description: "当烫金层未显式命名为正面/背面时应用的表面".to_owned(),
+                            kind: PluginParamKind::Enum,
+                            min: None,
+                            max: None,
+                            step: None,
+                            unit: None,
+                            options: vec![
+                                PluginEnumOption {
+                                    value: "auto".to_owned(),
+                                    label: "自动识别".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "front".to_owned(),
+                                    label: "仅正面".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "back".to_owned(),
+                                    label: "仅背面".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "both".to_owned(),
+                                    label: "正反双面".to_owned(),
+                                },
+                            ],
+                            default_value: json!("auto"),
+                        },
+                        PluginParamSpec {
+                            id: "paper_stock".to_owned(),
+                            label: "纸张材质".to_owned(),
+                            description: "影响底纸粗糙度、颗粒凹凸与清漆反光".to_owned(),
+                            kind: PluginParamKind::Enum,
+                            min: None,
+                            max: None,
+                            step: None,
+                            unit: None,
+                            options: vec![
+                                PluginEnumOption {
+                                    value: "matte_art".to_owned(),
+                                    label: "哑粉艺术纸".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "textured_cotton".to_owned(),
+                                    label: "棉纹特种纸".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "glossy_coated".to_owned(),
+                                    label: "光面铜版纸".to_owned(),
+                                },
+                            ],
+                            default_value: json!("matte_art"),
+                        },
+                        PluginParamSpec {
+                            id: "fold_angle_deg".to_owned(),
+                            label: "折页角度".to_owned(),
+                            description: "仅对双面对折折页生效（0° 为平铺）".to_owned(),
+                            kind: PluginParamKind::Number,
+                            min: Some(0.0),
+                            max: Some(120.0),
+                            step: Some(2.0),
+                            unit: Some("°".to_owned()),
+                            options: Vec::new(),
+                            default_value: json!(24.0),
+                        },
+                        PluginParamSpec {
+                            id: "resolution".to_owned(),
+                            label: "输出长边分辨率".to_owned(),
+                            description: "渲染图像/视频长边像素（越高耗时越长）".to_owned(),
+                            kind: PluginParamKind::Int,
+                            min: Some(480.0),
+                            max: Some(1920.0),
+                            step: Some(120.0),
+                            unit: Some("px".to_owned()),
+                            options: Vec::new(),
+                            default_value: json!(960),
+                        },
+                        PluginParamSpec {
+                            id: "duration_sec".to_owned(),
+                            label: "视频时长".to_owned(),
+                            description: "旋转展示 MP4 时长（秒）".to_owned(),
+                            kind: PluginParamKind::Number,
+                            min: Some(2.0),
+                            max: Some(12.0),
+                            step: Some(0.5),
+                            unit: Some("s".to_owned()),
+                            options: Vec::new(),
+                            default_value: json!(7.0),
+                        },
+                        PluginParamSpec {
+                            id: "auto_install_blender".to_owned(),
+                            label: "缺少 Blender 时自动下载安装 LTS".to_owned(),
+                            description: "开启后若本地未检测到 Blender，将自动按需下载独立版 LTS 并继续渲染".to_owned(),
+                            kind: PluginParamKind::Bool,
+                            min: None,
+                            max: None,
+                            step: None,
+                            unit: None,
+                            options: Vec::new(),
+                            default_value: json!(true),
+                        },
+                    ],
+                },
+                PluginActionSpec {
+                    id: "install_blender_lts".to_owned(),
+                    label: "一键下载安装 Blender LTS".to_owned(),
+                    description: "按需下载独立版 Blender LTS 到应用目录（无需管理员权限），并自动安装 Saier 桥接扩展".to_owned(),
+                    category: Some("setup".to_owned()),
+                    params: Vec::new(),
+                },
+                PluginActionSpec {
+                    id: "open_blender_bridge".to_owned(),
+                    label: "启动 Blender 实时联动".to_owned(),
+                    description: "拉起本地 Blender 并自动连接当前 Saier 画布桥接服务".to_owned(),
+                    category: Some("bridge".to_owned()),
+                    params: Vec::new(),
+                },
+            ],
+        }
+    }
+
+    fn execute_with_params(
+        &self,
+        action_id: &str,
+        params: &Value,
+        host: &mut PluginHost<'_>,
+    ) -> Result<String, String> {
+        let specs = self
+            .manifest()
+            .actions
+            .into_iter()
+            .find(|a| a.id == action_id)
+            .map(|a| a.params)
+            .unwrap_or_default();
+        let resolved = merge_and_clamp_params(&specs, params);
+
+        match action_id {
+            "setup_print_mockup_stack" => host.execute_command_macro(
+                "宏: 建立印刷样机正反面与工艺层组",
+                &[
+                    ResolvedMacroStep::CreateRasterLayer {
+                        name: "正面画面 (Mockup Front)".to_owned(),
+                        blend_mode: BlendMode::Normal,
+                        opacity: 1.0,
+                        clipping_mask: false,
+                        lock_alpha: false,
+                        visible: true,
+                        above_active: true,
+                    },
+                    ResolvedMacroStep::CreateRasterLayer {
+                        name: "背面画面 (Mockup Back)".to_owned(),
+                        blend_mode: BlendMode::Normal,
+                        opacity: 1.0,
+                        clipping_mask: false,
+                        lock_alpha: false,
+                        visible: false,
+                        above_active: true,
+                    },
+                    ResolvedMacroStep::CreateRasterLayer {
+                        name: "烫金工艺 (Foil Mask)".to_owned(),
+                        blend_mode: BlendMode::Normal,
+                        opacity: 1.0,
+                        clipping_mask: false,
+                        lock_alpha: false,
+                        visible: true,
+                        above_active: true,
+                    },
+                    ResolvedMacroStep::CreateRasterLayer {
+                        name: "局部UV亮膜 (Spot UV Mask)".to_owned(),
+                        blend_mode: BlendMode::Normal,
+                        opacity: 1.0,
+                        clipping_mask: false,
+                        lock_alpha: false,
+                        visible: true,
+                        above_active: true,
+                    },
+                    ResolvedMacroStep::SelectTool("pen".to_owned()),
+                ],
+            ),
+            "render_blender_mockup" => {
+                let template = BlenderMockupTemplate::from_wire(
+                    resolved
+                        .get("template")
+                        .and_then(Value::as_str)
+                        .unwrap_or("folded_card"),
+                );
+                let output_mode = BlenderMockupOutputMode::from_wire(
+                    resolved
+                        .get("output_mode")
+                        .and_then(Value::as_str)
+                        .unwrap_or("turntable_mp4"),
+                );
+                let foil_finish = BlenderMockupFoilFinish::from_wire(
+                    resolved
+                        .get("foil_finish")
+                        .and_then(Value::as_str)
+                        .unwrap_or("gold"),
+                );
+                let foil_side = BlenderMockupFoilSide::from_wire(
+                    resolved
+                        .get("foil_side")
+                        .and_then(Value::as_str)
+                        .unwrap_or("auto"),
+                );
+                let paper_stock = BlenderMockupPaperStock::from_wire(
+                    resolved
+                        .get("paper_stock")
+                        .and_then(Value::as_str)
+                        .unwrap_or("matte_art"),
+                );
+                let fold_angle_deg = resolved
+                    .get("fold_angle_deg")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(24.0)
+                    .clamp(0.0, 120.0) as f32;
+                let resolution_long_edge = resolved
+                    .get("resolution")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(960)
+                    .clamp(480, 1920) as u32;
+                let duration_sec = resolved
+                    .get("duration_sec")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(7.0)
+                    .clamp(2.0, 12.0) as f32;
+                let auto_install_blender = resolved
+                    .get("auto_install_blender")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+
+                host.stage_effect(PluginControllerEffect::RenderBlenderMockup(Box::new(
+                    BlenderMockupRenderRequest {
+                        template,
+                        output_mode,
+                        foil_finish,
+                        foil_side,
+                        paper_stock,
+                        fold_angle_deg,
+                        resolution_long_edge,
+                        duration_sec,
+                        auto_install_blender,
+                    },
+                )));
+                Ok("已提交 Blender 3D 样机渲染任务…".to_owned())
+            }
+            "install_blender_lts" => {
+                host.stage_effect(PluginControllerEffect::InstallBlenderOnDemand);
+                Ok("正在检查并按需安装 Blender LTS…".to_owned())
+            }
+            "open_blender_bridge" => {
+                host.stage_effect(PluginControllerEffect::LaunchBlenderBridge);
+                Ok("正在启动 Blender 实时联动…".to_owned())
+            }
+            other => Err(format!("未知插件动作: {other}")),
+        }
+    }
+
+    fn execute(&self, action_id: &str, host: &mut PluginHost<'_>) -> Result<String, String> {
+        self.execute_with_params(action_id, &Value::Object(Default::default()), host)
+    }
+}
+
 /// Converts a [`LayerPaperTexture`] spec helper for tests/controllers.
 #[must_use]
 pub fn make_layer_paper_texture(
@@ -4522,5 +4971,96 @@ mod tests {
         let _ = store.undo("main").unwrap();
         assert_eq!(store.head_commit_id("main").unwrap(), head_before);
         assert_eq!(store.snapshot("main").unwrap().nodes.len(), count_before);
+    }
+
+    #[test]
+    fn print_mockup_plugin_stack_macro_and_effects() {
+        let (mut store, layer_id) = make_store_with_white_and_black_pixels();
+        let head_before = store.head_commit_id("main").unwrap();
+        let count_before = store.snapshot("main").unwrap().nodes.len();
+
+        let mut reg = PluginRegistry::new();
+        let mut themes = ThemeRegistry::new();
+        register_builtin_plugins(&mut reg, &mut themes);
+
+        assert!(reg
+            .plugins
+            .iter()
+            .any(|p| p.plugin.manifest().id == "saier_print_mockup"));
+
+        // 1. Setup macro creates 4 standard layers in ONE undo step.
+        {
+            let mut host = PluginHost::new(&mut store, layer_id, None);
+            let res = reg.execute("saier_print_mockup", "setup_print_mockup_stack", &mut host);
+            assert!(res.is_ok(), "{res:?}");
+            assert!(host.did_commit_document());
+        }
+        let snap = store.snapshot("main").unwrap();
+        assert_eq!(snap.nodes.len(), count_before + 4);
+        let names: Vec<String> = snap.nodes.values().map(|n| n.name.clone()).collect();
+        assert!(names.iter().any(|n| n.contains("Mockup Front")));
+        assert!(names.iter().any(|n| n.contains("Mockup Back")));
+        assert!(names.iter().any(|n| n.contains("Foil Mask")));
+        assert!(names.iter().any(|n| n.contains("Spot UV Mask")));
+        let _ = store.undo("main").unwrap();
+        assert_eq!(store.head_commit_id("main").unwrap(), head_before);
+
+        // 2. One-click install & launch actions stage controller effects.
+        {
+            let mut host = PluginHost::new(&mut store, layer_id, None);
+            reg.execute("saier_print_mockup", "install_blender_lts", &mut host)
+                .unwrap();
+            assert_eq!(
+                host.pending_effects(),
+                &[PluginControllerEffect::InstallBlenderOnDemand]
+            );
+        }
+        {
+            let mut host = PluginHost::new(&mut store, layer_id, None);
+            reg.execute("saier_print_mockup", "open_blender_bridge", &mut host)
+                .unwrap();
+            assert_eq!(
+                host.pending_effects(),
+                &[PluginControllerEffect::LaunchBlenderBridge]
+            );
+        }
+
+        // 3. Render mockup clamps parameters and stages RenderBlenderMockup.
+        {
+            let mut host = PluginHost::new(&mut store, layer_id, None);
+            reg.execute_with_params(
+                "saier_print_mockup",
+                "render_blender_mockup",
+                &json!({
+                    "template": "acrylic_stand",
+                    "output_mode": "usdz_3d",
+                    "foil_finish": "holographic",
+                    "foil_side": "both",
+                    "paper_stock": "textured_cotton",
+                    "fold_angle_deg": 999.0,
+                    "resolution": 9999,
+                    "duration_sec": 0.5,
+                    "auto_install_blender": false,
+                }),
+                &mut host,
+            )
+            .unwrap();
+            let effects = host.take_effects();
+            assert_eq!(effects.len(), 1);
+            match &effects[0] {
+                PluginControllerEffect::RenderBlenderMockup(req) => {
+                    assert_eq!(req.template, BlenderMockupTemplate::AcrylicStand);
+                    assert_eq!(req.output_mode, BlenderMockupOutputMode::Usdz3d);
+                    assert_eq!(req.foil_finish, BlenderMockupFoilFinish::Holographic);
+                    assert_eq!(req.foil_side, BlenderMockupFoilSide::Both);
+                    assert_eq!(req.paper_stock, BlenderMockupPaperStock::TexturedCotton);
+                    assert_eq!(req.fold_angle_deg, 120.0);
+                    assert_eq!(req.resolution_long_edge, 1920);
+                    assert_eq!(req.duration_sec, 2.0);
+                    assert!(!req.auto_install_blender);
+                }
+                other => panic!("unexpected effect: {other:?}"),
+            }
+        }
     }
 }

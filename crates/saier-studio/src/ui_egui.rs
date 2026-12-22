@@ -911,8 +911,8 @@ pub fn render_ui(
                     .hover_pos()
                     .is_some_and(|pos| peek_rect.contains(pos))
             });
-        let expanded = !pointer_down
-            && (intro_active || state.immersive_pill_hovered || pointer_in_zone);
+        let expanded =
+            !pointer_down && (intro_active || state.immersive_pill_hovered || pointer_in_zone);
 
         Area::new(Id::unique("immersive_exit_pill"))
             .order(Order::Foreground)
@@ -929,10 +929,9 @@ pub fn render_ui(
                 if expanded {
                     floating_pill_frame(&p, (10, 5), 14).show(ui, |ui| {
                         let resp = ui.button(
-                            RichText::new(loc.pick(
-                                "退出专注模式 (Tab / Esc)",
-                                "Exit Focus Mode (Tab / Esc)",
-                            ))
+                            RichText::new(
+                                loc.pick("退出专注模式 (Tab / Esc)", "Exit Focus Mode (Tab / Esc)"),
+                            )
                             .size(12.0),
                         );
                         state.immersive_pill_hovered = resp.hovered();

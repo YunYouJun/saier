@@ -147,7 +147,7 @@ fn theme_spec_keymap_presets_and_plugins_work_end_to_end() {
         .available_themes
         .iter()
         .any(|(id, _, _)| id == "saier_atelier_warm"));
-    assert_eq!(vm.plugins.len(), 3);
+    assert_eq!(vm.plugins.len(), 4);
 
     ctrl.apply_action(
         StudioAction::RunPluginAction {
@@ -4528,5 +4528,54 @@ fn open_external_file_installs_saierext_starter_package() {
             .iter()
             .any(|p| p.source == saier_studio::plugin::PluginSource::UserInstalled),
         "OpenExternalFile(.saierext) should install the extension package"
+    );
+}
+
+#[test]
+fn print_mockup_plugin_handles_missing_blender_gracefully() {
+    let prev_disable = std::env::var_os("SAIER_DISABLE_BLENDER_DETECT");
+    struct EnvRestore(Option<std::ffi::OsString>);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("SAIER_DISABLE_BLENDER_DETECT", v),
+                None => std::env::remove_var("SAIER_DISABLE_BLENDER_DETECT"),
+            }
+        }
+    }
+    let _guard = EnvRestore(prev_disable);
+    std::env::set_var("SAIER_DISABLE_BLENDER_DETECT", "1");
+
+    let mut ctrl = StudioController::new();
+    let initial_layers = ctrl.view_model().layers.len();
+    ctrl.apply_action(
+        StudioAction::RunPluginAction {
+            plugin_id: "saier_print_mockup".to_owned(),
+            action_id: "setup_print_mockup_stack".to_owned(),
+            params: serde_json::json!({ "template": "folded_card", "foil_finish": "gold" }),
+        },
+        1280.0,
+        720.0,
+    );
+    assert_eq!(ctrl.view_model().layers.len(), initial_layers + 4);
+
+    // Without auto-install, rendering when Blender is absent surfaces a clear actionable status.
+    ctrl.apply_action(
+        StudioAction::RunPluginAction {
+            plugin_id: "saier_print_mockup".to_owned(),
+            action_id: "render_blender_mockup".to_owned(),
+            params: serde_json::json!({
+                "template": "folded_card",
+                "output_mode": "preview_png",
+                "auto_install_blender": false
+            }),
+        },
+        1280.0,
+        720.0,
+    );
+    let msg = ctrl.view_model().status_message;
+    assert!(
+        msg.contains("Blender") && (msg.contains("安装") || msg.contains("Install")),
+        "expected missing-Blender install prompt, got: {msg}"
     );
 }

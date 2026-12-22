@@ -353,6 +353,7 @@ pub fn plugin_name(locale: Locale, plugin_id: &str, fallback: &str) -> String {
         (Locale::En, "sai2_line_extract") => "SAI2 Line Art Extractor".to_owned(),
         (Locale::En, "saier_studio_pack") => "Watercolor & Atelier Pack".to_owned(),
         (Locale::En, "saier_workflow_macros") => "Illustration Macros & Finishing".to_owned(),
+        (Locale::En, "saier_print_mockup") => "3D Print Mockup & Foil (Blender)".to_owned(),
         _ => fallback.to_owned(),
     }
 }
@@ -368,6 +369,9 @@ pub fn plugin_description(locale: Locale, plugin_id: &str, fallback: &str) -> St
         }
         (Locale::En, "saier_workflow_macros") => {
             "One-click lineart/base/shadow layer stack macro, cinematic finishing, and manga screentone".to_owned()
+        }
+        (Locale::En, "saier_print_mockup") => {
+            "Render folded flyers, double-sided cards, and acrylic stands with metallic foil & spot UV via local Blender (zero app bloat)".to_owned()
         }
         _ => fallback.to_owned(),
     }
@@ -396,6 +400,18 @@ pub fn plugin_action_label(
             "Cinematic Finishing".to_owned()
         }
         (Locale::En, "saier_workflow_macros", "manga_screentone") => "Manga Screentone".to_owned(),
+        (Locale::En, "saier_print_mockup", "setup_print_mockup_stack") => {
+            "Create Front/Back + Foil Layer Stack".to_owned()
+        }
+        (Locale::En, "saier_print_mockup", "render_blender_mockup") => {
+            "Render 3D Mockup in Blender".to_owned()
+        }
+        (Locale::En, "saier_print_mockup", "install_blender_lts") => {
+            "One-Click Install Blender LTS".to_owned()
+        }
+        (Locale::En, "saier_print_mockup", "open_blender_bridge") => {
+            "Launch Blender Live Bridge".to_owned()
+        }
         _ => fallback.to_owned(),
     }
 }
@@ -428,6 +444,18 @@ pub fn plugin_action_description(
         }
         (Locale::En, "saier_workflow_macros", "manga_screentone") => {
             "Converts the active raster layer into angled halftone screentone dots".to_owned()
+        }
+        (Locale::En, "saier_print_mockup", "setup_print_mockup_stack") => {
+            "Creates Front, Back (hidden), Foil Mask, and Spot UV Mask layers in one undo step".to_owned()
+        }
+        (Locale::En, "saier_print_mockup", "render_blender_mockup") => {
+            "Exports artwork and foil/UV masks to headless Blender for PNG, turntable MP4, USDZ, or .blend output".to_owned()
+        }
+        (Locale::En, "saier_print_mockup", "install_blender_lts") => {
+            "Downloads standalone Blender LTS into the app folder (no admin needed) and installs the bridge add-on".to_owned()
+        }
+        (Locale::En, "saier_print_mockup", "open_blender_bridge") => {
+            "Launches external Blender pre-wired to Saier's local live bridge server".to_owned()
         }
         _ => fallback.to_owned(),
     }

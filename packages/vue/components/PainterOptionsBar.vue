@@ -537,7 +537,7 @@ function normalizeStabilizerStrength(strength: number): number {
   </div>
 </template>
 
-<style scoped lang="scss">
+<style scoped>
 .painter-options {
   box-sizing: border-box;
   display: grid;

@@ -21,6 +21,6 @@
     "@capacitor/status-bar": "catalog:"
   },
   "devDependencies": {
-    "@capacitor/cli": "^9.1.1"
+    "@capacitor/cli": "^9.2.0"
   }
 }

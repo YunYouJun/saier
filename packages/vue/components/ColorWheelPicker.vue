@@ -47,7 +47,6 @@ type ColorWheelPickerDensity = 'comfortable' | 'compact'
 
 const STORAGE_KEY = 'saier:color-wheel-style'
 const HUE_ANGLE_OFFSET_DEG = -150
-const HUE_ANGLE_OFFSET_RAD = HUE_ANGLE_OFFSET_DEG * Math.PI / 180
 const RING_OUTER_RATIO = 0.485
 const RING_INNER_RATIO = 0.382
 const DISC_RADIUS_RATIO = 0.340

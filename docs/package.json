@@ -9,12 +9,10 @@
     "docs:api": "typedoc"
   },
   "devDependencies": {
-    "@iconify-json/svg-spinners": "catalog:",
     "@shikijs/vitepress-twoslash": "catalog:",
     "@unocss/reset": "catalog:",
     "@vueuse/core": "catalog:",
     "@yunyoujun/docs": "catalog:",
-    "floating-vue": "catalog:",
     "pinia": "catalog:",
     "unocss": "catalog:",
     "unplugin-vue-components": "catalog:",

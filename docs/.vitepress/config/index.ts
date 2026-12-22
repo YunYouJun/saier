@@ -5,9 +5,10 @@ import { transformerTwoslash } from '@shikijs/vitepress-twoslash'
 import { getVitepressConfig } from '@yunyoujun/docs'
 import { defineConfig } from 'vitepress'
 import { groupIconMdPlugin } from 'vitepress-plugin-group-icons'
-import { version } from '../../../package.json'
-import { appIcon } from '../../../site/app/constants/brand'
+import packageJson from '../../../package.json' with { type: 'json' }
+import { appIcon } from '../../../site/app/constants/brand.ts'
 
+const { version } = packageJson
 const here = dirname(fileURLToPath(import.meta.url))
 
 const GUIDES_ZH: DefaultTheme.NavItemWithLink[] = [

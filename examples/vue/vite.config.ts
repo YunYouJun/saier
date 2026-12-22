@@ -8,7 +8,7 @@ import Components from 'unplugin-vue-components/vite'
 
 import { defineConfig } from 'vite'
 
-const exampleSrcDir = path.resolve(__dirname, 'src').replaceAll(path.sep, '/')
+const exampleSrcDir = path.resolve(import.meta.dirname, 'src').replaceAll(path.sep, '/')
 const exampleSrcPattern = new RegExp(`^${escapeRegExp(exampleSrcDir)}/.*\\.(?:[cm]?[jt]sx?|vue)$`)
 
 function escapeRegExp(value: string): string {
@@ -29,10 +29,10 @@ export default defineConfig({
 
   resolve: {
     alias: {
-      '@saier/core': path.resolve(__dirname, '../../packages/core/src'),
-      '@saier/pixi': path.resolve(__dirname, '../../packages/pixi/src'),
-      '@saier/vue': path.resolve(__dirname, '../../packages/vue'),
-      'saier': path.resolve(__dirname, '../../packages/saier/src'),
+      '@saier/core': path.resolve(import.meta.dirname, '../../packages/core/src'),
+      '@saier/pixi': path.resolve(import.meta.dirname, '../../packages/pixi/src'),
+      '@saier/vue': path.resolve(import.meta.dirname, '../../packages/vue'),
+      'saier': path.resolve(import.meta.dirname, '../../packages/saier/src'),
     },
   },
 

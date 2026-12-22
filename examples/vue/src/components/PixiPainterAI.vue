@@ -140,7 +140,7 @@ watch(painter, (p, _previous, onCleanup) => {
   </div>
 </template>
 
-<style lang="scss">
+<style>
 .canvas-container {
   text-align: center;
   height: calc(100vh - 30rem);

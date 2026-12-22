@@ -93,7 +93,6 @@ export default defineNuxtConfig({
         '@yunlefun/auth/client',
         '@yunlefun/auth/protocol',
         '@yunlefun/auth/session',
-        'axios',
         'consola',
         'reka-ui',
       ],

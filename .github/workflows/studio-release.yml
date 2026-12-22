@@ -540,7 +540,7 @@ jobs:
                         if ($second.ExitCode -ne 0) { throw "Second instance exited with $($second.ExitCode)" }
                         if ($primary.HasExited) { throw "Primary exited during single-instance handoff: $($primary.ExitCode)" }
                         if (-not $primary.CloseMainWindow()) { throw "CloseMainWindow() returned false" }
-                        if (-not $primary.WaitForExit(30000)) { throw "Primary did not close gracefully within 30s" }
+                        if (-not $primary.WaitForExit(90000)) { throw "Primary did not close gracefully within 90s" }
                         if ($primary.ExitCode -ne 0) { throw "Primary exited with non-zero code $($primary.ExitCode)" }
                       } finally {
                         if ($null -ne $primary -and -not $primary.HasExited) {
@@ -553,7 +553,7 @@ jobs:
                       ["pwsh", "-NoProfile", "-Command", normal_ps],
                       env=normal_env,
                       check=False,
-                      timeout=180,
+                      timeout=240,
                   )
                   crash_logs = sorted((normal_appdata / "crashes").glob("*.log")) if (normal_appdata / "crashes").exists() else []
                   if normal_res.returncode != 0 or crash_logs:

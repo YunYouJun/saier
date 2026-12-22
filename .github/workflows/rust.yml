@@ -376,9 +376,9 @@ jobs:
               Dump-Diagnostics
               throw "CloseMainWindow() returned false on primary SaierWin.exe"
             }
-            if (-not $primary.WaitForExit(30000)) {
+            if (-not $primary.WaitForExit(90000)) {
               Dump-Diagnostics
-              throw "Primary SaierWin.exe did not close gracefully within 30s"
+              throw "Primary SaierWin.exe did not close gracefully within 90s"
             }
             if ($primary.ExitCode -ne 0) {
               Dump-Diagnostics

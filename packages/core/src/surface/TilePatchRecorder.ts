@@ -1,4 +1,5 @@
 import type { BrushDab, CompositeMode, DirtyRect, StrokePatch, TilePatch } from '../types'
+import type { RasterizerKernel } from './kernel'
 import type { TiledSurface, TiledSurfaceDirtySnapshot } from './TiledSurface'
 import { empty, isEmpty, union } from '../math'
 import { dabDirtyBounds, effectiveCoverageAlpha } from './rasterizer'
@@ -8,6 +9,8 @@ import { tileKey } from './TiledSurface'
 export interface TilePatchRecorderOptions {
   layerId: string
   surface: TiledSurface
+  /** Optional synchronous dab rasterizer kernel (pure JS by default, or WASM). */
+  kernel?: RasterizerKernel
 }
 
 /**
@@ -28,7 +31,7 @@ export class TilePatchRecorder {
   constructor(options: TilePatchRecorderOptions) {
     this.layerId = options.layerId
     this.surface = options.surface
-    this.accumulator = new TiledStrokeAccumulator(options.surface)
+    this.accumulator = new TiledStrokeAccumulator(options.surface, options.kernel)
   }
 
   beginStroke(): void {

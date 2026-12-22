@@ -1,4 +1,12 @@
 export {
+  JS_RASTERIZER_KERNEL,
+  loadRasterizerKernel,
+  type LoadRasterizerKernelOptions,
+  type RasterizerKernel,
+  type RasterizerKernelKind,
+} from './kernel'
+
+export {
   compositeLockAlphaRegion,
   compositeSourceOverRegion,
   compositeTileData,
@@ -7,11 +15,13 @@ export {
   dabSampleRect,
   effectiveCoverageAlpha,
   rasterizeDab,
+  type RasterizeDabOptions,
 } from './rasterizer'
 
 export {
   averagePremultiplied,
   type AveragePremultipliedOptions,
+  sampleTiledSurfaceRegion,
 } from './sampler'
 
 export {
@@ -36,3 +46,9 @@ export {
   TilePatchRecorder,
   type TilePatchRecorderOptions,
 } from './TilePatchRecorder'
+
+export {
+  createWasmRasterizerKernel,
+  loadWasmRasterizerKernel,
+  type LoadWasmRasterizerKernelOptions,
+} from './wasm-kernel'

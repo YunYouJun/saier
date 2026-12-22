@@ -21,6 +21,7 @@ export interface PointerEventLike {
   twist?: number
   timeStamp: number
   getCoalescedEvents?: () => PointerEventLike[]
+  getPredictedEvents?: () => PointerEventLike[]
 }
 
 export interface PointerSamplerOptions {
@@ -70,6 +71,23 @@ export class PointerSampler {
   sample(event: PointerEventLike): BrushInputPoint[] {
     const events = this.expand(event)
     return events.map(item => this.toPoint(item))
+  }
+
+  /**
+   * Maps browser-predicted pointer events (when supported) into document space
+   * without mutating any sampler state. Strictly for transient visual preview.
+   */
+  samplePredicted(event: PointerEventLike): BrushInputPoint[] {
+    if (
+      (event.type !== 'pointermove' && event.type !== 'pointerrawupdate')
+      || !event.getPredictedEvents
+    ) {
+      return []
+    }
+    const predicted = event.getPredictedEvents()
+    if (predicted.length === 0)
+      return []
+    return predicted.map(item => this.toPoint(item))
   }
 
   dispose(): void {

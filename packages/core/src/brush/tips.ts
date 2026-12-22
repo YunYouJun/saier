@@ -206,25 +206,53 @@ export function sampleBrushTipAlpha(options: BrushTipSampleOptions): number {
   const edgeSize = Math.max(0, options.edgeSize ?? 0)
   const hardness = clamp01(options.hardness ?? tip.hardness)
   const roundness = clampRange(options.roundness ?? 1, 0.05, 1)
-  const nx = options.x
-  const ny = options.y / roundness
+  return sampleResolvedBrushTipAlpha(tip, options.x, options.y, roundness, hardness, edgeSize)
+}
+
+/**
+ * Sample a pre-resolved {@link BrushTip} directly without per-pixel options
+ * allocation or registry lookup (used in rasterizer hot loops).
+ */
+export function sampleResolvedBrushTipAlpha(
+  tip: BrushTip,
+  x: number,
+  y: number,
+  roundness: number,
+  hardness: number,
+  edgeSize: number,
+): number {
+  const nx = x
+  const ny = y / roundness
 
   if (tip.shape === 'bitmap' && tip.width && tip.height && tip.alpha)
     return sampleBitmapTip(tip, nx, ny, hardness, edgeSize)
 
+  if (tip.shape === 'round') {
+    const outer = 1 + edgeSize
+    const distSq = nx * nx + ny * ny
+    if (distSq >= outer * outer)
+      return 0
+    const inner = hardness === 0
+      ? Math.max(0, 1 - edgeSize)
+      : Math.max(0, 1 - hardness)
+    if (distSq <= inner * inner)
+      return 1
+    return clamp01((outer - Math.sqrt(distSq)) / Math.max(0.000001, outer - inner))
+  }
+
   let distance: number
   if (tip.shape === 'chisel') {
-    const x = Math.abs(nx) / 0.95
-    const y = Math.abs(ny) / 0.32
-    distance = Math.max(x, y)
+    const cx = Math.abs(nx) / 0.95
+    const cy = Math.abs(ny) / 0.32
+    distance = Math.max(cx, cy)
   }
   else if (tip.shape === 'flat-bristle') {
-    const x = Math.abs(nx) / 0.96
-    const y = Math.abs(ny) / 0.36
-    distance = Math.max(x, y)
+    const fx = Math.abs(nx) / 0.96
+    const fy = Math.abs(ny) / 0.36
+    distance = Math.max(fx, fy)
   }
   else {
-    distance = Math.hypot(nx, ny)
+    distance = Math.sqrt(nx * nx + ny * ny)
   }
 
   let alpha = edgeCoverage(distance, hardness, edgeSize)
@@ -287,7 +315,7 @@ function sampleBitmapTip(
   let alpha = top + (bottom - top) * fy
 
   if (hardness > 0.01) {
-    const vignette = edgeCoverage(Math.hypot(nx, ny), hardness, edgeSize)
+    const vignette = edgeCoverage(Math.sqrt(nx * nx + ny * ny), hardness, edgeSize)
     alpha *= vignette
   }
   return clamp01(alpha)
@@ -330,7 +358,7 @@ function charcoalAt(x: number, y: number, seed: number): number {
 }
 
 function speckleAt(x: number, y: number, seed: number): number {
-  if (Math.hypot(x, y) > 1)
+  if (x * x + y * y > 1)
     return 0
   let maxAlpha = 0
   const count = 9
@@ -340,7 +368,9 @@ function speckleAt(x: number, y: number, seed: number): number {
     const cx = Math.cos(angle) * dist
     const cy = Math.sin(angle) * dist
     const r = 0.14 + hash2(i, 3, seed) * 0.14
-    const d = Math.hypot(x - cx, y - cy) / r
+    const dx = x - cx
+    const dy = y - cy
+    const d = Math.sqrt(dx * dx + dy * dy) / r
     if (d < 1) {
       const a = 1 - d * d
       if (a > maxAlpha)

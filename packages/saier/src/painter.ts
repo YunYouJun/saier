@@ -12,6 +12,7 @@ import type {
   MemoryEstimateEntry,
   MemoryRiskLevel,
   PainterMemorySnapshot,
+  RasterizerKernel,
   RasterLayer,
   SaierProjectFile,
   SaierProjectMetadata,
@@ -84,6 +85,12 @@ export interface PainterOptions {
   onImageRequest?: () => void
   debug?: boolean
   backend?: 'rendertexture' | 'tiled'
+  /**
+   * Optional synchronous dab rasterizer kernel for the tiled backend.
+   * Pure JS is used by default; pass a kernel loaded via `loadRasterizerKernel()`
+   * to opt into WASM acceleration without changing SurfaceBackend or Cloud Rooms.
+   */
+  rasterizerKernel?: RasterizerKernel
   input?: PainterInputOptions
   brushPresets?: readonly BrushPreset[]
   brushEngines?: readonly BrushEngineRegistration[]
@@ -671,6 +678,7 @@ export class Painter {
       stage,
       width,
       height,
+      rasterizerKernel: this.options.rasterizerKernel,
     })
   }
 
@@ -1791,6 +1799,7 @@ export class Painter {
   }
 
   private activateSession(session: PainterDocumentSession): void {
+    this.brush?.predictionOverlay.clear()
     this.setDocumentPreview(null)
     this.document = session.document
     this.surface = session.surface

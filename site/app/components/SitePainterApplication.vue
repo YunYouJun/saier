@@ -10,7 +10,8 @@ import type { SiteKeyboardShortcutRow, SiteNewCanvasRequest, SitePainterColorSec
 import type { SitePainterShellMode } from '~/types/painter-shell'
 import type { SiteActivityPluginRequest } from '~/utils/activityPluginRoutes'
 import type { SaierProjectDraftFile } from '~/utils/projectDraft'
-import { decodeBrushSharePayload, DEFAULT_BRUSH_PRESETS, installBrushPackage, parseBrushPackage } from '@saier/core'
+import { decodeBrushSharePayload, DEFAULT_BRUSH_PRESETS, installBrushPackage, loadWasmRasterizerKernel, parseBrushPackage } from '@saier/core'
+import saierWasmUrl from '../../../packages/core/wasm/saier_wasm.wasm?url'
 import BrushMarketplaceDialog from '@saier/vue/components/BrushMarketplaceDialog.vue'
 import BrushStudioDialog from '@saier/vue/components/BrushStudioDialog.vue'
 import PainterIconButton from '@saier/vue/components/PainterIconButton.vue'
@@ -220,6 +221,7 @@ const {
   afterInit: initializedPainter => syncPainterWorkspaceTheme(initializedPainter, resolvedTheme.value),
   debug: import.meta.env.DEV,
   imageDrop: false,
+  loadRasterizerKernel: () => loadWasmRasterizerKernel(saierWasmUrl),
   onImageRequest: requestImage,
   pixiOptions: { backgroundAlpha: 0 },
 })

@@ -1,0 +1,284 @@
+import type { BrushDab, RasterizerKernel } from '../src'
+import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import {
+  clearCustomBrushTips,
+  clearCustomPaperTextures,
+  createWasmRasterizerKernel,
+  JS_RASTERIZER_KERNEL,
+  registerCustomBrushTip,
+  registerCustomPaperTexture,
+  TiledSurface,
+} from '../src'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const wasmPath = resolve(here, '../wasm/saier_wasm.wasm')
+
+let wasmKernel: RasterizerKernel
+
+beforeAll(async () => {
+  const bytes = readFileSync(wasmPath)
+  wasmKernel = await createWasmRasterizerKernel(bytes)
+  registerCustomBrushTip({
+    id: 'wasm-test-tip',
+    name: 'WASM Test Tip',
+    shape: 'bitmap',
+    hardness: 0.25,
+    width: 4,
+    height: 4,
+    alpha: new Uint8Array([
+      64,
+      128,
+      192,
+      255,
+      128,
+      255,
+      255,
+      192,
+      192,
+      255,
+      192,
+      128,
+      255,
+      192,
+      128,
+      64,
+    ]),
+  })
+  registerCustomPaperTexture({
+    id: 'wasm-test-paper',
+    name: 'WASM Test Paper',
+    seed: 1,
+    scale: 1,
+    contrast: 0,
+    min: 0,
+    width: 4,
+    height: 4,
+    alpha: new Uint8Array([
+      80,
+      140,
+      200,
+      255,
+      100,
+      160,
+      220,
+      240,
+      120,
+      180,
+      210,
+      190,
+      90,
+      150,
+      170,
+      230,
+    ]),
+  })
+})
+
+afterAll(() => {
+  wasmKernel?.dispose?.()
+  clearCustomBrushTips()
+  clearCustomPaperTextures()
+})
+
+function expectSurfaceParity(
+  jsSurface: TiledSurface,
+  wasmSurface: TiledSurface,
+  label: string,
+  maxDiff = 1,
+): void {
+  const rect = { x: 0, y: 0, width: jsSurface.width, height: jsSurface.height }
+  const jsPixels = jsSurface.readRegion(rect)
+  const wasmPixels = wasmSurface.readRegion(rect)
+  expect(wasmPixels.length, `${label}: buffer length`).toBe(jsPixels.length)
+  let worstDiff = 0
+  let worstIndex = -1
+  for (let i = 0; i < jsPixels.length; i++) {
+    const diff = Math.abs(jsPixels[i]! - wasmPixels[i]!)
+    if (diff > worstDiff) {
+      worstDiff = diff
+      worstIndex = i
+    }
+  }
+  expect(
+    worstDiff,
+    `${label}: max byte diff ${worstDiff} at offset ${worstIndex} (js=${jsPixels[worstIndex]}, wasm=${wasmPixels[worstIndex]})`,
+  ).toBeLessThanOrEqual(maxDiff)
+}
+
+describe('wasmRasterizerKernel cross-language parity with JS_RASTERIZER_KERNEL', () => {
+  it('matches all procedural and bitmap brush tips across tile boundaries', () => {
+    const tipIds = [
+      'round-hard',
+      'round-soft',
+      'pencil-grain',
+      'marker-chisel',
+      'flat-bristle',
+      'charcoal-rough',
+      'speckle-scatter',
+      'wasm-test-tip',
+    ]
+
+    for (const tipId of tipIds) {
+      const jsSurface = new TiledSurface({ width: 64, height: 64, tileSize: 32 })
+      const wasmSurface = new TiledSurface({ width: 64, height: 64, tileSize: 32 })
+      const dab: BrushDab = {
+        x: 31.75,
+        y: 32.25,
+        radius: 11,
+        opacity: 0.78,
+        hardness: 0.35,
+        roundness: 0.7,
+        rotation: 0.42,
+        tipId,
+        color: { r: 0.85, g: 0.25, b: 0.15, a: 0.9 },
+      }
+      JS_RASTERIZER_KERNEL.rasterizeDab(jsSurface, dab, 'normal')
+      wasmKernel.rasterizeDab(wasmSurface, dab, 'normal')
+      expectSurfaceParity(jsSurface, wasmSurface, `tip=${tipId}`)
+    }
+  })
+
+  it('matches source-over, lock-alpha, max-alpha, erase, wetEdge, binaryMode, and paper textures', () => {
+    const paperIds = ['cold-press', 'rough', 'linen', 'watercolor-cotton', 'canvas-weave', 'wasm-test-paper']
+    for (const paperTextureId of paperIds) {
+      const jsSurface = new TiledSurface({ width: 64, height: 64, tileSize: 32 })
+      const wasmSurface = new TiledSurface({ width: 64, height: 64, tileSize: 32 })
+      const dab: BrushDab = {
+        x: 24,
+        y: 24,
+        radius: 12,
+        opacity: 0.9,
+        hardness: 0.2,
+        wetEdge: 0.45,
+        paperTextureId,
+        paperTextureStrength: 0.65,
+        paperTextureScale: 1.5,
+        color: { r: 0.1, g: 0.5, b: 0.8, a: 1 },
+      }
+      JS_RASTERIZER_KERNEL.rasterizeDab(jsSurface, dab, 'normal')
+      wasmKernel.rasterizeDab(wasmSurface, dab, 'normal')
+      expectSurfaceParity(jsSurface, wasmSurface, `paper=${paperTextureId}`)
+    }
+
+    const jsSurface = new TiledSurface({ width: 64, height: 64, tileSize: 32 })
+    const wasmSurface = new TiledSurface({ width: 64, height: 64, tileSize: 32 })
+    const base: BrushDab = {
+      x: 32,
+      y: 32,
+      radius: 10,
+      opacity: 0.6,
+      hardness: 0.1,
+      color: { r: 1, g: 0, b: 0, a: 1 },
+    }
+    JS_RASTERIZER_KERNEL.rasterizeDab(jsSurface, base, 'normal')
+    wasmKernel.rasterizeDab(wasmSurface, base, 'normal')
+
+    const lock: BrushDab = { ...base, x: 35, opacity: 0.8, color: { r: 0, g: 1, b: 0, a: 1 } }
+    JS_RASTERIZER_KERNEL.rasterizeDab(jsSurface, lock, 'normal', { lockAlpha: true })
+    wasmKernel.rasterizeDab(wasmSurface, lock, 'normal', { lockAlpha: true })
+    expectSurfaceParity(jsSurface, wasmSurface, 'lockAlpha')
+
+    const maxAlpha: BrushDab = { ...base, x: 29, opacity: 0.75, blendMode: 'max-alpha', color: { r: 0, g: 0, b: 1, a: 1 } }
+    JS_RASTERIZER_KERNEL.rasterizeDab(jsSurface, maxAlpha, 'normal')
+    wasmKernel.rasterizeDab(wasmSurface, maxAlpha, 'normal')
+    expectSurfaceParity(jsSurface, wasmSurface, 'max-alpha')
+
+    const erase: BrushDab = { ...base, radius: 7, opacity: 0.5 }
+    JS_RASTERIZER_KERNEL.rasterizeDab(jsSurface, erase, 'erase')
+    wasmKernel.rasterizeDab(wasmSurface, erase, 'erase')
+    expectSurfaceParity(jsSurface, wasmSurface, 'erase')
+
+    const binary: BrushDab = { ...base, x: 10, y: 10, radius: 5, binaryMode: true, opacity: 1 }
+    JS_RASTERIZER_KERNEL.rasterizeDab(jsSurface, binary, 'normal')
+    wasmKernel.rasterizeDab(wasmSurface, binary, 'normal')
+    expectSurfaceParity(jsSurface, wasmSurface, 'binaryMode')
+
+    const singlePx: BrushDab = { ...base, x: 4.3, y: 5.7, radius: 0.5, binaryMode: true, opacity: 1 }
+    JS_RASTERIZER_KERNEL.rasterizeDab(jsSurface, singlePx, 'normal')
+    wasmKernel.rasterizeDab(wasmSurface, singlePx, 'normal')
+    expectSurfaceParity(jsSurface, wasmSurface, 'binarySinglePixel')
+  })
+
+  it('matches sampleRegion across plain rects, rotated elliptical dabs, binary dabs, and OOB rects', () => {
+    const surface = new TiledSurface({ width: 64, height: 64, tileSize: 32 })
+    JS_RASTERIZER_KERNEL.rasterizeDab(surface, {
+      x: 32,
+      y: 32,
+      radius: 16,
+      opacity: 0.8,
+      hardness: 0.25,
+      color: { r: 0.9, g: 0.3, b: 0.2, a: 1 },
+    }, 'normal')
+    JS_RASTERIZER_KERNEL.rasterizeDab(surface, {
+      x: 4,
+      y: 4,
+      radius: 8,
+      opacity: 0.65,
+      hardness: 0.1,
+      color: { r: 0.1, g: 0.4, b: 0.95, a: 1 },
+    }, 'normal')
+
+    const cases = [
+      {
+        name: 'plain-rect',
+        rect: { x: 20, y: 20, width: 24, height: 24 },
+        options: undefined,
+      },
+      {
+        name: 'rotated-ellipse-dab',
+        rect: { x: 18, y: 18, width: 28, height: 28 },
+        options: {
+          dab: {
+            x: 32,
+            y: 32,
+            radius: 12,
+            roundness: 0.5,
+            rotation: 0.6,
+            hardness: 0.3,
+            tipId: 'round-soft',
+          },
+        },
+      },
+      {
+        name: 'binary-dab',
+        rect: { x: 20, y: 20, width: 24, height: 24 },
+        options: {
+          dab: {
+            x: 32,
+            y: 32,
+            radius: 8,
+            hardness: 0,
+            binaryMode: true,
+            wetEdge: 0.4,
+            paperTextureId: 'cold-press',
+            paperTextureStrength: 0.5,
+          },
+        },
+      },
+      {
+        name: 'out-of-bounds-rect',
+        rect: { x: -4, y: -4, width: 14, height: 14 },
+        options: {
+          dab: {
+            x: 3,
+            y: 3,
+            radius: 6,
+            hardness: 0.2,
+          },
+        },
+      },
+    ] as const
+
+    for (const c of cases) {
+      const jsAvg = JS_RASTERIZER_KERNEL.sampleRegion!(surface, c.rect, c.options)
+      const wasmAvg = wasmKernel.sampleRegion!(surface, c.rect, c.options)
+      expect(Math.abs(wasmAvg.r - jsAvg.r), `${c.name}.r`).toBeLessThan(1e-6)
+      expect(Math.abs(wasmAvg.g - jsAvg.g), `${c.name}.g`).toBeLessThan(1e-6)
+      expect(Math.abs(wasmAvg.b - jsAvg.b), `${c.name}.b`).toBeLessThan(1e-6)
+      expect(Math.abs(wasmAvg.a - jsAvg.a), `${c.name}.a`).toBeLessThan(1e-6)
+    }
+  })
+})

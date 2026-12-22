@@ -32,8 +32,13 @@ interface BaselineCase {
   inputPointCount: number
   dabCount: number
   drawDurationMs: number
+  rasterDurationMs: number
+  uploadDurationMs: number
+  strokeP50Ms: number
+  strokeP95Ms: number
   dabThroughput: number
   uploadCount: number
+  textureCreations: number
   tileSize: number
   allocatedTileCount: number
   displayTileCount: number
@@ -135,7 +140,14 @@ test('records tiled painting performance baseline artifacts', async ({ page }, t
   }) as BaselineResult
 
   expect(result.schemaVersion).toBe(1)
-  expect(result.cases.map(item => item.id)).toEqual(['1024-square', '4096-square'])
+  expect(result.cases.map(item => item.id)).toEqual([
+    '1024-square',
+    '4096-square',
+    '4096-large-brush-128',
+    '4096-smudge-64',
+    '4096-large-brush-128-wasm',
+    '4096-smudge-64-wasm',
+  ])
 
   for (const item of result.cases) {
     expect(item.dabCount, `${item.label}: should paint actual dabs`).toBeGreaterThan(0)
@@ -143,9 +155,11 @@ test('records tiled painting performance baseline artifacts', async ({ page }, t
     expect(item.allocatedTileCount, `${item.label}: should allocate touched tiles`).toBeGreaterThan(0)
     expect(item.memory.totalEstimatedBytes, `${item.label}: should report memory estimate`).toBeGreaterThan(0)
     expect(item.longSession.samples.length, `${item.label}: should record stability samples`).toBeGreaterThan(1)
-    expect(item.longSession.summary.stableFromStrokeCount).toBeGreaterThanOrEqual(
-      item.longSession.summary.undoCapacity,
-    )
+    if (item.strokeCount >= item.longSession.summary.undoCapacity) {
+      expect(item.longSession.summary.stableFromStrokeCount).toBeGreaterThanOrEqual(
+        item.longSession.summary.undoCapacity,
+      )
+    }
 
     const fullCanvasTileCount = Math.ceil(item.canvas.width / item.tileSize) * Math.ceil(item.canvas.height / item.tileSize)
     expect(
@@ -171,20 +185,24 @@ test('records tiled painting performance baseline artifacts', async ({ page }, t
 
 function renderMarkdown(result: BaselineResult): string {
   const rows = formatMarkdownTable(
-    ['Case', 'Dabs', 'Duration', 'Dabs/s', 'Tiles', 'Uploads', 'Surface', 'Undo', 'Total', 'Stable Drift'],
+    ['Case', 'Dabs', 'Duration', 'Raster', 'Upload', 'P50 / P95', 'Dabs/s', 'Tiles', 'Uploads', 'TexNew', 'Surface', 'Undo', 'Total', 'Stable Drift'],
     result.cases.map(item => [
       item.label,
       item.dabCount.toString(),
       `${item.drawDurationMs.toFixed(1)} ms`,
+      `${item.rasterDurationMs.toFixed(1)} ms`,
+      `${item.uploadDurationMs.toFixed(1)} ms`,
+      `${item.strokeP50Ms.toFixed(2)} / ${item.strokeP95Ms.toFixed(2)} ms`,
       item.dabThroughput.toFixed(1),
       item.allocatedTileCount.toString(),
       item.uploadCount.toString(),
+      item.textureCreations.toString(),
       formatBytes(item.memory.surfaceEstimatedBytes),
       formatBytes(item.memory.undoEstimatedBytes),
       formatBytes(item.memory.totalEstimatedBytes),
       formatBytes(Math.abs(item.longSession.summary.memoryDriftAfterUndoCapacityBytes)),
     ]),
-    ['left', 'right', 'right', 'right', 'right', 'right', 'right', 'right', 'right', 'right'],
+    ['left', 'right', 'right', 'right', 'right', 'right', 'right', 'right', 'right', 'right', 'right', 'right', 'right', 'right'],
   )
 
   const stability = result.cases

@@ -1,0 +1,13 @@
+[package]
+name = "saier-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Lightweight zero-dependency WebAssembly RGBA8 rasterizer and sampler kernel matching @saier/core semantics."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]

@@ -184,4 +184,112 @@ describe('saier.trajectory.v1 format', () => {
       'impasto:lighting',
     ])
   })
+
+  it('normalizes tilt degrees to [-1, 1] on export and restores degrees on import', () => {
+    const preset = {
+      id: 'pen',
+      name: 'Pen',
+      engine: 'simple',
+      tipId: 'round',
+      size: 12,
+      opacity: 1,
+      spacing: 0.25,
+      hardness: 0.85,
+    }
+    const commit: SaierStrokeCommit = {
+      schema: SAIER_STROKE_SCHEMA,
+      id: 'tilt-stroke',
+      layerId: 'layer-1',
+      paintTarget: 'layer',
+      tool: 'brush',
+      compositeMode: 'normal',
+      brushEngine: { id: 'simple', version: BUILTIN_BRUSH_ENGINE_VERSION },
+      brushPresetId: 'pen',
+      brushPresetSnapshot: { kind: 'brush', preset, options: {} },
+      brushContextSnapshot: {
+        color: { r: 0, g: 0, b: 0, a: 1 },
+        baseSize: 12,
+      },
+      inputPipeline: 'resolved-v1',
+      events: [
+        { kind: 'point', t: 0, x: 10, y: 20, pressure: 0.5, tiltX: 45, tiltY: -22.5 },
+        { kind: 'point', t: 16, x: 30, y: 40, pressure: 0.8, tiltX: 90, tiltY: -90 },
+      ],
+    }
+
+    const doc = strokeCommitsToTrajectoryDocument([commit], {
+      canvas: { width: 256, height: 256 },
+    })
+    const exportedOp = doc.operations[0]
+    expect(exportedOp?.type).toBe('stroke')
+    if (exportedOp?.type === 'stroke') {
+      const e0 = exportedOp.events[0]
+      const e1 = exportedOp.events[1]
+      expect(e0?.kind === 'point' ? e0.tiltX : undefined).toBeCloseTo(0.5, 6)
+      expect(e0?.kind === 'point' ? e0.tiltY : undefined).toBeCloseTo(-0.25, 6)
+      expect(e1?.kind === 'point' ? e1.tiltX : undefined).toBeCloseTo(1, 6)
+      expect(e1?.kind === 'point' ? e1.tiltY : undefined).toBeCloseTo(-1, 6)
+    }
+
+    const { commits: roundTripped } = trajectoryDocumentToStrokeCommits(doc)
+    const r0 = roundTripped[0]?.events[0]
+    const r1 = roundTripped[0]?.events[1]
+    expect(r0?.kind === 'point' ? r0.tiltX : undefined).toBeCloseTo(45, 6)
+    expect(r0?.kind === 'point' ? r0.tiltY : undefined).toBeCloseTo(-22.5, 6)
+    expect(r1?.kind === 'point' ? r1.tiltX : undefined).toBeCloseTo(90, 6)
+    expect(r1?.kind === 'point' ? r1.tiltY : undefined).toBeCloseTo(-90, 6)
+
+    // Rust-authored normalized tilt values import as degrees.
+    const rustDoc: SaierTrajectoryDocument = {
+      schema: SAIER_TRAJECTORY_SCHEMA,
+      canvas: { width: 256, height: 256 },
+      source: { app: 'saier-studio', engine: 'rust-native' },
+      operations: [
+        {
+          id: 'rust-tilt',
+          type: 'stroke',
+          layerId: 'l1',
+          tool: 'brush',
+          presetId: 'pen',
+          color: { r: 0, g: 0, b: 0, a: 1 },
+          size: 10,
+          opacity: 1,
+          hardness: 0.8,
+          events: [
+            { kind: 'point', t: 0, x: 10, y: 10, pressure: 0.6, tiltX: 0.5, tiltY: -0.25 },
+          ],
+        },
+      ],
+    }
+    const { commits: rustCommits } = trajectoryDocumentToStrokeCommits(rustDoc)
+    const rustPt = rustCommits[0]?.events[0]
+    expect(rustPt?.kind === 'point' ? rustPt.tiltX : undefined).toBeCloseTo(45, 6)
+    expect(rustPt?.kind === 'point' ? rustPt.tiltY : undefined).toBeCloseTo(-22.5, 6)
+
+    // Legacy Web-exported raw degree values (> 1) remain safely clamped as degrees.
+    const legacyDoc: SaierTrajectoryDocument = {
+      schema: SAIER_TRAJECTORY_SCHEMA,
+      canvas: { width: 256, height: 256 },
+      operations: [
+        {
+          id: 'legacy-tilt',
+          type: 'stroke',
+          layerId: 'l1',
+          tool: 'brush',
+          presetId: 'pen',
+          color: { r: 0, g: 0, b: 0, a: 1 },
+          size: 10,
+          opacity: 1,
+          hardness: 0.8,
+          events: [
+            { kind: 'point', t: 0, x: 10, y: 10, pressure: 0.6, tiltX: 45, tiltY: -30 },
+          ],
+        },
+      ],
+    }
+    const { commits: legacyCommits } = trajectoryDocumentToStrokeCommits(legacyDoc)
+    const legacyPt = legacyCommits[0]?.events[0]
+    expect(legacyPt?.kind === 'point' ? legacyPt.tiltX : undefined).toBeCloseTo(45, 6)
+    expect(legacyPt?.kind === 'point' ? legacyPt.tiltY : undefined).toBeCloseTo(-30, 6)
+  })
 })

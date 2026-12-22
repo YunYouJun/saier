@@ -70,6 +70,7 @@ export {
   PaperTextureRegistry,
   registerCustomPaperTexture,
   samplePaper,
+  samplePaperTexture,
   unregisterCustomPaperTexture,
 } from './paper'
 
@@ -124,5 +125,6 @@ export {
   listBrushTips,
   registerCustomBrushTip,
   sampleBrushTipAlpha,
+  sampleResolvedBrushTipAlpha,
   unregisterCustomBrushTip,
 } from './tips'

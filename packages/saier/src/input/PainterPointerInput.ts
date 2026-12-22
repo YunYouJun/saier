@@ -20,6 +20,12 @@ export interface PainterInputOptions {
    * `1` is physical one-to-one scaling; values above `1` zoom faster.
    */
   pinchZoomSensitivity?: number
+  /**
+   * Enable strictly isolated 1-frame transient stroke prediction overlay
+   * (`getPredictedEvents()` preferred, damped local extrapolation fallback).
+   * Defaults to `true`.
+   */
+  prediction?: boolean
   diagnostics?: boolean
 }
 
@@ -42,6 +48,7 @@ export interface PainterInputSnapshot {
 interface DocumentStrokeTarget {
   beginDocumentStroke: (point: BrushInputPoint, pointerId: number) => boolean
   moveDocumentStroke: (point: BrushInputPoint, pointerId: number) => void
+  updatePredictedPoints?: (points: BrushInputPoint[], pointerId: number) => void
   endDocumentStroke: (pointerId: number, finalPoint?: BrushInputPoint) => void
   cancelStroke: () => void
 }
@@ -156,8 +163,10 @@ export class PainterPointerInput {
       this.lastStrokePoint = { x: point.x, y: point.y }
       dispatched = true
     }
-    if (dispatched)
+    if (dispatched) {
       this.usedRawUpdate = true
+      this.dispatchPrediction(event, this.activeStrokeTarget!)
+    }
   }
 
   private readonly handlePointerMove = (event: PointerEvent): void => {
@@ -229,6 +238,7 @@ export class PainterPointerInput {
         this.activeStrokeTarget!.moveDocumentStroke(point, event.pointerId)
         this.lastStrokePoint = { x: point.x, y: point.y }
       }
+      this.dispatchPrediction(event, this.activeStrokeTarget!)
     }
 
     this.emitSnapshot(event, sampled, canDraw)
@@ -268,6 +278,18 @@ export class PainterPointerInput {
     this.usedRawUpdate = false
     this.lastRawTimeStamp = -Infinity
     this.lastStrokePoint = null
+  }
+
+  private dispatchPrediction(event: PointerEvent, target: DocumentStrokeTarget): void {
+    if (!target.updatePredictedPoints)
+      return
+    const predictedEvents = getPredictedEvents(event)
+    if (predictedEvents.length === 0) {
+      target.updatePredictedPoints([], event.pointerId)
+      return
+    }
+    const predicted = this.sampler.samplePredicted(toPointerEventLike(event, [], predictedEvents))
+    target.updatePredictedPoints(predicted, event.pointerId)
   }
 
   private sample(event: PointerEvent): SampledPointerEvent {
@@ -385,6 +407,17 @@ function getCoalescedEvents(event: PointerEvent): PointerEvent[] {
   return event.getCoalescedEvents()
 }
 
+function getPredictedEvents(event: PointerEvent): PointerEvent[] {
+  if (
+    (event.type !== 'pointermove' && event.type !== 'pointerrawupdate')
+    || typeof event.getPredictedEvents !== 'function'
+  ) {
+    return []
+  }
+
+  return event.getPredictedEvents()
+}
+
 function isSamePosition(
   a: { x: number, y: number },
   b: { x: number, y: number } | null,
@@ -407,7 +440,11 @@ function isStaleOrDuplicateSample(
   return false
 }
 
-function toPointerEventLike(event: PointerEvent, coalesced: PointerEvent[]): PointerEventLike {
+function toPointerEventLike(
+  event: PointerEvent,
+  coalesced: PointerEvent[],
+  predicted: PointerEvent[] = [],
+): PointerEventLike {
   return {
     type: event.type,
     clientX: event.clientX,
@@ -420,6 +457,9 @@ function toPointerEventLike(event: PointerEvent, coalesced: PointerEvent[]): Poi
     timeStamp: event.timeStamp,
     getCoalescedEvents: coalesced.length > 0
       ? () => coalesced.map(item => toPointerEventLike(item, []))
+      : undefined,
+    getPredictedEvents: predicted.length > 0
+      ? () => predicted.map(item => toPointerEventLike(item, []))
       : undefined,
   }
 }

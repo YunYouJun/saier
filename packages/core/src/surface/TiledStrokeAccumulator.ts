@@ -1,6 +1,8 @@
 import type { BrushDab, CompositeMode, DirtyRect } from '../types'
+import type { RasterizerKernel } from './kernel'
 import type { TiledSurfaceDirtySnapshot } from './TiledSurface'
 import { empty, isEmpty, union } from '../math'
+import { JS_RASTERIZER_KERNEL } from './kernel'
 import {
   compositeLockAlphaRegion,
   compositeSourceOverRegion,
@@ -8,7 +10,6 @@ import {
   compositeTiledSurfaceInPlace,
   dabDirtyBounds,
   effectiveCoverageAlpha,
-  rasterizeDab,
 } from './rasterizer'
 import { TiledSurface } from './TiledSurface'
 
@@ -22,12 +23,14 @@ import { TiledSurface } from './TiledSurface'
  */
 export class TiledStrokeAccumulator {
   readonly surface: TiledSurface
+  readonly kernel: RasterizerKernel
 
   private maxAlphaSurface: TiledSurface | null = null
   private maxAlphaLockAlpha = false
 
-  constructor(surface: TiledSurface) {
+  constructor(surface: TiledSurface, kernel: RasterizerKernel = JS_RASTERIZER_KERNEL) {
     this.surface = surface
+    this.kernel = kernel
   }
 
   reset(): void {
@@ -43,7 +46,7 @@ export class TiledStrokeAccumulator {
     const effectiveLockAlpha = lockAlpha || Boolean(dab.keepOpacity)
     if (mode !== 'normal' || dab.blendMode !== 'max-alpha') {
       this.flush()
-      return rasterizeDab(this.surface, dab, mode, { lockAlpha: effectiveLockAlpha })
+      return this.kernel.rasterizeDab(this.surface, dab, mode, { lockAlpha: effectiveLockAlpha })
     }
 
     if (this.maxAlphaSurface && this.maxAlphaLockAlpha !== effectiveLockAlpha)
@@ -58,7 +61,7 @@ export class TiledStrokeAccumulator {
       })
     }
 
-    return rasterizeDab(this.maxAlphaSurface, dab, 'normal', {
+    return this.kernel.rasterizeDab(this.maxAlphaSurface, dab, 'normal', {
       lockAlpha: false,
       ignoreDabKeepOpacity: true,
     })

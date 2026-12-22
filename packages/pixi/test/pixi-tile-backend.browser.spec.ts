@@ -524,4 +524,96 @@ describe('pixiTileTextureBackend', () => {
     expect(alphaAt(app, stage, 40, 40)).toBe(0)
     backend.endStroke('b')
   })
+
+  it('reuses tile textures when switching between max-alpha preview and committed buffers', async () => {
+    const { app, backend, stage } = await createFixture()
+
+    backend.createLayer('ink')
+    backend.beginStroke('ink')
+    backend.paintDab('ink', {
+      x: 8,
+      y: 8,
+      radius: 4,
+      opacity: 0.6,
+      hardness: 0,
+      blendMode: 'max-alpha',
+      color: { r: 1, g: 0, b: 0, a: 1 },
+    }, 'normal')
+    backend.flushUploads()
+    const createdAfterPreview = backend.__textureCreations
+    expect(createdAfterPreview).toBe(1)
+    expect(pixelAt(readPixels(app, stage, { x: 8, y: 8, width: 1, height: 1 }), 1, 0, 0)[0]).toBeGreaterThan(100)
+
+    // Committing switches resource from preview scratch buffer to committed tile buffer.
+    backend.endStroke('ink')
+    backend.flushUploads()
+    expect(backend.__textureCreations).toBe(1)
+    expect(pixelAt(readPixels(app, stage, { x: 8, y: 8, width: 1, height: 1 }), 1, 0, 0)[0]).toBeGreaterThan(100)
+
+    // Painting a different color directly onto the committed tile must reflect in WebGL pixels.
+    backend.beginStroke('ink')
+    backend.paintDab('ink', {
+      x: 8,
+      y: 8,
+      radius: 4,
+      opacity: 1,
+      hardness: 0,
+      color: { r: 0, g: 0, b: 1, a: 1 },
+    }, 'normal')
+    backend.endStroke('ink')
+    backend.flushUploads()
+    expect(backend.__textureCreations).toBe(1)
+    const updated = pixelAt(readPixels(app, stage, { x: 8, y: 8, width: 1, height: 1 }), 1, 0, 0)
+    expect(updated[2]).toBeGreaterThan(200)
+    expect(updated[0]).toBeLessThan(20)
+  })
+
+  it('reuses textures across masked-layer updates and cancels pending RAF on manual flush', async () => {
+    const app = new Application()
+    await app.init({
+      width: 64,
+      height: 64,
+      backgroundAlpha: 0,
+      preference: 'webgl',
+      useBackBuffer: true,
+    })
+    const stage = new Container()
+    app.stage.addChild(stage)
+    const backend = new PixiTileTextureBackend({
+      renderer: app.renderer,
+      stage,
+      width: 64,
+      height: 64,
+      tileSize: 16,
+      autoFlush: true,
+    })
+    fixtures.push({ app, backend, stage })
+
+    backend.createHiddenLayer('mask')
+    backend.fillLayerOpaque('mask')
+    backend.createLayer('masked')
+    backend.setLayerDisplayMask('masked', 'mask', 'luminance')
+    backend.flushUploads()
+
+    backend.beginStroke('masked')
+    backend.paintDab('masked', dab(8, 8, 4, { r: 1, g: 0, b: 0, a: 1 }), 'normal')
+    backend.endStroke('masked')
+    // Manual flush should immediately drain and cancel the scheduled RAF.
+    backend.flushUploads()
+    const createdAfterFirst = backend.__textureCreations
+    expect(createdAfterFirst).toBe(1)
+    const uploadsBeforeRaf = backend.uploadCount
+
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
+    expect(backend.uploadCount).toBe(uploadsBeforeRaf)
+
+    backend.beginStroke('masked')
+    backend.paintDab('masked', dab(8, 8, 4, { r: 0, g: 1, b: 0, a: 1 }), 'normal')
+    backend.endStroke('masked')
+    backend.flushUploads()
+    expect(backend.__textureCreations).toBe(createdAfterFirst)
+    const green = pixelAt(readPixels(app, stage, { x: 8, y: 8, width: 1, height: 1 }), 1, 0, 0)
+    expect(green[1]).toBeGreaterThan(200)
+    expect(green[0]).toBeLessThan(20)
+  })
 })

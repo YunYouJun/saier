@@ -10,6 +10,7 @@ members = [
   "crates/saier-timelapse",
   "crates/saier-studio",
   "crates/saier-studio-ffi",
+  "crates/saier-wasm",
 ]
 
 [workspace.package]
@@ -53,6 +54,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.saier-brush]
+opt-level = 3
+
+[profile.dev.package.saier-wasm]
 opt-level = 3
 
 [profile.release]

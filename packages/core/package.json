@@ -46,13 +46,15 @@
         "types": "./dist/brush.d.cts",
         "default": "./dist/brush.cjs"
       }
-    }
+    },
+    "./wasm/saier_wasm.wasm": "./wasm/saier_wasm.wasm"
   },
   "main": "./dist/index.mjs",
   "module": "./dist/index.mjs",
   "types": "./dist/index.d.ts",
   "files": [
-    "dist"
+    "dist",
+    "wasm"
   ],
   "scripts": {
     "build": "unbuild",

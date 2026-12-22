@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-07-06T08:29:40.721Z",
+  "generatedAt": "2026-12-22T07:44:04.034Z",
   "environment": {
-    "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.7827.55 Safari/537.36",
+    "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/161.0.8219.4 Safari/537.36",
     "devicePixelRatio": 1
   },
   "cases": [
@@ -17,10 +17,15 @@
       "brushSize": 32,
       "strokeCount": 32,
       "inputPointCount": 3136,
-      "dabCount": 13140,
-      "drawDurationMs": 659.2000001072884,
-      "dabThroughput": 19933.25242394022,
+      "dabCount": 13168,
+      "drawDurationMs": 368.9000000357628,
+      "rasterDurationMs": 317.8000002503395,
+      "uploadDurationMs": 2.1000000834465027,
+      "strokeP50Ms": 10.800000011920929,
+      "strokeP95Ms": 13.5,
+      "dabThroughput": 35695.31037875694,
       "uploadCount": 128,
+      "textureCreations": 4,
       "tileSize": 256,
       "allocatedTileCount": 4,
       "displayTileCount": 4,
@@ -36,7 +41,7 @@
         "samples": [
           {
             "strokeCount": 4,
-            "elapsedMs": 86.90000003576279,
+            "elapsedMs": 56.30000001192093,
             "totalEstimatedBytes": 10485760,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 8388608,
@@ -47,7 +52,7 @@
           },
           {
             "strokeCount": 8,
-            "elapsedMs": 164.60000002384186,
+            "elapsedMs": 99.89999997615814,
             "totalEstimatedBytes": 18874368,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 16777216,
@@ -58,7 +63,7 @@
           },
           {
             "strokeCount": 12,
-            "elapsedMs": 251.30000007152557,
+            "elapsedMs": 146.30000001192093,
             "totalEstimatedBytes": 27262976,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 25165824,
@@ -69,7 +74,7 @@
           },
           {
             "strokeCount": 16,
-            "elapsedMs": 337.20000010728836,
+            "elapsedMs": 193.20000004768372,
             "totalEstimatedBytes": 35651584,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 33554432,
@@ -80,7 +85,7 @@
           },
           {
             "strokeCount": 20,
-            "elapsedMs": 420.70000010728836,
+            "elapsedMs": 234.80000007152557,
             "totalEstimatedBytes": 44040192,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 41943040,
@@ -91,7 +96,7 @@
           },
           {
             "strokeCount": 24,
-            "elapsedMs": 496.60000014305115,
+            "elapsedMs": 276.6000000834465,
             "totalEstimatedBytes": 52428800,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 50331648,
@@ -102,7 +107,7 @@
           },
           {
             "strokeCount": 28,
-            "elapsedMs": 584.1000001430511,
+            "elapsedMs": 325.2000000476837,
             "totalEstimatedBytes": 54525952,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 52428800,
@@ -113,7 +118,7 @@
           },
           {
             "strokeCount": 32,
-            "elapsedMs": 659.2000001072884,
+            "elapsedMs": 368.9000000357628,
             "totalEstimatedBytes": 54525952,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 52428800,
@@ -143,10 +148,15 @@
       "brushSize": 32,
       "strokeCount": 32,
       "inputPointCount": 3136,
-      "dabCount": 13140,
-      "drawDurationMs": 636.6999999284744,
-      "dabThroughput": 20637.66295190218,
+      "dabCount": 13168,
+      "drawDurationMs": 349.49999994039536,
+      "rasterDurationMs": 308.9000001549721,
+      "uploadDurationMs": 1.2999999523162842,
+      "strokeP50Ms": 10.399999976158142,
+      "strokeP95Ms": 12.900000035762787,
+      "dabThroughput": 37676.68097924379,
       "uploadCount": 128,
+      "textureCreations": 4,
       "tileSize": 256,
       "allocatedTileCount": 4,
       "displayTileCount": 4,
@@ -162,7 +172,7 @@
         "samples": [
           {
             "strokeCount": 4,
-            "elapsedMs": 76.89999997615814,
+            "elapsedMs": 44,
             "totalEstimatedBytes": 10485760,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 8388608,
@@ -173,7 +183,7 @@
           },
           {
             "strokeCount": 8,
-            "elapsedMs": 154.0999999642372,
+            "elapsedMs": 85.09999996423721,
             "totalEstimatedBytes": 18874368,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 16777216,
@@ -184,7 +194,7 @@
           },
           {
             "strokeCount": 12,
-            "elapsedMs": 238.5999999642372,
+            "elapsedMs": 131.30000001192093,
             "totalEstimatedBytes": 27262976,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 25165824,
@@ -195,7 +205,7 @@
           },
           {
             "strokeCount": 16,
-            "elapsedMs": 321.39999997615814,
+            "elapsedMs": 177.89999997615814,
             "totalEstimatedBytes": 35651584,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 33554432,
@@ -206,7 +216,7 @@
           },
           {
             "strokeCount": 20,
-            "elapsedMs": 395.39999997615814,
+            "elapsedMs": 219.5999999642372,
             "totalEstimatedBytes": 44040192,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 41943040,
@@ -217,7 +227,7 @@
           },
           {
             "strokeCount": 24,
-            "elapsedMs": 471.69999998807907,
+            "elapsedMs": 261.49999994039536,
             "totalEstimatedBytes": 52428800,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 50331648,
@@ -228,7 +238,7 @@
           },
           {
             "strokeCount": 28,
-            "elapsedMs": 560.5999999642372,
+            "elapsedMs": 309.0999999642372,
             "totalEstimatedBytes": 54525952,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 52428800,
@@ -239,7 +249,7 @@
           },
           {
             "strokeCount": 32,
-            "elapsedMs": 636.6999999284744,
+            "elapsedMs": 349.49999994039536,
             "totalEstimatedBytes": 54525952,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 52428800,
@@ -255,6 +265,354 @@
           "memoryDriftAfterUndoCapacityBytes": 0,
           "maxTotalEstimatedBytes": 54525952,
           "stableWithinFourTiles": true
+        }
+      }
+    },
+    {
+      "id": "4096-large-brush-128",
+      "label": "4096 x 4096 (128px)",
+      "canvas": {
+        "width": 4096,
+        "height": 4096,
+        "viewportSize": 512
+      },
+      "brushSize": 128,
+      "strokeCount": 16,
+      "inputPointCount": 800,
+      "dabCount": 1453,
+      "drawDurationMs": 452.39999997615814,
+      "rasterDurationMs": 419.2999999523163,
+      "uploadDurationMs": 2.2000001072883606,
+      "strokeP50Ms": 27.899999976158142,
+      "strokeP95Ms": 32.10000002384186,
+      "dabThroughput": 3211.7595050322157,
+      "uploadCount": 162,
+      "textureCreations": 21,
+      "tileSize": 256,
+      "allocatedTileCount": 22,
+      "displayTileCount": 21,
+      "derivedTileCount": 0,
+      "memory": {
+        "riskLevel": "normal",
+        "totalEstimatedBytes": 97255424,
+        "surfaceEstimatedBytes": 11272192,
+        "undoEstimatedBytes": 85983232,
+        "browserBytes": 91700000
+      },
+      "longSession": {
+        "samples": [
+          {
+            "strokeCount": 4,
+            "elapsedMs": 113.89999997615814,
+            "totalEstimatedBytes": 29097984,
+            "surfaceEstimatedBytes": 7077888,
+            "undoEstimatedBytes": 22020096,
+            "undoCount": 4,
+            "allocatedTileCount": 14,
+            "displayTileCount": 13,
+            "derivedTileCount": 0
+          },
+          {
+            "strokeCount": 8,
+            "elapsedMs": 226.89999997615814,
+            "totalEstimatedBytes": 51118080,
+            "surfaceEstimatedBytes": 8126464,
+            "undoEstimatedBytes": 42991616,
+            "undoCount": 8,
+            "allocatedTileCount": 16,
+            "displayTileCount": 15,
+            "derivedTileCount": 0
+          },
+          {
+            "strokeCount": 12,
+            "elapsedMs": 339.19999998807907,
+            "totalEstimatedBytes": 73662464,
+            "surfaceEstimatedBytes": 9699328,
+            "undoEstimatedBytes": 63963136,
+            "undoCount": 12,
+            "allocatedTileCount": 19,
+            "displayTileCount": 18,
+            "derivedTileCount": 0
+          },
+          {
+            "strokeCount": 16,
+            "elapsedMs": 452.39999997615814,
+            "totalEstimatedBytes": 97255424,
+            "surfaceEstimatedBytes": 11272192,
+            "undoEstimatedBytes": 85983232,
+            "undoCount": 16,
+            "allocatedTileCount": 22,
+            "displayTileCount": 21,
+            "derivedTileCount": 0
+          }
+        ],
+        "summary": {
+          "undoCapacity": 25,
+          "stableFromStrokeCount": 4,
+          "memoryDriftAfterUndoCapacityBytes": 68157440,
+          "maxTotalEstimatedBytes": 97255424,
+          "stableWithinFourTiles": false
+        }
+      }
+    },
+    {
+      "id": "4096-smudge-64",
+      "label": "4096 x 4096 (Smudge 64px)",
+      "canvas": {
+        "width": 4096,
+        "height": 4096,
+        "viewportSize": 512
+      },
+      "brushSize": 64,
+      "strokeCount": 16,
+      "inputPointCount": 800,
+      "dabCount": 2300,
+      "drawDurationMs": 443.39999997615814,
+      "rasterDurationMs": 230.00000023841858,
+      "uploadDurationMs": 1.9999998211860657,
+      "strokeP50Ms": 27.19999998807907,
+      "strokeP95Ms": 33.59999996423721,
+      "dabThroughput": 5187.18989653512,
+      "uploadCount": 113,
+      "textureCreations": 14,
+      "tileSize": 256,
+      "allocatedTileCount": 14,
+      "displayTileCount": 14,
+      "derivedTileCount": 0,
+      "memory": {
+        "riskLevel": "normal",
+        "totalEstimatedBytes": 66584576,
+        "surfaceEstimatedBytes": 7340032,
+        "undoEstimatedBytes": 59244544,
+        "browserBytes": 91700000
+      },
+      "longSession": {
+        "samples": [
+          {
+            "strokeCount": 4,
+            "elapsedMs": 119.19999998807907,
+            "totalEstimatedBytes": 22020096,
+            "surfaceEstimatedBytes": 3670016,
+            "undoEstimatedBytes": 18350080,
+            "undoCount": 5,
+            "allocatedTileCount": 7,
+            "displayTileCount": 7,
+            "derivedTileCount": 0
+          },
+          {
+            "strokeCount": 8,
+            "elapsedMs": 227.89999997615814,
+            "totalEstimatedBytes": 38273024,
+            "surfaceEstimatedBytes": 5767168,
+            "undoEstimatedBytes": 32505856,
+            "undoCount": 9,
+            "allocatedTileCount": 11,
+            "displayTileCount": 11,
+            "derivedTileCount": 0
+          },
+          {
+            "strokeCount": 12,
+            "elapsedMs": 336.7999999523163,
+            "totalEstimatedBytes": 53477376,
+            "surfaceEstimatedBytes": 6291456,
+            "undoEstimatedBytes": 47185920,
+            "undoCount": 13,
+            "allocatedTileCount": 12,
+            "displayTileCount": 12,
+            "derivedTileCount": 0
+          },
+          {
+            "strokeCount": 16,
+            "elapsedMs": 443.39999997615814,
+            "totalEstimatedBytes": 66584576,
+            "surfaceEstimatedBytes": 7340032,
+            "undoEstimatedBytes": 59244544,
+            "undoCount": 17,
+            "allocatedTileCount": 14,
+            "displayTileCount": 14,
+            "derivedTileCount": 0
+          }
+        ],
+        "summary": {
+          "undoCapacity": 25,
+          "stableFromStrokeCount": 4,
+          "memoryDriftAfterUndoCapacityBytes": 44564480,
+          "maxTotalEstimatedBytes": 66584576,
+          "stableWithinFourTiles": false
+        }
+      }
+    },
+    {
+      "id": "4096-large-brush-128-wasm",
+      "label": "4096 x 4096 (128px WASM)",
+      "canvas": {
+        "width": 4096,
+        "height": 4096,
+        "viewportSize": 512
+      },
+      "brushSize": 128,
+      "strokeCount": 16,
+      "inputPointCount": 800,
+      "dabCount": 1453,
+      "drawDurationMs": 261.2999999523163,
+      "rasterDurationMs": 230.99999970197678,
+      "uploadDurationMs": 2.9999998807907104,
+      "strokeP50Ms": 15.699999988079071,
+      "strokeP95Ms": 20.599999964237213,
+      "dabThroughput": 5560.658248240156,
+      "uploadCount": 162,
+      "textureCreations": 21,
+      "tileSize": 256,
+      "allocatedTileCount": 22,
+      "displayTileCount": 21,
+      "derivedTileCount": 0,
+      "memory": {
+        "riskLevel": "normal",
+        "totalEstimatedBytes": 97255424,
+        "surfaceEstimatedBytes": 11272192,
+        "undoEstimatedBytes": 85983232,
+        "browserBytes": 91700000
+      },
+      "longSession": {
+        "samples": [
+          {
+            "strokeCount": 4,
+            "elapsedMs": 69.79999995231628,
+            "totalEstimatedBytes": 29097984,
+            "surfaceEstimatedBytes": 7077888,
+            "undoEstimatedBytes": 22020096,
+            "undoCount": 4,
+            "allocatedTileCount": 14,
+            "displayTileCount": 13,
+            "derivedTileCount": 0
+          },
+          {
+            "strokeCount": 8,
+            "elapsedMs": 133.39999997615814,
+            "totalEstimatedBytes": 51118080,
+            "surfaceEstimatedBytes": 8126464,
+            "undoEstimatedBytes": 42991616,
+            "undoCount": 8,
+            "allocatedTileCount": 16,
+            "displayTileCount": 15,
+            "derivedTileCount": 0
+          },
+          {
+            "strokeCount": 12,
+            "elapsedMs": 196.19999992847443,
+            "totalEstimatedBytes": 73662464,
+            "surfaceEstimatedBytes": 9699328,
+            "undoEstimatedBytes": 63963136,
+            "undoCount": 12,
+            "allocatedTileCount": 19,
+            "displayTileCount": 18,
+            "derivedTileCount": 0
+          },
+          {
+            "strokeCount": 16,
+            "elapsedMs": 261.2999999523163,
+            "totalEstimatedBytes": 97255424,
+            "surfaceEstimatedBytes": 11272192,
+            "undoEstimatedBytes": 85983232,
+            "undoCount": 16,
+            "allocatedTileCount": 22,
+            "displayTileCount": 21,
+            "derivedTileCount": 0
+          }
+        ],
+        "summary": {
+          "undoCapacity": 25,
+          "stableFromStrokeCount": 4,
+          "memoryDriftAfterUndoCapacityBytes": 68157440,
+          "maxTotalEstimatedBytes": 97255424,
+          "stableWithinFourTiles": false
+        }
+      }
+    },
+    {
+      "id": "4096-smudge-64-wasm",
+      "label": "4096 x 4096 (Smudge 64px WASM)",
+      "canvas": {
+        "width": 4096,
+        "height": 4096,
+        "viewportSize": 512
+      },
+      "brushSize": 64,
+      "strokeCount": 16,
+      "inputPointCount": 800,
+      "dabCount": 2300,
+      "drawDurationMs": 215.39999997615814,
+      "rasterDurationMs": 151.1999997496605,
+      "uploadDurationMs": 1.4000000357627869,
+      "strokeP50Ms": 13.5,
+      "strokeP95Ms": 16,
+      "dabThroughput": 10677.808729129893,
+      "uploadCount": 113,
+      "textureCreations": 14,
+      "tileSize": 256,
+      "allocatedTileCount": 14,
+      "displayTileCount": 14,
+      "derivedTileCount": 0,
+      "memory": {
+        "riskLevel": "normal",
+        "totalEstimatedBytes": 66584576,
+        "surfaceEstimatedBytes": 7340032,
+        "undoEstimatedBytes": 59244544,
+        "browserBytes": 91700000
+      },
+      "longSession": {
+        "samples": [
+          {
+            "strokeCount": 4,
+            "elapsedMs": 55.39999997615814,
+            "totalEstimatedBytes": 22020096,
+            "surfaceEstimatedBytes": 3670016,
+            "undoEstimatedBytes": 18350080,
+            "undoCount": 5,
+            "allocatedTileCount": 7,
+            "displayTileCount": 7,
+            "derivedTileCount": 0
+          },
+          {
+            "strokeCount": 8,
+            "elapsedMs": 108.79999995231628,
+            "totalEstimatedBytes": 38273024,
+            "surfaceEstimatedBytes": 5767168,
+            "undoEstimatedBytes": 32505856,
+            "undoCount": 9,
+            "allocatedTileCount": 11,
+            "displayTileCount": 11,
+            "derivedTileCount": 0
+          },
+          {
+            "strokeCount": 12,
+            "elapsedMs": 163.0999999642372,
+            "totalEstimatedBytes": 53477376,
+            "surfaceEstimatedBytes": 6291456,
+            "undoEstimatedBytes": 47185920,
+            "undoCount": 13,
+            "allocatedTileCount": 12,
+            "displayTileCount": 12,
+            "derivedTileCount": 0
+          },
+          {
+            "strokeCount": 16,
+            "elapsedMs": 215.39999997615814,
+            "totalEstimatedBytes": 66584576,
+            "surfaceEstimatedBytes": 7340032,
+            "undoEstimatedBytes": 59244544,
+            "undoCount": 17,
+            "allocatedTileCount": 14,
+            "displayTileCount": 14,
+            "derivedTileCount": 0
+          }
+        ],
+        "summary": {
+          "undoCapacity": 25,
+          "stableFromStrokeCount": 4,
+          "memoryDriftAfterUndoCapacityBytes": 44564480,
+          "maxTotalEstimatedBytes": 66584576,
+          "stableWithinFourTiles": false
         }
       }
     }

@@ -22,3 +22,11 @@ export {
   type StabilizerMode,
   type StabilizerOptions,
 } from './Stabilizer'
+
+export {
+  clampPredictedPath,
+  computeNativeMaxPredictPx,
+  MAX_PREDICT_STABILIZER_LEVEL,
+  NATIVE_PREDICT_FRAME_MS,
+  StrokePredictor,
+} from './StrokePredictor'

@@ -1,7 +1,7 @@
 import type { BrushDab, CompositeMode, DirtyRect, SurfaceSampleRegionOptions } from '../types'
 import type { TiledSurface } from './TiledSurface'
-import { samplePaper } from '../brush/paper'
-import { sampleBrushTipAlpha } from '../brush/tips'
+import { getPaperTexture, samplePaper, samplePaperTexture } from '../brush/paper'
+import { getBrushTip, sampleBrushTipAlpha, sampleResolvedBrushTipAlpha } from '../brush/tips'
 import { clampToSize, fromCircle, isEmpty } from '../math'
 
 /**
@@ -57,7 +57,29 @@ export function rasterizeDab(
   if (coverageAlpha <= 0)
     return emptyDirty()
 
-  const lockAlpha = Boolean(options.lockAlpha) || (!options.ignoreDabKeepOpacity && Boolean(dab.keepOpacity))
+  const isErase = mode === 'erase'
+  const lockAlpha = !isErase && (Boolean(options.lockAlpha) || (!options.ignoreDabKeepOpacity && Boolean(dab.keepOpacity)))
+  const isMaxAlpha = !isErase && !lockAlpha && !options.ignoreDabBlendMode && dab.blendMode === 'max-alpha'
+
+  const radius = dab.radius
+  const edgeSize = radius > 0 ? 0.5 / radius : 0
+  const rotation = -(dab.rotation ?? 0)
+  const cos = rotation === 0 ? 1 : Math.cos(rotation)
+  const sin = rotation === 0 ? 0 : Math.sin(rotation)
+  const tip = binarySinglePixel ? undefined : getBrushTip(dab.tipId)
+  const roundness = clampRange(dab.roundness ?? 1, 0.05, 1)
+  const hardness = tip ? clamp01(dab.hardness ?? tip.hardness) : 0
+  const wetEdge = clamp01(dab.wetEdge ?? 0)
+  const paperStrength = clamp01(dab.paperTextureStrength ?? 0)
+  const paperScale = dab.paperTextureScale ?? 1
+  const paper = paperStrength > 0 && dab.paperTextureId ? getPaperTexture(dab.paperTextureId) : undefined
+  const binaryMode = Boolean(dab.binaryMode)
+  const dabR = clamp01(dab.color.r)
+  const dabG = clamp01(dab.color.g)
+  const dabB = clamp01(dab.color.b)
+  const dabX = dab.x
+  const dabY = dab.y
+  const tileSize = surface.tileSize
 
   for (const coord of surface.tilesForRect(dirty)) {
     const tile = surface.ensureTile(coord.tileX, coord.tileY)
@@ -67,25 +89,79 @@ export function rasterizeDab(
     const top = Math.max(dirty.y, tileRect.y)
     const right = Math.min(dirty.x + dirty.width, tileRect.x + tileRect.width)
     const bottom = Math.min(dirty.y + dirty.height, tileRect.y + tileRect.height)
+    const tileOriginX = coord.tileX * tileSize
+    const tileOriginY = coord.tileY * tileSize
 
     for (let y = top; y < bottom; y++) {
+      const py = y + 0.5
+      const dy = py - dabY
+      const rowOffset = (y - tileOriginY) * tileSize - tileOriginX
       for (let x = left; x < right; x++) {
-        const coverage = effectiveCoverage(x + 0.5, y + 0.5, dab, binarySinglePixel)
+        const px = x + 0.5
+        let coverage: number
+        if (binarySinglePixel) {
+          coverage = 1
+        }
+        else if (radius <= 0) {
+          continue
+        }
+        else {
+          const dx = px - dabX
+          const rx = (dx * cos - dy * sin) / radius
+          const ry = (dx * sin + dy * cos) / radius
+          coverage = sampleResolvedBrushTipAlpha(tip!, rx, ry, roundness, hardness, edgeSize)
+        }
         if (coverage <= 0)
           continue
 
-        const srcAlpha = coverage * coverageAlpha
-        const offset = ((y - coord.tileY * surface.tileSize) * surface.tileSize
-          + (x - coord.tileX * surface.tileSize)) * 4
+        let adjusted = wetEdge > 0
+          ? applyWetEdge(coverage, wetEdge)
+          : coverage
+        if (paper) {
+          const grain = samplePaperTexture(paper, px, py, paperScale)
+          adjusted *= 1 - paperStrength + grain * paperStrength
+        }
+        const clamped = clamp01(adjusted)
+        const finalCoverage = binaryMode ? (clamped >= 0.5 ? 1 : 0) : clamped
+        if (finalCoverage <= 0)
+          continue
 
-        if (mode === 'erase')
-          compositeErase(tileData, offset, srcAlpha)
-        else if (lockAlpha)
-          compositeLockAlpha(tileData, offset, dab, srcAlpha)
-        else if (!options.ignoreDabBlendMode && dab.blendMode === 'max-alpha')
-          compositeMaxAlpha(tileData, offset, dab, srcAlpha)
-        else
-          compositeSourceOver(tileData, offset, dab, srcAlpha)
+        const srcAlpha = finalCoverage * coverageAlpha
+        const offset = (rowOffset + x) * 4
+
+        if (isErase) {
+          const inv = 1 - srcAlpha
+          tileData[offset] = toByte((tileData[offset]! / 255) * inv)
+          tileData[offset + 1] = toByte((tileData[offset + 1]! / 255) * inv)
+          tileData[offset + 2] = toByte((tileData[offset + 2]! / 255) * inv)
+          tileData[offset + 3] = toByte((tileData[offset + 3]! / 255) * inv)
+        }
+        else if (lockAlpha) {
+          const dstAlpha = tileData[offset + 3]!
+          if (dstAlpha <= 0)
+            continue
+          const inv = 1 - srcAlpha
+          const keep = srcAlpha * dstAlpha
+          tileData[offset] = toByte((tileData[offset]! * inv + dabR * keep) / 255)
+          tileData[offset + 1] = toByte((tileData[offset + 1]! * inv + dabG * keep) / 255)
+          tileData[offset + 2] = toByte((tileData[offset + 2]! * inv + dabB * keep) / 255)
+        }
+        else if (isMaxAlpha) {
+          const dstAlpha = tileData[offset + 3]! / 255
+          if (srcAlpha <= dstAlpha)
+            continue
+          tileData[offset] = toByte(dabR * srcAlpha)
+          tileData[offset + 1] = toByte(dabG * srcAlpha)
+          tileData[offset + 2] = toByte(dabB * srcAlpha)
+          tileData[offset + 3] = toByte(srcAlpha)
+        }
+        else {
+          const inv = 1 - srcAlpha
+          tileData[offset] = toByte(dabR * srcAlpha + (tileData[offset]! / 255) * inv)
+          tileData[offset + 1] = toByte(dabG * srcAlpha + (tileData[offset + 1]! / 255) * inv)
+          tileData[offset + 2] = toByte(dabB * srcAlpha + (tileData[offset + 2]! / 255) * inv)
+          tileData[offset + 3] = toByte(srcAlpha + (tileData[offset + 3]! / 255) * inv)
+        }
       }
     }
   }
@@ -150,64 +226,6 @@ function applyWetEdge(coverage: number, wetEdge: number): number {
   return centerWash + edgeDeposit
 }
 
-function compositeSourceOver(
-  data: Uint8ClampedArray,
-  offset: number,
-  dab: BrushDab,
-  srcAlpha: number,
-): void {
-  const inv = 1 - srcAlpha
-  const srcR = Math.max(0, Math.min(1, dab.color.r)) * srcAlpha
-  const srcG = Math.max(0, Math.min(1, dab.color.g)) * srcAlpha
-  const srcB = Math.max(0, Math.min(1, dab.color.b)) * srcAlpha
-
-  data[offset] = toByte(srcR + (data[offset]! / 255) * inv)
-  data[offset + 1] = toByte(srcG + (data[offset + 1]! / 255) * inv)
-  data[offset + 2] = toByte(srcB + (data[offset + 2]! / 255) * inv)
-  data[offset + 3] = toByte(srcAlpha + (data[offset + 3]! / 255) * inv)
-}
-
-function compositeMaxAlpha(
-  data: Uint8ClampedArray,
-  offset: number,
-  dab: BrushDab,
-  srcAlpha: number,
-): void {
-  const dstAlpha = data[offset + 3]! / 255
-  if (srcAlpha <= dstAlpha)
-    return
-
-  data[offset] = toByte(Math.max(0, Math.min(1, dab.color.r)) * srcAlpha)
-  data[offset + 1] = toByte(Math.max(0, Math.min(1, dab.color.g)) * srcAlpha)
-  data[offset + 2] = toByte(Math.max(0, Math.min(1, dab.color.b)) * srcAlpha)
-  data[offset + 3] = toByte(srcAlpha)
-}
-
-function compositeLockAlpha(
-  data: Uint8ClampedArray,
-  offset: number,
-  dab: BrushDab,
-  srcAlpha: number,
-): void {
-  const dstAlpha = data[offset + 3]!
-  if (dstAlpha <= 0)
-    return
-  const inv = 1 - srcAlpha
-  const keep = srcAlpha * dstAlpha
-  data[offset] = toByte((data[offset]! * inv + Math.max(0, Math.min(1, dab.color.r)) * keep) / 255)
-  data[offset + 1] = toByte((data[offset + 1]! * inv + Math.max(0, Math.min(1, dab.color.g)) * keep) / 255)
-  data[offset + 2] = toByte((data[offset + 2]! * inv + Math.max(0, Math.min(1, dab.color.b)) * keep) / 255)
-  // alpha is preserved
-}
-
-function compositeErase(data: Uint8ClampedArray, offset: number, srcAlpha: number): void {
-  const inv = 1 - srcAlpha
-  data[offset] = toByte((data[offset]! / 255) * inv)
-  data[offset + 1] = toByte((data[offset + 1]! / 255) * inv)
-  data[offset + 2] = toByte((data[offset + 2]! / 255) * inv)
-  data[offset + 3] = toByte((data[offset + 3]! / 255) * inv)
-}
-
 export function effectiveCoverageAlpha(dab: BrushDab): number {
   const density = clamp01(dab.density ?? 1)
   const dilution = clamp01(dab.dilution ?? 0)
@@ -233,12 +251,16 @@ function toByte(value: number): number {
   return Math.round(Math.max(0, Math.min(1, value)) * 255)
 }
 
-function clamp01(value: number): number {
-  if (value < 0)
-    return 0
-  if (value > 1)
-    return 1
+function clampRange(value: number, min: number, max: number): number {
+  if (value < min)
+    return min
+  if (value > max)
+    return max
   return value
+}
+
+function clamp01(value: number): number {
+  return clampRange(value, 0, 1)
 }
 
 function emptyDirty(): DirtyRect {

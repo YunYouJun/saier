@@ -14,13 +14,18 @@ import type {
 import type * as PIXI from 'pixi.js'
 import type { Painter } from '../painter'
 import {
+  clampPredictedPath,
+  computeNativeMaxPredictPx,
   createBrushEngineFromPreset,
   dabSampleRect,
   DEFAULT_BRUSH_PRESET_ID,
   isEmpty,
   isSmudgeBrushEngine,
   isTickableBrushEngine,
+  MAX_PREDICT_STABILIZER_LEVEL,
+  NATIVE_PREDICT_FRAME_MS,
   Stabilizer,
+  StrokePredictor,
 } from '@saier/core'
 import { Graphics, Point } from 'pixi.js'
 import { PainterEraser } from '../eraser'
@@ -67,6 +72,13 @@ export class PainterBrush {
   circle = new Graphics()
 
   /**
+   * Strictly isolated transient prediction overlay mounted on
+   * `painter.canvas.container` (outside `layersContainer`, never exported,
+   * never recorded, and never mixed into authoritative surface tiles).
+   */
+  readonly predictionOverlay = new Graphics()
+
+  /**
    * prepare circle texture, that will be our brush
    */
   graphics: PIXI.Graphics | null = null
@@ -77,6 +89,8 @@ export class PainterBrush {
   strokeLayerId: string | null = null
   engine!: BrushEngine
   stabilizer = this.createStabilizer()
+  private readonly predictor = new StrokePredictor()
+  private activeBrowserPrediction = false
   private animationFrameId: number | null = null
   private readonly handlePointerDown = (event: PIXI.FederatedPointerEvent) => this.pointerDown(event)
   private readonly handlePointerUp = (event: PIXI.FederatedPointerEvent) => this.pointerUp(event)
@@ -129,6 +143,10 @@ export class PainterBrush {
     this.circle.zIndex = 999
     painter.controller.on('brush:change', this.handleBrushChange)
 
+    this.predictionOverlay.label = 'predictionOverlay'
+    this.predictionOverlay.zIndex = 100
+    painter.canvas.container.addChild(this.predictionOverlay)
+
     const stage = painter.app.stage
     stage.addEventListener('pointermove', (e) => {
       const localPos = stage.toLocal(e.global)
@@ -152,6 +170,8 @@ export class PainterBrush {
     const { brush } = this.painter.controller.getState()
     this.engine = this.createEngine()
     this.stabilizer = this.createStabilizer()
+    this.predictor.reset()
+    this.clearPredictionOverlay()
     const context = { color: brush.color, baseSize: brush.size }
     this.engine.beginStroke(context)
     this.painter.surface.beginStroke(layerId)
@@ -171,6 +191,8 @@ export class PainterBrush {
     const { brush } = this.painter.controller.getState()
     this.engine = this.createEngine()
     this.stabilizer = this.createStabilizer()
+    this.predictor.reset()
+    this.clearPredictionOverlay()
     const context = { color: brush.color, baseSize: brush.size }
     this.engine.beginStroke(context)
     this.painter.surface.beginStroke(layerId)
@@ -196,6 +218,40 @@ export class PainterBrush {
       return
 
     this.paintDocumentPoint(point)
+  }
+
+  /**
+   * Update the strictly isolated transient prediction overlay using browser
+   * `getPredictedEvents()` when available, or damped local extrapolation
+   * (mutually exclusive) when `points` is empty.
+   */
+  updatePredictedPoints(points: BrushInputPoint[], pointerId: number): void {
+    if (!this.dragging || this.activePointerId !== pointerId || !this.canPredictStroke()) {
+      this.activeBrowserPrediction = false
+      this.predictionOverlay.clear()
+      return
+    }
+
+    const anchor = this.predictor.lastPoint()
+    if (!anchor) {
+      this.predictionOverlay.clear()
+      return
+    }
+
+    const { brush } = this.painter.controller.getState()
+    const radius = Math.max(0.5, brush.size / 2)
+    const maxPredictPx = computeNativeMaxPredictPx(radius)
+
+    if (points.length > 0) {
+      this.activeBrowserPrediction = true
+      const clamped = clampPredictedPath(anchor, points, maxPredictPx)
+      this.drawPredictionTail(anchor, clamped, brush.color, brush.opacity, radius)
+      return
+    }
+
+    this.activeBrowserPrediction = false
+    const extrapolated = this.predictor.predictAhead(1, NATIVE_PREDICT_FRAME_MS, maxPredictPx)
+    this.drawPredictionTail(anchor, extrapolated, brush.color, brush.opacity, radius)
   }
 
   pointerUp(_event: PIXI.FederatedPointerEvent) {
@@ -229,6 +285,8 @@ export class PainterBrush {
     this.lastDrawnPoint = null
     this.strokeLayerId = null
     this.activePointerId = null
+    this.predictor.reset()
+    this.clearPredictionOverlay()
 
     for (const point of this.stabilizer.flush()) {
       this.painter.strokeRecording.recordPoint(point)
@@ -411,7 +469,25 @@ export class PainterBrush {
 
     for (const sampled of this.stabilizer.push(this.normalizeDocumentPoint(point))) {
       this.painter.strokeRecording.recordPoint(sampled)
+      this.predictor.push(sampled)
       this.paintDabs(layerId, this.engine.addPoint(sampled))
+    }
+
+    if (this.canPredictStroke() && !this.activeBrowserPrediction) {
+      const anchor = this.predictor.lastPoint()
+      if (anchor) {
+        const { brush } = this.painter.controller.getState()
+        const radius = Math.max(0.5, brush.size / 2)
+        const predicted = this.predictor.predictAhead(
+          1,
+          NATIVE_PREDICT_FRAME_MS,
+          computeNativeMaxPredictPx(radius),
+        )
+        this.drawPredictionTail(anchor, predicted, brush.color, brush.opacity, radius)
+      }
+    }
+    else if (!this.canPredictStroke()) {
+      this.predictionOverlay.clear()
     }
   }
 
@@ -462,6 +538,8 @@ export class PainterBrush {
     this.lastDrawnPoint = null
     this.strokeLayerId = null
     this.stabilizer.reset()
+    this.predictor.reset()
+    this.clearPredictionOverlay()
     this.engine = this.createEngine()
     this.painter.strokeRecording.cancelActiveStroke()
   }
@@ -548,6 +626,8 @@ export class PainterBrush {
   destroy() {
     this.stopTicker()
     this.graphics?.destroy()
+    this.predictionOverlay.parent?.removeChild(this.predictionOverlay)
+    this.predictionOverlay.destroy()
     this.painter.controller.off('brush:change', this.handleBrushChange)
     const { app } = this.painter
     app.stage.off('pointerdown', this.handlePointerDown)
@@ -556,6 +636,52 @@ export class PainterBrush {
     app.stage.off('pointermove', this.handlePointerMove)
     app.stage.off('pointerout', this.handlePointerOut)
     app.stage.off('pointerenter', this.handlePointerEnter)
+  }
+
+  private canPredictStroke(): boolean {
+    if (this.painter.options.input?.prediction === false || !this.dragging)
+      return false
+    if (isSmudgeBrushEngine(this.engine) || isTickableBrushEngine(this.engine))
+      return false
+    const mode = this.stabilizer.mode
+    if (mode)
+      return mode.kind !== 'pull-string'
+    return this.stabilizer.strength < 3 && this.stabilizer.strength <= MAX_PREDICT_STABILIZER_LEVEL
+  }
+
+  private clearPredictionOverlay(): void {
+    this.activeBrowserPrediction = false
+    this.predictionOverlay.clear()
+  }
+
+  private drawPredictionTail(
+    anchor: BrushInputPoint,
+    predicted: readonly BrushInputPoint[],
+    color: RGBA,
+    opacity: number,
+    radius: number,
+  ): void {
+    this.predictionOverlay.clear()
+    if (predicted.length === 0)
+      return
+
+    const halfW = this.painter.surface.width / 2
+    const halfH = this.painter.surface.height / 2
+    const alpha = Math.max(0, Math.min(1, opacity * color.a))
+    if (alpha <= 0)
+      return
+
+    this.predictionOverlay.moveTo(anchor.x - halfW, anchor.y - halfH)
+    for (const point of predicted)
+      this.predictionOverlay.lineTo(point.x - halfW, point.y - halfH)
+
+    this.predictionOverlay.stroke({
+      color: rgbaToHex(color),
+      alpha,
+      width: Math.max(1, radius * 2),
+      cap: 'round',
+      join: 'round',
+    })
   }
 
   private paintDabs(layerId: string, dabs: BrushDab[]): void {

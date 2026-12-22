@@ -7,6 +7,7 @@ import type {
   PainterLayerNodeState,
   PainterLayerState,
   PainterMemorySnapshot,
+  RasterizerKernel,
 } from '@saier/core'
 import type {
   CreatePainterDocumentOptions,
@@ -27,6 +28,8 @@ export interface UsePainterOptions extends Omit<PainterOptions, 'boardSize' | 'p
   boardSize?: MaybeFactory<PainterOptions['boardSize']>
   pixiOptions?: MaybeFactory<PainterOptions['pixiOptions']>
   size?: MaybeFactory<PainterOptions['size']>
+  /** Optional async rasterizer kernel loader (e.g. `loadWasmRasterizerKernel`); disposed on unmount. */
+  loadRasterizerKernel?: () => Promise<RasterizerKernel>
   afterInit?: (painter: Painter) => Promise<void> | void
 }
 
@@ -108,6 +111,8 @@ export function usePainter(options: UsePainterOptions = {}): UsePainterReturn {
   let navigatorThumbnailTimer: ReturnType<typeof setTimeout> | undefined
   let memoryRun = 0
   let memoryRefreshQueued = false
+  let unmounted = false
+  let ownedRasterizerKernel: RasterizerKernel | undefined
 
   function syncState(p: Painter): void {
     state.value = p.controller.getState()
@@ -440,9 +445,21 @@ export function usePainter(options: UsePainterOptions = {}): UsePainterReturn {
     if (!canvas.value)
       return
 
-    const { afterInit, boardSize, pixiOptions, size, ...painterOptions } = options
+    const { afterInit, boardSize, loadRasterizerKernel: loadKernelOption, pixiOptions, size, ...painterOptions } = options
+    let resolvedKernel = painterOptions.rasterizerKernel
+    if (!resolvedKernel && loadKernelOption) {
+      const loaded = await loadKernelOption()
+      if (unmounted) {
+        loaded?.dispose?.()
+        return
+      }
+      ownedRasterizerKernel = loaded
+      resolvedKernel = loaded
+    }
+
     const p = createPainter({
       ...painterOptions,
+      rasterizerKernel: resolvedKernel,
       boardSize: resolveMaybe(boardSize),
       pixiOptions: resolveMaybe(pixiOptions),
       size: resolveMaybe(size) ?? sizeFromCanvas(canvas.value),
@@ -450,6 +467,12 @@ export function usePainter(options: UsePainterOptions = {}): UsePainterReturn {
     })
 
     await p.init()
+    if (unmounted) {
+      p.destroy()
+      ownedRasterizerKernel?.dispose?.()
+      ownedRasterizerKernel = undefined
+      return
+    }
     if (typeof ResizeObserver !== 'undefined') {
       resizeObserver = new ResizeObserver(() => {
         p.onResize()
@@ -471,6 +494,7 @@ export function usePainter(options: UsePainterOptions = {}): UsePainterReturn {
   })
 
   onBeforeUnmount(() => {
+    unmounted = true
     resizeObserver?.disconnect()
     resizeObserver = undefined
     removePainterListeners?.()
@@ -481,6 +505,8 @@ export function usePainter(options: UsePainterOptions = {}): UsePainterReturn {
     }
     painter.value?.destroy()
     painter.value = undefined
+    ownedRasterizerKernel?.dispose?.()
+    ownedRasterizerKernel = undefined
     state.value = undefined
     memory.value = undefined
     input.value = undefined

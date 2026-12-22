@@ -271,6 +271,10 @@ export function assertSaierTrajectoryDocument(value: unknown): asserts value is 
         if (event.kind === 'point') {
           if (!isFiniteNumber(event.x) || !isFiniteNumber(event.y) || !isFiniteNumber(event.pressure))
             throw new Error(`Trajectory stroke "${rec.id}" contains non-finite point coordinates`)
+          if (event.tiltX !== undefined && !isFiniteNumber(event.tiltX))
+            throw new Error(`Trajectory stroke "${rec.id}" contains non-finite tiltX`)
+          if (event.tiltY !== undefined && !isFiniteNumber(event.tiltY))
+            throw new Error(`Trajectory stroke "${rec.id}" contains non-finite tiltY`)
         }
       }
     }
@@ -360,7 +364,7 @@ export function strokeCommitsToTrajectoryDocument(
       hardness: clamp(presetMeta.hardness, 0, 1),
       ...(commit.seed ? { seed: commit.seed } : {}),
       inputPipeline: commit.inputPipeline,
-      events: commit.events.map(ev => ({ ...ev })),
+      events: commit.events.map(toTrajectoryReplayEvent),
       ...(commit.result
         ? {
             result: {
@@ -466,7 +470,7 @@ export function trajectoryDocumentToStrokeCommits(
             },
         ...(op.seed ? { seed: op.seed } : {}),
         inputPipeline: op.inputPipeline ?? 'resolved-v1',
-        events: op.events.map(ev => ({ ...ev })),
+        events: op.events.map(fromTrajectoryReplayEvent),
         ...(op.result
           ? {
               result: {
@@ -520,7 +524,7 @@ export function trajectoryDocumentToStrokeCommits(
       },
       ...(op.seed ? { seed: op.seed } : {}),
       inputPipeline: op.inputPipeline ?? 'resolved-v1',
-      events: op.events.map(ev => ({ ...ev })),
+      events: op.events.map(fromTrajectoryReplayEvent),
     })
   }
 
@@ -587,6 +591,49 @@ function isValidColor(value: unknown): value is SaierTrajectoryColor {
     && c.a >= 0
     && c.a <= 1,
   )
+}
+
+function degreesToNormalizedTilt(value: number): number {
+  return clamp(value / 90, -1, 1)
+}
+
+/**
+ * Convert trajectory tilt back to Web PointerEvent degrees.
+ * Values outside `[-1, 1]` are treated as legacy Web-exported degrees for
+ * backward compatibility with older `.saier.trajectory.json` files.
+ */
+function trajectoryTiltToDegrees(value: number): number {
+  if (Math.abs(value) > 1)
+    return clamp(value, -90, 90)
+  return clamp(value, -1, 1) * 90
+}
+
+function toTrajectoryReplayEvent(ev: SaierStrokeReplayEvent): SaierStrokeReplayEvent {
+  if (ev.kind !== 'point')
+    return { ...ev }
+  return {
+    ...ev,
+    ...(typeof ev.tiltX === 'number' && Number.isFinite(ev.tiltX)
+      ? { tiltX: degreesToNormalizedTilt(ev.tiltX) }
+      : {}),
+    ...(typeof ev.tiltY === 'number' && Number.isFinite(ev.tiltY)
+      ? { tiltY: degreesToNormalizedTilt(ev.tiltY) }
+      : {}),
+  }
+}
+
+function fromTrajectoryReplayEvent(ev: SaierStrokeReplayEvent): SaierStrokeReplayEvent {
+  if (ev.kind !== 'point')
+    return { ...ev }
+  return {
+    ...ev,
+    ...(typeof ev.tiltX === 'number' && Number.isFinite(ev.tiltX)
+      ? { tiltX: trajectoryTiltToDegrees(ev.tiltX) }
+      : {}),
+    ...(typeof ev.tiltY === 'number' && Number.isFinite(ev.tiltY)
+      ? { tiltY: trajectoryTiltToDegrees(ev.tiltY) }
+      : {}),
+  }
 }
 
 function clamp(value: number, min: number, max: number): number {

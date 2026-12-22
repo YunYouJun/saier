@@ -134,8 +134,10 @@
     </main>
 
     <script type="module">
+      import { loadWasmRasterizerKernel } from '@saier/core'
       import { PixiTileTextureBackend } from '@saier/pixi'
       import { createPainter } from 'saier'
+      import saierWasmUrl from '../../packages/core/wasm/saier_wasm.wasm?url'
 
       const DEFAULT_CASES = [
         {
@@ -161,6 +163,58 @@
           movesPerStroke: 96,
           sampleEveryStrokes: 4,
           paintArea: 384,
+        },
+        {
+          id: '4096-large-brush-128',
+          label: '4096 x 4096 (128px)',
+          width: 4096,
+          height: 4096,
+          viewportSize: 512,
+          brushSize: 128,
+          strokeCount: 16,
+          movesPerStroke: 48,
+          sampleEveryStrokes: 4,
+          paintArea: 1024,
+        },
+        {
+          id: '4096-smudge-64',
+          label: '4096 x 4096 (Smudge 64px)',
+          width: 4096,
+          height: 4096,
+          viewportSize: 512,
+          brushSize: 64,
+          presetId: 'smudge',
+          strokeCount: 16,
+          movesPerStroke: 48,
+          sampleEveryStrokes: 4,
+          paintArea: 768,
+        },
+        {
+          id: '4096-large-brush-128-wasm',
+          label: '4096 x 4096 (128px WASM)',
+          kernel: 'wasm',
+          width: 4096,
+          height: 4096,
+          viewportSize: 512,
+          brushSize: 128,
+          strokeCount: 16,
+          movesPerStroke: 48,
+          sampleEveryStrokes: 4,
+          paintArea: 1024,
+        },
+        {
+          id: '4096-smudge-64-wasm',
+          label: '4096 x 4096 (Smudge 64px WASM)',
+          kernel: 'wasm',
+          width: 4096,
+          height: 4096,
+          viewportSize: 512,
+          brushSize: 64,
+          presetId: 'smudge',
+          strokeCount: 16,
+          movesPerStroke: 48,
+          sampleEveryStrokes: 4,
+          paintArea: 768,
         },
       ]
 
@@ -207,20 +261,34 @@
       function instrumentDabs(surface) {
         const originalPaintDab = surface.paintDab.bind(surface)
         let dabCount = 0
+        let rasterDurationMs = 0
 
         surface.paintDab = (layerId, dab, mode) => {
           dabCount += 1
-          return originalPaintDab(layerId, dab, mode)
+          const t0 = performance.now()
+          const result = originalPaintDab(layerId, dab, mode)
+          rasterDurationMs += performance.now() - t0
+          return result
         }
 
         return {
           get count() {
             return dabCount
           },
+          get rasterDurationMs() {
+            return rasterDurationMs
+          },
           restore() {
             surface.paintDab = originalPaintDab
           },
         }
+      }
+
+      function percentile(values, p) {
+        if (values.length === 0) return 0
+        const sorted = [...values].sort((a, b) => a - b)
+        const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))
+        return sorted[idx]
       }
 
       function pointFor(config, strokeIndex, stepIndex, time) {
@@ -297,8 +365,20 @@
       async function runCase(config) {
         setStatus(`Running ${config.label}...`)
         const canvas = createCanvas(config.viewportSize)
+        const rasterizerKernel =
+          config.kernel === 'wasm'
+            ? await loadWasmRasterizerKernel(saierWasmUrl, {
+                onError: (err) => {
+                  throw err
+                },
+              })
+            : undefined
+        if (config.kernel === 'wasm' && rasterizerKernel?.kind !== 'wasm')
+          throw new Error(`Expected wasm kernel for ${config.id}, got ${rasterizerKernel?.kind}`)
+
         const painter = createPainter({
           backend: 'tiled',
+          rasterizerKernel,
           view: canvas,
           size: { width: config.viewportSize, height: config.viewportSize },
           boardSize: { width: config.width, height: config.height },
@@ -310,12 +390,27 @@
         await painter.init()
         const dabs = instrumentDabs(painter.surface)
         let drawDurationMs = 0
+        let uploadDurationMs = 0
+        const strokeDurationsMs = []
         const samples = []
         const bytesPerTile = 256 * 256 * 4
 
         try {
+          if (config.presetId === 'smudge') {
+            // Seed base pigment so smudge samples and mixes real pixels instead of blank canvas.
+            painter.useTool('brush')
+            painter.brush.setPreset('pen')
+            painter.brush.setColor(0x2a66cc)
+            painter.brush.setSize(Math.max(config.brushSize, 96))
+            painter.brush.setSpacing(0.25)
+            painter.brush.setStabilizerStrength(0)
+            painter.brush.setPressureEnabled(true)
+            drawStroke(painter, { ...config, strokeCount: 1, movesPerStroke: config.movesPerStroke }, 0, 0)
+            painter.flushSurfaceUploads()
+          }
+
           painter.useTool('brush')
-          painter.brush.setPreset('pen')
+          painter.brush.setPreset(config.presetId || 'pen')
           painter.brush.setColor(0x1a1a1a)
           painter.brush.setSize(config.brushSize)
           painter.brush.setSpacing(0.25)
@@ -325,8 +420,13 @@
           for (let stroke = 0; stroke < config.strokeCount; stroke++) {
             const started = performance.now()
             drawStroke(painter, config, stroke, stroke * (config.movesPerStroke + 4) * 4)
+            const uploadStarted = performance.now()
             painter.flushSurfaceUploads()
-            drawDurationMs += performance.now() - started
+            const finished = performance.now()
+            const strokeElapsed = finished - started
+            uploadDurationMs += finished - uploadStarted
+            drawDurationMs += strokeElapsed
+            strokeDurationsMs.push(strokeElapsed)
 
             const strokeCount = stroke + 1
             if (strokeCount % config.sampleEveryStrokes === 0 || strokeCount === config.strokeCount)
@@ -341,6 +441,7 @@
               : undefined
           const surfaceMetadata = snapshot.surface.metadata || {}
           const uploadCount = painter.surface.uploadCount || 0
+          const textureCreations = painter.surface.__textureCreations || 0
           const dabThroughput = dabs.count / (drawDurationMs / 1000)
 
           return {
@@ -356,8 +457,13 @@
             inputPointCount: config.strokeCount * (config.movesPerStroke + 2),
             dabCount: dabs.count,
             drawDurationMs,
+            rasterDurationMs: dabs.rasterDurationMs,
+            uploadDurationMs,
+            strokeP50Ms: percentile(strokeDurationsMs, 50),
+            strokeP95Ms: percentile(strokeDurationsMs, 95),
             dabThroughput,
             uploadCount,
+            textureCreations,
             tileSize: surfaceMetadata.tileSize || 256,
             allocatedTileCount: surface?.allocatedTileCount || surfaceMetadata.allocatedTileCount || 0,
             displayTileCount: surfaceMetadata.displayTileCount || 0,
@@ -377,6 +483,7 @@
         } finally {
           dabs.restore()
           painter.destroy()
+          rasterizerKernel?.dispose?.()
         }
       }
 
@@ -389,9 +496,13 @@
                 <th>Case</th>
                 <th>Dabs</th>
                 <th>Duration</th>
+                <th>Raster</th>
+                <th>Upload</th>
+                <th>P50 / P95</th>
                 <th>Dabs/s</th>
                 <th>Tiles</th>
                 <th>Uploads</th>
+                <th>TexNew</th>
                 <th>Surface</th>
                 <th>Undo</th>
                 <th>Total</th>
@@ -406,9 +517,13 @@
                   <td><code>${item.label}</code></td>
                   <td>${formatNumber(item.dabCount)}</td>
                   <td>${formatNumber(item.drawDurationMs, 1)} ms</td>
+                  <td>${formatNumber(item.rasterDurationMs, 1)} ms</td>
+                  <td>${formatNumber(item.uploadDurationMs, 1)} ms</td>
+                  <td>${formatNumber(item.strokeP50Ms, 2)} / ${formatNumber(item.strokeP95Ms, 2)} ms</td>
                   <td>${formatNumber(item.dabThroughput, 1)}</td>
                   <td>${item.allocatedTileCount}</td>
                   <td>${item.uploadCount}</td>
+                  <td>${item.textureCreations}</td>
                   <td>${formatBytes(item.memory.surfaceEstimatedBytes)}</td>
                   <td>${formatBytes(item.memory.undoEstimatedBytes)}</td>
                   <td>${formatBytes(item.memory.totalEstimatedBytes)}</td>

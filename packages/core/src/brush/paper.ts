@@ -135,6 +135,19 @@ export function samplePaper(
   if (!texture)
     return 1
 
+  return samplePaperTexture(texture, docX, docY, scale)
+}
+
+/**
+ * Sample a pre-resolved {@link PaperTexture} directly (avoids per-pixel
+ * registry lookups in rasterizer hot loops).
+ */
+export function samplePaperTexture(
+  texture: PaperTexture,
+  docX: number,
+  docY: number,
+  scale = 1,
+): number {
   const safeScale = clampRange(scale, 0.1, 16)
   if (texture.width && texture.height && texture.alpha)
     return sampleTiledBitmapPaper(texture, docX / safeScale, docY / safeScale)

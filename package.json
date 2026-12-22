@@ -48,6 +48,7 @@
     "rust:clippy": "cargo clippy --workspace --all-targets -- -D warnings",
     "rust:test": "cargo test --workspace",
     "rust:check": "pnpm rust:fmt && pnpm rust:clippy && pnpm rust:test",
+    "wasm:build": "RUSTFLAGS=\"-C target-feature=+simd128\" cargo build -p saier-wasm --target wasm32-unknown-unknown --release && mkdir -p packages/core/wasm && cp target/wasm32-unknown-unknown/release/saier_wasm.wasm packages/core/wasm/saier_wasm.wasm",
     "blender:package": "bash scripts/package-blender-addon.sh",
     "studio:mcp": "cargo run -p saier-studio -- mcp-stdio",
     "studio:desktop": "PKG_CONFIG_PATH=/opt/homebrew/lib/pkgconfig cargo run -p saier-studio --features desktop -- desktop",

@@ -2,6 +2,7 @@ import type {
   BrushDab,
   CompositeMode,
   DirtyRect,
+  RasterizerKernel,
   RGBA,
   StrokePatch,
   SurfaceBackend,
@@ -33,6 +34,8 @@ export interface PixiTileTextureBackendOptions {
   tileSize?: number
   /** Disable automatic requestAnimationFrame flushing in tests. */
   autoFlush?: boolean
+  /** Optional synchronous dab rasterizer kernel (pure JS by default, or WASM). */
+  rasterizerKernel?: RasterizerKernel
 }
 
 interface TileDisplay {
@@ -46,6 +49,7 @@ interface TileLayerRecord {
   container: Container
   surface: TiledSurface
   displaySurface?: TiledSurface
+  maskedScratch?: Uint8ClampedArray
   recorder: TilePatchRecorder
   displays: Map<string, TileDisplay>
   previewBuffers: Map<string, Uint8ClampedArray>
@@ -63,10 +67,13 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
   readonly tileSize: number
   /** Upload count from the most recent flush; intentionally public for tests. */
   __uploadsThisFrame = 0
+  /** Cumulative GPU texture creations; intentionally public for tests/perf telemetry. */
+  __textureCreations = 0
   uploadCount = 0
 
   private readonly stage: Container
   private readonly autoFlush: boolean
+  private readonly rasterizerKernel?: RasterizerKernel
   private readonly layers = new Map<string, TileLayerRecord>()
   private activeLayerId: string | undefined
   private strokeMode: CompositeMode | undefined
@@ -78,6 +85,7 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
     this.height = options.height ?? options.renderer.height
     this.tileSize = options.tileSize ?? 256
     this.autoFlush = options.autoFlush ?? true
+    this.rasterizerKernel = options.rasterizerKernel
   }
 
   createLayer(id: string): void {
@@ -91,7 +99,11 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
       height: this.height,
       tileSize: this.tileSize,
     })
-    const recorder = new TilePatchRecorder({ layerId: id, surface })
+    const recorder = new TilePatchRecorder({
+      layerId: id,
+      surface,
+      kernel: this.rasterizerKernel,
+    })
 
     this.stage.addChild(container)
     this.layers.set(id, {
@@ -168,6 +180,7 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
     if (!maskLayerId) {
       layer.displaySurface?.clear()
       layer.displaySurface = undefined
+      layer.maskedScratch = undefined
       this.uploadLayerTiles(layer, this.fullDocumentRect())
       return
     }
@@ -209,6 +222,7 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
     layer.previewBuffers.clear()
     layer.recorder.beginStroke()
     layer.displaySurface?.clear()
+    layer.maskedScratch = undefined
     layer.container.destroy({ children: true })
     this.layers.delete(id)
 
@@ -249,7 +263,10 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
   }
 
   sampleRegion(layerId: string, rect: DirtyRect, options?: SurfaceSampleRegionOptions): RGBA {
-    return this.getLayer(layerId).surface.sampleRegion(rect, options)
+    const surface = this.getLayer(layerId).surface
+    if (this.rasterizerKernel?.sampleRegion)
+      return this.rasterizerKernel.sampleRegion(surface, rect, options)
+    return surface.sampleRegion(rect, options)
   }
 
   endStroke(layerId: string): StrokePatch {
@@ -353,6 +370,9 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
   }
 
   flushUploads(): void {
+    if (this.rafId !== undefined && typeof cancelAnimationFrame !== 'undefined')
+      cancelAnimationFrame(this.rafId)
+    this.rafId = undefined
     this.__uploadsThisFrame = 0
 
     const dirtyByLayer = new Map<string, TiledSurfaceDirtySnapshot>()
@@ -396,7 +416,6 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
     }
 
     this.uploadCount += this.__uploadsThisFrame
-    this.rafId = undefined
   }
 
   destroy(): void {
@@ -414,6 +433,7 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
       layer.displays.clear()
       layer.previewBuffers.clear()
       layer.displaySurface?.clear()
+      layer.maskedScratch = undefined
       layer.container.destroy({ children: true })
     }
     this.layers.clear()
@@ -448,12 +468,12 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
     }
 
     let display = layer.displays.get(key)
-    if (!display || display.source.resource !== data) {
-      if (display)
-        this.removeTileDisplay(layer, key)
+    if (!display) {
       display = this.createTileDisplay(layer, coord, data)
     }
     else {
+      if (display.source.resource !== data)
+        display.source.resource = data
       display.source.update()
     }
 
@@ -478,6 +498,7 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
     sprite.label = `tile:${coord.tileX},${coord.tileY}`
     layer.container.addChild(sprite)
 
+    this.__textureCreations += 1
     const display = { source, texture, sprite }
     layer.displays.set(tileKey(coord.tileX, coord.tileY), display)
     return display
@@ -500,20 +521,32 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
     }
 
     const displaySurface = this.ensureDisplaySurface(layer)
+    const mode = layer.displayMaskMode ?? 'alpha'
     for (const coord of displaySurface.tilesForRect(dirtyRect)) {
       const content = layer.recorder.readComposedTileData(coord.tileX, coord.tileY)
       const mask = maskLayer.recorder.readComposedTileData(coord.tileX, coord.tileY)
 
       if (!content || !mask) {
-        displaySurface.writeTileData(coord.tileX, coord.tileY, new Uint8ClampedArray(this.tileByteLength))
+        if (displaySurface.getTile(coord.tileX, coord.tileY)) {
+          displaySurface.deleteTile(coord.tileX, coord.tileY)
+          displaySurface.markDirty(displaySurface.tileRect(coord.tileX, coord.tileY))
+        }
         continue
       }
 
-      displaySurface.writeTileData(
-        coord.tileX,
-        coord.tileY,
-        compositeMaskedTile(content, mask, layer.displayMaskMode ?? 'alpha'),
-      )
+      const scratch = layer.maskedScratch ??= new Uint8ClampedArray(this.tileByteLength)
+      const hasVisible = compositeMaskedTileInto(content, mask, mode, scratch)
+      if (!hasVisible) {
+        if (displaySurface.getTile(coord.tileX, coord.tileY)) {
+          displaySurface.deleteTile(coord.tileX, coord.tileY)
+          displaySurface.markDirty(displaySurface.tileRect(coord.tileX, coord.tileY))
+        }
+        continue
+      }
+
+      const tile = displaySurface.ensureTile(coord.tileX, coord.tileY)
+      tile.ensureData().set(scratch)
+      displaySurface.markDirty(displaySurface.tileRect(coord.tileX, coord.tileY))
     }
   }
 
@@ -587,32 +620,46 @@ function destroyDisplay(display: TileDisplay): void {
   display.texture.destroy(true)
 }
 
-function compositeMaskedTile(
+function compositeMaskedTileInto(
   content: Uint8ClampedArray,
   mask: Uint8ClampedArray,
   mode: DisplayMaskMode,
-): Uint8ClampedArray {
-  const out = new Uint8ClampedArray(content.length)
+  out: Uint8ClampedArray,
+): boolean {
+  let hasVisible = false
 
   for (let offset = 0; offset < content.length; offset += 4) {
     const contentAlpha = content[offset + 3] ?? 0
-    if (contentAlpha <= 0)
+    if (contentAlpha <= 0) {
+      out[offset] = 0
+      out[offset + 1] = 0
+      out[offset + 2] = 0
+      out[offset + 3] = 0
       continue
+    }
 
     const reveal = mode === 'luminance'
       ? ((mask[offset] ?? 0) * 0.299 + (mask[offset + 1] ?? 0) * 0.587 + (mask[offset + 2] ?? 0) * 0.114) / 255
       : (mask[offset + 3] ?? 0) / 255
 
-    if (reveal <= 0)
+    if (reveal <= 0) {
+      out[offset] = 0
+      out[offset + 1] = 0
+      out[offset + 2] = 0
+      out[offset + 3] = 0
       continue
+    }
 
+    const outAlpha = toByte(contentAlpha * reveal)
     out[offset] = toByte((content[offset] ?? 0) * reveal)
     out[offset + 1] = toByte((content[offset + 1] ?? 0) * reveal)
     out[offset + 2] = toByte((content[offset + 2] ?? 0) * reveal)
-    out[offset + 3] = toByte(contentAlpha * reveal)
+    out[offset + 3] = outAlpha
+    if (outAlpha > 0)
+      hasVisible = true
   }
 
-  return out
+  return hasVisible
 }
 
 function snapshotFromTileKeys(

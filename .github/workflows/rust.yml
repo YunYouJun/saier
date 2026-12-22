@@ -24,7 +24,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -60,7 +60,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -101,7 +101,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -146,10 +146,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Checkout YunLeFun/ylf (shared Windows Support SDK)
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           repository: YunLeFun/ylf
           ref: d11a0df98f989ab421e2685782387bb0b4efe5e1
@@ -384,10 +384,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Checkout YunLeFun/ylf (shared Windows Support SDK)
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           repository: YunLeFun/ylf
           ref: d11a0df98f989ab421e2685782387bb0b4efe5e1

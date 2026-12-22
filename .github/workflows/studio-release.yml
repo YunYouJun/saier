@@ -80,7 +80,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Package Blender 5.2 LTS extension
         run: bash scripts/package-blender-addon.sh
@@ -101,7 +101,7 @@ jobs:
       notarized: ${{ steps.bundle.outputs.notarized }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -214,7 +214,7 @@ jobs:
     timeout-minutes: 95
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -229,7 +229,7 @@ jobs:
           dotnet-version: 10.0.x
 
       - name: Checkout YunLeFun/ylf (shared Windows Support SDK)
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           repository: YunLeFun/ylf
           ref: d11a0df98f989ab421e2685782387bb0b4efe5e1
@@ -631,7 +631,7 @@ jobs:
     timeout-minutes: 55
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -709,10 +709,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Set up Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
 

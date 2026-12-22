@@ -1255,6 +1255,8 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
     private var availableThemesRaw: [MacThemeItemView]? = nil
     private var activeThemeCanvasBackdropRaw: [UInt8]? = nil
     private var updateRaw: MacUpdateView? = nil
+    var printTemplate: MacPrintTemplateSpec? = nil
+    var printTemplateOverlay: MacPrintTemplateOverlay? = nil
 
     var workspaceLayout: MacWorkspaceLayout {
         get { workspaceLayoutRaw ?? .defaultLayout }
@@ -1545,6 +1547,157 @@ struct MacStudioSnapshot: Codable, Equatable, Sendable {
         case availableThemesRaw = "available_themes"
         case activeThemeCanvasBackdropRaw = "active_theme_canvas_backdrop"
         case updateRaw = "update"
+        case printTemplate = "print_template"
+        case printTemplateOverlay = "print_template_overlay"
+    }
+}
+
+struct MacPunchHoleSpec: Codable, Equatable {
+    var offsetTopMm: Float
+    var diameterMm: Float
+
+    enum CodingKeys: String, CodingKey {
+        case offsetTopMm = "offset_top_mm"
+        case diameterMm = "diameter_mm"
+    }
+}
+
+struct MacStandeeSlotSpec: Codable, Equatable {
+    var widthMm: Float
+    var heightMm: Float
+
+    enum CodingKeys: String, CodingKey {
+        case widthMm = "width_mm"
+        case heightMm = "height_mm"
+    }
+}
+
+struct MacPrintTemplateSpec: Codable, Equatable {
+    var schema: String
+    var id: String
+    var nameZh: String
+    var nameEn: String
+    var noteZh: String?
+    var noteEn: String?
+    var category: String
+    var shape: String
+    var trimWidthMm: Float
+    var trimHeightMm: Float
+    var bleedMm: Float
+    var safeMarginMm: Float
+    var safeMarginBottomMm: Float?
+    var cornerRadiusMm: Float
+    var spineWidthMm: Float?
+    var punchHoleMm: MacPunchHoleSpec?
+    var standeeSlotMm: MacStandeeSlotSpec?
+    var dpi: Float
+    var transparentBackground: Bool
+    var recommendedSoftProof: String
+    var visible: Bool
+    var showTrimMask: Bool
+    var maskOpacity: Float
+
+    var totalWidthMm: Float {
+        let base = (spineWidthMm ?? 0) > 0 ? (trimWidthMm * 2 + (spineWidthMm ?? 0)) : trimWidthMm
+        return base + bleedMm * 2
+    }
+
+    var totalHeightMm: Float {
+        trimHeightMm + bleedMm * 2
+    }
+
+    static let fallbackBadge58 = MacPrintTemplateSpec(
+        schema: "saier.print-template.v1",
+        id: "badge_58_circle",
+        nameZh: "58mm 圆形吧唧",
+        nameEn: "58mm Round Badge",
+        noteZh: "含 6mm 卷边出血与 5mm 安全区",
+        noteEn: "6mm wrap bleed + 5mm inner safe zone",
+        category: "badge",
+        shape: "circle",
+        trimWidthMm: 58,
+        trimHeightMm: 58,
+        bleedMm: 6,
+        safeMarginMm: 5,
+        safeMarginBottomMm: nil,
+        cornerRadiusMm: 0,
+        spineWidthMm: nil,
+        punchHoleMm: nil,
+        standeeSlotMm: nil,
+        dpi: 350,
+        transparentBackground: false,
+        recommendedSoftProof: "japan_color_2001_coated",
+        visible: true,
+        showTrimMask: true,
+        maskOpacity: 0.42
+    )
+
+    enum CodingKeys: String, CodingKey {
+        case schema
+        case id
+        case nameZh = "name_zh"
+        case nameEn = "name_en"
+        case noteZh = "note_zh"
+        case noteEn = "note_en"
+        case category
+        case shape
+        case trimWidthMm = "trim_width_mm"
+        case trimHeightMm = "trim_height_mm"
+        case bleedMm = "bleed_mm"
+        case safeMarginMm = "safe_margin_mm"
+        case safeMarginBottomMm = "safe_margin_bottom_mm"
+        case cornerRadiusMm = "corner_radius_mm"
+        case spineWidthMm = "spine_width_mm"
+        case punchHoleMm = "punch_hole_mm"
+        case standeeSlotMm = "standee_slot_mm"
+        case dpi
+        case transparentBackground = "transparent_background"
+        case recommendedSoftProof = "recommended_soft_proof"
+        case visible
+        case showTrimMask = "show_trim_mask"
+        case maskOpacity = "mask_opacity"
+    }
+}
+
+struct MacPrintTemplatePreset: Codable, Equatable {
+    var spec: MacPrintTemplateSpec
+    var recommendedWidthPx: UInt32
+    var recommendedHeightPx: UInt32
+
+    enum CodingKeys: String, CodingKey {
+        case spec
+        case recommendedWidthPx = "recommended_width_px"
+        case recommendedHeightPx = "recommended_height_px"
+    }
+}
+
+struct MacPrintGuideOverlayPath: Codable, Equatable {
+    var role: String
+    var closed: Bool
+    var pointsScreen: [[Float]]
+
+    enum CodingKeys: String, CodingKey {
+        case role
+        case closed
+        case pointsScreen = "points_screen"
+    }
+}
+
+struct MacPrintTemplateOverlay: Codable, Equatable {
+    var visible: Bool
+    var showTrimMask: Bool
+    var maskOpacity: Float
+    var canvasQuadScreen: [[Float]]
+    var trimMaskScreen: [[Float]]
+    var guides: [MacPrintGuideOverlayPath]
+
+    enum CodingKeys: String, CodingKey {
+        case visible
+        case showTrimMask = "show_trim_mask"
+        case maskOpacity = "mask_opacity"
+        case canvasQuadScreen = "canvas_quad_screen"
+        case trimMaskScreen = "trim_mask_screen"
+        case guides
     }
 }
 
@@ -2011,6 +2164,7 @@ final class StudioModel {
         showResizeSheet || showBlenderPopover || showQuickAccessMenu || showOperationAssistant
             || showSaveWorkspaceSheet || showAiCleanupSheet || showCloudArtworksSheet
             || showWelcomeHubSheet || showShortcutsSheet || showFeedbackSheet
+            || showNewCanvasTemplateSheet || showBrushMarketplaceSheet || showPrintMockup3DSheet
             || pendingPluginAction != nil
     }
     var showFilterPanel: Bool = false {
@@ -2026,6 +2180,24 @@ final class StudioModel {
     var showAiCleanupSheet: Bool = false
     var showCloudArtworksSheet: Bool = false
     var showWelcomeHubSheet: Bool = false
+    var showNewCanvasTemplateSheet: Bool = false
+    var showPrintMockup3DSheet: Bool = false
+    var showBrushMarketplaceSheet: Bool = false
+    private var cachedPrintTemplates: [MacPrintTemplatePreset]? = nil
+
+    var printTemplatePresets: [MacPrintTemplatePreset] {
+        if let cachedPrintTemplates {
+            return cachedPrintTemplates
+        }
+        guard let cPtr = saier_studio_print_templates_json() else {
+            return []
+        }
+        defer { saier_studio_free_string(cPtr) }
+        let json = String(cString: cPtr)
+        let decoded = (try? JSONDecoder().decode([MacPrintTemplatePreset].self, from: Data(json.utf8))) ?? []
+        cachedPrintTemplates = decoded
+        return decoded
+    }
     var showShortcutsSheet: Bool = false
     var showFeedbackSheet: Bool = false
     var feedbackPresetCrash: Bool = false
@@ -4006,6 +4178,47 @@ final class StudioModel {
         dispatch(["type": "new_document_tab", "width": Int(width), "height": Int(height)])
     }
 
+    func newDocumentTabWithTemplate(
+        width: UInt32,
+        height: UInt32,
+        dpi: Float,
+        transparentBg: Bool,
+        printTemplate: MacPrintTemplateSpec,
+        enableSoftProof: Bool,
+        title: String?
+    ) {
+        guard let tplData = try? JSONEncoder().encode(printTemplate),
+              let tplObj = try? JSONSerialization.jsonObject(with: tplData) else {
+            newDocumentTab(width: width, height: height)
+            return
+        }
+        var payload: [String: Any] = [
+            "type": "new_document_tab_with_template",
+            "width": Int(width),
+            "height": Int(height),
+            "dpi": dpi,
+            "transparent_bg": transparentBg,
+            "print_template": tplObj,
+            "enable_soft_proof": enableSoftProof,
+        ]
+        if let title, !title.isEmpty {
+            payload["title"] = title
+        }
+        dispatch(payload)
+    }
+
+    func togglePrintTemplateGuides() {
+        dispatch(["type": "toggle_print_template_guides"])
+    }
+
+    func togglePrintTemplateMask() {
+        dispatch(["type": "toggle_print_template_mask"])
+    }
+
+    func clearPrintTemplate() {
+        dispatch(["type": "set_print_template", "template": NSNull()])
+    }
+
     func switchDocumentTab(_ index: Int) {
         dispatch(["type": "switch_document_tab", "index": index])
     }
@@ -4945,6 +5158,127 @@ final class StudioModel {
     func importBrushPackage() { dispatch(["type": "import_brush_package"]) }
     func importBrushPackageFromPath(_ path: String) {
         dispatch(["type": "import_brush_package_from_path", "path": path])
+    }
+    func importBrushPackageJson(_ json: String) {
+        dispatch(["type": "import_brush_package_json", "json": json])
+    }
+    func tryBrushPackageJson(_ json: String) {
+        dispatch(["type": "try_brush_package_json", "json": json])
+    }
+    nonisolated static func loadCuratedBrushMarketplace() -> MacBrushMarketplaceResponse {
+        guard let cPtr = saier_studio_brush_marketplace_curated_json() else {
+            return MacBrushMarketplaceResponse(entries: [], offline: true, needsLogin: false, error: nil)
+        }
+        defer { saier_studio_free_string(cPtr) }
+        let json = String(cString: cPtr)
+        return (try? JSONDecoder().decode(MacBrushMarketplaceResponse.self, from: Data(json.utf8)))
+            ?? MacBrushMarketplaceResponse(entries: [], offline: true, needsLogin: false, error: "decode_error")
+    }
+    nonisolated static func fetchBrushMarketplace(bearerToken: String?, expectedUID: String?) -> MacBrushMarketplaceResponse {
+        let cPtr: UnsafeMutablePointer<CChar>? = bearerToken.map { tok in
+            tok.withCString { tPtr in
+                (expectedUID ?? "").withCString { uPtr in
+                    saier_studio_brush_marketplace_fetch_json(tPtr, uPtr)
+                }
+            }
+        } ?? saier_studio_brush_marketplace_fetch_json(nil, nil)
+        guard let ptr = cPtr else {
+            return loadCuratedBrushMarketplace()
+        }
+        defer { saier_studio_free_string(ptr) }
+        let json = String(cString: ptr)
+        return (try? JSONDecoder().decode(MacBrushMarketplaceResponse.self, from: Data(json.utf8)))
+            ?? loadCuratedBrushMarketplace()
+    }
+    func renderPrintMockup3DImage(
+        preset: String,
+        finish: String,
+        yaw: Float,
+        pitch: Float,
+        spineMm: Float,
+        softProof: Bool,
+        darkMode: Bool,
+        width: UInt32 = 960,
+        height: UInt32 = 540
+    ) -> CGImage? {
+        guard let handle = activeHandle else { return nil }
+        let byteCount = Int(width) * Int(height) * 4
+        var buffer = [UInt8](repeating: 0, count: byteCount)
+        let ok = preset.withCString { presetPtr in
+            finish.withCString { finishPtr in
+                buffer.withUnsafeMutableBufferPointer { dst in
+                    saier_studio_render_print_mockup_3d_rgba(
+                        handle,
+                        presetPtr,
+                        finishPtr,
+                        yaw,
+                        pitch,
+                        spineMm,
+                        softProof,
+                        darkMode,
+                        Float(CACurrentMediaTime().truncatingRemainder(dividingBy: 3600.0)),
+                        width,
+                        height,
+                        dst.baseAddress,
+                        dst.count
+                    )
+                }
+            }
+        }
+        guard ok else { return nil }
+        let data = Data(buffer)
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        return CGImage(
+            width: Int(width),
+            height: Int(height),
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: Int(width) * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
+    }
+
+    nonisolated static func renderBrushPackagePreviewImage(
+        packageJson: String,
+        width: UInt32,
+        height: UInt32,
+        darkMode: Bool
+    ) -> CGImage? {
+        let byteCount = Int(width) * Int(height) * 4
+        var buffer = [UInt8](repeating: 0, count: byteCount)
+        let ok = packageJson.withCString { jsonPtr in
+            buffer.withUnsafeMutableBufferPointer { dst in
+                saier_studio_render_brush_package_preview_rgba(
+                    jsonPtr,
+                    width,
+                    height,
+                    darkMode,
+                    dst.baseAddress,
+                    dst.count
+                )
+            }
+        }
+        guard ok else { return nil }
+        let data = Data(buffer)
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        return CGImage(
+            width: Int(width),
+            height: Int(height),
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: Int(width) * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
     }
     func exportBrushPackageToPath(_ path: String) {
         dispatch(["type": "export_brush_package_to_path", "path": path])

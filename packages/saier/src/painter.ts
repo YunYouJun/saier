@@ -12,6 +12,7 @@ import type {
   MemoryEstimateEntry,
   MemoryRiskLevel,
   PainterMemorySnapshot,
+  PrintTemplateSpec,
   RasterizerKernel,
   RasterLayer,
   SaierProjectFile,
@@ -142,6 +143,9 @@ export interface PainterDocumentState {
   height: number
   active: boolean
   dirty: boolean
+  dpi: number
+  transparentBackground: boolean
+  printTemplate: PrintTemplateSpec | null
 }
 
 export interface CreatePainterDocumentOptions {
@@ -149,6 +153,9 @@ export interface CreatePainterDocumentOptions {
   name?: string
   width: number
   height: number
+  dpi?: number
+  transparentBackground?: boolean
+  printTemplate?: PrintTemplateSpec | null
   defaultLayerLabel?: string
   activate?: boolean
 }
@@ -1732,7 +1739,7 @@ export class Painter {
     this.brush.sizeUp()
   }
 
-  private createDocumentSession(options: Required<Pick<CreatePainterDocumentOptions, 'id' | 'name' | 'width' | 'height'>> & Pick<CreatePainterDocumentOptions, 'defaultLayerLabel'> & {
+  private createDocumentSession(options: Required<Pick<CreatePainterDocumentOptions, 'id' | 'name' | 'width' | 'height'>> & Pick<CreatePainterDocumentOptions, 'defaultLayerLabel' | 'dpi' | 'transparentBackground' | 'printTemplate'> & {
     dirty?: boolean
     document?: RasterDocument
   }): PainterDocumentSession {
@@ -1744,7 +1751,13 @@ export class Painter {
     this.canvas.documentsContainer.addChild(layersContainer)
     this.boundingBoxes.addChild(boundingBoxes)
 
-    const document = options.document ?? new RasterDocument({ width: options.width, height: options.height })
+    const document = options.document ?? new RasterDocument({
+      width: options.width,
+      height: options.height,
+      dpi: options.dpi,
+      transparentBackground: options.transparentBackground,
+      printTemplate: options.printTemplate ?? null,
+    })
     const surface = this.createSurfaceBackend(options.width, options.height, layersContainer)
     const undoManager = new UndoManager({ backend: surface })
     const history = new PainterHistory(this)
@@ -1776,9 +1789,16 @@ export class Painter {
         this.markDocumentDirty(session.id)
       session.layerTreeSignature = nextSignature
     }
+    const handleMetadataChange = () => {
+      if (session.id === this.activeDocumentId)
+        this.canvas.background.visible = !session.document.transparentBackground
+      this.emitDocumentsChange()
+    }
     document.on('layers:change', handleLayersChange)
+    document.on('metadata:change', handleMetadataChange)
     session.removeDocumentListener = () => {
       document.off('layers:change', handleLayersChange)
+      document.off('metadata:change', handleMetadataChange)
     }
 
     if (options.document) {
@@ -1811,6 +1831,7 @@ export class Painter {
     if (this.eraser)
       this.eraser.parentContainer = session.layersContainer
     this.canvas.resizeDocument(session.width, session.height)
+    this.canvas.background.visible = !session.document.transparentBackground
     session.layersContainer.visible = true
     session.boundingBoxes.visible = true
     this.restoreViewport(session)
@@ -1893,6 +1914,29 @@ export class Painter {
     }
   }
 
+  setPrintTemplate(template: PrintTemplateSpec | null, id?: string): void {
+    const session = this.resolveDocumentSession(id)
+    session.document.setPrintTemplate(template)
+    this.markDocumentDirty(session.id)
+  }
+
+  updatePrintTemplateDisplay(patch: Partial<Pick<PrintTemplateSpec, 'visible' | 'show_trim_mask' | 'mask_opacity'>>, id?: string): void {
+    const session = this.resolveDocumentSession(id)
+    const current = session.document.printTemplate
+    if (!current)
+      return
+    session.document.setPrintTemplate({
+      ...current,
+      ...patch,
+    })
+  }
+
+  setDocumentTransparentBackground(transparent: boolean, id?: string): void {
+    const session = this.resolveDocumentSession(id)
+    session.document.setTransparentBackground(transparent)
+    this.markDocumentDirty(session.id)
+  }
+
   private toDocumentState(session: PainterDocumentSession): PainterDocumentState {
     return {
       id: session.id,
@@ -1901,6 +1945,9 @@ export class Painter {
       height: session.height,
       active: session.id === this.activeDocumentId,
       dirty: session.dirty,
+      dpi: session.document.dpi,
+      transparentBackground: session.document.transparentBackground,
+      printTemplate: session.document.printTemplate,
     }
   }
 

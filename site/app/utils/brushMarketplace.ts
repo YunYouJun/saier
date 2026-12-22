@@ -1,11 +1,13 @@
 import type {
   BrushAuthor,
+  BrushDistributionMode,
   BrushLicense,
   BrushMarketplaceCatalog,
   BrushMarketplaceEntry,
   BrushMarketplaceFilter,
   BrushMarketplaceProvider,
   BrushPreset,
+  BrushSupportLink,
   BrushTip,
   PaperTexture,
   SaierBrushPackageV1,
@@ -14,7 +16,9 @@ import {
   computeBrushPackageDigest,
   createBrushPackage,
   filterMarketplaceEntries,
+  normalizeSupportLinks,
   parseBrushPackage,
+  sanitizeExternalHttpsUrl,
   serializeBrushPackage,
 } from '@saier/core'
 
@@ -695,17 +699,39 @@ export function createMarketplaceEntryFromPreset(
     description?: string
     author?: BrushAuthor
     license?: BrushLicense
+    distribution?: BrushDistributionMode
+    fullPackUrl?: string
+    fullPackLabel?: string
+    supportLinks?: readonly (BrushSupportLink | string)[]
     pkg?: SaierBrushPackageV1
   } = {},
 ): BrushMarketplaceEntry {
   const now = Date.now()
   const author = options.author ?? preset.author ?? { name: 'Saier Artist' }
   const license = options.license ?? preset.license ?? 'CC0-1.0'
+  const supportLinks = normalizeSupportLinks([
+    ...(options.supportLinks ?? []),
+    ...(author.supportLinks ?? []),
+  ])
+  const fullPackUrl = sanitizeExternalHttpsUrl(options.fullPackUrl)
+  const fullPackLabel = fullPackUrl && options.fullPackLabel?.trim()
+    ? options.fullPackLabel.trim().slice(0, 80)
+    : undefined
+  const distribution: BrushDistributionMode | undefined
+    = options.distribution === 'sample' || Boolean(fullPackUrl)
+      ? 'sample'
+      : options.distribution === 'free'
+        ? 'free'
+        : undefined
   const pkg = options.pkg ?? createBrushPackage([preset], {
     name: preset.name,
     description: options.description ?? preset.description,
     author,
     license,
+    ...(distribution ? { distribution } : {}),
+    ...(fullPackUrl ? { fullPackUrl } : {}),
+    ...(fullPackLabel ? { fullPackLabel } : {}),
+    ...(supportLinks.length > 0 ? { supportLinks } : {}),
     createdAt: now,
     updatedAt: now,
   })
@@ -718,6 +744,10 @@ export function createMarketplaceEntryFromPreset(
     tags: preset.tags?.length ? [...preset.tags] : ['community'],
     author,
     license,
+    ...(distribution ? { distribution } : {}),
+    ...(fullPackUrl ? { fullPackUrl } : {}),
+    ...(fullPackLabel ? { fullPackLabel } : {}),
+    ...(supportLinks.length > 0 ? { supportLinks } : {}),
     downloads: 0,
     likes: 0,
     createdAt: now,

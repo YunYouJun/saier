@@ -4562,3 +4562,69 @@ fn staged_project_dir_cleanup_removes_only_stale_dirs() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn print_template_persists_round_trip_and_never_affects_png_export() {
+    use saier_scene::{builtin_print_templates, composite_roi, RectU32};
+    use saier_storage::encode_rgba8_to_png_with_dpi;
+
+    let tmp_dir = std::env::temp_dir().join(format!("saier-print-tpl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let project_path = tmp_dir.join("badge.saier");
+
+    let preset = builtin_print_templates()
+        .iter()
+        .find(|p| p.spec.id == "badge_58_circle")
+        .unwrap();
+
+    let mut store = DocumentStore::new(128, 128, ColorProfile::default());
+    let snap_before = store.snapshot("main").unwrap();
+    let rgba_before = composite_roi(&snap_before, store.pool(), RectU32::new(0, 0, 128, 128));
+
+    store
+        .commit(
+            "main",
+            "Attach badge template",
+            AuthorKind::Human,
+            KernelCommand::SetPrintTemplate {
+                template: Some(preset.spec.clone()),
+            },
+        )
+        .unwrap();
+
+    let snap_after = store.snapshot("main").unwrap();
+    let rgba_after = composite_roi(&snap_after, store.pool(), RectU32::new(0, 0, 128, 128));
+    assert_eq!(
+        rgba_before, rgba_after,
+        "print template must never alter composited pixels"
+    );
+
+    let png_before =
+        encode_rgba8_to_png_with_dpi(&rgba_before, 128, 128, false, false, 350.0).unwrap();
+    let png_after =
+        encode_rgba8_to_png_with_dpi(&rgba_after, 128, 128, false, false, 350.0).unwrap();
+    assert_eq!(
+        png_before, png_after,
+        "PNG export must ignore display-only print guides"
+    );
+
+    let mut db = SaierProjectDb::open(&project_path).unwrap();
+    db.save_store(&store).unwrap();
+    drop(db);
+
+    let db_reopen = SaierProjectDb::open_readonly(&project_path).unwrap();
+    let restored = db_reopen.load_store().unwrap();
+    assert_eq!(
+        restored
+            .snapshot("main")
+            .unwrap()
+            .print_template
+            .as_ref()
+            .map(|t| t.id.as_str()),
+        Some("badge_58_circle")
+    );
+    drop(db_reopen);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

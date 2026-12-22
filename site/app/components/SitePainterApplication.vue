@@ -199,6 +199,8 @@ onBeforeUnmount(disposeEditorDocuments)
 
 const {
   activeLayerId,
+  activePrintTemplate,
+  activeTransparentBackground,
   canvas: srcCanvas,
   documentActions,
   documents,
@@ -1076,13 +1078,57 @@ function resetKeyboardShortcuts(): void {
   resetShortcuts()
 }
 
+const webSoftProofEnabled = shallowRef(false)
+
+function togglePrintTemplateGuides(): void {
+  const tpl = activePrintTemplate.value
+  if (!tpl)
+    return
+  documentActions.updatePrintTemplateDisplay({ visible: !tpl.visible })
+}
+
+function togglePrintTemplateMask(): void {
+  const tpl = activePrintTemplate.value
+  if (!tpl)
+    return
+  documentActions.updatePrintTemplateDisplay({ show_trim_mask: !tpl.show_trim_mask })
+}
+
+function toggleWebSoftProof(): void {
+  webSoftProofEnabled.value = !webSoftProofEnabled.value
+}
+
+const printMockup3dOpen = ref(false)
+
+function openPrintMockup3d(): void {
+  printMockup3dOpen.value = true
+}
+
+async function capturePrintMockupArtwork(): Promise<HTMLCanvasElement | null> {
+  const p = painter.value
+  if (!p)
+    return null
+  const mode = activeTransparentBackground.value ? 'content' : 'preview'
+  const extracted = await p.extractCanvas('canvas', { mode })
+  return extracted instanceof HTMLCanvasElement ? extracted : null
+}
+
+function clearActivePrintTemplate(): void {
+  documentActions.setPrintTemplate(null)
+}
+
 function createCanvasDocument(request: SiteNewCanvasRequest): void {
   documentActions.create({
     name: request.name,
     width: request.width,
     height: request.height,
+    ...(request.dpi !== undefined ? { dpi: request.dpi } : {}),
+    ...(request.transparentBackground !== undefined ? { transparentBackground: request.transparentBackground } : {}),
+    ...(request.printTemplate !== undefined ? { printTemplate: request.printTemplate } : {}),
     defaultLayerLabel: layerLabel(1),
   })
+  if (request.enableSoftProof !== undefined)
+    webSoftProofEnabled.value = request.enableSoftProof
   showDocument()
   closeNewCanvasDialog()
 }
@@ -2845,7 +2891,14 @@ installSiteCloudRoomE2eBridge()
         :panel-visibility="panelVisibility"
         :shortcuts="menuShortcutLabels"
         :theme-preference="themePreference"
+        :active-print-template="activePrintTemplate"
+        :soft-proof-enabled="webSoftProofEnabled"
         @toggle-editor-plugin="toggleEditorPlugin"
+        @toggle-print-guides="togglePrintTemplateGuides"
+        @toggle-print-mask="togglePrintTemplateMask"
+        @toggle-soft-proof="toggleWebSoftProof"
+        @open-print-mockup3d="openPrintMockup3d"
+        @clear-print-template="clearActivePrintTemplate"
         @command="handleMenuCommand"
         @open-about="openAboutDialog"
         @open-client-guide="openClientGuideDialog"
@@ -3064,7 +3117,24 @@ installSiteCloudRoomE2eBridge()
       @exit="closeActivity"
     >
       <template #document>
-        <canvas ref="srcCanvas" tabindex="0" aria-label="Saier 主画布" />
+        <canvas
+          ref="srcCanvas"
+          tabindex="0"
+          aria-label="Saier 主画布"
+          :class="{ 'is-cmyk-soft-proof': webSoftProofEnabled }"
+        />
+        <SitePrintTemplateOverlay
+          :template="activePrintTemplate"
+          :viewport="viewport"
+          :soft-proof-enabled="webSoftProofEnabled"
+          :transparent-background="activeTransparentBackground"
+          :locale="locale"
+          @toggle-guides="togglePrintTemplateGuides"
+          @toggle-mask="togglePrintTemplateMask"
+          @toggle-soft-proof="toggleWebSoftProof"
+          @open3d-mockup="openPrintMockup3d"
+          @clear-template="clearActivePrintTemplate"
+        />
         <div v-if="watermarkDocuments.busy.value" class="site-stroke-replay-blocker" role="status">
           正在处理水印图层…
         </div>
@@ -3123,8 +3193,20 @@ installSiteCloudRoomE2eBridge()
     :open="newCanvasDialogOpen"
     :next-index="documents.length + 1"
     :labels="text.documents"
+    :locale="locale"
     @close="closeNewCanvasDialog"
     @create="createCanvasDocument"
+  />
+
+  <SitePrintMockup3DModal
+    :open="printMockup3dOpen"
+    :template="activePrintTemplate"
+    :soft-proof-enabled="webSoftProofEnabled"
+    :transparent-background="activeTransparentBackground"
+    :locale="locale"
+    :is-dark="resolvedTheme === 'dark'"
+    :capture-artwork="capturePrintMockupArtwork"
+    @close="printMockup3dOpen = false"
   />
 
   <SiteConfirmDialog
@@ -3390,5 +3472,9 @@ installSiteCloudRoomE2eBridge()
   font-size: 11px;
   pointer-events: none;
   transform: translateX(-50%);
+}
+
+:deep(canvas.is-cmyk-soft-proof) {
+  filter: saturate(0.84) contrast(0.95) brightness(0.985);
 }
 </style>

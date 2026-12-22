@@ -94,6 +94,7 @@
                 <MenuBarItem Title="文件">
                     <MenuFlyoutItem Text="欢迎页与最近画稿..." Click="OnWelcomeHubClick" />
                     <MenuFlyoutItem Text="新建画布标签 (1024×1024)" Click="OnNewTabClick" />
+                    <MenuFlyoutItem Text="新建制品模板画布..." Click="OnNewPrintTemplateCanvasClick" />
                     <MenuFlyoutItem Text="新建自定义画布..." Click="OnNewCustomCanvasClick" />
                     <MenuFlyoutItem Text="打开工程 / 图片..." Click="OnOpenProjectClick" />
                     <MenuFlyoutItem Text="导入图片为图层..." Click="OnImportImageLayerClick" />
@@ -202,6 +203,13 @@
                     <MenuFlyoutItem Text="水平翻转视图 (H)" Click="OnFlipHClick" />
                     <MenuFlyoutItem Text="重置视图旋转" Click="OnResetRotationClick" />
                     <MenuFlyoutItem Text="切换网格" Click="OnToggleGridClick" />
+                    <MenuFlyoutSubItem x:Name="PrintTemplateGuidesMenu" Text="制品模板参考线">
+                        <ToggleMenuFlyoutItem x:Name="PrintGuidesVisibleMenuItem" Text="显示参考线" Click="OnTogglePrintGuidesClick" />
+                        <ToggleMenuFlyoutItem x:Name="PrintMaskVisibleMenuItem" Text="成品外围遮罩预览" Click="OnTogglePrintMaskClick" />
+                        <MenuFlyoutSeparator />
+                        <MenuFlyoutItem Text="3D 实物样机预览..." Click="OnOpenPrintMockup3dClick" />
+                        <MenuFlyoutItem Text="清除制品模板" Click="OnClearPrintTemplateClick" />
+                    </MenuFlyoutSubItem>
                     <MenuFlyoutSeparator />
                     <MenuFlyoutSubItem Text="对称辅助">
                         <MenuFlyoutItem Text="关闭" Tag="none" Click="OnSymmetryModeClick" />
@@ -1098,6 +1106,7 @@
                                                             <MenuFlyoutItem Text="存为自定义预设" Click="OnSaveBrushPresetClick" />
                                                             <MenuFlyoutItem Text="新建笔刷分类…" Click="OnAddBrushShelfTabClick" />
                                                             <MenuFlyoutSeparator />
+                                                            <MenuFlyoutItem Text="开源笔刷市场…" Click="OnOpenBrushMarketplaceClick" />
                                                             <MenuFlyoutItem Text="导入笔刷 (.saierbrush / .abr / .ini)…" Click="OnImportBrushFileClick" />
                                                             <MenuFlyoutItem Text="导入 SAI2 资源目录…" Click="OnImportSai2FolderClick" />
                                                             <MenuFlyoutItem Text="导出笔刷包…" Click="OnExportBrushFileClick" />

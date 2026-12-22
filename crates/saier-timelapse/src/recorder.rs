@@ -138,7 +138,7 @@ enum WorkerMsg {
         capture: TimelapseCapture,
         commit_id: CommitId,
         author_label: String,
-        snapshot: DocumentSnapshot,
+        snapshot: Box<DocumentSnapshot>,
         tiles: HashMap<TileId, Arc<TileBuffer>>,
     },
     ResetState {
@@ -513,7 +513,7 @@ impl CommitObserver for TimelapseRecorder {
             capture,
             commit_id,
             author_label,
-            snapshot: snapshot.clone(),
+            snapshot: Box::new(snapshot.clone()),
             tiles,
         };
         if self.tx.try_send(msg).is_err() {

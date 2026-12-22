@@ -1,10 +1,21 @@
 <script setup lang="ts">
 import type { BrushDab, BrushEngine } from '../../../../packages/core/src/types'
 import type { Stabilizer } from '../utils/brushCore'
+import type { PrintCraftFinish, PrintMockup3DRenderer } from '../../../../packages/core/src/document/printMockup3d'
 import { useData } from 'vitepress'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { createPrintMockup3DRenderer } from '../../../../packages/core/src/document/printMockup3d'
+import {
+  buildPrintTemplateGeometry,
+  BUILTIN_PRINT_TEMPLATES,
+  printTemplateTotalHeightMm,
+  printTemplateTotalWidthMm,
+  resolvePrintTemplateCanvasSize,
+} from '../../../../packages/core/src/document/printTemplate'
 
-type ShowcaseMode = 'brush' | 'mcp' | 'timelapse'
+type ShowcaseMode = 'brush' | 'mcp' | 'timelapse' | 'print'
+type PrintViewMode = '3d' | '2d'
+type PrintPresetId = 'badge_58_circle' | 'badge_57x52_heart' | 'book_b5_cover_spread' | 'acrylic_standee_15cm'
 type BrushKind = 'spectrum' | 'ink' | 'watercolor' | 'calligraphy'
 type StabilizerPreset = 's0' | 's4' | 's7'
 type ProposalOutcome = 'pending' | 'accepted' | 'discarded'
@@ -53,12 +64,37 @@ const copy = computed(() => {
         brush: 'Live Brush & Stabilizer',
         mcp: 'AI Shadow Branch',
         timelapse: 'Trajectory & Video Export',
+        print: 'Print & Merch Templates',
       },
       status: {
         brush: 'wgpu · Linear 16-bit',
         mcp: 'saier-studio mcp-stdio · 21 tools · MVCC',
         timelapse: '0.25px Δ + zstd · Compact MP4 / MOV',
+        print: '21 presets · mm ↔ DPI · Non-destructive guides',
       },
+      printPresets: {
+        badge_58_circle: '58mm Round',
+        badge_57x52_heart: 'Heart Badge',
+        book_b5_cover_spread: 'B5 Cover Spread',
+        acrylic_standee_15cm: '15cm Standee',
+      } as Record<PrintPresetId, string>,
+      printMaskToggle: 'Trim Mask',
+      printProofToggle: 'CMYK Proof',
+      printSpineLabel: 'Spine',
+      printExportSafe: 'Guides excluded from export',
+      printViewModes: {
+        '3d': '3D Mockup',
+        '2d': '2D Flat',
+      } as Record<PrintViewMode, string>,
+      printFinishes: {
+        glossy: 'Glossy',
+        foil: 'Gold Foil',
+        glitter: 'Glitter',
+        holo: 'Holo',
+      } as Record<PrintCraftFinish, string>,
+      print3dCue: 'WebGL2 PBR · Drag 360° to rotate · Blender matches 4K / MP4 / USDZ',
+      printResetView: 'Reset Angle',
+      printHint: 'Drag to orbit the WebGL2 PBR mockup, switch glossy / foil / glitter / holo finishes, toggle 2D Flat guides, or adjust book spine thickness.',
       brushLoading: 'Loading brush engine...',
       brushError: 'Brush engine failed to load — click Replay to retry',
       brushKinds: {
@@ -136,12 +172,37 @@ const copy = computed(() => {
       brush: '实时笔刷与防抖',
       mcp: 'AI 影子分支对比',
       timelapse: '轨迹录制与视频导出',
+      print: '制品模板与校样',
     },
     status: {
       brush: 'wgpu · 16-bit 线性混色',
       mcp: 'saier-studio mcp-stdio · 21 原生工具 · MVCC',
       timelapse: '0.25px Δ + zstd · 极小体积 MP4 / MOV',
+      print: '21 种模板 · mm ↔ DPI · 非破坏性参考线',
     },
+    printPresets: {
+      badge_58_circle: '58mm 圆吧唧',
+      badge_57x52_heart: '心形吧唧',
+      book_b5_cover_spread: 'B5 封面书脊',
+      acrylic_standee_15cm: '15cm 立牌',
+    } as Record<PrintPresetId, string>,
+    printMaskToggle: '成品遮罩',
+    printProofToggle: 'CMYK 校样',
+    printSpineLabel: '书脊',
+    printExportSafe: '导出自动隐藏辅助线',
+    printViewModes: {
+      '3d': '3D 实物',
+      '2d': '2D 平面',
+    } as Record<PrintViewMode, string>,
+    printFinishes: {
+      glossy: '亮膜',
+      foil: '烫金',
+      glitter: '双闪细闪',
+      holo: '镭射',
+    } as Record<PrintCraftFinish, string>,
+    print3dCue: 'WebGL2 PBR · 拖拽 360° 旋转 · Blender 同款支持 4K / MP4 / USDZ',
+    printResetView: '重置视角',
+    printHint: '按住画布 360° 拖拽观察金属卷边、凹凸烫金、双闪细闪与亚克力折射质感，可切换「2D 平面」核对出血/裁切线，Blender 后台同款支持 4K / MP4 / USDZ。',
     brushLoading: '正在加载笔刷引擎…',
     brushError: '笔刷引擎加载失败，点击「重播演示」重试',
     brushKinds: {
@@ -218,6 +279,27 @@ const mode = ref<ShowcaseMode>('brush')
 const brushKind = ref<BrushKind>('spectrum')
 const stabilizer = ref<StabilizerPreset>('s7')
 const splitPercent = ref(52)
+const printPresetId = ref<PrintPresetId>('badge_58_circle')
+const printViewMode = ref<PrintViewMode>('3d')
+const printCraftFinish = ref<PrintCraftFinish>('foil')
+const printSpineMm = ref(6)
+const printShowMask = ref(true)
+const printSoftProof = ref(false)
+const printAnimProgress = ref(1)
+const printIsDragging = ref(false)
+const webgl3dAvailable = ref(true)
+const glCanvasRef = ref<HTMLCanvasElement | null>(null)
+const useWebgl3d = computed(() => mode.value === 'print' && printViewMode.value === '3d' && webgl3dAvailable.value)
+let glRenderer: PrintMockup3DRenderer | null = null
+let glInitAttempted = false
+let printAnimStart = 0
+let printAnimating = false
+let printBaseYaw = -0.36
+let printBasePitch = 0.2
+let printLastDragX = 0
+let printLastDragY = 0
+let printAutoPhase = 0
+let printAutoLastTime = 0
 const proposalOutcome = ref<ProposalOutcome>('pending')
 const timelapseProgress = ref(68)
 const timelapsePlaying = ref(false)
@@ -1164,7 +1246,60 @@ function stampDabOnCommittedCanvas(dab: ShowcaseDab): void {
   cCtx.restore()
 }
 
+function ensureWebglPrintRenderer(): PrintMockup3DRenderer | null {
+  if (glRenderer)
+    return glRenderer
+  if (glInitAttempted)
+    return null
+  const glCanvas = glCanvasRef.value
+  if (!glCanvas)
+    return null
+  glInitAttempted = true
+  try {
+    const created = createPrintMockup3DRenderer(glCanvas)
+    if (!created) {
+      webgl3dAvailable.value = false
+      return null
+    }
+    glRenderer = created
+    webgl3dAvailable.value = true
+    return glRenderer
+  }
+  catch {
+    webgl3dAvailable.value = false
+    return null
+  }
+}
+
+function renderWebglPrintFrame(): boolean {
+  const renderer = ensureWebglPrintRenderer()
+  const glCanvas = glCanvasRef.value
+  if (!renderer || !glCanvas)
+    return false
+  const rect = glCanvas.getBoundingClientRect()
+  const cssW = rect.width > 10 ? rect.width : LOGICAL_WIDTH
+  const cssH = rect.height > 10 ? rect.height : LOGICAL_HEIGHT
+  renderer.resize(cssW, cssH, currentDisplayDpr())
+  const { yaw, pitch } = activePrintAngles()
+  renderer.render({
+    preset: printPresetId.value,
+    finish: printCraftFinish.value,
+    yaw,
+    pitch,
+    spineMm: printSpineMm.value,
+    softProof: printSoftProof.value,
+    isDark: isDark.value,
+    timeSec: reducedMotion ? 0 : performance.now() * 0.001,
+  })
+  return true
+}
+
 function drawFrame(): void {
+  if (mode.value === 'print' && printViewMode.value === '3d' && webgl3dAvailable.value) {
+    if (renderWebglPrintFrame())
+      return
+  }
+
   const canvas = canvasRef.value
   if (!canvas)
     return
@@ -1232,6 +1367,9 @@ function drawFrame(): void {
       ctx.fillText('⇄', splitX, LOGICAL_HEIGHT / 2 + 0.5)
       ctx.restore()
     }
+  }
+  else if (mode.value === 'print') {
+    drawPrintTemplateScene(ctx)
   }
   else {
     const p = timelapseProgress.value
@@ -1397,7 +1535,9 @@ function clearBrushCanvas(): void {
 }
 
 function toLogicalPoint(event: PointerEvent): { x: number, y: number } {
-  const canvas = canvasRef.value
+  const canvas = event.currentTarget instanceof HTMLCanvasElement
+    ? event.currentTarget
+    : (useWebgl3d.value ? glCanvasRef.value : canvasRef.value)
   if (!canvas)
     return { x: 0, y: 0 }
   const rect = canvas.getBoundingClientRect()
@@ -1423,6 +1563,20 @@ function handlePointerDown(event: PointerEvent): void {
     splitPercent.value = Math.round((pt.x / LOGICAL_WIDTH) * 100)
     canvasRef.value?.setPointerCapture?.(event.pointerId)
     drawFrame()
+    return
+  }
+
+  if (mode.value === 'print' && printViewMode.value === '3d') {
+    if (activePointerId !== null && activePointerId !== event.pointerId)
+      return
+    activePointerId = event.pointerId
+    printIsDragging.value = true
+    printLastDragX = event.clientX
+    printLastDragY = event.clientY
+    const target = event.currentTarget instanceof HTMLCanvasElement
+      ? event.currentTarget
+      : (useWebgl3d.value ? glCanvasRef.value : canvasRef.value)
+    target?.setPointerCapture?.(event.pointerId)
     return
   }
 
@@ -1465,6 +1619,17 @@ function handlePointerMove(event: PointerEvent): void {
     return
   }
 
+  if (mode.value === 'print' && printIsDragging.value) {
+    const dx = event.clientX - printLastDragX
+    const dy = event.clientY - printLastDragY
+    printLastDragX = event.clientX
+    printLastDragY = event.clientY
+    printBaseYaw += dx * 0.011
+    printBasePitch = Math.max(-0.95, Math.min(0.95, printBasePitch + dy * 0.009))
+    drawFrame()
+    return
+  }
+
   if (mode.value !== 'brush' || !isDrawing)
     return
 
@@ -1475,15 +1640,16 @@ function handlePointerMove(event: PointerEvent): void {
 }
 
 function releaseCanvasCapture(pointerId: number): void {
-  const canvas = canvasRef.value
-  if (!canvas)
-    return
-  try {
-    if (canvas.hasPointerCapture?.(pointerId))
-      canvas.releasePointerCapture(pointerId)
-  }
-  catch {
-    // Capture may already be released on pointercancel / lostpointercapture.
+  for (const canvas of [canvasRef.value, glCanvasRef.value]) {
+    if (!canvas)
+      continue
+    try {
+      if (canvas.hasPointerCapture?.(pointerId))
+        canvas.releasePointerCapture(pointerId)
+    }
+    catch {
+      // Capture may already be released on pointercancel / lostpointercapture.
+    }
   }
 }
 
@@ -1495,6 +1661,14 @@ function handlePointerUp(event: PointerEvent): void {
     isDraggingSplit = false
     activePointerId = null
     releaseCanvasCapture(event.pointerId)
+    return
+  }
+  if (printIsDragging.value) {
+    printIsDragging.value = false
+    activePointerId = null
+    printAutoLastTime = performance.now()
+    releaseCanvasCapture(event.pointerId)
+    scheduleTick()
     return
   }
   if (!isDrawing) {
@@ -1555,6 +1729,319 @@ function scheduleTick(): void {
   rafId = window.requestAnimationFrame(tick)
 }
 
+function getActivePrintSpec() {
+  const base = BUILTIN_PRINT_TEMPLATES.find(t => t.spec.id === printPresetId.value)
+    ?? BUILTIN_PRINT_TEMPLATES[0]!
+  return {
+    ...base.spec,
+    ...(printPresetId.value === 'book_b5_cover_spread' ? { spine_width_mm: printSpineMm.value } : {}),
+    show_trim_mask: printShowMask.value,
+  }
+}
+
+function triggerPrintAnim(): void {
+  if (reducedMotion) {
+    printAnimProgress.value = 1
+    printAnimating = false
+    drawFrame()
+    return
+  }
+  printAnimProgress.value = 0
+  printAnimStart = performance.now()
+  printAnimating = true
+  scheduleTick()
+}
+
+function tracePoints(ctx: CanvasRenderingContext2D, pts: ReadonlyArray<[number, number]>, closed: boolean): void {
+  if (!pts.length)
+    return
+  ctx.moveTo(pts[0]![0], pts[0]![1])
+  for (let i = 1; i < pts.length; i++)
+    ctx.lineTo(pts[i]![0], pts[i]![1])
+  if (closed)
+    ctx.closePath()
+}
+
+function drawPrintCheckerboard(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number): void {
+  const size = 12
+  const cLight = isDark.value ? '#334155' : '#f1f5f9'
+  const cDark = isDark.value ? '#1e293b' : '#cbd5e1'
+  ctx.save()
+  ctx.beginPath()
+  ctx.rect(x, y, w, h)
+  ctx.clip()
+  for (let cy = y; cy < y + h; cy += size) {
+    const row = Math.floor((cy - y) / size)
+    for (let cx = x; cx < x + w; cx += size) {
+      const col = Math.floor((cx - x) / size)
+      ctx.fillStyle = (row + col) % 2 === 0 ? cLight : cDark
+      ctx.fillRect(cx, cy, size, size)
+    }
+  }
+  ctx.restore()
+}
+
+function drawPrintSampleArtwork(
+  ctx: CanvasRenderingContext2D,
+  ox: number,
+  oy: number,
+  dw: number,
+  dh: number,
+  id: PrintPresetId,
+  spineRatio: number,
+): void {
+  const cx = ox + dw * 0.5
+  const cy = oy + dh * 0.5
+  const minD = Math.min(dw, dh)
+
+  ctx.save()
+  if (printSoftProof.value)
+    ctx.filter = 'saturate(0.62) contrast(0.92) brightness(0.97)'
+
+  if (id === 'acrylic_standee_15cm') {
+    // Stylized translucent character card silhouette (keeps checkerboard visible around figure)
+    const aura = ctx.createRadialGradient(cx, cy - minD * 0.06, minD * 0.04, cx, cy, minD * 0.42)
+    aura.addColorStop(0, 'rgba(236, 72, 153, 0.45)')
+    aura.addColorStop(0.55, 'rgba(56, 189, 248, 0.32)')
+    aura.addColorStop(1, 'rgba(56, 189, 248, 0)')
+    ctx.fillStyle = aura
+    ctx.beginPath()
+    ctx.arc(cx, cy - minD * 0.04, minD * 0.44, 0, Math.PI * 2)
+    ctx.fill()
+
+    // Stylized silhouette standee body
+    ctx.fillStyle = '#0ea5e9'
+    ctx.beginPath()
+    ctx.moveTo(cx, cy - minD * 0.3)
+    ctx.quadraticCurveTo(cx + minD * 0.24, cy - minD * 0.12, cx + minD * 0.22, cy + minD * 0.38)
+    ctx.lineTo(cx - minD * 0.22, cy + minD * 0.38)
+    ctx.quadraticCurveTo(cx - minD * 0.24, cy - minD * 0.12, cx, cy - minD * 0.3)
+    ctx.closePath()
+    ctx.fill()
+
+    // Inner bright jacket/accent layer
+    ctx.fillStyle = '#f8fafc'
+    ctx.beginPath()
+    ctx.moveTo(cx, cy - minD * 0.12)
+    ctx.lineTo(cx + minD * 0.13, cy + minD * 0.36)
+    ctx.lineTo(cx - minD * 0.13, cy + minD * 0.36)
+    ctx.closePath()
+    ctx.fill()
+
+    // Head circle
+    ctx.fillStyle = '#ffe4d6'
+    ctx.beginPath()
+    ctx.arc(cx, cy - minD * 0.24, minD * 0.12, 0, Math.PI * 2)
+    ctx.fill()
+
+    // Hair bang accent
+    ctx.fillStyle = '#ec4899'
+    ctx.beginPath()
+    ctx.arc(cx, cy - minD * 0.27, minD * 0.13, Math.PI, Math.PI * 2)
+    ctx.fill()
+
+    // Die-cut white border hint
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)'
+    ctx.lineWidth = 3
+    ctx.beginPath()
+    ctx.arc(cx, cy - minD * 0.24, minD * 0.155, 0, Math.PI * 2)
+    ctx.stroke()
+  }
+  else {
+    // Rich vibrant editorial gradient (makes CMYK Soft Proofing toggle immediately obvious)
+    const grad = ctx.createLinearGradient(ox, oy, ox + dw, oy + dh)
+    grad.addColorStop(0, '#06b6d4')
+    grad.addColorStop(0.5, '#6366f1')
+    grad.addColorStop(1, '#ff4d94')
+    ctx.fillStyle = grad
+    ctx.fillRect(ox, oy, dw, dh)
+
+    // Luminous sun / accent orb
+    const orbX = id === 'book_b5_cover_spread' ? ox + dw * (0.5 + spineRatio * 0.5 + 0.25) : cx
+    const orbY = cy - minD * 0.08
+    const orb = ctx.createRadialGradient(orbX, orbY, minD * 0.03, orbX, orbY, minD * 0.34)
+    orb.addColorStop(0, '#fef08a')
+    orb.addColorStop(0.45, '#f97316')
+    orb.addColorStop(1, 'rgba(249, 115, 22, 0)')
+    ctx.fillStyle = orb
+    ctx.beginPath()
+    ctx.arc(orbX, orbY, minD * 0.34, 0, Math.PI * 2)
+    ctx.fill()
+
+    // Diagonal glass ribbon
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.22)'
+    ctx.beginPath()
+    ctx.moveTo(ox, oy + dh * 0.72)
+    ctx.lineTo(ox + dw, oy + dh * 0.36)
+    ctx.lineTo(ox + dw, oy + dh * 0.54)
+    ctx.lineTo(ox, oy + dh * 0.9)
+    ctx.closePath()
+    ctx.fill()
+
+    // Minimalist typography label on front cover or badge center
+    ctx.fillStyle = '#ffffff'
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    if (id === 'book_b5_cover_spread') {
+      const frontCx = ox + dw * 0.75 + dw * spineRatio * 0.25
+      const backCx = ox + dw * 0.25 - dw * spineRatio * 0.25
+      ctx.font = '700 22px ui-sans-serif, system-ui, sans-serif'
+      ctx.fillText('SAIER VOL.01', frontCx, cy - 8)
+      ctx.font = '500 11px ui-monospace, SFMono-Regular, monospace'
+      ctx.fillStyle = 'rgba(255,255,255,0.85)'
+      ctx.fillText('FRONT COVER · 350 DPI', frontCx, cy + 16)
+      ctx.fillText('BACK COVER', backCx, cy)
+    }
+    else {
+      ctx.font = '700 18px ui-sans-serif, system-ui, sans-serif'
+      ctx.fillText('SAIER', cx, cy - 4)
+      ctx.font = '500 10px ui-monospace, SFMono-Regular, monospace'
+      ctx.fillStyle = 'rgba(255,255,255,0.88)'
+      ctx.fillText('LIMITED EDITION', cx, cy + 14)
+    }
+  }
+  ctx.restore()
+}
+
+function resetPrintView(): void {
+  printBaseYaw = printPresetId.value === 'book_b5_cover_spread' ? -0.52 : -0.36
+  printBasePitch = printPresetId.value === 'acrylic_standee_15cm' ? 0.14 : 0.2
+  printAutoPhase = 0
+  drawFrame()
+}
+
+function activePrintAngles(): { yaw: number, pitch: number } {
+  if (printIsDragging.value || reducedMotion)
+    return { yaw: printBaseYaw, pitch: printBasePitch }
+  return {
+    yaw: printBaseYaw + Math.sin(printAutoPhase) * 0.18,
+    pitch: printBasePitch + Math.cos(printAutoPhase * 0.72) * 0.045,
+  }
+}
+
+function drawPrintTemplateScene(ctx: CanvasRenderingContext2D): void {
+  if (printViewMode.value === '3d') {
+    ctx.fillStyle = isDark.value ? '#0f172a' : '#e2e8f0'
+    ctx.fillRect(0, 0, LOGICAL_WIDTH, LOGICAL_HEIGHT)
+    ctx.fillStyle = isDark.value ? '#cbd5e1' : '#334155'
+    ctx.font = '500 13px ui-sans-serif, system-ui, sans-serif'
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    ctx.fillText(isEn.value ? 'WebGL2 is required for 3D preview — switch to 2D Flat.' : '当前浏览器不支持 WebGL2 3D 预览，请切换至「2D 平面」查看参考线。', LOGICAL_WIDTH * 0.5, LOGICAL_HEIGHT * 0.5)
+    return
+  }
+
+  // Subtle neutral studio backdrop
+  ctx.fillStyle = isDark.value ? '#0f172a' : '#e2e8f0'
+  ctx.fillRect(0, 0, LOGICAL_WIDTH, LOGICAL_HEIGHT)
+
+  const spec = getActivePrintSpec()
+  const totalW = printTemplateTotalWidthMm(spec)
+  const totalH = printTemplateTotalHeightMm(spec)
+  const [pxW, pxH] = resolvePrintTemplateCanvasSize(spec, 16384)
+  const padX = 56
+  const padTop = 36
+  const padBottom = 46
+  const scale = Math.min((LOGICAL_WIDTH - padX * 2) / totalW, (LOGICAL_HEIGHT - padTop - padBottom) / totalH)
+  const dw = totalW * scale
+  const dh = totalH * scale
+  const ox = (LOGICAL_WIDTH - dw) * 0.5
+  const oy = padTop + (LOGICAL_HEIGHT - padTop - padBottom - dh) * 0.5
+
+  const t = printAnimProgress.value
+  const eased = 1 - (1 - t) ** 3
+  const maskAlpha = Math.min(1, Math.max(0, (eased - 0.12) / 0.5)) * 0.44
+  const guideAlpha = Math.min(1, Math.max(0, (eased - 0.25) / 0.65))
+
+  // Artboard shadow
+  ctx.save()
+  ctx.shadowColor = isDark.value ? 'rgba(0,0,0,0.45)' : 'rgba(15,23,42,0.16)'
+  ctx.shadowBlur = 22
+  ctx.shadowOffsetY = 8
+  ctx.fillStyle = '#ffffff'
+  ctx.fillRect(ox, oy, dw, dh)
+  ctx.restore()
+
+  if (spec.transparent_background)
+    drawPrintCheckerboard(ctx, ox, oy, dw, dh)
+  else
+    drawPrintSampleArtwork(ctx, ox, oy, dw, dh, printPresetId.value, (spec.spine_width_mm ?? 0) / totalW)
+
+  if (spec.transparent_background)
+    drawPrintSampleArtwork(ctx, ox, oy, dw, dh, printPresetId.value, (spec.spine_width_mm ?? 0) / totalW)
+
+  const geom = buildPrintTemplateGeometry(spec, [dw, dh])
+  ctx.save()
+  ctx.translate(ox, oy)
+
+  // Even-odd trim mask dimming outside the cut/wrap contour
+  if (printShowMask.value && maskAlpha > 0.01) {
+    ctx.beginPath()
+    ctx.rect(0, 0, dw, dh)
+    tracePoints(ctx, geom.trim_mask_loop_doc, true)
+    ctx.fillStyle = `rgba(12, 14, 18, ${maskAlpha.toFixed(3)})`
+    ctx.fill('evenodd')
+  }
+
+  // Non-destructive print guides
+  if (guideAlpha > 0.01) {
+    ctx.globalAlpha = guideAlpha
+    for (const g of geom.guides) {
+      ctx.beginPath()
+      tracePoints(ctx, g.points_doc, g.closed)
+      if (g.role === 'bleed') {
+        ctx.strokeStyle = '#ef4444'
+        ctx.lineWidth = 1.5
+        ctx.setLineDash([6, 4])
+      }
+      else if (g.role === 'trim') {
+        ctx.strokeStyle = '#06b6d4'
+        ctx.lineWidth = 2.0
+        ctx.setLineDash([])
+      }
+      else if (g.role === 'safe') {
+        ctx.strokeStyle = '#22c55e'
+        ctx.lineWidth = 1.35
+        ctx.setLineDash([5, 4])
+      }
+      else if (g.role === 'fold') {
+        ctx.strokeStyle = '#f59e0b'
+        ctx.lineWidth = 1.6
+        ctx.setLineDash([5, 3])
+      }
+      else {
+        ctx.strokeStyle = '#a855f7'
+        ctx.lineWidth = 1.5
+        ctx.setLineDash([4, 3])
+      }
+      ctx.stroke()
+    }
+    ctx.setLineDash([])
+    ctx.globalAlpha = 1
+  }
+  ctx.restore()
+
+  // Corner spec pill inside canvas
+  const badgeText = `${totalW.toFixed(1)}×${totalH.toFixed(1)} mm · ${pxW}×${pxH} px · ${spec.dpi} DPI · ${copy.value.printExportSafe}`
+  ctx.save()
+  ctx.font = '500 11px ui-monospace, SFMono-Regular, Menlo, monospace'
+  const tw = ctx.measureText(badgeText).width + 20
+  const bx = (LOGICAL_WIDTH - tw) * 0.5
+  const by = LOGICAL_HEIGHT - 30
+  ctx.fillStyle = isDark.value ? 'rgba(15, 23, 42, 0.84)' : 'rgba(255, 255, 255, 0.88)'
+  ctx.strokeStyle = isDark.value ? 'rgba(148, 163, 184, 0.28)' : 'rgba(15, 23, 42, 0.14)'
+  ctx.lineWidth = 1
+  ctx.beginPath()
+  ctx.roundRect(bx, by, tw, 22, 999)
+  ctx.fill()
+  ctx.stroke()
+  ctx.fillStyle = isDark.value ? '#e2e8f0' : '#0f172a'
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.fillText(badgeText, LOGICAL_WIDTH * 0.5, by + 11.5)
+  ctx.restore()
+}
+
 function tick(now: number): void {
   rafId = null
   let needsMore = false
@@ -1609,6 +2096,23 @@ function tick(now: number): void {
         needsMore = true
     }
   }
+  else if (mode.value === 'print') {
+    if (printAnimating) {
+      const p = Math.min(1, (now - printAnimStart) / 550)
+      printAnimProgress.value = p
+      if (p >= 1)
+        printAnimating = false
+      else
+        needsMore = true
+    }
+    if (printViewMode.value === '3d' && !printIsDragging.value && !reducedMotion) {
+      const dt = Math.min(64, printAutoLastTime > 0 ? now - printAutoLastTime : 16)
+      printAutoLastTime = now
+      printAutoPhase += dt * 0.0012
+      needsMore = true
+    }
+    drawFrame()
+  }
 
   if (needsMore)
     scheduleTick()
@@ -1636,7 +2140,51 @@ watch(mode, (next) => {
       hasVisitedTimelapse = true
     }
   }
+  if (next === 'print') {
+    printAutoLastTime = performance.now()
+    if (printViewMode.value === '3d') {
+      resetPrintView()
+      scheduleTick()
+    }
+    else {
+      triggerPrintAnim()
+    }
+    return
+  }
   drawFrame()
+})
+
+watch(printPresetId, (id) => {
+  const preset = BUILTIN_PRINT_TEMPLATES.find(t => t.spec.id === id)
+  if (preset)
+    printShowMask.value = preset.spec.show_trim_mask
+  if (mode.value === 'print') {
+    if (printViewMode.value === '3d') {
+      resetPrintView()
+      scheduleTick()
+    }
+    else {
+      triggerPrintAnim()
+    }
+  }
+})
+
+watch(printViewMode, (vm) => {
+  if (mode.value === 'print') {
+    if (vm === '3d') {
+      printAutoLastTime = performance.now()
+      drawFrame()
+      scheduleTick()
+    }
+    else {
+      triggerPrintAnim()
+    }
+  }
+})
+
+watch([printSpineMm, printShowMask, printSoftProof, printCraftFinish], () => {
+  if (mode.value === 'print')
+    drawFrame()
 })
 
 watch([exportPreset, timelapseSource], () => {
@@ -1674,6 +2222,8 @@ onBeforeUnmount(() => {
   if (rafId !== null && typeof window !== 'undefined')
     window.cancelAnimationFrame(rafId)
   resizeObserver?.disconnect()
+  glRenderer?.dispose()
+  glRenderer = null
 })
 </script>
 
@@ -1682,7 +2232,7 @@ onBeforeUnmount(() => {
     <header class="saier-showcase__chrome">
       <div class="saier-showcase__tabs" role="tablist">
         <button
-          v-for="tab in (['brush', 'mcp', 'timelapse'] as const)"
+          v-for="tab in (['brush', 'mcp', 'timelapse', 'print'] as const)"
           :key="tab"
           type="button"
           role="tab"
@@ -1762,6 +2312,88 @@ onBeforeUnmount(() => {
         </div>
       </template>
 
+      <template v-else-if="mode === 'print'">
+        <div class="saier-showcase__group">
+          <button
+            v-for="vm in (['3d', '2d'] as const)"
+            :key="vm"
+            type="button"
+            class="saier-showcase__pill"
+            :class="{ 'is-active': printViewMode === vm }"
+            @click="printViewMode = vm"
+          >
+            {{ copy.printViewModes[vm] }}
+          </button>
+        </div>
+
+        <div class="saier-showcase__group">
+          <button
+            v-for="pid in (['badge_58_circle', 'badge_57x52_heart', 'book_b5_cover_spread', 'acrylic_standee_15cm'] as const)"
+            :key="pid"
+            type="button"
+            class="saier-showcase__pill"
+            :class="{ 'is-active': printPresetId === pid }"
+            @click="printPresetId = pid"
+          >
+            {{ copy.printPresets[pid] }}
+          </button>
+        </div>
+
+        <div v-if="printViewMode === '3d'" class="saier-showcase__group">
+          <button
+            v-for="fin in (['glossy', 'foil', 'glitter', 'holo'] as const)"
+            :key="fin"
+            type="button"
+            class="saier-showcase__pill"
+            :class="{ 'is-active': printCraftFinish === fin }"
+            @click="printCraftFinish = fin"
+          >
+            {{ copy.printFinishes[fin] }}
+          </button>
+        </div>
+
+        <div v-if="printPresetId === 'book_b5_cover_spread'" class="saier-showcase__split-meta is-compact">
+          <span class="saier-showcase__branch">{{ copy.printSpineLabel }} {{ printSpineMm }}mm</span>
+          <input
+            v-model.number="printSpineMm"
+            class="saier-showcase__slider"
+            type="range"
+            min="2"
+            max="20"
+            step="0.5"
+            :aria-label="copy.printSpineLabel"
+          >
+        </div>
+
+        <div class="saier-showcase__actions">
+          <button
+            v-if="printViewMode === '2d'"
+            type="button"
+            class="saier-showcase__pill"
+            :class="{ 'is-active': printShowMask }"
+            @click="printShowMask = !printShowMask"
+          >
+            {{ copy.printMaskToggle }}
+          </button>
+          <button
+            v-else
+            type="button"
+            class="saier-showcase__btn"
+            @click="resetPrintView"
+          >
+            {{ copy.printResetView }}
+          </button>
+          <button
+            type="button"
+            class="saier-showcase__pill"
+            :class="{ 'is-active': printSoftProof }"
+            @click="printSoftProof = !printSoftProof"
+          >
+            {{ copy.printProofToggle }}
+          </button>
+        </div>
+      </template>
+
       <template v-else>
         <div class="saier-showcase__actions">
           <button type="button" class="saier-showcase__btn is-primary" @click="toggleTimelapsePlay">
@@ -1818,15 +2450,41 @@ onBeforeUnmount(() => {
     <div ref="stageRef" class="saier-showcase__stage">
       <div class="saier-showcase__artboard">
         <canvas
+          v-show="!useWebgl3d"
           ref="canvasRef"
           class="saier-showcase__canvas"
-          :class="{ 'is-brush': mode === 'brush', 'is-mcp': mode === 'mcp' }"
+          :class="{
+            'is-brush': mode === 'brush',
+            'is-mcp': mode === 'mcp',
+            'is-print-3d': mode === 'print' && printViewMode === '3d',
+            'is-dragging': printIsDragging,
+          }"
           @pointerdown="handlePointerDown"
           @pointermove="handlePointerMove"
           @pointerup="handlePointerUp"
           @pointercancel="handlePointerUp"
           @lostpointercapture="handlePointerUp"
         />
+
+        <canvas
+          v-show="useWebgl3d"
+          ref="glCanvasRef"
+          class="saier-showcase__canvas is-print-3d"
+          :class="{ 'is-dragging': printIsDragging }"
+          @pointerdown="handlePointerDown"
+          @pointermove="handlePointerMove"
+          @pointerup="handlePointerUp"
+          @pointercancel="handlePointerUp"
+          @lostpointercapture="handlePointerUp"
+        />
+
+        <div
+          v-if="useWebgl3d"
+          class="saier-showcase__pbr-pill"
+          :class="{ 'is-dark': isDark }"
+        >
+          {{ copy.print3dCue }}
+        </div>
 
         <div
           v-if="mode === 'mcp' && proposalOutcome !== 'pending'"
@@ -1877,7 +2535,15 @@ onBeforeUnmount(() => {
       </div>
 
       <p class="saier-showcase__hint">
-        {{ mode === 'brush' ? copy.drawHint : mode === 'mcp' ? copy.mcpHint : copy.timelapseHint }}
+        {{
+          mode === 'brush'
+            ? copy.drawHint
+            : mode === 'mcp'
+              ? copy.mcpHint
+              : mode === 'print'
+                ? copy.printHint
+                : copy.timelapseHint
+        }}
       </p>
     </div>
 
@@ -2029,6 +2695,16 @@ onBeforeUnmount(() => {
   gap: 10px;
 }
 
+.saier-showcase__split-meta.is-compact {
+  flex: 0 1 156px;
+  gap: 6px;
+}
+
+.saier-showcase__split-meta.is-compact .saier-showcase__slider {
+  flex: 1 1 70px;
+  min-width: 64px;
+}
+
 .saier-showcase__branch {
   color: var(--vp-c-text-2);
   font-size: 12px;
@@ -2084,6 +2760,41 @@ onBeforeUnmount(() => {
 
 .saier-showcase__canvas.is-mcp {
   cursor: ew-resize;
+}
+
+.saier-showcase__canvas.is-print-3d {
+  cursor: grab;
+}
+
+.saier-showcase__canvas.is-print-3d.is-dragging {
+  cursor: grabbing;
+}
+
+.saier-showcase__pbr-pill {
+  position: absolute;
+  left: 50%;
+  bottom: 10px;
+  transform: translateX(-50%);
+  padding: 4px 12px;
+  border: 1px solid rgb(15 23 42 / 12%);
+  border-radius: 999px;
+  background: rgb(255 255 255 / 80%);
+  -webkit-backdrop-filter: saturate(180%) blur(12px);
+  backdrop-filter: saturate(180%) blur(12px);
+  box-shadow: 0 4px 14px rgb(15 23 42 / 10%);
+  color: #0f172a;
+  font-size: 11px;
+  font-weight: 550;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.saier-showcase__pbr-pill.is-dark {
+  border-color: rgb(148 163 184 / 26%);
+  background: rgb(15 23 42 / 78%);
+  color: #e2e8f0;
+  box-shadow: 0 6px 18px rgb(0 0 0 / 32%);
 }
 
 .saier-showcase__outcome-pill {

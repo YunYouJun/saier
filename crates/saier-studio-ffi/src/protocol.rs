@@ -7,8 +7,8 @@ use saier_brush::{
 };
 use saier_scene::{
     AdjustmentSpec, BlendMode, ColorGamut, ImpastoLighting, LayerPaperTexture, NodeContent, NodeId,
-    RenderingIntent, RulerLayerKind, SelectionOp, SoftProofProfile, TextAlign, TextLayerSpec,
-    TextOrientation,
+    PrintGuideRole, PrintTemplateSpec, RenderingIntent, RulerLayerKind, SelectionOp,
+    SoftProofProfile, TextAlign, TextLayerSpec, TextOrientation,
 };
 use saier_studio::ai_cleanup::{
     AiCleanupProviderKind, CleanupLineStyle, CleanupStage, CredentialSource, GeminiImageSize,
@@ -195,6 +195,25 @@ pub struct MacReferenceImageView {
     pub flip_h: bool,
     pub grayscale: bool,
     pub rev: u64,
+}
+
+/// Screen-space polyline guide projected from a document's print template.
+#[derive(Clone, Debug, Serialize)]
+pub struct MacPrintGuideOverlayPath {
+    pub role: String,
+    pub closed: bool,
+    pub points_screen: Vec<[f32; 2]>,
+}
+
+/// Screen-space overlay payload for non-destructive print template guides & trim mask.
+#[derive(Clone, Debug, Serialize)]
+pub struct MacPrintTemplateOverlay {
+    pub visible: bool,
+    pub show_trim_mask: bool,
+    pub mask_opacity: f32,
+    pub canvas_quad_screen: [[f32; 2]; 4],
+    pub trim_mask_screen: Vec<[f32; 2]>,
+    pub guides: Vec<MacPrintGuideOverlayPath>,
 }
 
 /// Live Blender loopback bridge & runtime state.
@@ -754,6 +773,8 @@ pub struct MacStudioSnapshot {
     pub impasto_lighting_strength: f32,
     pub impasto_lighting_specular: f32,
     pub has_dryable_wet_media: bool,
+    pub print_template: Option<PrintTemplateSpec>,
+    pub print_template_overlay: Option<MacPrintTemplateOverlay>,
     pub onboarding_completed: bool,
     pub show_welcome_on_startup: bool,
     pub workspace_layout: MacWorkspaceLayout,
@@ -1032,6 +1053,12 @@ pub enum MacStudioCommand {
     ImportBrushPackageFromPath {
         path: String,
     },
+    ImportBrushPackageJson {
+        json: String,
+    },
+    TryBrushPackageJson {
+        json: String,
+    },
     ApplyPressureCurvePreset {
         preset: String,
     },
@@ -1145,6 +1172,27 @@ pub enum MacStudioCommand {
         width: u32,
         height: u32,
     },
+    NewCanvasWithTemplate {
+        width: u32,
+        height: u32,
+        #[serde(default)]
+        dpi: Option<f32>,
+        #[serde(default)]
+        transparent_bg: bool,
+        #[serde(default)]
+        print_template: Option<PrintTemplateSpec>,
+        #[serde(default)]
+        enable_soft_proof: bool,
+    },
+    SetPrintTemplate {
+        #[serde(default)]
+        template: Option<PrintTemplateSpec>,
+    },
+    TogglePrintTemplateGuides,
+    TogglePrintTemplateMask,
+    SetPrintTemplateMaskOpacity {
+        opacity: f32,
+    },
     SaveProject {
         #[serde(default)]
         tab_id: Option<u64>,
@@ -1232,6 +1280,20 @@ pub enum MacStudioCommand {
     NewDocumentTab {
         width: u32,
         height: u32,
+    },
+    NewDocumentTabWithTemplate {
+        width: u32,
+        height: u32,
+        #[serde(default)]
+        dpi: Option<f32>,
+        #[serde(default)]
+        transparent_bg: bool,
+        #[serde(default)]
+        print_template: Option<PrintTemplateSpec>,
+        #[serde(default)]
+        enable_soft_proof: bool,
+        #[serde(default)]
+        title: Option<String>,
     },
     SwitchDocumentTab {
         index: usize,
@@ -2562,6 +2624,31 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
         impasto_lighting_strength: vm.impasto_lighting.strength,
         impasto_lighting_specular: vm.impasto_lighting.specular,
         has_dryable_wet_media: vm.has_dryable_wet_media,
+        print_template: vm.print_template,
+        print_template_overlay: vm.print_template_overlay.map(|ov| MacPrintTemplateOverlay {
+            visible: ov.visible,
+            show_trim_mask: ov.show_trim_mask,
+            mask_opacity: ov.mask_opacity,
+            canvas_quad_screen: ov.canvas_quad_screen,
+            trim_mask_screen: ov.trim_mask_screen,
+            guides: ov
+                .guides
+                .into_iter()
+                .map(|g| MacPrintGuideOverlayPath {
+                    role: match g.role {
+                        PrintGuideRole::Bleed => "bleed",
+                        PrintGuideRole::Trim => "trim",
+                        PrintGuideRole::Safe => "safe",
+                        PrintGuideRole::Fold => "fold",
+                        PrintGuideRole::Punch => "punch",
+                        PrintGuideRole::Slot => "slot",
+                    }
+                    .to_owned(),
+                    closed: g.closed,
+                    points_screen: g.points_screen,
+                })
+                .collect(),
+        }),
         onboarding_completed: vm.onboarding_completed,
         show_welcome_on_startup: vm.show_welcome_on_startup,
         workspace_layout: MacWorkspaceLayout {
@@ -3038,6 +3125,10 @@ pub fn apply_mac_command(
         MacStudioCommand::ImportBrushPackageFromPath { path } => {
             StudioAction::ImportBrushPackageFromPath(path)
         }
+        MacStudioCommand::ImportBrushPackageJson { json } => {
+            StudioAction::ImportBrushPackageJson(json)
+        }
+        MacStudioCommand::TryBrushPackageJson { json } => StudioAction::TryBrushPackageJson(json),
         MacStudioCommand::ApplyPressureCurvePreset { preset } => {
             let Some(p) = str_to_pressure_curve_preset(&preset) else {
                 return false;
@@ -3128,6 +3219,27 @@ pub fn apply_mac_command(
             name,
         },
         MacStudioCommand::NewCanvas { width, height } => StudioAction::NewCanvas { width, height },
+        MacStudioCommand::NewCanvasWithTemplate {
+            width,
+            height,
+            dpi,
+            transparent_bg,
+            print_template,
+            enable_soft_proof,
+        } => StudioAction::NewCanvasWithTemplate {
+            width,
+            height,
+            dpi,
+            transparent_bg,
+            print_template,
+            enable_soft_proof,
+        },
+        MacStudioCommand::SetPrintTemplate { template } => StudioAction::SetPrintTemplate(template),
+        MacStudioCommand::TogglePrintTemplateGuides => StudioAction::TogglePrintTemplateGuides,
+        MacStudioCommand::TogglePrintTemplateMask => StudioAction::TogglePrintTemplateMask,
+        MacStudioCommand::SetPrintTemplateMaskOpacity { opacity } => {
+            StudioAction::SetPrintTemplateMaskOpacity(opacity)
+        }
         MacStudioCommand::SaveProject {
             tab_id,
             expected_generation,
@@ -3250,6 +3362,23 @@ pub fn apply_mac_command(
         MacStudioCommand::NewDocumentTab { width, height } => {
             StudioAction::NewDocumentTab { width, height }
         }
+        MacStudioCommand::NewDocumentTabWithTemplate {
+            width,
+            height,
+            dpi,
+            transparent_bg,
+            print_template,
+            enable_soft_proof,
+            title,
+        } => StudioAction::NewDocumentTabWithTemplate {
+            width,
+            height,
+            dpi,
+            transparent_bg,
+            print_template,
+            enable_soft_proof,
+            title,
+        },
         MacStudioCommand::SwitchDocumentTab { index } => StudioAction::SwitchDocumentTab(index),
         MacStudioCommand::CloseDocumentTab { index } => StudioAction::CloseDocumentTab(index),
         // M3: AI Proposal
@@ -6496,5 +6625,47 @@ mod tests {
         assert!(apply_mac_command(&mut ctrl, remove, 800.0, 600.0));
         let after_remove = build_snapshot(&ctrl, 3).user_swatches;
         assert_eq!(after_remove.len(), initial_len);
+    }
+
+    #[test]
+    fn print_template_commands_and_catalog_json_work_across_ffi() {
+        let mut ctrl = test_controller();
+        let presets_ptr = crate::saier_studio_print_templates_json();
+        assert!(!presets_ptr.is_null());
+        let presets_json = unsafe { std::ffi::CStr::from_ptr(presets_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { crate::saier_studio_free_string(presets_ptr) };
+        let parsed: serde_json::Value = serde_json::from_str(&presets_json).unwrap();
+        let arr = parsed.as_array().unwrap();
+        assert_eq!(arr.len(), 21);
+
+        let badge = arr
+            .iter()
+            .find(|item| item["spec"]["id"] == "badge_58_circle")
+            .unwrap()["spec"]
+            .clone();
+        let cmd_json = serde_json::json!({
+            "type": "new_document_tab_with_template",
+            "width": 256,
+            "height": 256,
+            "dpi": 350.0,
+            "transparent_bg": false,
+            "print_template": badge,
+            "enable_soft_proof": true,
+            "title": "Badge 58"
+        });
+        let cmd: MacStudioCommand = serde_json::from_value(cmd_json).unwrap();
+        assert!(apply_mac_command(&mut ctrl, cmd, 800.0, 600.0));
+        let snap = build_snapshot(&ctrl, 1);
+        assert_eq!(
+            snap.print_template.as_ref().map(|t| t.id.as_str()),
+            Some("badge_58_circle")
+        );
+        assert!(snap
+            .print_template_overlay
+            .as_ref()
+            .is_some_and(|o| o.show_trim_mask));
     }
 }

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { PrintTemplateSpec } from '@saier/core'
 import type { SiteLocale, SiteLocaleOption } from '~/composables/useSiteI18n'
 import type { SiteThemePreference } from '~/composables/useSiteTheme'
 import type { SiteActivityMenuItem } from '~/types/activity-plugin'
@@ -112,6 +113,8 @@ const props = defineProps<{
   themePreference: SiteThemePreference
   colorSectionVisibility: Readonly<Record<SitePainterColorSectionId, boolean>>
   panelVisibility: Readonly<Record<SitePainterPanelId, boolean>>
+  activePrintTemplate?: PrintTemplateSpec | null
+  softProofEnabled?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -126,6 +129,11 @@ const emit = defineEmits<{
   setLocale: [locale: SiteLocale]
   setPanelVisible: [panelId: SitePainterPanelId, visible: boolean]
   setThemePreference: [preference: SiteThemePreference]
+  togglePrintGuides: []
+  togglePrintMask: []
+  toggleSoftProof: []
+  openPrintMockup3d: []
+  clearPrintTemplate: []
 }>()
 
 const toolCommands: { value: SitePainterTool, labelKey: 'brush' | 'eraser' | 'pan' | 'image' | 'selection', icon: string }[] = [
@@ -504,6 +512,78 @@ function shortcutLabel(command: SitePainterCommand): string {
       </MenubarTrigger>
       <MenubarPortal>
         <MenubarContent class="site-menubar__content" align="start" :side-offset="7">
+          <MenubarSub>
+            <MenubarSubTrigger class="site-menubar__item" :disabled="disabled">
+              <span class="site-menubar__item-main">
+                <span class="i-ph-frame-corners" />
+                <span>{{ locale === 'zh' ? '制品参考线与校样' : 'Print Guides & Proof' }}</span>
+              </span>
+              <span class="i-ph-caret-right site-menubar__sub-caret" />
+            </MenubarSubTrigger>
+            <MenubarPortal>
+              <MenubarSubContent class="site-menubar__content site-menubar__content--sub site-menubar__content--panels" :side-offset="8" :align-offset="-4">
+                <MenubarCheckboxItem
+                  class="site-menubar__item"
+                  :disabled="disabled || !activePrintTemplate"
+                  :model-value="activePrintTemplate?.visible ?? false"
+                  @update:model-value="emit('togglePrintGuides')"
+                >
+                  <span class="site-menubar__item-main">
+                    <span class="site-menubar__indicator-slot">
+                      <MenubarItemIndicator class="site-menubar__indicator">
+                        <span class="i-ph-check" />
+                      </MenubarItemIndicator>
+                    </span>
+                    <span>{{ locale === 'zh' ? '显示制品参考线' : 'Show Print Guides' }}</span>
+                  </span>
+                </MenubarCheckboxItem>
+                <MenubarCheckboxItem
+                  class="site-menubar__item"
+                  :disabled="disabled || !activePrintTemplate"
+                  :model-value="activePrintTemplate?.show_trim_mask ?? false"
+                  @update:model-value="emit('togglePrintMask')"
+                >
+                  <span class="site-menubar__item-main">
+                    <span class="site-menubar__indicator-slot">
+                      <MenubarItemIndicator class="site-menubar__indicator">
+                        <span class="i-ph-check" />
+                      </MenubarItemIndicator>
+                    </span>
+                    <span>{{ locale === 'zh' ? '成品外围遮罩预览' : 'Trim Mask Preview' }}</span>
+                  </span>
+                </MenubarCheckboxItem>
+                <MenubarCheckboxItem
+                  class="site-menubar__item"
+                  :disabled="disabled"
+                  :model-value="Boolean(softProofEnabled)"
+                  @update:model-value="emit('toggleSoftProof')"
+                >
+                  <span class="site-menubar__item-main">
+                    <span class="site-menubar__indicator-slot">
+                      <MenubarItemIndicator class="site-menubar__indicator">
+                        <span class="i-ph-check" />
+                      </MenubarItemIndicator>
+                    </span>
+                    <span>{{ locale === 'zh' ? 'CMYK 打印预览（非破坏性）' : 'CMYK Print Preview' }}</span>
+                  </span>
+                </MenubarCheckboxItem>
+                <MenubarItem class="site-menubar__item" :disabled="disabled" @select="emit('openPrintMockup3d')">
+                  <span class="site-menubar__item-main">
+                    <span class="i-ph-cube" />
+                    <span>{{ locale === 'zh' ? '3D 实物样机预览…' : '3D Print Mockup Preview…' }}</span>
+                  </span>
+                </MenubarItem>
+                <MenubarSeparator v-if="activePrintTemplate" class="site-menubar__separator" />
+                <MenubarItem v-if="activePrintTemplate" class="site-menubar__item" :disabled="disabled" @select="emit('clearPrintTemplate')">
+                  <span class="site-menubar__item-main">
+                    <span class="i-ph-x" />
+                    <span>{{ locale === 'zh' ? '清除制品模板' : 'Clear Print Template' }}</span>
+                  </span>
+                </MenubarItem>
+              </MenubarSubContent>
+            </MenubarPortal>
+          </MenubarSub>
+          <MenubarSeparator class="site-menubar__separator" />
           <MenubarSub>
             <MenubarSubTrigger class="site-menubar__item" :disabled="disabled">
               <span class="site-menubar__item-main">

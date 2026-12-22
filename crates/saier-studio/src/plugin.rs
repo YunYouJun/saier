@@ -152,7 +152,10 @@ pub enum PluginControllerEffect {
     InstallBlenderOnDemand,
     LaunchBlenderBridge,
     RenderBlenderMockup(Box<BlenderMockupRenderRequest>),
-    SetStatusMessage { zh: String, en: String },
+    SetStatusMessage {
+        zh: String,
+        en: String,
+    },
 }
 
 /// Capability class declared by a [`StudioPlugin`] manifest.
@@ -4486,6 +4489,18 @@ impl StudioPlugin for SaierPrintMockupPlugin {
                                     value: "acrylic_stand".to_owned(),
                                     label: "亚克力立牌".to_owned(),
                                 },
+                                PluginEnumOption {
+                                    value: "round_badge".to_owned(),
+                                    label: "圆形吧唧（马口铁）".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "heart_badge".to_owned(),
+                                    label: "心形吧唧".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "book_cover".to_owned(),
+                                    label: "同人本 / 书脊封面".to_owned(),
+                                },
                             ],
                             default_value: json!("folded_card"),
                         },
@@ -4547,6 +4562,18 @@ impl StudioPlugin for SaierPrintMockupPlugin {
                                 PluginEnumOption {
                                     value: "acrylic_stand".to_owned(),
                                     label: "亚克力立牌".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "round_badge".to_owned(),
+                                    label: "圆形吧唧（马口铁）".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "heart_badge".to_owned(),
+                                    label: "心形吧唧".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "book_cover".to_owned(),
+                                    label: "同人本 / 书脊封面".to_owned(),
                                 },
                             ],
                             default_value: json!("folded_card"),

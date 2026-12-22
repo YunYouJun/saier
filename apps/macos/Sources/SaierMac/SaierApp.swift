@@ -171,6 +171,12 @@ private struct WorkspaceCommands: Commands {
             .optionalKeyboardShortcut(SaierMenuShortcuts.resolvedStaticShortcut(code: "t", key: "t", modifiers: [.command], exportPsdShortcut: snap.exportPsdShortcut))
             .disabled(model == nil)
 
+            Button(L10n.pick(isZh, "新建制品模板画布…", "New Print & Merch Canvas…")) {
+                model?.showNewCanvasTemplateSheet = true
+            }
+            .keyboardShortcut("n", modifiers: [.command, .shift])
+            .disabled(model == nil)
+
             Menu(L10n.pick(isZh, "在当前窗口新建画布", "New Canvas in Window")) {
                 Button(L10n.pick(isZh, "2048×2048 (标准)", "2048×2048 (Standard)")) {
                     model?.newCanvasSafely(width: 2048, height: 2048)
@@ -194,6 +200,11 @@ private struct WorkspaceCommands: Commands {
 
             Button(L10n.pick(isZh, "云端画稿库…", "Cloud Artworks…")) {
                 model?.showCloudArtworksSheet = true
+            }
+            .disabled(model == nil)
+
+            Button(L10n.pick(isZh, "开源笔刷市场…", "Brush Marketplace…")) {
+                model?.showBrushMarketplaceSheet = true
             }
             .disabled(model == nil)
 
@@ -751,6 +762,43 @@ private struct WorkspaceCommands: Commands {
                         Label(title, systemImage: "checkmark")
                     } else {
                         Text(title)
+                    }
+                }
+
+                if let tpl = snap.printTemplate {
+                    Divider()
+                    Menu(L10n.pick(isZh, "制品模板参考线", "Print Template Guides")) {
+                        Button {
+                            model?.togglePrintTemplateGuides()
+                        } label: {
+                            let title = L10n.pick(isZh, "显示参考线", "Show Print Guides")
+                            if tpl.visible {
+                                Label(title, systemImage: "checkmark")
+                            } else {
+                                Text(title)
+                            }
+                        }
+                        Button {
+                            model?.togglePrintTemplateMask()
+                        } label: {
+                            let title = L10n.pick(isZh, "成品外围遮罩预览", "Trim Mask Preview")
+                            if tpl.showTrimMask {
+                                Label(title, systemImage: "checkmark")
+                            } else {
+                                Text(title)
+                            }
+                        }
+                        Divider()
+                        Button(L10n.pick(isZh, "3D 实物样机预览…", "3D Print Mockup Preview…")) {
+                            model?.showPrintMockup3DSheet = true
+                        }
+                        Button(L10n.pick(isZh, "清除制品模板", "Clear Print Template")) {
+                            model?.clearPrintTemplate()
+                        }
+                    }
+                } else {
+                    Button(L10n.pick(isZh, "3D 实物样机预览…", "3D Print Mockup Preview…")) {
+                        model?.showPrintMockup3DSheet = true
                     }
                 }
 

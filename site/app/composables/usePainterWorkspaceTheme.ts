@@ -16,6 +16,6 @@ export function syncPainterWorkspaceTheme(painter: Painter, theme: SiteResolvedT
     return
 
   background.color = color
-  background.alpha = 1
+  background.alpha = 0
   painter.app.render()
 }

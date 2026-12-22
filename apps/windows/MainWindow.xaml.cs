@@ -1674,6 +1674,9 @@ public sealed partial class MainWindow : Window
             NavFlipButton.IsChecked = snap.FlipH;
             QuickFlipButton.IsChecked = snap.FlipH;
             QuickGridButton.IsChecked = snap.ShowGrid;
+            PrintTemplateGuidesMenu.IsEnabled = snap.PrintTemplate is not null;
+            PrintGuidesVisibleMenuItem.IsChecked = snap.PrintTemplate?.Visible ?? false;
+            PrintMaskVisibleMenuItem.IsChecked = snap.PrintTemplate?.ShowTrimMask ?? false;
             TimelapseRecButton.IsChecked = snap.TimelapseRecording;
             NavDpiButton.Content = $"{Math.Round(snap.CanvasDpi)} DPI";
 
@@ -5286,6 +5289,18 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async void OnOpenBrushMarketplaceClick(object sender, RoutedEventArgs e)
+    {
+        if (Content?.XamlRoot is not XamlRoot xamlRoot) return;
+        bool isDark = RootGrid.ActualTheme == ElementTheme.Dark;
+        await BrushMarketplaceDialog.ShowAsync(
+            xamlRoot,
+            _session,
+            _snapshot,
+            isDark,
+            () => _activeBrushShelfTab = BrushCatalog.CustomTabKey);
+    }
+
     private async void OnImportBrushFileClick(object sender, RoutedEventArgs e)
     {
         string? path = await FileDialogService.PickOpenFileAsync(this, ".saierbrush", ".saierbrushes", ".abr", ".ini", ".bmp", ".png");
@@ -6205,6 +6220,9 @@ public sealed partial class MainWindow : Window
     private void OnFlipHClick(object sender, RoutedEventArgs e) => _session.ToggleFlipHorizontal();
     private void OnResetRotationClick(object sender, RoutedEventArgs e) => _session.ResetRotation();
     private void OnToggleGridClick(object sender, RoutedEventArgs e) => _session.ToggleGrid();
+    private void OnTogglePrintGuidesClick(object sender, RoutedEventArgs e) => _session.TogglePrintTemplateGuides();
+    private void OnTogglePrintMaskClick(object sender, RoutedEventArgs e) => _session.TogglePrintTemplateMask();
+    private void OnClearPrintTemplateClick(object sender, RoutedEventArgs e) => _session.ClearPrintTemplate();
     private void OnToggleFocusClick(object sender, RoutedEventArgs e) => ToggleFocusMode();
     private void OnExitFocusClick(object sender, RoutedEventArgs e) => SetFocusMode(false);
     private void OnToggleThemeClick(object sender, RoutedEventArgs e) => _session.ToggleTheme();
@@ -6299,6 +6317,10 @@ public sealed partial class MainWindow : Window
     private void OnOpenAppDataDirClick(object sender, RoutedEventArgs e) => AboutDialog.OpenAppDataDirectory();
     private void OnExitAppClick(object sender, RoutedEventArgs e) =>
         PostMessageW(WinRT.Interop.WindowNative.GetWindowHandle(this), 0x0010, 0, 0);
+    private async void OnNewPrintTemplateCanvasClick(object sender, RoutedEventArgs e) =>
+        await NewCanvasTemplateDialog.ShowAsync(RootGrid.XamlRoot, _session);
+    private async void OnOpenPrintMockup3dClick(object sender, RoutedEventArgs e) =>
+        await PrintMockup3DDialog.ShowAsync(RootGrid.XamlRoot, _session, _isDark);
     private async void OnNewCustomCanvasClick(object sender, RoutedEventArgs e)
     {
         var size = await TextInputDialog.ShowCanvasSizeAsync(RootGrid.XamlRoot, "新建画布", 2048, 2048, showAnchor: false);

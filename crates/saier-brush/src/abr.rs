@@ -270,6 +270,7 @@ fn finalize_abr_tip(
         name: "Adobe Brush (.abr)".to_owned(),
         handle: None,
         url: None,
+        support_links: Vec::new(),
     });
     tips.push(tip);
     presets.push(preset);

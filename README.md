@@ -71,7 +71,7 @@ The macOS 0.4.0 packages are signed and notarized. Windows 0.4.0 has a signed do
 ## Web Workspace & SDK
 
 - **Pixi-Agnostic Raster Engine**: `saier` is the umbrella runtime, `@saier/core` houses the renderer-independent tiled raster, brush, layer, lock-alpha, clipping, and luminance mask engine, `@saier/pixi` provides PixiJS v8 backends and touch/wheel viewport controls, `@saier/vue` provides Vue UI controls, and `@saier/shodo` is the experimental calligraphy engine.
-- **Web App Features**: Unified drawing trajectory recording, replay & redraw (`saier.trajectory.v1`, `.saier.trajectory.json`), Quick Watermark Workbench (`/watermark-lab`), IndexedDB local draft crash recovery, OAuth 2.1 cloud sync, and multiplayer cloud rooms.
+- **Web App Features**: 21 cross-platform print & merchandise templates (`saier.print-template.v1` — badges, doujinshi spreads w/ adjustable spine, acrylic standees/keychains, postcards/shikishi/polaroids/clear cards/tickets), unified drawing trajectory recording, replay & redraw (`saier.trajectory.v1`, `.saier.trajectory.json`), Quick Watermark Workbench (`/watermark-lab`), IndexedDB local draft crash recovery, OAuth 2.1 cloud sync, and multiplayer cloud rooms.
 
 ### Usage
 

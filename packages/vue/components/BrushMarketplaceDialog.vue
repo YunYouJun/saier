@@ -1,15 +1,19 @@
 <script lang="ts" setup>
 import type {
   BrushDab,
+  BrushDistributionMode,
   BrushEngine,
   BrushLicense,
   BrushMarketplaceCategory,
+  BrushMarketplaceDistributionFilter,
   BrushMarketplaceEntry,
   BrushMarketplaceProvider,
   BrushMarketplaceSort,
   BrushPreset,
+  BrushSupportLink,
 } from '@saier/core'
 import {
+  classifySupportPlatform,
   createBrushEngineFromPreset,
   createBrushPackage,
   createDefaultBrushEngineRegistry,
@@ -17,12 +21,16 @@ import {
   dabSampleRect,
   encodeBrushSharePayload,
   filterMarketplaceEntries,
+  formatSupportPlatformName,
   isSmudgeBrushEngine,
+  normalizeSupportLinks,
   parseBrushPackage,
   rasterizeDab,
   registerCustomBrushTip,
   registerCustomPaperTexture,
   renderBrushPreview,
+  resolveMarketplaceEntryMeta,
+  sanitizeExternalHttpsUrl,
   serializeBrushPackage,
   Stabilizer,
   TiledSurface,
@@ -52,6 +60,11 @@ const DEFAULT_LABELS: BrushMarketplaceLabels = {
   categoryFx: 'FX & Scatter',
   categoryCommunity: 'Community',
   allLicenses: 'All licenses',
+  allEditions: 'All editions',
+  editionFree: 'Free open-source',
+  editionSample: 'Free sample (+ full pack)',
+  sampleBadge: 'Sample',
+  fullPackBtn: 'Full Pack',
   tryLive: 'Try Live',
   install: 'Install',
   installed: 'Installed',
@@ -66,6 +79,16 @@ const DEFAULT_LABELS: BrushMarketplaceLabels = {
   descriptionLabel: 'Description',
   authorLabel: 'Author name',
   licenseLabel: 'Open-source license',
+  distributionLabel: 'Edition',
+  distributionFreeOption: 'Free open-source',
+  distributionSampleOption: 'Free sample + Full pack link',
+  fullPackUrlLabel: 'Full pack external URL (https://)',
+  fullPackUrlPlaceholder: 'https://booth.pm/en/items/... or Gumroad / Afdian',
+  fullPackLabelLabel: 'Full pack label (optional)',
+  fullPackLabelPlaceholder: 'e.g. Full 18-brush oil set',
+  supportLinksLabel: 'Creator support / store links (optional, 1 per line, max 4)',
+  supportLinksHint: 'Supports Afdian, Ko-fi, Gumroad, BOOTH, Patreon, GitHub Sponsors, or HTTPS website.',
+  invalidUrlHint: 'Only valid https:// URLs without credentials are allowed.',
   publishBtn: 'Publish to Plaza',
   downloadPackBtn: 'Download .saierbrush',
   shareCardBtn: 'Download Share Card PNG',
@@ -111,6 +134,7 @@ const loading = shallowRef(false)
 const query = ref('')
 const selectedCategory = shallowRef<BrushMarketplaceCategory>('all')
 const selectedLicense = shallowRef<BrushLicense | 'all'>('all')
+const selectedDistribution = shallowRef<BrushMarketplaceDistributionFilter>('all')
 const selectedSort = shallowRef<BrushMarketplaceSort>('popular')
 
 const trialEntry = shallowRef<BrushMarketplaceEntry | null>(null)
@@ -125,11 +149,52 @@ const uploadCategory = shallowRef<Exclude<BrushMarketplaceCategory, 'all'>>('com
 const uploadDescription = ref('')
 const uploadAuthor = ref('')
 const uploadLicense = shallowRef<BrushLicense>('CC0-1.0')
+const uploadDistribution = shallowRef<BrushDistributionMode>('free')
+const uploadFullPackUrl = ref('')
+const uploadFullPackLabel = ref('')
+const uploadSupportLinksText = ref('')
 const uploadPreviewCanvasEl = shallowRef<HTMLCanvasElement>()
 
 const selectedSharePreset = computed(() => {
   return shareablePresets.value.find(item => item.id === selectedShareId.value)
     ?? shareablePresets.value[0]
+})
+
+const parsedUploadSupport = computed<{ links: BrushSupportLink[], invalidLines: string[] }>(() => {
+  const lines = uploadSupportLinksText.value
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(Boolean)
+  const invalidLines: string[] = []
+  const validRaw: string[] = []
+  for (const line of lines) {
+    const safe = sanitizeExternalHttpsUrl(line)
+    if (!safe)
+      invalidLines.push(line)
+    else
+      validRaw.push(safe)
+  }
+  return {
+    links: normalizeSupportLinks(validRaw),
+    invalidLines,
+  }
+})
+
+const sanitizedUploadFullPackUrl = computed(() => {
+  const raw = uploadFullPackUrl.value.trim()
+  if (!raw)
+    return undefined
+  return sanitizeExternalHttpsUrl(raw)
+})
+
+const uploadFullPackUrlInvalid = computed(() => {
+  return uploadDistribution.value === 'sample'
+    && uploadFullPackUrl.value.trim().length > 0
+    && !sanitizedUploadFullPackUrl.value
+})
+
+const uploadLinksInvalid = computed(() => {
+  return uploadFullPackUrlInvalid.value || parsedUploadSupport.value.invalidLines.length > 0
 })
 
 watch(selectedSharePreset, (preset) => {
@@ -138,6 +203,7 @@ watch(selectedSharePreset, (preset) => {
   uploadDescription.value = preset.description ?? ''
   uploadAuthor.value = preset.author?.name ?? ''
   uploadLicense.value = preset.license ?? 'CC0-1.0'
+  uploadSupportLinksText.value = (preset.author?.supportLinks ?? []).map(link => link.url).join('\n')
   drawUploadPreview()
 }, { immediate: true })
 
@@ -178,6 +244,7 @@ const filteredEntries = computed(() => filterMarketplaceEntries(visible.value, {
   query: query.value,
   category: selectedCategory.value,
   license: selectedLicense.value,
+  distribution: selectedDistribution.value,
   sort: selectedSort.value,
 }))
 
@@ -476,10 +543,21 @@ function buildEntryFromShareForm(): BrushMarketplaceEntry | undefined {
     return undefined
   const now = Date.now()
   const authorName = uploadAuthor.value.trim() || base.author?.name || 'Saier Artist'
+  const supportLinks = parsedUploadSupport.value.links
+  const fullPackUrl = uploadDistribution.value === 'sample' ? sanitizedUploadFullPackUrl.value : undefined
+  const fullPackLabel = fullPackUrl && uploadFullPackLabel.value.trim()
+    ? uploadFullPackLabel.value.trim().slice(0, 80)
+    : undefined
+  const distribution: BrushDistributionMode = uploadDistribution.value === 'sample' || Boolean(fullPackUrl)
+    ? 'sample'
+    : 'free'
   const preset: BrushPreset = {
     ...base,
     description: uploadDescription.value.trim() || base.description,
-    author: { name: authorName },
+    author: {
+      name: authorName,
+      ...(supportLinks.length > 0 ? { supportLinks } : {}),
+    },
     license: uploadLicense.value,
   }
   const pkg = createBrushPackage([preset], {
@@ -487,6 +565,10 @@ function buildEntryFromShareForm(): BrushMarketplaceEntry | undefined {
     description: preset.description,
     author: preset.author,
     license: uploadLicense.value,
+    distribution,
+    ...(fullPackUrl ? { fullPackUrl } : {}),
+    ...(fullPackLabel ? { fullPackLabel } : {}),
+    ...(supportLinks.length > 0 ? { supportLinks } : {}),
     createdAt: now,
     updatedAt: now,
   })
@@ -499,6 +581,10 @@ function buildEntryFromShareForm(): BrushMarketplaceEntry | undefined {
     tags: preset.tags?.length ? [...preset.tags] : ['community'],
     author: preset.author!,
     license: uploadLicense.value,
+    distribution,
+    ...(fullPackUrl ? { fullPackUrl } : {}),
+    ...(fullPackLabel ? { fullPackLabel } : {}),
+    ...(supportLinks.length > 0 ? { supportLinks } : {}),
     downloads: 0,
     likes: 0,
     createdAt: now,
@@ -507,7 +593,28 @@ function buildEntryFromShareForm(): BrushMarketplaceEntry | undefined {
   }
 }
 
+function entryMeta(entry: BrushMarketplaceEntry) {
+  return resolveMarketplaceEntryMeta(entry)
+}
+
+function supportChipLabel(link: BrushSupportLink): string {
+  if (link.label)
+    return link.label
+  return formatSupportPlatformName(link.platform, props.locale, link.url)
+}
+
+function fullPackActionLabel(meta: ReturnType<typeof resolveMarketplaceEntryMeta>): string {
+  if (!meta.fullPackUrl)
+    return ''
+  const platform = formatSupportPlatformName(classifySupportPlatform(meta.fullPackUrl), props.locale, meta.fullPackUrl)
+  return meta.fullPackLabel ? `${meta.fullPackLabel} · ${platform}` : `${text.value.fullPackBtn} · ${platform}`
+}
+
 async function handlePublish(): Promise<void> {
+  if (uploadLinksInvalid.value) {
+    failure.value = text.value.invalidUrlHint ?? 'Only valid https:// URLs are allowed.'
+    return
+  }
   await mutate(async () => {
     const entry = buildEntryFromShareForm()
     if (!entry || !props.provider.publishEntry)
@@ -643,6 +750,11 @@ function entryDescription(entry: BrushMarketplaceEntry): string {
             class="brush-market__search"
             :placeholder="text.searchPlaceholder"
           >
+          <select v-model="selectedDistribution" class="brush-market__select" :aria-label="text.distributionLabel">
+            <option value="all">{{ text.allEditions }}</option>
+            <option value="free">{{ text.editionFree }}</option>
+            <option value="sample">{{ text.editionSample }}</option>
+          </select>
           <select v-model="selectedLicense" class="brush-market__select">
             <option value="all">{{ text.allLicenses }}</option>
             <option v-for="lic in LICENSES" :key="lic" :value="lic">{{ lic }}</option>
@@ -702,7 +814,12 @@ function entryDescription(entry: BrushMarketplaceEntry): string {
             <div class="brush-market__card-body">
               <div class="brush-market__card-head">
                 <strong class="brush-market__card-name">{{ entryName(entry) }}</strong>
-                <span class="brush-market__badge">{{ entry.license }}</span>
+                <div class="brush-market__badges">
+                  <span v-if="entryMeta(entry).distribution === 'sample'" class="brush-market__badge brush-market__badge--sample">
+                    {{ text.sampleBadge }}
+                  </span>
+                  <span class="brush-market__badge">{{ entry.license }}</span>
+                </div>
               </div>
               <p class="brush-market__card-desc">
                 {{ entryDescription(entry) }}
@@ -713,6 +830,29 @@ function entryDescription(entry: BrushMarketplaceEntry): string {
                 </button>
                 <span v-else>{{ entry.author.name }}</span>
                 <span>{{ entry.downloads }} {{ text.downloads }}</span>
+              </div>
+              <div v-if="entryMeta(entry).supportLinks.length || entryMeta(entry).fullPackUrl" class="brush-market__links">
+                <a
+                  v-if="entryMeta(entry).fullPackUrl"
+                  :href="entryMeta(entry).fullPackUrl"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="brush-market__link-chip brush-market__link-chip--store"
+                  :title="entryMeta(entry).fullPackUrl"
+                >
+                  {{ fullPackActionLabel(entryMeta(entry)) }} ↗
+                </a>
+                <a
+                  v-for="link in entryMeta(entry).supportLinks"
+                  :key="link.url"
+                  :href="link.url"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="brush-market__link-chip"
+                  :title="link.url"
+                >
+                  {{ supportChipLabel(link) }} ↗
+                </a>
               </div>
             </div>
             <div class="brush-market__card-actions">
@@ -791,6 +931,58 @@ function entryDescription(entry: BrushMarketplaceEntry): string {
           <label class="brush-market__field">
             <span>{{ text.descriptionLabel }}</span>
             <textarea v-model="uploadDescription" rows="3" class="brush-market__search" />
+          </label>
+
+          <label class="brush-market__field">
+            <span>{{ text.distributionLabel }}</span>
+            <select v-model="uploadDistribution" class="brush-market__select">
+              <option value="free">{{ text.distributionFreeOption }}</option>
+              <option value="sample">{{ text.distributionSampleOption }}</option>
+            </select>
+          </label>
+
+          <template v-if="uploadDistribution === 'sample'">
+            <label class="brush-market__field">
+              <span>{{ text.fullPackUrlLabel }}</span>
+              <input
+                v-model="uploadFullPackUrl"
+                type="url"
+                class="brush-market__search"
+                :placeholder="text.fullPackUrlPlaceholder"
+              >
+              <span v-if="uploadFullPackUrlInvalid" class="brush-market__error" role="alert">
+                {{ text.invalidUrlHint }}
+              </span>
+            </label>
+            <label class="brush-market__field">
+              <span>{{ text.fullPackLabelLabel }}</span>
+              <input
+                v-model="uploadFullPackLabel"
+                type="text"
+                maxlength="80"
+                class="brush-market__search"
+                :placeholder="text.fullPackLabelPlaceholder"
+              >
+            </label>
+          </template>
+
+          <label class="brush-market__field">
+            <span>{{ text.supportLinksLabel }}</span>
+            <textarea
+              v-model="uploadSupportLinksText"
+              rows="2"
+              class="brush-market__search"
+              placeholder="https://afdian.com/a/yourname&#10;https://ko-fi.com/yourname"
+            />
+            <span class="brush-market__hint">{{ text.supportLinksHint }}</span>
+            <div v-if="parsedUploadSupport.links.length" class="brush-market__links">
+              <span v-for="link in parsedUploadSupport.links" :key="link.url" class="brush-market__link-chip">
+                {{ supportChipLabel(link) }}
+              </span>
+            </div>
+            <span v-if="parsedUploadSupport.invalidLines.length" class="brush-market__error" role="alert">
+              {{ text.invalidUrlHint }}
+            </span>
           </label>
         </div>
 
@@ -929,7 +1121,7 @@ function entryDescription(entry: BrushMarketplaceEntry): string {
 
 .brush-market__filters {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) auto auto auto;
   gap: 8px;
 }
 
@@ -1044,12 +1236,68 @@ function entryDescription(entry: BrushMarketplaceEntry): string {
   white-space: nowrap;
 }
 
+.brush-market__badges {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+}
+
 .brush-market__badge {
   flex: 0 0 auto;
   border-radius: 4px;
   background: var(--saier-color-surface-hover, rgb(255 255 255 / 10%));
   font-size: 10px;
   padding: 2px 5px;
+}
+
+.brush-market__badge--sample {
+  border: 1px solid var(--saier-color-accent-border, rgb(96 165 250 / 45%));
+  background: var(--saier-color-accent-soft, rgb(96 165 250 / 18%));
+  color: var(--saier-color-accent, #60a5fa);
+  font-weight: 600;
+}
+
+.brush-market__links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.brush-market__link-chip {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--saier-color-border, rgb(255 255 255 / 14%));
+  border-radius: 999px;
+  background: var(--saier-color-surface, rgb(255 255 255 / 6%));
+  color: var(--saier-color-text-muted, #d4d4d8);
+  font-size: 10px;
+  line-height: 1.2;
+  padding: 2px 7px;
+  text-decoration: none;
+}
+
+.brush-market__link-chip:hover {
+  border-color: var(--saier-color-accent-border, rgb(96 165 250 / 45%));
+  color: var(--saier-color-text, #fff);
+}
+
+.brush-market__link-chip--store {
+  border-color: var(--saier-color-accent-border, rgb(96 165 250 / 45%));
+  background: var(--saier-color-accent-soft, rgb(96 165 250 / 14%));
+  color: var(--saier-color-accent, #60a5fa);
+  font-weight: 600;
+}
+
+.brush-market__hint {
+  color: var(--saier-color-text-subtle, #71717a);
+  font-size: 10px;
+}
+
+.brush-market__error {
+  color: var(--saier-color-danger, #f87171);
+  font-size: 10px;
 }
 
 .brush-market__card-desc {

@@ -16,6 +16,24 @@
       "type": "string",
       "enum": ["CC0-1.0", "CC-BY-4.0", "CC-BY-SA-4.0", "CC-BY-NC-4.0", "MPL-2.0", "custom"]
     },
+    "distribution": {
+      "type": "string",
+      "enum": ["free", "sample"]
+    },
+    "fullPackUrl": {
+      "type": "string",
+      "format": "uri",
+      "maxLength": 512
+    },
+    "fullPackLabel": {
+      "type": "string",
+      "maxLength": 80
+    },
+    "supportLinks": {
+      "type": "array",
+      "maxItems": 4,
+      "items": { "$ref": "https://saier.yunyoujun.cn/schemas/brush-preset.v2.json#/$defs/BrushSupportLink" }
+    },
     "createdAt": { "type": "integer", "minimum": 0 },
     "updatedAt": { "type": "integer", "minimum": 0 },
     "minEngineVersion": { "type": "string" },

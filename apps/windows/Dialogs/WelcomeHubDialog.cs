@@ -33,6 +33,13 @@ internal static class WelcomeHubDialog
             };
             presets.Children.Add(btn);
         }
+        var templateBtn = new Button { Content = "制品模板…", Padding = new Thickness(12, 6, 12, 6) };
+        templateBtn.Click += async (_, _) =>
+        {
+            dialog?.Hide();
+            await NewCanvasTemplateDialog.ShowAsync(xamlRoot, session);
+        };
+        presets.Children.Add(templateBtn);
         root.Children.Add(presets);
 
         // Recovery items

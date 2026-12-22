@@ -210,6 +210,55 @@ struct CanvasOverlayView: View {
                 }
             }
 
+            // 1c. Non-destructive Print & Merchandise Template Overlay
+            if let printOv = snap.printTemplateOverlay, printOv.visible {
+                if printOv.showTrimMask, printOv.maskOpacity > 0.01,
+                   printOv.canvasQuadScreen.count == 4, printOv.trimMaskScreen.count >= 3 {
+                    var maskPath = Path()
+                    for (idx, pt) in printOv.canvasQuadScreen.enumerated() where pt.count == 2 {
+                        let p = CGPoint(x: CGFloat(pt[0]), y: CGFloat(pt[1]))
+                        if idx == 0 { maskPath.move(to: p) } else { maskPath.addLine(to: p) }
+                    }
+                    maskPath.closeSubpath()
+                    for (idx, pt) in printOv.trimMaskScreen.enumerated() where pt.count == 2 {
+                        let p = CGPoint(x: CGFloat(pt[0]), y: CGFloat(pt[1]))
+                        if idx == 0 { maskPath.move(to: p) } else { maskPath.addLine(to: p) }
+                    }
+                    maskPath.closeSubpath()
+                    context.fill(
+                        maskPath,
+                        with: .color(.black.opacity(Double(min(max(printOv.maskOpacity, 0), 0.95)))),
+                        style: FillStyle(eoFill: true)
+                    )
+                }
+
+                for guide in printOv.guides where guide.pointsScreen.count >= 2 {
+                    var gp = Path()
+                    for (idx, pt) in guide.pointsScreen.enumerated() where pt.count == 2 {
+                        let p = CGPoint(x: CGFloat(pt[0]), y: CGFloat(pt[1]))
+                        if idx == 0 { gp.move(to: p) } else { gp.addLine(to: p) }
+                    }
+                    if guide.closed { gp.closeSubpath() }
+                    let (color, lineW, dash): (Color, CGFloat, [CGFloat]) = switch guide.role {
+                    case "bleed":
+                        (Color(red: 0.937, green: 0.267, blue: 0.267, opacity: 0.85), 1.3, [6, 4])
+                    case "trim":
+                        (Color(red: 0.024, green: 0.714, blue: 0.831, opacity: 0.92), 1.6, [])
+                    case "safe":
+                        (Color(red: 0.133, green: 0.773, blue: 0.369, opacity: 0.82), 1.2, [6, 4])
+                    case "fold":
+                        (Color(red: 0.961, green: 0.620, blue: 0.043, opacity: 0.88), 1.3, [6, 4])
+                    default:
+                        (Color(red: 0.659, green: 0.333, blue: 0.969, opacity: 0.88), 1.3, [4, 3])
+                    }
+                    context.stroke(
+                        gp,
+                        with: .color(color),
+                        style: StrokeStyle(lineWidth: lineW, dash: dash)
+                    )
+                }
+            }
+
             // 2. Selection segments & active previews are rendered by SelectionOverlayCanvas below.
 
             // 3. Shift straight-line preview & stabilizer guide

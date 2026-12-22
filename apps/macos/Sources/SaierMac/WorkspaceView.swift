@@ -677,6 +677,15 @@ struct WorkspaceView: View {
         .sheet(isPresented: $model.showWelcomeHubSheet) {
             WelcomeHubSheet(model: model)
         }
+        .sheet(isPresented: $model.showNewCanvasTemplateSheet) {
+            NewCanvasTemplateSheet(model: model)
+        }
+        .sheet(isPresented: $model.showPrintMockup3DSheet) {
+            PrintMockup3DSheet(model: model)
+        }
+        .sheet(isPresented: $model.showBrushMarketplaceSheet) {
+            BrushMarketplaceSheet(model: model, account: account)
+        }
         .sheet(isPresented: $model.showShortcutsSheet) {
             ShortcutsReferenceSheet(registry: registry, model: model)
         }

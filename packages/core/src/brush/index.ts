@@ -13,6 +13,7 @@ export {
 export {
   type BrushAuthor,
   type BrushCapability,
+  type BrushDistributionMode,
   type BrushEngineDescriptor,
   type BrushEngineFactory,
   type BrushEngineFactoryContext,
@@ -27,6 +28,8 @@ export {
   type BrushPresetSource,
   type BrushPresetSummary,
   type BrushRemixSource,
+  type BrushSupportLink,
+  type BrushSupportPlatform,
   BUILTIN_BRUSH_ENGINE_VERSION,
   type BuiltinBrushPresetEngine,
   type BuiltinBrushPresetId,

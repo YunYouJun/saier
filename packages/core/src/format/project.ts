@@ -1,4 +1,4 @@
-import type { BlendMode, LayerMaskRef, LayerNode, RasterLayer } from '../document'
+import type { BlendMode, LayerMaskRef, LayerNode, PrintTemplateSpec, RasterLayer } from '../document'
 import type { LayerTransform } from '../math'
 import { Document } from '../document'
 import { TiledSurface } from '../surface'
@@ -55,6 +55,9 @@ export interface SaierProjectFile {
   height: number
   tileSize: number
   activeLayerId: string | null
+  dpi?: number
+  transparentBackground?: boolean
+  printTemplate?: PrintTemplateSpec | null
   metadata?: SaierProjectMetadata
   layerTree?: SaierProjectLayerNode[]
   layers: SaierProjectLayer[]
@@ -93,6 +96,9 @@ export function serializeSaierProject(options: SerializeSaierProjectOptions): Sa
     height: options.document.height,
     tileSize,
     activeLayerId: options.document.activeLayerId,
+    dpi: options.document.dpi,
+    ...(options.document.transparentBackground ? { transparentBackground: true } : {}),
+    ...(options.document.printTemplate ? { printTemplate: options.document.printTemplate } : {}),
     ...(options.metadata ? { metadata: { ...options.metadata } } : {}),
     layerTree: serializeLayerNodes(options.document.layerTree),
     layers: layers.map(serializeLayer),
@@ -103,7 +109,13 @@ export function serializeSaierProject(options: SerializeSaierProjectOptions): Sa
 export function deserializeSaierProject(project: SaierProjectFile): DeserializedSaierProject {
   assertProjectFile(project)
 
-  const document = new Document({ width: project.width, height: project.height })
+  const document = new Document({
+    width: project.width,
+    height: project.height,
+    dpi: project.dpi,
+    transparentBackground: project.transparentBackground,
+    printTemplate: project.printTemplate ?? null,
+  })
   if (project.layerTree)
     deserializeLayerNodes(project.layerTree, document, null)
   else

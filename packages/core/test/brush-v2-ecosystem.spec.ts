@@ -6,8 +6,10 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   AbrParseError,
   assertTilePatches,
+  classifySupportPlatform,
   clearCustomBrushTips,
   clearCustomPaperTextures,
+  computeBrushPackageDigest,
   createBrushEngineFromPreset,
   createBrushPackage,
   createPressureCurve,
@@ -18,16 +20,20 @@ import {
   encodeBrushSharePayload,
   extractAbrBrushTips,
   filterMarketplaceEntries,
+  formatSupportPlatformName,
   inferBrushCapabilities,
   installBrushPackage,
+  normalizeSupportLinks,
   PainterController,
   parseBrushPackage,
   rasterizeDab,
   registerCustomBrushTip,
   registerCustomPaperTexture,
   renderBrushPreview,
+  resolveMarketplaceEntryMeta,
   sampleBrushTipAlpha,
   samplePaper,
+  sanitizeExternalHttpsUrl,
   serializeBrushPackage,
   SimpleBrushEngine,
   SmudgeEngine,
@@ -1984,5 +1990,84 @@ describe('brush v2 engine, bitmap assets, packages & marketplace', () => {
     expect(full.second.color.b).toBeCloseTo(0.65, 5)
     expect(full.second.color.g).toBeCloseTo(0.5 * 0.35, 5)
     expect(full.second.dilution).toBeCloseTo(0.2, 5)
+  })
+
+  it('sanitizes creator support links, sample/full-pack metadata, and keeps digest parity', () => {
+    expect(sanitizeExternalHttpsUrl('https://afdian.com/a/saier')).toBe('https://afdian.com/a/saier')
+    expect(sanitizeExternalHttpsUrl('http://afdian.com/a/saier')).toBeUndefined()
+    expect(sanitizeExternalHttpsUrl('javascript:alert(1)')).toBeUndefined()
+    expect(sanitizeExternalHttpsUrl('https://user:pass@ko-fi.com/saier')).toBeUndefined()
+    expect(sanitizeExternalHttpsUrl(`https://example.com/${'a'.repeat(520)}`)).toBeUndefined()
+
+    expect(classifySupportPlatform('https://afdian.com/a/foo')).toBe('afdian')
+    expect(classifySupportPlatform('https://afdian.net/a/foo')).toBe('afdian')
+    expect(classifySupportPlatform('https://ko-fi.com/foo')).toBe('kofi')
+    expect(classifySupportPlatform('https://foo.gumroad.com/l/bar')).toBe('gumroad')
+    expect(classifySupportPlatform('https://foo.booth.pm/items/1')).toBe('booth')
+    expect(classifySupportPlatform('https://www.patreon.com/foo')).toBe('patreon')
+    expect(classifySupportPlatform('https://github.com/sponsors/foo')).toBe('github-sponsors')
+    expect(classifySupportPlatform('https://github.com/foo/bar')).toBe('website')
+
+    expect(formatSupportPlatformName('afdian', 'zh')).toBe('爱发电')
+    expect(formatSupportPlatformName('website', 'en', 'https://www.example.org/pack')).toBe('example.org')
+
+    const links = normalizeSupportLinks([
+      'https://afdian.com/a/saier',
+      'https://afdian.com/a/saier',
+      'http://evil.example',
+      'https://ko-fi.com/saier',
+      'https://booth.pm/items/1',
+      'https://gumroad.com/l/pack',
+      'https://patreon.com/extra-dropped',
+    ])
+    expect(links).toHaveLength(4)
+    expect(links.map(l => l.platform)).toEqual(['afdian', 'kofi', 'booth', 'gumroad'])
+
+    const base = DEFAULT_BRUSH_PRESETS[0]!
+    const plainPkg = createBrushPackage([base], { author: { name: 'Creator' }, license: 'CC0-1.0' })
+    const samplePkg = createBrushPackage([base], {
+      author: { name: 'Creator' },
+      license: 'CC0-1.0',
+      distribution: 'sample',
+      fullPackUrl: 'https://booth.pm/en/items/42',
+      fullPackLabel: 'Full 18-brush set',
+      supportLinks: ['https://afdian.com/a/creator', 'https://ko-fi.com/creator'],
+    })
+    // Adding distribution/supportLinks/fullPackUrl must not change the backend-verified digest.
+    expect(computeBrushPackageDigest(samplePkg)).toBe(computeBrushPackageDigest(plainPkg))
+
+    const parsed = parseBrushPackage(serializeBrushPackage(samplePkg))
+    expect(parsed.pkg.distribution).toBe('sample')
+    expect(parsed.pkg.fullPackUrl).toBe('https://booth.pm/en/items/42')
+    expect(parsed.pkg.fullPackLabel).toBe('Full 18-brush set')
+    expect(parsed.pkg.supportLinks?.map(l => l.platform)).toEqual(['afdian', 'kofi'])
+
+    // Simulate api.yunle.fun overwriting author to { name } while preserving top-level pkg fields.
+    const serverReturnedEntry = {
+      slug: 'sample-oil',
+      name: base.name,
+      description: 'Sample brush',
+      category: 'painting' as const,
+      tags: ['sample'],
+      author: { name: 'Creator' },
+      license: 'CC0-1.0' as const,
+      downloads: 5,
+      likes: 2,
+      createdAt: 1,
+      updatedAt: 2,
+      package: { ...parsed.pkg, author: { name: 'Creator' } },
+    }
+    const meta = resolveMarketplaceEntryMeta(serverReturnedEntry)
+    expect(meta.distribution).toBe('sample')
+    expect(meta.fullPackUrl).toBe('https://booth.pm/en/items/42')
+    expect(meta.supportLinks.map(l => l.platform)).toEqual(['afdian', 'kofi'])
+
+    const freeEntry = {
+      ...serverReturnedEntry,
+      slug: 'free-pen',
+      package: plainPkg,
+    }
+    expect(filterMarketplaceEntries([serverReturnedEntry, freeEntry], { distribution: 'sample' }).map(e => e.slug)).toEqual(['sample-oil'])
+    expect(filterMarketplaceEntries([serverReturnedEntry, freeEntry], { distribution: 'free' }).map(e => e.slug)).toEqual(['free-pen'])
   })
 })

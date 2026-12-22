@@ -166,6 +166,208 @@ pub fn evaluate_tilt(tilt_x: f32, tilt_y: f32) -> TiltSample {
     }
 }
 
+/// Known creator support / store platforms recognized by strict HTTPS hostname matching.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BrushSupportPlatform {
+    Afdian,
+    Kofi,
+    Gumroad,
+    Booth,
+    Patreon,
+    GithubSponsors,
+    Website,
+}
+
+impl BrushSupportPlatform {
+    /// Returns a human-readable platform label (or explicit hostname for generic websites).
+    #[must_use]
+    pub fn display_label(self, is_zh: bool, url: &str) -> String {
+        match self {
+            Self::Afdian => {
+                if is_zh {
+                    "爱发电".to_owned()
+                } else {
+                    "Afdian".to_owned()
+                }
+            }
+            Self::Kofi => "Ko-fi".to_owned(),
+            Self::Gumroad => "Gumroad".to_owned(),
+            Self::Booth => "BOOTH".to_owned(),
+            Self::Patreon => "Patreon".to_owned(),
+            Self::GithubSponsors => "GitHub Sponsors".to_owned(),
+            Self::Website => {
+                if let Some(host) = extract_https_host(url) {
+                    host.strip_prefix("www.").unwrap_or(&host).to_owned()
+                } else if is_zh {
+                    "外链".to_owned()
+                } else {
+                    "Website".to_owned()
+                }
+            }
+        }
+    }
+}
+
+/// Optional validated HTTPS creator support or external store link.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrushSupportLink {
+    pub platform: BrushSupportPlatform,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// Distribution edition for portable brush packages and marketplace entries.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BrushDistributionMode {
+    #[default]
+    Free,
+    Sample,
+}
+
+/// Maximum allowed length for external HTTPS URLs in brush metadata.
+pub const MAX_EXTERNAL_URL_LEN: usize = 512;
+/// Maximum number of deduplicated creator support links per package/author.
+pub const MAX_SUPPORT_LINKS: usize = 4;
+/// Maximum allowed length for optional full-pack store button labels.
+pub const MAX_FULL_PACK_LABEL_LEN: usize = 80;
+
+/// Extracts the lowercased hostname from a syntactically safe `https://` URL without userinfo.
+#[must_use]
+pub fn extract_https_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_EXTERNAL_URL_LEN {
+        return None;
+    }
+    if trimmed.bytes().any(|b| b <= 32 || b == 127) {
+        return None;
+    }
+    let rest = trimmed.strip_prefix("https://").or_else(|| {
+        if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+            Some(&trimmed[8..])
+        } else {
+            None
+        }
+    })?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let h = &authority[..=close + 1];
+        let rem = &after_open[close + 1..];
+        let p = if rem.is_empty() {
+            None
+        } else {
+            Some(rem.strip_prefix(':')?)
+        };
+        (h, p)
+    } else if let Some(colon) = authority.rfind(':') {
+        let h = &authority[..colon];
+        let p = &authority[colon + 1..];
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    if host.is_empty() || host.contains(':') && !host.starts_with('[') {
+        return None;
+    }
+    if let Some(p) = port {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let Ok(port_num) = p.parse::<u16>() else {
+            return None;
+        };
+        if port_num == 0 {
+            return None;
+        }
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+/// Validates an external HTTPS URL, rejecting non-HTTPS schemes, userinfo, whitespace/control chars,
+/// and strings exceeding [`MAX_EXTERNAL_URL_LEN`].
+#[must_use]
+pub fn sanitize_https_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let _host = extract_https_host(trimmed)?;
+    let rest = &trimmed[8..];
+    let normalized = if !rest.contains('/') {
+        format!("https://{rest}/")
+    } else {
+        format!("https://{rest}")
+    };
+    (normalized.len() <= MAX_EXTERNAL_URL_LEN).then_some(normalized)
+}
+
+/// Classifies a sanitized HTTPS URL into a known creator support/store platform.
+#[must_use]
+pub fn classify_support_platform(url: &str) -> BrushSupportPlatform {
+    let Some(host) = extract_https_host(url) else {
+        return BrushSupportPlatform::Website;
+    };
+    let is_host = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
+    if is_host("afdian.com") || is_host("afdian.net") {
+        BrushSupportPlatform::Afdian
+    } else if is_host("ko-fi.com") {
+        BrushSupportPlatform::Kofi
+    } else if is_host("gumroad.com") {
+        BrushSupportPlatform::Gumroad
+    } else if is_host("booth.pm") {
+        BrushSupportPlatform::Booth
+    } else if is_host("patreon.com") {
+        BrushSupportPlatform::Patreon
+    } else if is_host("github.com") {
+        let rest = &url.trim()[8..];
+        let path = rest.find('/').map(|i| &rest[i..]).unwrap_or("");
+        if path.len() >= 10 && path[..10].eq_ignore_ascii_case("/sponsors/") {
+            BrushSupportPlatform::GithubSponsors
+        } else {
+            BrushSupportPlatform::Website
+        }
+    } else {
+        BrushSupportPlatform::Website
+    }
+}
+
+/// Sanitizes, classifies, deduplicates, and caps creator support links at [`MAX_SUPPORT_LINKS`].
+#[must_use]
+pub fn normalize_support_links(links: &[BrushSupportLink]) -> Vec<BrushSupportLink> {
+    let mut out = Vec::with_capacity(links.len().min(MAX_SUPPORT_LINKS));
+    for link in links {
+        if out.len() >= MAX_SUPPORT_LINKS {
+            break;
+        }
+        let Some(url) = sanitize_https_url(&link.url) else {
+            continue;
+        };
+        if out
+            .iter()
+            .any(|existing: &BrushSupportLink| existing.url == url)
+        {
+            continue;
+        }
+        let platform = classify_support_platform(&url);
+        let label = link
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(64).collect::<String>());
+        out.push(BrushSupportLink {
+            platform,
+            url,
+            label,
+        });
+    }
+    out
+}
+
 /// Optional author metadata for shared/marketplace presets.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrushAuthor {
@@ -174,6 +376,12 @@ pub struct BrushAuthor {
     pub handle: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        rename = "supportLinks"
+    )]
+    pub support_links: Vec<BrushSupportLink>,
 }
 
 /// Alpha blend mode combining a primary brush tip mask with a tiled secondary dual-brush tip mask.

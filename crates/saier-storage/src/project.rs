@@ -239,6 +239,9 @@ enum PersistedKernelCommand {
     SetImpastoLighting {
         lighting: ImpastoLighting,
     },
+    SetPrintTemplate {
+        template: Option<saier_scene::PrintTemplateSpec>,
+    },
     Transaction {
         label: String,
         author: AuthorKind,
@@ -280,6 +283,9 @@ enum PersistedKernelCommandRef<'a> {
     SetImpastoLighting {
         lighting: &'a ImpastoLighting,
     },
+    SetPrintTemplate {
+        template: Option<&'a saier_scene::PrintTemplateSpec>,
+    },
     Transaction {
         label: &'a str,
         author: &'a AuthorKind,
@@ -299,6 +305,8 @@ struct PersistedSnapshot {
     dpi: f32,
     #[serde(default)]
     impasto_lighting: ImpastoLighting,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    print_template: Option<saier_scene::PrintTemplateSpec>,
     nodes: Vec<PersistedNode>,
 }
 
@@ -315,6 +323,8 @@ struct PersistedSnapshotRef<'a> {
     layer_blend_space: LayerBlendSpace,
     dpi: f32,
     impasto_lighting: ImpastoLighting,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    print_template: Option<&'a saier_scene::PrintTemplateSpec>,
     nodes: Vec<PersistedNodeRef<'a>>,
 }
 
@@ -2112,6 +2122,11 @@ fn to_persisted_command_ref<'a>(
         KernelCommand::SetImpastoLighting { lighting } => {
             PersistedKernelCommandRef::SetImpastoLighting { lighting }
         }
+        KernelCommand::SetPrintTemplate { template } => {
+            PersistedKernelCommandRef::SetPrintTemplate {
+                template: template.as_ref(),
+            }
+        }
         KernelCommand::Transaction {
             label,
             author,
@@ -2183,6 +2198,9 @@ fn from_persisted_command(
         }
         PersistedKernelCommand::SetImpastoLighting { lighting } => {
             KernelCommand::SetImpastoLighting { lighting }
+        }
+        PersistedKernelCommand::SetPrintTemplate { template } => {
+            KernelCommand::SetPrintTemplate { template }
         }
         PersistedKernelCommand::Transaction {
             label,
@@ -2271,6 +2289,7 @@ fn to_persisted_snapshot_ref<'a>(
         layer_blend_space: snap.layer_blend_space,
         dpi: snap.dpi,
         impasto_lighting: snap.impasto_lighting,
+        print_template: snap.print_template.as_ref(),
         nodes,
     }
 }
@@ -2353,6 +2372,7 @@ fn from_persisted_snapshot(
         layer_blend_space: dto.layer_blend_space,
         dpi: dto.dpi,
         impasto_lighting: dto.impasto_lighting,
+        print_template: dto.print_template,
     })
 }
 

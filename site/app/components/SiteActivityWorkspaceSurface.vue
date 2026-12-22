@@ -71,9 +71,15 @@ const activityKey = computed(() => props.request
 }
 
 .site-workspace-surface__document :deep(canvas) {
+  position: relative;
+  z-index: 1;
   display: block;
   width: 100%;
   height: 100%;
+  background: transparent;
+}
+
+.site-workspace-surface__document {
   background: var(--saier-color-canvas-surround);
 }
 

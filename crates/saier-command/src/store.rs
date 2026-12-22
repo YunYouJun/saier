@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use saier_scene::{
     clamp_watercolor_fringe_radius, compute_tile_bounds, ColorProfile, DocumentSnapshot,
-    ImpastoLighting, LayerBlendSpace, NodeContent, NodeId, Rect, RevisionId, SceneNode,
-    SemanticMeta, TileCoord, TileEvictionReport, TileId, TilePool, TilePoolBudget, TilePoolStats,
-    VectorStroke, DEFAULT_WATERCOLOR_FRINGE_RADIUS,
+    ImpastoLighting, LayerBlendSpace, NodeContent, NodeId, PrintTemplateSpec, Rect, RevisionId,
+    SceneNode, SemanticMeta, TileCoord, TileEvictionReport, TileId, TilePool, TilePoolBudget,
+    TilePoolStats, VectorStroke, DEFAULT_WATERCOLOR_FRINGE_RADIUS,
 };
 
 use crate::command::{
@@ -616,6 +616,7 @@ impl DocumentStore {
         let mut dpi = snapshot.dpi;
         let mut color_profile = snapshot.color_profile;
         let mut impasto_lighting = snapshot.impasto_lighting;
+        let mut print_template = snapshot.print_template.clone();
         self.apply_command_to_map(
             &mut nodes,
             snapshot.root_id,
@@ -623,6 +624,7 @@ impl DocumentStore {
             &mut dpi,
             &mut color_profile,
             &mut impasto_lighting,
+            &mut print_template,
             command,
         )?;
         snapshot.nodes = Arc::new(nodes);
@@ -630,6 +632,7 @@ impl DocumentStore {
         snapshot.dpi = dpi;
         snapshot.color_profile = color_profile;
         snapshot.impasto_lighting = impasto_lighting;
+        snapshot.print_template = print_template;
         Ok(())
     }
 
@@ -642,6 +645,7 @@ impl DocumentStore {
         dpi: &mut f32,
         color_profile: &mut ColorProfile,
         impasto_lighting: &mut ImpastoLighting,
+        print_template: &mut Option<PrintTemplateSpec>,
         command: &KernelCommand,
     ) -> Result<(), CommandError> {
         match command {
@@ -808,6 +812,9 @@ impl DocumentStore {
             KernelCommand::SetImpastoLighting { lighting } => {
                 *impasto_lighting = lighting.sanitized();
             }
+            KernelCommand::SetPrintTemplate { template } => {
+                *print_template = template.as_ref().map(PrintTemplateSpec::sanitized);
+            }
             KernelCommand::Transaction { commands, .. } => {
                 for cmd in commands {
                     self.apply_command_to_map(
@@ -817,6 +824,7 @@ impl DocumentStore {
                         dpi,
                         color_profile,
                         impasto_lighting,
+                        print_template,
                         cmd,
                     )?;
                 }

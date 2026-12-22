@@ -8,6 +8,7 @@ use egui::{
 };
 
 use saier_brush::{GlobalPressureCurve, PressureCurvePreset};
+use saier_scene::builtin_print_templates;
 use saier_studio::controller::{ActivePopover, RecentArtworkView, StudioAction, StudioViewModel};
 use saier_studio::i18n::{self, Locale};
 use saier_studio::keymap::{KeyCommand, KeymapPreset};
@@ -1086,6 +1087,65 @@ fn render_welcome_quick_start(
                         width: w,
                         height: h,
                     });
+                }
+                if idx % 2 == 1 {
+                    ui.end_row();
+                }
+            }
+        });
+
+    ui.add_space(12.0);
+    ui.label(
+        RichText::new(loc.pick("常用制品模板", "Print & Merch Templates"))
+            .size(11.0)
+            .color(p.text_muted),
+    );
+    ui.add_space(6.0);
+    let quick_ids = [
+        "badge_58_circle",
+        "book_b5_color_page",
+        "acrylic_standee_15cm",
+        "paper_polaroid",
+    ];
+    egui::Grid::new("welcome_print_presets_grid")
+        .num_columns(2)
+        .min_col_width(cell_w)
+        .max_col_width(cell_w)
+        .spacing(Vec2::new(6.0, 6.0))
+        .show(ui, |ui| {
+            let presets = builtin_print_templates();
+            for (idx, target_id) in quick_ids.iter().enumerate() {
+                if let Some(preset) = presets.iter().find(|item| item.spec.id == *target_id) {
+                    let label = loc.pick(&preset.spec.name_zh, &preset.spec.name_en);
+                    if preset_tile_button(
+                        ui,
+                        p,
+                        label,
+                        &format!(
+                            "{:.0} DPI · {}×{}",
+                            preset.spec.dpi,
+                            preset.recommended_width_px,
+                            preset.recommended_height_px
+                        ),
+                        (
+                            preset.recommended_width_px as f32,
+                            preset.recommended_height_px as f32,
+                        ),
+                        cell_w,
+                    )
+                    .clicked()
+                    {
+                        actions.push(StudioAction::NewDocumentTabWithTemplate {
+                            width: preset.recommended_width_px,
+                            height: preset.recommended_height_px,
+                            dpi: Some(preset.spec.dpi),
+                            transparent_bg: preset.spec.transparent_background,
+                            print_template: Some(preset.spec.clone()),
+                            enable_soft_proof: preset.spec.recommended_soft_proof != "off",
+                            title: Some(label.to_owned()),
+                        });
+                        actions.push(StudioAction::ClosePopovers);
+                    }
                 }
                 if idx % 2 == 1 {
                     ui.end_row();

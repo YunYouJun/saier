@@ -7,6 +7,7 @@ pub mod media_physics;
 pub mod package;
 pub mod pigment;
 pub mod predictor;
+pub mod preview;
 pub mod ring_buffer;
 pub mod rng;
 pub mod sai2_brush;
@@ -33,18 +34,20 @@ pub use media_physics::{
     GRANULATION_MOD_STRENGTH, IMPASTO_RIDGE_BOOST, MAX_DIFFUSION_CHUNK_DIM,
 };
 pub use package::{
-    export_brush_package_with_assets, export_single_preset_package,
-    export_single_preset_package_with_assets, export_single_preset_package_with_tips,
-    parse_brush_package_json, BrushBitmapAssetV1, BrushPackageCurvePointV1, BrushPackageError,
-    BrushPackagePresetV1, BrushPackagePressureCurveV1, BrushPackageV1, DecodedBrushPackage,
-    MAX_BRUSH_ASSETS_PER_KIND, MAX_BRUSH_ASSET_DIM, MAX_BRUSH_PACKAGE_BYTES,
-    SAIER_BRUSH_PACKAGE_FORMAT,
+    compute_brush_package_digest_from_raw_json, export_brush_package_with_assets,
+    export_single_preset_package, export_single_preset_package_with_assets,
+    export_single_preset_package_with_tips, extract_json_array_element_slices,
+    extract_json_object_field_slices, parse_brush_package_json, BrushBitmapAssetV1,
+    BrushPackageCurvePointV1, BrushPackageError, BrushPackageIntegrityV1, BrushPackagePresetV1,
+    BrushPackagePressureCurveV1, BrushPackageV1, DecodedBrushPackage, MAX_BRUSH_ASSETS_PER_KIND,
+    MAX_BRUSH_ASSET_DIM, MAX_BRUSH_PACKAGE_BYTES, SAIER_BRUSH_PACKAGE_FORMAT,
 };
 pub use pigment::{
     composite_pigment_over_premul, composite_srgb_over_premul, mix_linear_rgb_with_pigment,
     mix_pigment_linear_rgb, mix_srgb_linear_rgb, ColorMixSpace, DEFAULT_PIGMENT_LUMINANCE_PRESERVE,
 };
 pub use predictor::StrokePredictor;
+pub use preview::render_brush_package_preview_rgba;
 pub use ring_buffer::{RingConsumer, RingProducer, SpscRingBuffer};
 pub use rng::SplitMix64;
 pub use sai2_brush::{
@@ -60,13 +63,15 @@ pub use smudge::{
     SmudgeConfig, SmudgeState,
 };
 pub use stroke::{
-    apply_color_dynamics, canonical_dual_tip_strength, combine_dual_brush_alpha,
-    effective_texture_strength, evaluate_tilt, rasterize_dab_into_tile,
-    rasterize_dab_into_tile_with_options, rasterize_dab_into_tile_with_tip,
-    rasterize_dab_into_tile_with_tips, rasterize_dab_into_tile_with_version,
-    subdivide_catmull_rom_segment, touched_tile_range_for_dab, touched_tiles_for_dab,
-    transform_tilt_to_doc, BrushAuthor, BrushDab, BrushPreset, DabGenerator, DualBrushBlendMode,
-    TiltSample, TILT_DEADZONE,
+    apply_color_dynamics, canonical_dual_tip_strength, classify_support_platform,
+    combine_dual_brush_alpha, effective_texture_strength, evaluate_tilt, extract_https_host,
+    normalize_support_links, rasterize_dab_into_tile, rasterize_dab_into_tile_with_options,
+    rasterize_dab_into_tile_with_tip, rasterize_dab_into_tile_with_tips,
+    rasterize_dab_into_tile_with_version, sanitize_https_url, subdivide_catmull_rom_segment,
+    touched_tile_range_for_dab, touched_tiles_for_dab, transform_tilt_to_doc, BrushAuthor,
+    BrushDab, BrushDistributionMode, BrushPreset, BrushSupportLink, BrushSupportPlatform,
+    DabGenerator, DualBrushBlendMode, TiltSample, MAX_EXTERNAL_URL_LEN, MAX_FULL_PACK_LABEL_LEN,
+    MAX_SUPPORT_LINKS, TILT_DEADZONE,
 };
 pub use texture::{
     fnv1a_64_hex, normalize_grayscale_dimensions, sample_brush_texture, BrushTextureKind,

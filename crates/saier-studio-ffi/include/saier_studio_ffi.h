@@ -114,6 +114,32 @@ bool saier_studio_get_viewport_state(
     SaierViewportState *out_state);
 float saier_studio_get_brush_cursor_radius_px(const SaierStudioHandle *handle);
 char *saier_studio_copy_state_json(const SaierStudioHandle *handle);
+char *saier_studio_print_templates_json(void);
+char *saier_studio_brush_marketplace_curated_json(void);
+char *saier_studio_brush_marketplace_fetch_json(
+    const char *bearer_token,
+    const char *expected_uid);
+bool saier_studio_render_brush_package_preview_rgba(
+    const char *package_json,
+    uint32_t width,
+    uint32_t height,
+    bool dark_mode,
+    uint8_t *out_buf,
+    size_t buf_len);
+bool saier_studio_render_print_mockup_3d_rgba(
+    SaierStudioHandle *handle,
+    const char *preset,
+    const char *finish,
+    float yaw,
+    float pitch,
+    float spine_mm,
+    bool soft_proof,
+    bool dark_mode,
+    float time_sec,
+    uint32_t width,
+    uint32_t height,
+    uint8_t *out_buf,
+    size_t buf_len);
 bool saier_studio_dispatch_command_json(
     SaierStudioHandle *handle,
     const char *json);

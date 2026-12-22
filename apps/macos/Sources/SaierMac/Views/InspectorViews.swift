@@ -1258,6 +1258,13 @@ private struct BrushInspectorView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
 
+                        Button(L10n.pick(isZh, "笔刷市场…", "Marketplace…")) {
+                            model.showBrushMarketplaceSheet = true
+                        }
+                        .font(MacTypography.caption)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
                         Button(L10n.pick(isZh, "导出…", "Export…")) {
                             model.presentExportBrushPanel()
                         }

@@ -204,6 +204,20 @@ final class SaierAccountStore {
         }
     }
 
+    func bearerTokenIfSignedIn() async -> (token: String, uid: String)? {
+        guard status == .authenticated, let targetUID = uid, let targetSessionID = sessionID else {
+            return nil
+        }
+        let targetGen = sessionGeneration
+        guard let token = try? await client.getAccessToken(
+            expectedUID: targetUID,
+            expectedSessionID: targetSessionID
+        ), sessionGeneration == targetGen, uid == targetUID, sessionID == targetSessionID else {
+            return nil
+        }
+        return (token, targetUID)
+    }
+
     func refreshMembership() async {
         guard canAuthenticate,
               status == .authenticated,

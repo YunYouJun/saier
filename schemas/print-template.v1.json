@@ -1,0 +1,164 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://saier.yunle.fun/schemas/print-template.v1.json",
+  "title": "Saier Print & Merchandise Template v1",
+  "description": "Cross-platform specification for print/merchandise canvas templates (badges, doujinshi books, acrylic standees/keychains, postcards, shikishi, polaroids, clear cards, tickets) shared between TypeScript and Rust.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "id",
+    "name_zh",
+    "name_en",
+    "category",
+    "shape",
+    "trim_width_mm",
+    "trim_height_mm",
+    "bleed_mm",
+    "safe_margin_mm",
+    "corner_radius_mm",
+    "dpi",
+    "transparent_background",
+    "recommended_soft_proof",
+    "visible",
+    "show_trim_mask",
+    "mask_opacity"
+  ],
+  "properties": {
+    "schema": {
+      "const": "saier.print-template.v1"
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Stable identifier of the template preset or custom template."
+    },
+    "name_zh": {
+      "type": "string",
+      "minLength": 1
+    },
+    "name_en": {
+      "type": "string",
+      "minLength": 1
+    },
+    "note_zh": {
+      "type": "string"
+    },
+    "note_en": {
+      "type": "string"
+    },
+    "category": {
+      "type": "string",
+      "enum": ["badge", "book", "acrylic", "paper"]
+    },
+    "shape": {
+      "type": "string",
+      "enum": ["rect", "rounded_rect", "circle", "heart"]
+    },
+    "trim_width_mm": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 2000,
+      "description": "Finished single-item / single-page trim width in millimeters."
+    },
+    "trim_height_mm": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 2000,
+      "description": "Finished trim height in millimeters."
+    },
+    "bleed_mm": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 100,
+      "description": "Bleed or badge wrap margin around the trim contour in millimeters."
+    },
+    "safe_margin_mm": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 200,
+      "description": "Inner safe area margin from the trim contour in millimeters."
+    },
+    "safe_margin_bottom_mm": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "maximum": 200,
+      "description": "Optional independent bottom safe margin in millimeters (e.g. Polaroid bottom border)."
+    },
+    "corner_radius_mm": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 500,
+      "description": "Corner radius in millimeters when shape is rounded_rect."
+    },
+    "spine_width_mm": {
+      "type": ["number", "null"],
+      "minimum": 0,
+      "maximum": 200,
+      "description": "When > 0, enables book cover spread layout: total width = 2 * trim_width_mm + spine_width_mm + 2 * bleed_mm."
+    },
+    "punch_hole_mm": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["offset_top_mm", "diameter_mm"],
+      "properties": {
+        "offset_top_mm": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 200
+        },
+        "diameter_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 100
+        }
+      }
+    },
+    "standee_slot_mm": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["width_mm", "height_mm"],
+      "properties": {
+        "width_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 200
+        },
+        "height_mm": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 100
+        }
+      }
+    },
+    "dpi": {
+      "type": "number",
+      "minimum": 72,
+      "maximum": 2400
+    },
+    "transparent_background": {
+      "type": "boolean"
+    },
+    "recommended_soft_proof": {
+      "type": "string",
+      "enum": [
+        "off",
+        "japan_color_2001_coated",
+        "fogra39_coated",
+        "swop_v2_coated",
+        "uncoated_newsprint"
+      ]
+    },
+    "visible": {
+      "type": "boolean"
+    },
+    "show_trim_mask": {
+      "type": "boolean"
+    },
+    "mask_opacity": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 0.95
+    }
+  }
+}

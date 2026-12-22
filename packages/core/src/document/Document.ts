@@ -1,5 +1,6 @@
 import type { Emitter } from 'mitt'
 import type { LayerTransform } from '../math'
+import type { PrintTemplateSpec } from './printTemplate'
 import type {
   BlendMode,
   CreateLayerGroupOptions,
@@ -9,6 +10,7 @@ import type {
   RasterLayer,
 } from './RasterLayer'
 import mitt from 'mitt'
+import { sanitizePrintTemplateSpec } from './printTemplate'
 import { createLayerGroup, createRasterLayer } from './RasterLayer'
 
 export interface LayerNodeMoveTarget {
@@ -26,9 +28,17 @@ export interface DocumentLayersChangeEvent {
   activeLayerId: string | null
 }
 
+export interface DocumentMetadataChangeEvent {
+  dpi: number
+  transparentBackground: boolean
+  printTemplate: PrintTemplateSpec | null
+}
+
 export interface DocumentEvents {
   /** any structural or property change to the layer stack */
   'layers:change': DocumentLayersChangeEvent
+  /** changes to DPI, background transparency, or print template overlay metadata */
+  'metadata:change': DocumentMetadataChangeEvent
   [key: string]: unknown
   [key: symbol]: unknown
 }
@@ -36,6 +46,9 @@ export interface DocumentEvents {
 export interface DocumentOptions {
   width: number
   height: number
+  dpi?: number
+  transparentBackground?: boolean
+  printTemplate?: PrintTemplateSpec | null
 }
 
 interface NodeLocation {
@@ -60,12 +73,63 @@ export class Document {
   private readonly emitter: Emitter<DocumentEvents> = mitt<DocumentEvents>()
   private _layerTree: LayerNode[] = []
   private _activeLayerId: string | null = null
+  private _dpi: number
+  private _transparentBackground: boolean
+  private _printTemplate: PrintTemplateSpec | null
   private layerIdCounter = 0
   private groupIdCounter = 0
 
   constructor(options: DocumentOptions) {
     this.width = options.width
     this.height = options.height
+    this._dpi = Number.isFinite(options.dpi) && (options.dpi ?? 0) > 0
+      ? Math.min(2400, Math.max(72, options.dpi!))
+      : 300
+    this._transparentBackground = Boolean(options.transparentBackground)
+    this._printTemplate = options.printTemplate
+      ? sanitizePrintTemplateSpec(options.printTemplate)
+      : null
+  }
+
+  get dpi(): number {
+    return this._dpi
+  }
+
+  get transparentBackground(): boolean {
+    return this._transparentBackground
+  }
+
+  get printTemplate(): PrintTemplateSpec | null {
+    return this._printTemplate ? { ...this._printTemplate } : null
+  }
+
+  setDpi(dpi: number): void {
+    const next = Number.isFinite(dpi) && dpi > 0 ? Math.min(2400, Math.max(72, dpi)) : 300
+    if (this._dpi === next)
+      return
+    this._dpi = next
+    this.emitMetadataChange()
+  }
+
+  setTransparentBackground(transparent: boolean): void {
+    const next = Boolean(transparent)
+    if (this._transparentBackground === next)
+      return
+    this._transparentBackground = next
+    this.emitMetadataChange()
+  }
+
+  setPrintTemplate(template: PrintTemplateSpec | null): void {
+    this._printTemplate = template ? sanitizePrintTemplateSpec(template) : null
+    this.emitMetadataChange()
+  }
+
+  private emitMetadataChange(): void {
+    this.emitter.emit('metadata:change', {
+      dpi: this._dpi,
+      transparentBackground: this._transparentBackground,
+      printTemplate: this.printTemplate,
+    })
   }
 
   /** Raster layers ordered bottom -> top. Returns a defensive array copy. */

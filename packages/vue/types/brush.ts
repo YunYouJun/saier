@@ -43,6 +43,7 @@ export interface BrushStudioLabels {
   tags: string
   authorName: string
   authorHandle: string
+  authorSupportUrl?: string
   license: string
   remixedFrom: string
   exportPackage: string
@@ -77,6 +78,11 @@ export interface BrushMarketplaceLabels {
   categoryFx: string
   categoryCommunity: string
   allLicenses: string
+  allEditions?: string
+  editionFree?: string
+  editionSample?: string
+  sampleBadge?: string
+  fullPackBtn?: string
   tryLive: string
   install: string
   installed: string
@@ -91,6 +97,16 @@ export interface BrushMarketplaceLabels {
   descriptionLabel: string
   authorLabel: string
   licenseLabel: string
+  distributionLabel?: string
+  distributionFreeOption?: string
+  distributionSampleOption?: string
+  fullPackUrlLabel?: string
+  fullPackUrlPlaceholder?: string
+  fullPackLabelLabel?: string
+  fullPackLabelPlaceholder?: string
+  supportLinksLabel?: string
+  supportLinksHint?: string
+  invalidUrlHint?: string
   publishBtn: string
   downloadPackBtn: string
   shareCardBtn: string

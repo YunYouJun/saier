@@ -18,11 +18,13 @@ import {
   isSmudgeBrushEngine,
   listBrushTips,
   listPaperTextures,
+  normalizeSupportLinks,
   rasterizeDab,
   registerCustomBrushTip,
   registerCustomPaperTexture,
   renderBrushPreview,
   resolvePresetMixingDefaults,
+  sanitizeExternalHttpsUrl,
   serializeBrushPackage,
   Stabilizer,
   TiledSurface,
@@ -81,6 +83,7 @@ const DEFAULT_LABELS: BrushStudioLabels = {
   tags: 'Tags (comma separated)',
   authorName: 'Author',
   authorHandle: 'Handle / URL',
+  authorSupportUrl: 'Support / Tip URL (Afdian / Ko-fi / Gumroad / BOOTH)',
   license: 'Open-source license',
   remixedFrom: 'Remixed from',
   exportPackage: 'Export .saierbrush',
@@ -141,6 +144,7 @@ const availableTextures = ref<PaperTexture[]>(listPaperTextures())
 const tagsText = ref((props.preset.tags ?? []).join(', '))
 const authorName = ref(props.preset.author?.name ?? '')
 const authorHandle = ref(props.preset.author?.handle ?? '')
+const authorSupportUrl = ref(props.preset.author?.supportLinks?.[0]?.url ?? '')
 
 const canonicalCanvas = shallowRef<HTMLCanvasElement>()
 const trialCanvas = shallowRef<HTMLCanvasElement>()
@@ -186,6 +190,7 @@ function syncDraftFromProp(source: BrushPreset): void {
   tagsText.value = (copy.tags ?? []).join(', ')
   authorName.value = copy.author?.name ?? ''
   authorHandle.value = copy.author?.handle ?? ''
+  authorSupportUrl.value = copy.author?.supportLinks?.[0]?.url ?? ''
   availableTips.value = listBrushTips()
   availableTextures.value = listPaperTextures()
 }
@@ -210,10 +215,17 @@ function buildFinalPreset(): BrushPreset {
     out.blending = out.smudge
   const tags = tagsText.value.split(',').map(s => s.trim()).filter(Boolean)
   out.tags = tags.length > 0 ? tags : undefined
+  const existingLinks = out.author?.supportLinks ?? []
+  const primarySupportUrl = sanitizeExternalHttpsUrl(authorSupportUrl.value)
+  const mergedSupportLinks = normalizeSupportLinks([
+    ...(primarySupportUrl ? [primarySupportUrl] : []),
+    ...existingLinks.slice(primarySupportUrl ? 1 : 0),
+  ])
   if (authorName.value.trim()) {
     out.author = {
       name: authorName.value.trim(),
       ...(authorHandle.value.trim() ? { handle: authorHandle.value.trim() } : {}),
+      ...(mergedSupportLinks.length > 0 ? { supportLinks: mergedSupportLinks } : {}),
     }
   }
   else {
@@ -709,6 +721,15 @@ const formatFlow = (v: number) => `${Math.round(v)}/s`
                 <input v-model="authorHandle" type="text" class="brush-studio__input">
               </label>
             </div>
+            <label class="brush-studio__field">
+              <span>{{ text.authorSupportUrl }}</span>
+              <input
+                v-model="authorSupportUrl"
+                type="url"
+                class="brush-studio__input"
+                placeholder="https://afdian.com/a/... or https://ko-fi.com/..."
+              >
+            </label>
             <label class="brush-studio__field">
               <span>{{ text.license }}</span>
               <select v-model="draft.license" class="brush-studio__input">

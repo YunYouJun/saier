@@ -151,6 +151,8 @@ internal sealed class StudioSnapshot
     [JsonPropertyName("ruler_handle_hovered")] public bool RulerHandleHovered { get; set; }
     [JsonPropertyName("focused_ruler_layer_id")] public ulong? FocusedRulerLayerId { get; set; }
     [JsonPropertyName("text_edit_overlay")] public TextEditOverlayDto? TextEditOverlay { get; set; }
+    [JsonPropertyName("print_template")] public PrintTemplateSpecDto? PrintTemplate { get; set; }
+    [JsonPropertyName("print_template_overlay")] public PrintTemplateOverlayDto? PrintTemplateOverlay { get; set; }
 
     [JsonPropertyName("active_layer_id")] public ulong? ActiveLayerId { get; set; }
     [JsonPropertyName("thumbnails_rev")] public ulong ThumbnailsRev { get; set; }
@@ -591,4 +593,99 @@ internal sealed class SelectionOverlayDto
     [JsonPropertyName("active_selection_preview_closed")] public bool ActiveSelectionPreviewClosed { get; set; }
     [JsonPropertyName("active_lasso_fill_mode")] public bool ActiveLassoFillMode { get; set; }
     [JsonPropertyName("stabilizer_guide_screen")] public List<float[]>? StabilizerGuideScreen { get; set; }
+}
+
+internal sealed class PunchHoleSpecDto
+{
+    [JsonPropertyName("offset_top_mm")] public float OffsetTopMm { get; set; }
+    [JsonPropertyName("diameter_mm")] public float DiameterMm { get; set; }
+}
+
+internal sealed class StandeeSlotSpecDto
+{
+    [JsonPropertyName("width_mm")] public float WidthMm { get; set; }
+    [JsonPropertyName("height_mm")] public float HeightMm { get; set; }
+}
+
+internal sealed class PrintTemplateSpecDto
+{
+    [JsonPropertyName("schema")] public string Schema { get; set; } = "saier.print-template.v1";
+    [JsonPropertyName("id")] public string Id { get; set; } = "custom_print";
+    [JsonPropertyName("name_zh")] public string NameZh { get; set; } = "自定义制品";
+    [JsonPropertyName("name_en")] public string NameEn { get; set; } = "Custom Print";
+    [JsonPropertyName("note_zh")] public string NoteZh { get; set; } = "";
+    [JsonPropertyName("note_en")] public string NoteEn { get; set; } = "";
+    [JsonPropertyName("category")] public string Category { get; set; } = "badge";
+    [JsonPropertyName("shape")] public string Shape { get; set; } = "rect";
+    [JsonPropertyName("trim_width_mm")] public float TrimWidthMm { get; set; } = 58f;
+    [JsonPropertyName("trim_height_mm")] public float TrimHeightMm { get; set; } = 58f;
+    [JsonPropertyName("bleed_mm")] public float BleedMm { get; set; } = 6f;
+    [JsonPropertyName("safe_margin_mm")] public float SafeMarginMm { get; set; } = 5f;
+    [JsonPropertyName("safe_margin_bottom_mm")] public float? SafeMarginBottomMm { get; set; }
+    [JsonPropertyName("corner_radius_mm")] public float CornerRadiusMm { get; set; }
+    [JsonPropertyName("spine_width_mm")] public float? SpineWidthMm { get; set; }
+    [JsonPropertyName("punch_hole_mm")] public PunchHoleSpecDto? PunchHoleMm { get; set; }
+    [JsonPropertyName("standee_slot_mm")] public StandeeSlotSpecDto? StandeeSlotMm { get; set; }
+    [JsonPropertyName("dpi")] public float Dpi { get; set; } = 350f;
+    [JsonPropertyName("transparent_background")] public bool TransparentBackground { get; set; }
+    [JsonPropertyName("recommended_soft_proof")] public string RecommendedSoftProof { get; set; } = "japan_color_2001_coated";
+    [JsonPropertyName("visible")] public bool Visible { get; set; } = true;
+    [JsonPropertyName("show_trim_mask")] public bool ShowTrimMask { get; set; }
+    [JsonPropertyName("mask_opacity")] public float MaskOpacity { get; set; } = 0.42f;
+
+    public float TotalWidthMm =>
+        ((SpineWidthMm ?? 0f) > 0f ? (TrimWidthMm * 2f + SpineWidthMm!.Value) : TrimWidthMm) + BleedMm * 2f;
+
+    public float TotalHeightMm => TrimHeightMm + BleedMm * 2f;
+
+    public PrintTemplateSpecDto Clone() => new()
+    {
+        Schema = Schema,
+        Id = Id,
+        NameZh = NameZh,
+        NameEn = NameEn,
+        NoteZh = NoteZh,
+        NoteEn = NoteEn,
+        Category = Category,
+        Shape = Shape,
+        TrimWidthMm = TrimWidthMm,
+        TrimHeightMm = TrimHeightMm,
+        BleedMm = BleedMm,
+        SafeMarginMm = SafeMarginMm,
+        SafeMarginBottomMm = SafeMarginBottomMm,
+        CornerRadiusMm = CornerRadiusMm,
+        SpineWidthMm = SpineWidthMm,
+        PunchHoleMm = PunchHoleMm is null ? null : new PunchHoleSpecDto { OffsetTopMm = PunchHoleMm.OffsetTopMm, DiameterMm = PunchHoleMm.DiameterMm },
+        StandeeSlotMm = StandeeSlotMm is null ? null : new StandeeSlotSpecDto { WidthMm = StandeeSlotMm.WidthMm, HeightMm = StandeeSlotMm.HeightMm },
+        Dpi = Dpi,
+        TransparentBackground = TransparentBackground,
+        RecommendedSoftProof = RecommendedSoftProof,
+        Visible = Visible,
+        ShowTrimMask = ShowTrimMask,
+        MaskOpacity = MaskOpacity,
+    };
+}
+
+internal sealed class PrintTemplatePresetDto
+{
+    [JsonPropertyName("spec")] public PrintTemplateSpecDto Spec { get; set; } = new();
+    [JsonPropertyName("recommended_width_px")] public uint RecommendedWidthPx { get; set; } = 1024;
+    [JsonPropertyName("recommended_height_px")] public uint RecommendedHeightPx { get; set; } = 1024;
+}
+
+internal sealed class PrintGuideOverlayPathDto
+{
+    [JsonPropertyName("role")] public string Role { get; set; } = "trim";
+    [JsonPropertyName("closed")] public bool Closed { get; set; }
+    [JsonPropertyName("points_screen")] public List<float[]> PointsScreen { get; set; } = [];
+}
+
+internal sealed class PrintTemplateOverlayDto
+{
+    [JsonPropertyName("visible")] public bool Visible { get; set; }
+    [JsonPropertyName("show_trim_mask")] public bool ShowTrimMask { get; set; }
+    [JsonPropertyName("mask_opacity")] public float MaskOpacity { get; set; } = 0.42f;
+    [JsonPropertyName("canvas_quad_screen")] public List<float[]> CanvasQuadScreen { get; set; } = [];
+    [JsonPropertyName("trim_mask_screen")] public List<float[]> TrimMaskScreen { get; set; } = [];
+    [JsonPropertyName("guides")] public List<PrintGuideOverlayPathDto> Guides { get; set; } = [];
 }

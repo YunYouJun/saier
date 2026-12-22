@@ -126,6 +126,64 @@ class TestMockupRenderHelpers(unittest.TestCase):
         self.assertAlmostEqual(front_uvs[0][0][0], 0.0, places=5)
         self.assertAlmostEqual(back_uvs[0][1][0], 1.0, places=5)
 
+    def _assert_mesh_valid(self, mesh: dict):
+        verts = mesh["vertices"]
+        faces = mesh["faces"]
+        mat_indices = mesh["material_indices"]
+        uvs = mesh["uvs"]
+        self.assertGreater(len(verts), 0)
+        self.assertGreater(len(faces), 0)
+        self.assertEqual(len(faces), len(mat_indices))
+        self.assertEqual(sum(len(f) for f in faces), len(uvs))
+        for vx, vy, vz in verts:
+            self.assertTrue(all(abs(c) < 10.0 for c in (vx, vy, vz)))
+        for face in faces:
+            for idx in face:
+                self.assertGreaterEqual(idx, 0)
+                self.assertLess(idx, len(verts))
+        for u, v in uvs:
+            self.assertGreaterEqual(u, -0.05)
+            self.assertLessEqual(u, 1.05)
+            self.assertGreaterEqual(v, -0.05)
+            self.assertLessEqual(v, 1.05)
+
+    def test_normalize_accepts_new_merch_templates(self):
+        for tpl in ("round_badge", "heart_badge", "book_cover"):
+            cfg = mockup.normalize_job_config(
+                {
+                    "front_color": "/tmp/front.png",
+                    "output_path": "/tmp/out.png",
+                    "template": tpl,
+                    "output_mode": "preview_png",
+                }
+            )
+            self.assertEqual(cfg["template"], tpl)
+
+    def test_round_badge_mesh_geometry_and_slots(self):
+        mesh = mockup.build_round_badge_mesh_data()
+        self._assert_mesh_valid(mesh)
+        self.assertAlmostEqual(mesh["width"], mesh["height"], places=4)
+        self.assertEqual(set(mesh["material_indices"]), {0, 1, 2})
+        # Dome apex rises above +Z
+        self.assertGreater(max(v[2] for v in mesh["vertices"]), 0.05)
+        self.assertLess(min(v[2] for v in mesh["vertices"]), -0.02)
+
+    def test_heart_badge_mesh_geometry_and_slots(self):
+        mesh = mockup.build_heart_badge_mesh_data()
+        self._assert_mesh_valid(mesh)
+        self.assertGreater(mesh["width"], 0.85)
+        self.assertAlmostEqual(mesh["height"], 1.0, places=4)
+        self.assertEqual(set(mesh["material_indices"]), {0, 1, 2})
+        self.assertGreater(max(v[2] for v in mesh["vertices"]), 0.04)
+
+    def test_book_cover_mesh_wraps_spread_continuously(self):
+        mesh = mockup.build_book_cover_mesh_data(aspect_ratio=1.45, spine_ratio=0.06)
+        self._assert_mesh_valid(mesh)
+        self.assertGreater(mesh["spine_thickness"], 0.04)
+        u_values = [u for u, _v in mesh["uvs"]]
+        self.assertAlmostEqual(min(u_values), 0.0, places=5)
+        self.assertAlmostEqual(max(u_values), 1.0, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

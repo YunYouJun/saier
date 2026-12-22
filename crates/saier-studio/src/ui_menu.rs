@@ -1097,6 +1097,38 @@ pub(crate) fn render_menu_bar(
                 ) {
                     actions.push(StudioAction::TogglePerspectiveGuide);
                 }
+                if let Some(tpl) = &vm.print_template {
+                    ui.menu_button(
+                        menu_lead(
+                            RichText::new(loc.pick("制品模板参考线", "Print Template Guides"))
+                                .size(12.0),
+                        ),
+                        |ui| {
+                            ui.set_min_width(190.0);
+                            if menu_check_button(
+                                ui,
+                                loc.pick("显示参考线", "Show Print Guides"),
+                                tpl.visible,
+                                "",
+                            ) {
+                                actions.push(StudioAction::TogglePrintTemplateGuides);
+                            }
+                            if menu_check_button(
+                                ui,
+                                loc.pick("成品外围遮罩预览", "Trim Mask Preview"),
+                                tpl.show_trim_mask,
+                                "",
+                            ) {
+                                actions.push(StudioAction::TogglePrintTemplateMask);
+                            }
+                            ui.separator();
+                            if menu_button(ui, loc.pick("清除制品模板", "Clear Print Template"), "")
+                            {
+                                actions.push(StudioAction::SetPrintTemplate(None));
+                            }
+                        },
+                    );
+                }
                 ui.menu_button(
                     menu_lead(RichText::new(loc.pick("辅助尺规", "Ruler Guide")).size(12.0)),
                     |ui| {

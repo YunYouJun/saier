@@ -9,8 +9,12 @@ use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use saier_gpu::{GpuConfig, SwapchainLatencyMode};
-use saier_gpu::{GpuEngine, PresentRenderer};
+use saier_gpu::{
+    GpuEngine, PresentRenderer, PrintMockup3dFinish, PrintMockup3dParams, PrintMockup3dPreset,
+    PrintMockup3dRenderer,
+};
 use saier_scene::NodeId;
+use saier_studio::blender_runtime::BlenderMockupFoilSide;
 use saier_studio::controller::{
     publish_staged_project_checked, ActiveTool, SaveConflictPolicy, StudioAction, StudioController,
     UntitledCanvasNumbers, NAV_SIZE, THUMB_SIZE,
@@ -69,6 +73,9 @@ pub struct SaierStudioHandle {
     has_centered: bool,
     last_frame_instant: Instant,
     last_thumb_refresh: Instant,
+    mockup_3d: Option<PrintMockup3dRenderer>,
+    mockup_3d_upload_key: Option<(u64, PrintMockup3dPreset, bool)>,
+    mockup_3d_buf: Vec<u8>,
 }
 
 impl SaierStudioHandle {
@@ -99,6 +106,9 @@ impl SaierStudioHandle {
             has_centered: false,
             last_frame_instant: now,
             last_thumb_refresh: now,
+            mockup_3d: None,
+            mockup_3d_upload_key: None,
+            mockup_3d_buf: Vec::new(),
         }
     }
 
@@ -181,6 +191,8 @@ impl SaierStudioHandle {
             return false;
         }
         self.gpu_state = None;
+        self.mockup_3d = None;
+        self.mockup_3d_upload_key = None;
         self.logical_w = logical_w.max(1.0);
         self.logical_h = logical_h.max(1.0);
 
@@ -221,6 +233,8 @@ impl SaierStudioHandle {
             return false;
         }
         self.gpu_state = None;
+        self.mockup_3d = None;
+        self.mockup_3d_upload_key = None;
         self.logical_w = logical_w.max(1.0);
         self.logical_h = logical_h.max(1.0);
 
@@ -1660,6 +1674,194 @@ pub unsafe extern "C" fn saier_studio_copy_split_preview_rgba(
     if let Some(h_ptr) = unsafe { out_h.as_mut() } {
         *h_ptr = h;
     }
+    true
+}
+
+/// Returns the canonical built-in print & merchandise templates catalog as a UTF-8 JSON array.
+/// Caller must free the returned pointer with [`saier_studio_free_string`].
+#[no_mangle]
+pub extern "C" fn saier_studio_print_templates_json() -> *mut c_char {
+    let json = serde_json::to_string(saier_scene::builtin_print_templates())
+        .unwrap_or_else(|_| "[]".to_owned());
+    CString::new(json).map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+/// Returns the embedded curated open-source brush marketplace catalog as UTF-8 JSON.
+/// Caller must free the returned pointer with [`saier_studio_free_string`].
+#[no_mangle]
+pub extern "C" fn saier_studio_brush_marketplace_curated_json() -> *mut c_char {
+    let catalog = saier_studio::brush_marketplace::curated_marketplace_catalog();
+    let json = serde_json::to_string(&catalog)
+        .unwrap_or_else(|_| r#"{"entries":[],"offline":true,"needsLogin":false}"#.to_owned());
+    CString::new(json).map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+/// Fetches the live brush marketplace catalog merged with the embedded curated catalog.
+/// Caller must free the returned pointer with [`saier_studio_free_string`].
+///
+/// # Safety
+///
+/// `bearer_token` and `expected_uid` must each be null or a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_brush_marketplace_fetch_json(
+    bearer_token: *const c_char,
+    expected_uid: *const c_char,
+) -> *mut c_char {
+    let token = (!bearer_token.is_null())
+        .then(|| unsafe { CStr::from_ptr(bearer_token) }.to_str().ok())
+        .flatten();
+    let uid = (!expected_uid.is_null())
+        .then(|| unsafe { CStr::from_ptr(expected_uid) }.to_str().ok())
+        .flatten();
+    let catalog = saier_studio::brush_marketplace::fetch_marketplace_catalog(token, uid);
+    let json = serde_json::to_string(&catalog)
+        .unwrap_or_else(|_| r#"{"entries":[],"offline":true,"needsLogin":false}"#.to_owned());
+    CString::new(json).map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+/// Renders an authentic canonical S-curve stroke preview for a `.saierbrush` JSON package
+/// into straight RGBA8 pixels (`width * height * 4`).
+///
+/// # Safety
+///
+/// `package_json` must be a valid NUL-terminated UTF-8 C string and `out_buf` must point to
+/// at least `buf_len` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_render_brush_package_preview_rgba(
+    package_json: *const c_char,
+    width: u32,
+    height: u32,
+    dark_mode: bool,
+    out_buf: *mut u8,
+    buf_len: usize,
+) -> bool {
+    if package_json.is_null() || out_buf.is_null() {
+        return false;
+    }
+    let Ok(json_str) = unsafe { CStr::from_ptr(package_json) }.to_str() else {
+        return false;
+    };
+    let Ok(decoded) = saier_brush::parse_brush_package_json(json_str) else {
+        return false;
+    };
+    let (w, h, rgba) =
+        saier_brush::render_brush_package_preview_rgba(&decoded, width, height, dark_mode);
+    let expected = (w as usize) * (h as usize) * 4;
+    if w != width || h != height || rgba.len() != expected || expected > buf_len {
+        return false;
+    }
+    let dst = unsafe { slice::from_raw_parts_mut(out_buf, expected) };
+    dst.copy_from_slice(&rgba);
+    true
+}
+
+/// Renders a real-time native `wgpu` PBR 3D print mockup preview of the active document
+/// into straight display-ready sRGB RGBA8 pixels (`width * height * 4`, top-left origin).
+///
+/// # Safety
+///
+/// `handle` must be a valid handle returned by [`saier_studio_create`]. `preset` and `finish`
+/// may be null or valid NUL-terminated UTF-8 strings. `out_buf` must point to at least
+/// `buf_len` writable bytes.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn saier_studio_render_print_mockup_3d_rgba(
+    handle: *mut SaierStudioHandle,
+    preset: *const c_char,
+    finish: *const c_char,
+    yaw: f32,
+    pitch: f32,
+    spine_mm: f32,
+    soft_proof: bool,
+    dark_mode: bool,
+    time_sec: f32,
+    width: u32,
+    height: u32,
+    out_buf: *mut u8,
+    buf_len: usize,
+) -> bool {
+    let (Some(h), false) = (unsafe { handle.as_mut() }, out_buf.is_null()) else {
+        return false;
+    };
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4));
+    let Some(expected) = expected else {
+        return false;
+    };
+    if width == 0 || height == 0 || expected > buf_len {
+        return false;
+    }
+    let Some(gpu_state) = h.gpu_state.as_ref() else {
+        return false;
+    };
+    let gpu = gpu_state.gpu.clone();
+
+    let preset_val = if preset.is_null() {
+        PrintMockup3dPreset::RoundBadge
+    } else {
+        let s = unsafe { CStr::from_ptr(preset) }.to_str().unwrap_or("");
+        PrintMockup3dPreset::from_wire(s)
+    };
+    let finish_val = if finish.is_null() {
+        PrintMockup3dFinish::Foil
+    } else {
+        let s = unsafe { CStr::from_ptr(finish) }.to_str().unwrap_or("");
+        PrintMockup3dFinish::from_wire(s)
+    };
+
+    let renderer = h
+        .mockup_3d
+        .get_or_insert_with(|| PrintMockup3dRenderer::new(&gpu.device));
+
+    let upload_key = (h.state_revision, preset_val, soft_proof);
+    if h.mockup_3d_upload_key != Some(upload_key) {
+        let Some(sources) = h
+            .ctrl
+            .composite_print_mockup_sources(BlenderMockupFoilSide::Auto)
+        else {
+            return false;
+        };
+        renderer.upload_artwork(
+            &gpu.device,
+            &gpu.queue,
+            h.state_revision,
+            sources.width,
+            sources.height,
+            &sources.front_rgba,
+            sources.front_foil_rgba.as_deref(),
+            preset_val,
+            soft_proof,
+        );
+        h.mockup_3d_upload_key = Some(upload_key);
+    }
+
+    let params = PrintMockup3dParams {
+        preset: preset_val,
+        finish: finish_val,
+        yaw,
+        pitch,
+        spine_mm,
+        soft_proof,
+        dark_mode,
+        time_sec,
+    };
+    if renderer
+        .render_to_rgba(
+            &gpu.device,
+            &gpu.queue,
+            params,
+            width,
+            height,
+            &mut h.mockup_3d_buf,
+        )
+        .is_err()
+        || h.mockup_3d_buf.len() != expected
+    {
+        return false;
+    }
+    let dst = unsafe { slice::from_raw_parts_mut(out_buf, expected) };
+    dst.copy_from_slice(&h.mockup_3d_buf);
     true
 }
 
@@ -4188,6 +4390,80 @@ mod tests {
             assert_eq!(saier_studio_get_presented_frames(handle), 0);
             let discard = CString::new(r#"{"type":"discard_owned_autosaves"}"#).unwrap();
             assert!(saier_studio_dispatch_command_json(handle, discard.as_ptr()));
+            saier_studio_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn brush_marketplace_curated_preview_try_and_install_work_over_ffi() {
+        let _env_guard = FFI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _data_guard = IsolatedAppDataDirGuard::enter("brush_marketplace_ffi");
+        std::env::set_var("SAIER_DISABLE_PREFS", "1");
+        unsafe {
+            let ptr = saier_studio_brush_marketplace_curated_json();
+            assert!(!ptr.is_null());
+            let json = CStr::from_ptr(ptr).to_str().unwrap().to_owned();
+            saier_studio_free_string(ptr);
+
+            let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let entries = parsed["entries"].as_array().unwrap();
+            assert_eq!(entries.len(), 10);
+            let pkg_json = entries[0]["packageJson"].as_str().unwrap();
+            let pkg_c = CString::new(pkg_json).unwrap();
+
+            let mut buf = vec![0u8; 160 * 48 * 4];
+            assert!(saier_studio_render_brush_package_preview_rgba(
+                pkg_c.as_ptr(),
+                160,
+                48,
+                true,
+                buf.as_mut_ptr(),
+                buf.len(),
+            ));
+            assert!(buf.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
+
+            let run_cmd = |handle: *mut SaierStudioHandle, raw: &str| {
+                let c = CString::new(raw).unwrap();
+                saier_studio_dispatch_command_json(handle, c.as_ptr())
+            };
+            let read_snapshot = |handle: *mut SaierStudioHandle| -> serde_json::Value {
+                let sp = saier_studio_copy_state_json(handle);
+                assert!(!sp.is_null());
+                let s = CStr::from_ptr(sp).to_str().unwrap().to_owned();
+                saier_studio_free_string(sp);
+                serde_json::from_str(&s).unwrap()
+            };
+
+            let handle = saier_studio_create();
+            assert!(!handle.is_null());
+            let before = read_snapshot(handle);
+            let before_count = before["custom_presets"].as_array().unwrap().len();
+
+            let try_cmd = serde_json::json!({
+                "type": "try_brush_package_json",
+                "json": pkg_json,
+            });
+            assert!(run_cmd(handle, &try_cmd.to_string()));
+            let after_try = read_snapshot(handle);
+            assert_eq!(
+                after_try["custom_presets"].as_array().unwrap().len(),
+                before_count,
+                "trying a brush must not mutate saved custom_presets"
+            );
+
+            let install_cmd = serde_json::json!({
+                "type": "import_brush_package_json",
+                "json": pkg_json,
+            });
+            assert!(run_cmd(handle, &install_cmd.to_string()));
+            let after_install = read_snapshot(handle);
+            assert_eq!(
+                after_install["custom_presets"].as_array().unwrap().len(),
+                before_count + 1,
+                "installing a brush must add it to custom_presets"
+            );
+
+            assert!(run_cmd(handle, r#"{"type":"discard_owned_autosaves"}"#));
             saier_studio_destroy(handle);
         }
     }

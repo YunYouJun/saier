@@ -13,6 +13,7 @@ pub mod ai_cleanup;
 pub mod app_icon;
 pub mod blender_runtime;
 pub mod bridge;
+pub mod brush_marketplace;
 pub mod components;
 pub mod controller;
 pub use controller::{CloudSnapshotExport, StudioMemoryStats};

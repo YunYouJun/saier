@@ -168,6 +168,9 @@ pub enum KernelCommand {
     SetImpastoLighting {
         lighting: saier_scene::ImpastoLighting,
     },
+    SetPrintTemplate {
+        template: Option<saier_scene::PrintTemplateSpec>,
+    },
     Transaction {
         label: String,
         author: AuthorKind,

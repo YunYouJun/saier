@@ -5,6 +5,7 @@ pub mod compositor;
 pub mod flood_fill;
 pub mod lz4;
 pub mod node;
+pub mod print_template;
 pub mod selection;
 pub mod snapshot;
 pub mod tile;
@@ -43,6 +44,12 @@ pub use node::{
     VectorStrokeTexture, VectorStrokeTip, DEFAULT_WATERCOLOR_FRINGE_RADIUS,
     LEGACY_WATERCOLOR_FRINGE_RADIUS, MAX_LAYER_PAPER_SCALE, MAX_WATERCOLOR_FRINGE_RADIUS,
     MIN_LAYER_PAPER_SCALE, MIN_WATERCOLOR_FRINGE_RADIUS,
+};
+pub use print_template::{
+    build_print_template_geometry, builtin_print_templates, mm_to_px, resolve_canvas_size,
+    PrintGuidePath, PrintGuideRole, PrintTemplateCategory, PrintTemplateGeometry,
+    PrintTemplatePreset, PrintTemplateShape, PrintTemplateSpec, PunchHoleSpec, StandeeSlotSpec,
+    MM_PER_INCH, PRINT_TEMPLATE_SCHEMA,
 };
 pub use selection::{SelectionMask, SelectionOp};
 pub use snapshot::{DocumentSnapshot, OutlineNode, PointHit, SceneOutline};

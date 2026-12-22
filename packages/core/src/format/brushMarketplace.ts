@@ -1,6 +1,7 @@
-import type { BrushAuthor, BrushLicense, BrushPreset } from '../brush'
+import type { BrushAuthor, BrushDistributionMode, BrushLicense, BrushPreset, BrushSupportLink } from '../brush'
 import type { SaierBrushPackageV1 } from './brushPackage'
 import { clonePreset, inferBrushCapabilities } from '../brush'
+import { normalizeSupportLinks, sanitizeExternalHttpsUrl } from './brushPackage'
 
 export type BrushMarketplaceCategory
   = | 'all'
@@ -13,6 +14,14 @@ export type BrushMarketplaceCategory
     | 'community'
 
 export type BrushMarketplaceSort = 'popular' | 'newest' | 'name'
+export type BrushMarketplaceDistributionFilter = 'all' | 'free' | 'sample'
+
+export interface ResolvedMarketplaceEntryMeta {
+  distribution: BrushDistributionMode
+  fullPackUrl?: string
+  fullPackLabel?: string
+  supportLinks: BrushSupportLink[]
+}
 
 export interface BrushMarketplaceEntry {
   slug: string
@@ -24,6 +33,10 @@ export interface BrushMarketplaceEntry {
   tags: string[]
   author: BrushAuthor
   license: BrushLicense
+  distribution?: BrushDistributionMode
+  fullPackUrl?: string
+  fullPackLabel?: string
+  supportLinks?: BrushSupportLink[]
   downloads: number
   likes: number
   createdAt: number
@@ -52,6 +65,7 @@ export interface BrushMarketplaceFilter {
   query?: string
   category?: BrushMarketplaceCategory
   license?: BrushLicense | 'all'
+  distribution?: BrushMarketplaceDistributionFilter
   sort?: BrushMarketplaceSort
 }
 
@@ -72,6 +86,35 @@ export interface CreateRemixPresetOptions {
   packageHash?: string
 }
 
+/**
+ * Resolves distribution edition, external full-pack store URL, and deduplicated
+ * creator support links from both top-level package fields (preserved by the
+ * live community server) and author metadata.
+ */
+export function resolveMarketplaceEntryMeta(entry: BrushMarketplaceEntry): ResolvedMarketplaceEntryMeta {
+  const fullPackUrl = sanitizeExternalHttpsUrl(entry.package.fullPackUrl ?? entry.fullPackUrl)
+  const rawLabel = entry.package.fullPackLabel ?? entry.fullPackLabel
+  const fullPackLabel = fullPackUrl && typeof rawLabel === 'string' && rawLabel.trim().length > 0
+    ? rawLabel.trim().slice(0, 80)
+    : undefined
+  const distribution: BrushDistributionMode
+    = entry.package.distribution === 'sample' || entry.distribution === 'sample' || Boolean(fullPackUrl)
+      ? 'sample'
+      : 'free'
+  const supportLinks = normalizeSupportLinks([
+    ...(entry.package.supportLinks ?? []),
+    ...(entry.supportLinks ?? []),
+    ...(entry.package.author?.supportLinks ?? []),
+    ...(entry.author.supportLinks ?? []),
+  ])
+  return {
+    distribution,
+    ...(fullPackUrl ? { fullPackUrl } : {}),
+    ...(fullPackLabel ? { fullPackLabel } : {}),
+    supportLinks,
+  }
+}
+
 export function filterMarketplaceEntries(
   entries: readonly BrushMarketplaceEntry[],
   filter: BrushMarketplaceFilter = {},
@@ -79,12 +122,15 @@ export function filterMarketplaceEntries(
   const query = filter.query?.trim().toLowerCase() ?? ''
   const category = filter.category ?? 'all'
   const license = filter.license ?? 'all'
+  const distribution = filter.distribution ?? 'all'
   const sort = filter.sort ?? 'popular'
 
   const filtered = entries.filter((entry) => {
     if (category !== 'all' && entry.category !== category)
       return false
     if (license !== 'all' && entry.license !== license)
+      return false
+    if (distribution !== 'all' && resolveMarketplaceEntryMeta(entry).distribution !== distribution)
       return false
     if (!query)
       return true

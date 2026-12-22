@@ -1,9 +1,12 @@
 import type {
   BrushAuthor,
+  BrushDistributionMode,
   BrushLicense,
   BrushPreset,
   BrushPresetId,
   BrushPresetSource,
+  BrushSupportLink,
+  BrushSupportPlatform,
   BrushTip,
   PaperTexture,
 } from '../brush'
@@ -24,6 +27,9 @@ export const SAIER_BRUSH_PACKAGE_MAX_ASSET_DIMENSION = 512
 export const SAIER_BRUSH_PACKAGE_MAX_ASSETS_PER_KIND = 32
 export const SAIER_BRUSH_PACKAGE_MAX_BYTES = 4 * 1024 * 1024
 export const SAIER_BRUSH_SHARE_URL_MAX_BYTES = 16 * 1024
+export const SAIER_BRUSH_MAX_SUPPORT_LINKS = 4
+export const SAIER_BRUSH_MAX_EXTERNAL_URL_LENGTH = 512
+export const SAIER_BRUSH_MAX_FULL_PACK_LABEL_LENGTH = 80
 
 export interface BrushBitmapAsset {
   id: string
@@ -56,6 +62,10 @@ export interface SaierBrushPackageV1 {
   description?: string
   author?: BrushAuthor
   license: BrushLicense
+  distribution?: BrushDistributionMode
+  fullPackUrl?: string
+  fullPackLabel?: string
+  supportLinks?: BrushSupportLink[]
   createdAt?: number
   updatedAt?: number
   minEngineVersion?: string
@@ -74,6 +84,10 @@ export interface CreateBrushPackageOptions {
   description?: string
   author?: BrushAuthor
   license?: BrushLicense
+  distribution?: BrushDistributionMode
+  fullPackUrl?: string
+  fullPackLabel?: string
+  supportLinks?: readonly (BrushSupportLink | string)[]
   createdAt?: number
   updatedAt?: number
   minEngineVersion?: string
@@ -184,7 +198,26 @@ export function createBrushPackage(
   const allSameLicense = first.license !== undefined
     && clonedPresets.every(p => p.license === first.license)
   const license = options.license ?? (allSameLicense ? first.license! : 'custom')
-  const author = options.author ?? first.author
+  const authorBase = options.author ?? first.author
+  const mergedSupportLinks = normalizeSupportLinks([
+    ...(options.supportLinks ?? []),
+    ...(options.author?.supportLinks ?? []),
+    ...(first.author?.supportLinks ?? []),
+  ])
+  const author = authorBase
+    ? {
+        ...authorBase,
+        ...(mergedSupportLinks.length > 0 ? { supportLinks: mergedSupportLinks.map(link => ({ ...link })) } : {}),
+      }
+    : undefined
+  const fullPackUrl = sanitizeExternalHttpsUrl(options.fullPackUrl)
+  const fullPackLabel = fullPackUrl ? trimToMax(options.fullPackLabel, SAIER_BRUSH_MAX_FULL_PACK_LABEL_LENGTH) : undefined
+  const distribution: BrushDistributionMode | undefined
+    = options.distribution === 'sample' || Boolean(fullPackUrl)
+      ? 'sample'
+      : options.distribution === 'free'
+        ? 'free'
+        : undefined
 
   const pkg: SaierBrushPackageV1 = {
     format: SAIER_BRUSH_PACKAGE_FORMAT,
@@ -192,8 +225,12 @@ export function createBrushPackage(
     packageId,
     name,
     ...(options.description ? { description: options.description } : first.description ? { description: first.description } : {}),
-    ...(author ? { author: { ...author } } : {}),
+    ...(author ? { author } : {}),
     license,
+    ...(distribution ? { distribution } : {}),
+    ...(fullPackUrl ? { fullPackUrl } : {}),
+    ...(fullPackLabel ? { fullPackLabel } : {}),
+    ...(mergedSupportLinks.length > 0 ? { supportLinks: mergedSupportLinks.map(link => ({ ...link })) } : {}),
     ...(options.createdAt !== undefined ? { createdAt: options.createdAt } : {}),
     ...(options.updatedAt !== undefined ? { updatedAt: options.updatedAt } : {}),
     minEngineVersion: options.minEngineVersion ?? '0.1.6',
@@ -278,6 +315,15 @@ export function parseBrushPackage(input: string | unknown): ParsedBrushPackage {
   const licenseRaw = nonEmptyString(record.license) as BrushLicense | undefined
   const license = licenseRaw && VALID_LICENSES.has(licenseRaw) ? licenseRaw : 'custom'
   const author = parseAuthor(record.author)
+  const fullPackUrl = sanitizeExternalHttpsUrl(record.fullPackUrl)
+  const fullPackLabel = fullPackUrl ? trimToMax(record.fullPackLabel, SAIER_BRUSH_MAX_FULL_PACK_LABEL_LENGTH) : undefined
+  const supportLinks = normalizeSupportLinks(record.supportLinks)
+  const distribution: BrushDistributionMode | undefined
+    = record.distribution === 'sample' || Boolean(fullPackUrl)
+      ? 'sample'
+      : record.distribution === 'free'
+        ? 'free'
+        : undefined
   const pkg: SaierBrushPackageV1 = {
     format: SAIER_BRUSH_PACKAGE_FORMAT,
     version: SAIER_BRUSH_PACKAGE_VERSION,
@@ -286,6 +332,10 @@ export function parseBrushPackage(input: string | unknown): ParsedBrushPackage {
     ...(nonEmptyString(record.description) ? { description: nonEmptyString(record.description) } : {}),
     ...(author ? { author } : {}),
     license,
+    ...(distribution ? { distribution } : {}),
+    ...(fullPackUrl ? { fullPackUrl } : {}),
+    ...(fullPackLabel ? { fullPackLabel } : {}),
+    ...(supportLinks.length > 0 ? { supportLinks } : {}),
     ...(finiteNumber(record.createdAt) !== undefined ? { createdAt: finiteNumber(record.createdAt) } : {}),
     ...(finiteNumber(record.updatedAt) !== undefined ? { updatedAt: finiteNumber(record.updatedAt) } : {}),
     ...(nonEmptyString(record.minEngineVersion) ? { minEngineVersion: nonEmptyString(record.minEngineVersion) } : {}),
@@ -778,18 +828,169 @@ function parseBitmapAsset(
   }
 }
 
+/**
+ * Validates and normalizes an external HTTPS URL for creator support links
+ * or full-pack store pages. Rejects non-HTTPS schemes, embedded credentials,
+ * control characters/whitespace, and excessively long URLs.
+ */
+export function sanitizeExternalHttpsUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string')
+    return undefined
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > SAIER_BRUSH_MAX_EXTERNAL_URL_LENGTH)
+    return undefined
+  if (hasWhitespaceOrControl(trimmed))
+    return undefined
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  }
+  catch {
+    return undefined
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || !parsed.hostname)
+    return undefined
+  const normalized = parsed.href
+  if (normalized.length > SAIER_BRUSH_MAX_EXTERNAL_URL_LENGTH)
+    return undefined
+  return normalized
+}
+
+/**
+ * Classifies a sanitized HTTPS URL into a known creator support/store platform
+ * using strict hostname matching (and `/sponsors/` prefix for GitHub).
+ */
+export function classifySupportPlatform(url: string): BrushSupportPlatform {
+  let parsed: URL
+  try {
+    parsed = new URL(url)
+  }
+  catch {
+    return 'website'
+  }
+  const host = parsed.hostname.toLowerCase()
+  const isHost = (domain: string) => host === domain || host.endsWith(`.${domain}`)
+  if (isHost('afdian.com') || isHost('afdian.net'))
+    return 'afdian'
+  if (isHost('ko-fi.com'))
+    return 'kofi'
+  if (isHost('gumroad.com'))
+    return 'gumroad'
+  if (isHost('booth.pm'))
+    return 'booth'
+  if (isHost('patreon.com'))
+    return 'patreon'
+  if (isHost('github.com') && parsed.pathname.toLowerCase().startsWith('/sponsors/'))
+    return 'github-sponsors'
+  return 'website'
+}
+
+/**
+ * Normalizes and deduplicates up to {@link SAIER_BRUSH_MAX_SUPPORT_LINKS}
+ * creator support / store links, forcing strict HTTPS validation and hostname-based
+ * platform classification.
+ */
+export function normalizeSupportLinks(raw: unknown): BrushSupportLink[] {
+  if (!Array.isArray(raw))
+    return []
+  const seen = new Set<string>()
+  const out: BrushSupportLink[] = []
+  for (const item of raw) {
+    if (out.length >= SAIER_BRUSH_MAX_SUPPORT_LINKS)
+      break
+    let rawUrl: unknown
+    let rawLabel: unknown
+    if (typeof item === 'string') {
+      rawUrl = item
+    }
+    else {
+      const rec = asRecord(item)
+      if (!rec)
+        continue
+      rawUrl = rec.url
+      rawLabel = rec.label
+    }
+    const url = sanitizeExternalHttpsUrl(rawUrl)
+    if (!url || seen.has(url))
+      continue
+    seen.add(url)
+    const platform = classifySupportPlatform(url)
+    const label = trimToMax(rawLabel, 64)
+    out.push({
+      platform,
+      url,
+      ...(label ? { label } : {}),
+    })
+  }
+  return out
+}
+
+/**
+ * Formats a human-readable platform name for UI chips/buttons. For unrecognized
+ * `'website'` URLs, returns the explicit hostname so destination origin stays clear.
+ */
+export function formatSupportPlatformName(
+  platform: BrushSupportPlatform,
+  locale: 'en' | 'zh' = 'en',
+  url?: string,
+): string {
+  switch (platform) {
+    case 'afdian':
+      return locale === 'zh' ? '爱发电' : 'Afdian'
+    case 'kofi':
+      return 'Ko-fi'
+    case 'gumroad':
+      return 'Gumroad'
+    case 'booth':
+      return 'BOOTH'
+    case 'patreon':
+      return 'Patreon'
+    case 'github-sponsors':
+      return 'GitHub Sponsors'
+    case 'website': {
+      if (url) {
+        try {
+          return new URL(url).hostname.replace(/^www\./i, '')
+        }
+        catch {
+          // Fall back below
+        }
+      }
+      return locale === 'zh' ? '外链' : 'Website'
+    }
+  }
+}
+
 function parseAuthor(value: unknown): BrushAuthor | undefined {
   const record = asRecord(value)
   const name = record ? nonEmptyString(record.name) : undefined
   if (!name)
     return undefined
   const handle = nonEmptyString(record!.handle)
-  const url = nonEmptyString(record!.url)
+  const url = sanitizeExternalHttpsUrl(record!.url)
+  const supportLinks = normalizeSupportLinks(record!.supportLinks)
   return {
     name,
     ...(handle ? { handle } : {}),
     ...(url ? { url } : {}),
+    ...(supportLinks.length > 0 ? { supportLinks } : {}),
   }
+}
+
+function hasWhitespaceOrControl(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code <= 32 || code === 127)
+      return true
+  }
+  return false
+}
+
+function trimToMax(value: unknown, maxLen: number): string | undefined {
+  const str = nonEmptyString(value)
+  if (!str)
+    return undefined
+  return str.length > maxLen ? str.slice(0, maxLen).trim() : str
 }
 
 function parseRemixSource(value: unknown): BrushPreset['remixedFrom'] {

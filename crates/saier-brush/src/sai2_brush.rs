@@ -167,6 +167,7 @@ pub fn parse_sai2_brush_ini(
         name: "PaintTool SAI2 (.ini)".to_owned(),
         handle: None,
         url: None,
+        support_links: Vec::new(),
     });
     preset.license = Some("custom".to_owned());
     let default_tip_id = preset.tip_id.clone();

@@ -7,6 +7,7 @@ import type {
   PainterLayerNodeState,
   PainterLayerState,
   PainterMemorySnapshot,
+  PrintTemplateSpec,
   RasterizerKernel,
 } from '@saier/core'
 import type {
@@ -41,6 +42,8 @@ export interface UsePainterReturn {
   input: ShallowRef<PainterInputSnapshot | undefined>
   documents: ShallowRef<PainterDocumentState[]>
   activeDocumentId: ComputedRef<string | null>
+  activePrintTemplate: ComputedRef<PrintTemplateSpec | null>
+  activeTransparentBackground: ComputedRef<boolean>
   layers: ComputedRef<PainterLayerState[]>
   layerTree: ComputedRef<PainterLayerNodeState[]>
   activeLayerId: ComputedRef<string | null>
@@ -74,6 +77,9 @@ export interface UsePainterReturn {
     switch: (id: string) => void
     close: (id: string) => void
     rename: (id: string, name: string) => void
+    setPrintTemplate: (template: PrintTemplateSpec | null, id?: string) => void
+    updatePrintTemplateDisplay: (patch: Partial<Pick<PrintTemplateSpec, 'visible' | 'show_trim_mask' | 'mask_opacity'>>, id?: string) => void
+    setTransparentBackground: (transparent: boolean, id?: string) => void
   }
   refreshLayerThumbnails: () => Promise<void>
   refreshNavigatorThumbnail: () => Promise<void>
@@ -102,6 +108,8 @@ export function usePainter(options: UsePainterOptions = {}): UsePainterReturn {
   const layerTree = computed(() => state.value?.layerTree ?? [])
   const activeLayerId = computed(() => state.value?.activeLayerId ?? null)
   const activeDocumentId = computed(() => documents.value.find(document => document.active)?.id ?? null)
+  const activePrintTemplate = computed(() => documents.value.find(document => document.active)?.printTemplate ?? null)
+  const activeTransparentBackground = computed(() => documents.value.find(document => document.active)?.transparentBackground ?? false)
 
   let removeControllerListeners: (() => void) | undefined
   let removePainterListeners: (() => void) | undefined
@@ -429,6 +437,15 @@ export function usePainter(options: UsePainterOptions = {}): UsePainterReturn {
     rename: (id: string, name: string) => {
       requirePainter()?.renameDocument(id, name)
     },
+    setPrintTemplate: (template: PrintTemplateSpec | null, id?: string) => {
+      requirePainter()?.setPrintTemplate(template, id)
+    },
+    updatePrintTemplateDisplay: (patch: Partial<Pick<PrintTemplateSpec, 'visible' | 'show_trim_mask' | 'mask_opacity'>>, id?: string) => {
+      requirePainter()?.updatePrintTemplateDisplay(patch, id)
+    },
+    setTransparentBackground: (transparent: boolean, id?: string) => {
+      requirePainter()?.setDocumentTransparentBackground(transparent, id)
+    },
   }
 
   const navigatorActions = {
@@ -526,6 +543,8 @@ export function usePainter(options: UsePainterOptions = {}): UsePainterReturn {
     input,
     documents,
     activeDocumentId,
+    activePrintTemplate,
+    activeTransparentBackground,
     layers,
     layerTree,
     activeLayerId,

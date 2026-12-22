@@ -1544,6 +1544,9 @@ pub enum BlenderMockupTemplate {
     FoldedCard,
     DoubleSidedCard,
     AcrylicStand,
+    RoundBadge,
+    HeartBadge,
+    BookCover,
 }
 
 impl BlenderMockupTemplate {
@@ -1553,6 +1556,9 @@ impl BlenderMockupTemplate {
             Self::FoldedCard => "folded_card",
             Self::DoubleSidedCard => "double_sided_card",
             Self::AcrylicStand => "acrylic_stand",
+            Self::RoundBadge => "round_badge",
+            Self::HeartBadge => "heart_badge",
+            Self::BookCover => "book_cover",
         }
     }
 
@@ -1561,6 +1567,9 @@ impl BlenderMockupTemplate {
         match s.trim().to_ascii_lowercase().as_str() {
             "double_sided_card" | "card" => Self::DoubleSidedCard,
             "acrylic_stand" | "acrylic" => Self::AcrylicStand,
+            "round_badge" | "badge" => Self::RoundBadge,
+            "heart_badge" => Self::HeartBadge,
+            "book_cover" | "book" => Self::BookCover,
             _ => Self::FoldedCard,
         }
     }

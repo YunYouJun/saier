@@ -58,6 +58,13 @@ struct WelcomeHubSheet: View {
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                             }
+                            Spacer()
+                            Button(L10n.pick(isZh, "制品模板…", "Print Templates…")) {
+                                dismiss()
+                                model.showNewCanvasTemplateSheet = true
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
                         }
                     }
 

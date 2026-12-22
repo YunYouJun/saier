@@ -35,9 +35,10 @@ use saier_gpu::{
 };
 use saier_mcp::McpToolRouter;
 use saier_scene::{
-    blend_layer_pixel, blend_premul_pixel, build_curve_lut, clamp_watercolor_fringe_radius,
-    composite_roi, composite_roi_split_around_layer, composite_roi_with_layer_override,
-    composite_roi_with_media_override, composite_roi_with_overrides, compute_fill_spread_field,
+    blend_layer_pixel, blend_premul_pixel, build_curve_lut, build_print_template_geometry,
+    clamp_watercolor_fringe_radius, composite_roi, composite_roi_split_around_layer,
+    composite_roi_with_layer_override, composite_roi_with_media_override,
+    composite_roi_with_overrides, compute_fill_spread_field,
     compute_flood_fill_mask_rgba_in_bounds_with_reference_color, encoded_u8_to_linear_gamut,
     eval_fill_spread_alpha, f32_to_u16, finalize_thumbnail_accum, gamut_to_gamut_matrix,
     linear_to_srgb_f32, linear_to_srgb_u8, max_channel_diff_u8, mul_mat3, paint_polygon_union,
@@ -45,11 +46,11 @@ use saier_scene::{
     sample_reference_rgba, srgb_u8_to_linear, u16_to_f32, ActiveLayerCompositeCache,
     AdjustmentSpec, BlendMode, ColorGamut, ColorProfile, DocumentSnapshot, FillSpreadField,
     ImpastoLighting, LayerPaperTexture, NodeContent, NodeId, OutputColorSpace, ParsedIccProfile,
-    PolygonPaint, Rect, RectU32, RenderingIntent, RulerLayerKind, RulerLayerSpec, SelectionMask,
-    SelectionOp, SemanticMeta, SemanticRole, SoftProofConfig, SoftProofProfile, TextLayerSpec,
-    TextOrientation, TileBuffer, TileCoord, TileId, TilePool, TilePoolBudget, TilePoolStats,
-    TileSource, UnpromotedTileSource, VectorPoint, VectorStroke, MEDIA_CH_GLOSS, MEDIA_CH_HEIGHT,
-    MEDIA_CH_WETNESS, TILE_SIZE,
+    PolygonPaint, PrintGuideRole, PrintTemplateSpec, Rect, RectU32, RenderingIntent,
+    RulerLayerKind, RulerLayerSpec, SelectionMask, SelectionOp, SemanticMeta, SemanticRole,
+    SoftProofConfig, SoftProofProfile, TextLayerSpec, TextOrientation, TileBuffer, TileCoord,
+    TileId, TilePool, TilePoolBudget, TilePoolStats, TileSource, UnpromotedTileSource, VectorPoint,
+    VectorStroke, MEDIA_CH_GLOSS, MEDIA_CH_HEIGHT, MEDIA_CH_WETNESS, TILE_SIZE,
 };
 use saier_storage::{
     canonical_file_identity, decode_image_file_to_rgba8, decode_image_file_to_rgba8_bounded,
@@ -900,6 +901,37 @@ pub struct StudioViewModel {
     pub soft_proof: SoftProofConfig,
     pub impasto_lighting: ImpastoLighting,
     pub has_dryable_wet_media: bool,
+    pub print_template: Option<PrintTemplateSpec>,
+    pub print_template_overlay: Option<PrintTemplateOverlayView>,
+}
+
+/// Screen-space polyline projected from a non-destructive print template guide.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrintGuideOverlayPath {
+    pub role: PrintGuideRole,
+    pub closed: bool,
+    pub points_screen: Vec<[f32; 2]>,
+}
+
+/// Screen-space projection of the active document's print/merchandise template overlay.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrintTemplateOverlayView {
+    pub visible: bool,
+    pub show_trim_mask: bool,
+    pub mask_opacity: f32,
+    pub canvas_quad_screen: [[f32; 2]; 4],
+    pub trim_mask_screen: Vec<[f32; 2]>,
+    pub guides: Vec<PrintGuideOverlayPath>,
+}
+
+/// Optional initialization overrides when creating a new canvas or document tab.
+#[derive(Clone, Debug, Default)]
+pub struct NewCanvasOptions {
+    pub dpi: Option<f32>,
+    pub transparent_bg: bool,
+    pub print_template: Option<PrintTemplateSpec>,
+    pub enable_soft_proof: bool,
+    pub title: Option<String>,
 }
 
 /// Minimal per-frame overlay data needed while actively painting on the canvas,
@@ -1140,6 +1172,8 @@ pub enum StudioAction {
     ImportBrushPackage,
     ExportBrushPackageToPath(String),
     ImportBrushPackageFromPath(String),
+    ImportBrushPackageJson(String),
+    TryBrushPackageJson(String),
     SetStabilizer(f32),
     SetStabilizerLevel(u8),
     SetWatercolorDilution(f32),
@@ -1235,6 +1269,15 @@ pub enum StudioAction {
         width: u32,
         height: u32,
     },
+    NewDocumentTabWithTemplate {
+        width: u32,
+        height: u32,
+        dpi: Option<f32>,
+        transparent_bg: bool,
+        print_template: Option<PrintTemplateSpec>,
+        enable_soft_proof: bool,
+        title: Option<String>,
+    },
     SwitchDocumentTab(usize),
     CloseDocumentTab(usize),
     RequestCloseDocumentTab(usize),
@@ -1245,6 +1288,18 @@ pub enum StudioAction {
         width: u32,
         height: u32,
     },
+    NewCanvasWithTemplate {
+        width: u32,
+        height: u32,
+        dpi: Option<f32>,
+        transparent_bg: bool,
+        print_template: Option<PrintTemplateSpec>,
+        enable_soft_proof: bool,
+    },
+    SetPrintTemplate(Option<PrintTemplateSpec>),
+    TogglePrintTemplateGuides,
+    TogglePrintTemplateMask,
+    SetPrintTemplateMaskOpacity(f32),
     ResizeCanvas {
         width: u32,
         height: u32,
@@ -1928,6 +1983,19 @@ pub enum ReplaySource {
     TimelapseFrames,
     #[default]
     StrokeTrajectory,
+}
+
+/// Composited front/back artwork and optional craft mask buffers shared by
+/// both Blender offline mockup export and real-time `wgpu` 3D preview.
+pub struct PrintMockupSources {
+    pub width: u32,
+    pub height: u32,
+    pub front_rgba: Vec<u8>,
+    pub back_rgba: Option<Vec<u8>>,
+    pub front_foil_rgba: Option<Vec<u8>>,
+    pub back_foil_rgba: Option<Vec<u8>>,
+    pub front_uv_rgba: Option<Vec<u8>>,
+    pub back_uv_rgba: Option<Vec<u8>>,
 }
 
 struct MockupLayerClassification {
@@ -6896,6 +6964,9 @@ impl StudioController {
             if Self::has_visible_ruler_in_tree(&snap, snap.root_id, true) {
                 return true;
             }
+            if snap.print_template.as_ref().is_some_and(|t| t.visible) {
+                return true;
+            }
         }
 
         false
@@ -8674,12 +8745,18 @@ impl StudioController {
         let mut impasto_lighting = ImpastoLighting::default();
         let mut has_dryable_wet_media = false;
         let mut ruler_layers = Vec::new();
+        let mut print_template = None;
+        let mut print_template_overlay = None;
         let mut valid_selected_ids = Vec::new();
         let mut psd_export_warnings = Vec::new();
         if let Ok(snap) = self.router.store().snapshot("main") {
             psd_export_warnings = self.format_psd_export_warnings(&snap);
             canvas_dpi = snap.dpi;
             impasto_lighting = self.effective_impasto_lighting(&snap);
+            print_template = snap.print_template.clone();
+            if let Some(tpl) = &print_template {
+                print_template_overlay = Some(self.build_print_template_overlay_view(tpl, &snap));
+            }
             has_dryable_wet_media = snap.nodes.values().any(|node| {
                 !node.locked
                     && node.visible
@@ -9685,6 +9762,8 @@ impl StudioController {
             soft_proof: self.soft_proof,
             impasto_lighting,
             has_dryable_wet_media,
+            print_template,
+            print_template_overlay,
         }
     }
 
@@ -10743,6 +10822,18 @@ impl StudioController {
                     self.import_brush_package_from_path(Path::new(trimmed));
                 }
             }
+            StudioAction::ImportBrushPackageJson(json) => {
+                let trimmed = json.trim();
+                if !trimmed.is_empty() {
+                    self.import_brush_package_json(trimmed);
+                }
+            }
+            StudioAction::TryBrushPackageJson(json) => {
+                let trimmed = json.trim();
+                if !trimmed.is_empty() {
+                    self.try_brush_package_json(trimmed);
+                }
+            }
             StudioAction::SetStabilizer(s) => {
                 let s = s.clamp(0.0, 1.0);
                 self.stabilizer_strength = s;
@@ -11412,6 +11503,30 @@ impl StudioController {
                 self.last_stroke_end_doc = None;
                 self.new_document_tab(width, height, viewport_w, viewport_h);
             }
+            StudioAction::NewDocumentTabWithTemplate {
+                width,
+                height,
+                dpi,
+                transparent_bg,
+                print_template,
+                enable_soft_proof,
+                title,
+            } => {
+                self.last_stroke_end_doc = None;
+                self.new_document_tab_with_options(
+                    width,
+                    height,
+                    viewport_w,
+                    viewport_h,
+                    NewCanvasOptions {
+                        dpi,
+                        transparent_bg,
+                        print_template,
+                        enable_soft_proof,
+                        title,
+                    },
+                );
+            }
             StudioAction::SwitchDocumentTab(idx) => {
                 self.last_stroke_end_doc = None;
                 self.switch_document_tab(idx);
@@ -11479,6 +11594,112 @@ impl StudioController {
             }
             StudioAction::NewCanvas { width, height } => {
                 self.reset_to_new_canvas(width, height, viewport_w, viewport_h);
+            }
+            StudioAction::NewCanvasWithTemplate {
+                width,
+                height,
+                dpi,
+                transparent_bg,
+                print_template,
+                enable_soft_proof,
+            } => {
+                self.reset_to_new_canvas_with_options(
+                    width,
+                    height,
+                    viewport_w,
+                    viewport_h,
+                    NewCanvasOptions {
+                        dpi,
+                        transparent_bg,
+                        print_template,
+                        enable_soft_proof,
+                        title: None,
+                    },
+                );
+            }
+            StudioAction::SetPrintTemplate(template) => {
+                let sanitized = template.as_ref().map(PrintTemplateSpec::sanitized);
+                let _ = self.router.store_mut().commit(
+                    "main",
+                    if sanitized.is_some() {
+                        "Set print template"
+                    } else {
+                        "Clear print template"
+                    },
+                    AuthorKind::Human,
+                    KernelCommand::SetPrintTemplate {
+                        template: sanitized.clone(),
+                    },
+                );
+                self.status_message = match sanitized {
+                    Some(tpl) => format!(
+                        "{}: {}",
+                        loc.pick("已应用制品模板", "Applied print template"),
+                        loc.pick(&tpl.name_zh, &tpl.name_en)
+                    ),
+                    None => loc
+                        .pick("已清除制品模板", "Cleared print template")
+                        .to_owned(),
+                };
+            }
+            StudioAction::TogglePrintTemplateGuides => {
+                if let Ok(snap) = self.router.store().snapshot("main") {
+                    if let Some(mut tpl) = snap.print_template.clone() {
+                        tpl.visible = !tpl.visible;
+                        let visible = tpl.visible;
+                        let _ = self.router.store_mut().commit(
+                            "main",
+                            "Toggle print template guides",
+                            AuthorKind::Human,
+                            KernelCommand::SetPrintTemplate {
+                                template: Some(tpl),
+                            },
+                        );
+                        self.status_message = if visible {
+                            loc.pick("已显示制品参考线", "Print guides visible")
+                        } else {
+                            loc.pick("已隐藏制品参考线", "Print guides hidden")
+                        }
+                        .to_owned();
+                    }
+                }
+            }
+            StudioAction::TogglePrintTemplateMask => {
+                if let Ok(snap) = self.router.store().snapshot("main") {
+                    if let Some(mut tpl) = snap.print_template.clone() {
+                        tpl.show_trim_mask = !tpl.show_trim_mask;
+                        let show = tpl.show_trim_mask;
+                        let _ = self.router.store_mut().commit(
+                            "main",
+                            "Toggle print template trim mask",
+                            AuthorKind::Human,
+                            KernelCommand::SetPrintTemplate {
+                                template: Some(tpl),
+                            },
+                        );
+                        self.status_message = if show {
+                            loc.pick("已开启成品外围遮罩", "Trim mask preview on")
+                        } else {
+                            loc.pick("已关闭成品外围遮罩", "Trim mask preview off")
+                        }
+                        .to_owned();
+                    }
+                }
+            }
+            StudioAction::SetPrintTemplateMaskOpacity(opacity) => {
+                if let Ok(snap) = self.router.store().snapshot("main") {
+                    if let Some(mut tpl) = snap.print_template.clone() {
+                        tpl.mask_opacity = opacity.clamp(0.0, 0.95);
+                        let _ = self.router.store_mut().commit(
+                            "main",
+                            "Set print template mask opacity",
+                            AuthorKind::Human,
+                            KernelCommand::SetPrintTemplate {
+                                template: Some(tpl.sanitized()),
+                            },
+                        );
+                    }
+                }
             }
             StudioAction::ResizeCanvas {
                 width,
@@ -24362,33 +24583,14 @@ impl StudioController {
         );
     }
 
-    fn start_render_blender_mockup(&mut self, req: BlenderMockupRenderRequest) {
-        let loc = self.locale;
-        if self.blender_install.is_none() {
-            self.refresh_blender_detection();
-        }
-        let existing_exe = self.blender_install.as_ref().map(|i| i.executable.clone());
-        let need_install = existing_exe.is_none();
-        if need_install && !req.auto_install_blender {
-            self.status_message = loc
-                .pick(
-                    "未检测到本地 Blender，请先点击「一键下载安装 Blender LTS」或开启自动安装",
-                    "Blender not found; click 'One-Click Install Blender LTS' or enable auto-install",
-                )
-                .to_owned();
-            return;
-        }
-
-        let Ok(snap) = self.router.store().snapshot("main") else {
-            self.status_message = loc
-                .pick(
-                    "无法读取当前画布快照",
-                    "Failed to snapshot current document",
-                )
-                .to_owned();
-            return;
-        };
-
+    /// Composites artwork and craft masks for both Blender offline export and
+    /// real-time native `wgpu` 3D mockup preview (single shared path).
+    #[must_use]
+    pub fn composite_print_mockup_sources(
+        &self,
+        foil_side: BlenderMockupFoilSide,
+    ) -> Option<PrintMockupSources> {
+        let snap = self.router.store().snapshot("main").ok()?;
         let mut excluded_from_front: HashSet<NodeId> = self
             .bridge_slot_layers
             .iter()
@@ -24421,7 +24623,7 @@ impl StudioController {
 
         let front_foil_ids: Vec<NodeId> = {
             let mut ids = classes.front_foil.clone();
-            let include_generic = match req.foil_side {
+            let include_generic = match foil_side {
                 BlenderMockupFoilSide::Front | BlenderMockupFoilSide::Both => true,
                 BlenderMockupFoilSide::Back => false,
                 BlenderMockupFoilSide::Auto => {
@@ -24436,7 +24638,7 @@ impl StudioController {
         let back_foil_ids: Vec<NodeId> = {
             let mut ids = classes.back_foil.clone();
             let include_generic = matches!(
-                req.foil_side,
+                foil_side,
                 BlenderMockupFoilSide::Back | BlenderMockupFoilSide::Both
             );
             if include_generic {
@@ -24461,12 +24663,61 @@ impl StudioController {
         let front_uv_rgba = uv_rgba.clone();
         let back_uv_rgba = if back_rgba.is_some()
             && matches!(
-                req.foil_side,
+                foil_side,
                 BlenderMockupFoilSide::Back | BlenderMockupFoilSide::Both
             ) {
             uv_rgba
         } else {
             None
+        };
+
+        Some(PrintMockupSources {
+            width: cw,
+            height: ch,
+            front_rgba,
+            back_rgba,
+            front_foil_rgba,
+            back_foil_rgba,
+            front_uv_rgba,
+            back_uv_rgba,
+        })
+    }
+
+    fn start_render_blender_mockup(&mut self, req: BlenderMockupRenderRequest) {
+        let loc = self.locale;
+        if self.blender_install.is_none() {
+            self.refresh_blender_detection();
+        }
+        let existing_exe = self.blender_install.as_ref().map(|i| i.executable.clone());
+        let need_install = existing_exe.is_none();
+        if need_install && !req.auto_install_blender {
+            self.status_message = loc
+                .pick(
+                    "未检测到本地 Blender，请先点击「一键下载安装 Blender LTS」或开启自动安装",
+                    "Blender not found; click 'One-Click Install Blender LTS' or enable auto-install",
+                )
+                .to_owned();
+            return;
+        }
+
+        let Some(PrintMockupSources {
+            width: cw,
+            height: ch,
+            front_rgba,
+            back_rgba,
+            front_foil_rgba,
+            back_foil_rgba,
+            front_uv_rgba,
+            back_uv_rgba,
+        }) = self.composite_print_mockup_sources(req.foil_side)
+        else {
+            self.status_message = loc
+                .pick(
+                    "无法读取当前画布快照",
+                    "Failed to snapshot current document",
+                )
+                .to_owned();
+            return;
         };
 
         let aspect_ratio = (cw as f32 / ch as f32).clamp(0.25, 4.0);
@@ -26880,9 +27131,77 @@ impl StudioController {
         }
     }
 
+    fn build_print_template_overlay_view(
+        &self,
+        spec: &PrintTemplateSpec,
+        snap: &DocumentSnapshot,
+    ) -> PrintTemplateOverlayView {
+        let s = spec.sanitized();
+        let geom = build_print_template_geometry(&s, snap.canvas_size);
+        let cw = snap.canvas_size.0.max(1) as f32;
+        let ch = snap.canvas_size.1.max(1) as f32;
+        let canvas_quad_screen = [
+            self.doc_to_screen(0.0, 0.0),
+            self.doc_to_screen(cw, 0.0),
+            self.doc_to_screen(cw, ch),
+            self.doc_to_screen(0.0, ch),
+        ];
+        let trim_mask_screen = geom
+            .trim_mask_loop_doc
+            .into_iter()
+            .map(|[x, y]| self.doc_to_screen(x, y))
+            .collect();
+        let guides = geom
+            .guides
+            .into_iter()
+            .map(|g| PrintGuideOverlayPath {
+                role: g.role,
+                closed: g.closed,
+                points_screen: g
+                    .points_doc
+                    .into_iter()
+                    .map(|[x, y]| self.doc_to_screen(x, y))
+                    .collect(),
+            })
+            .collect();
+        PrintTemplateOverlayView {
+            visible: s.visible,
+            show_trim_mask: s.show_trim_mask,
+            mask_opacity: s.mask_opacity,
+            canvas_quad_screen,
+            trim_mask_screen,
+            guides,
+        }
+    }
+
     fn reset_to_new_canvas(&mut self, width: u32, height: u32, viewport_w: f32, viewport_h: f32) {
+        self.reset_to_new_canvas_with_options(
+            width,
+            height,
+            viewport_w,
+            viewport_h,
+            NewCanvasOptions::default(),
+        );
+    }
+
+    fn reset_to_new_canvas_with_options(
+        &mut self,
+        width: u32,
+        height: u32,
+        viewport_w: f32,
+        viewport_h: f32,
+        options: NewCanvasOptions,
+    ) {
         if let Some(tab) = self.tabs.get_mut(self.active_tab_index) {
-            if tab.untitled_number.is_none() {
+            if let Some(custom_title) = options
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            {
+                tab.title = custom_title.to_owned();
+                tab.untitled_number = None;
+            } else if tab.untitled_number.is_none() {
                 let number = self.untitled_numbers.reserve();
                 tab.title = number.title(self.locale);
                 tab.untitled_number = Some(number);
@@ -26936,6 +27255,71 @@ impl StudioController {
             }
         }
 
+        let sanitized_template = options
+            .print_template
+            .as_ref()
+            .map(PrintTemplateSpec::sanitized);
+        let mut init_commands = vec![
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: paper_layer,
+                parent: NodeId(0),
+                index: None,
+                name: loc.pick("纸张底色", "Paper").to_owned(),
+                kind: NodeKind::Raster,
+                semantic: SemanticMeta {
+                    role: SemanticRole::Background,
+                    ..Default::default()
+                },
+            }),
+            KernelCommand::PatchRasterTiles {
+                layer_id: paper_layer,
+                deltas: paper_deltas,
+                source_meta: None,
+            },
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: base_layer,
+                parent: NodeId(0),
+                index: None,
+                name: loc.pick("底色", "Base Color").to_owned(),
+                kind: NodeKind::Raster,
+                semantic: SemanticMeta {
+                    role: SemanticRole::BaseColor,
+                    ..Default::default()
+                },
+            }),
+            KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                id: line_layer,
+                parent: NodeId(0),
+                index: None,
+                name: loc.pick("线稿", "Line Art").to_owned(),
+                kind: NodeKind::Raster,
+                semantic: SemanticMeta {
+                    role: SemanticRole::LineArt,
+                    ..Default::default()
+                },
+            }),
+        ];
+        if options.transparent_bg {
+            init_commands.push(KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
+                node_id: paper_layer,
+                patch: NodePropsPatch {
+                    visible: Some(false),
+                    ..Default::default()
+                },
+            }));
+        }
+        if let Some(dpi) = options
+            .dpi
+            .or_else(|| sanitized_template.as_ref().map(|t| t.dpi))
+        {
+            init_commands.push(KernelCommand::SetCanvasDpi { dpi });
+        }
+        if let Some(tpl) = &sanitized_template {
+            init_commands.push(KernelCommand::SetPrintTemplate {
+                template: Some(tpl.clone()),
+            });
+        }
+
         let _ = store.commit(
             "main",
             "Initialize new canvas",
@@ -26943,48 +27327,17 @@ impl StudioController {
             KernelCommand::Transaction {
                 label: "Initialize new canvas".to_owned(),
                 author: AuthorKind::Human,
-                commands: vec![
-                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
-                        id: paper_layer,
-                        parent: NodeId(0),
-                        index: None,
-                        name: loc.pick("纸张底色", "Paper").to_owned(),
-                        kind: NodeKind::Raster,
-                        semantic: SemanticMeta {
-                            role: SemanticRole::Background,
-                            ..Default::default()
-                        },
-                    }),
-                    KernelCommand::PatchRasterTiles {
-                        layer_id: paper_layer,
-                        deltas: paper_deltas,
-                        source_meta: None,
-                    },
-                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
-                        id: base_layer,
-                        parent: NodeId(0),
-                        index: None,
-                        name: loc.pick("底色", "Base Color").to_owned(),
-                        kind: NodeKind::Raster,
-                        semantic: SemanticMeta {
-                            role: SemanticRole::BaseColor,
-                            ..Default::default()
-                        },
-                    }),
-                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
-                        id: line_layer,
-                        parent: NodeId(0),
-                        index: None,
-                        name: loc.pick("线稿", "Line Art").to_owned(),
-                        kind: NodeKind::Raster,
-                        semantic: SemanticMeta {
-                            role: SemanticRole::LineArt,
-                            ..Default::default()
-                        },
-                    }),
-                ],
+                commands: init_commands,
             },
         );
+        if options.enable_soft_proof {
+            let profile = sanitized_template
+                .as_ref()
+                .map(PrintTemplateSpec::recommended_soft_proof_profile)
+                .filter(|p| *p != SoftProofProfile::Off)
+                .unwrap_or(SoftProofProfile::JapanColor2001Coated);
+            self.soft_proof.profile = profile;
+        }
 
         *self.router.store_mut() = store;
         self.active_layer = line_layer;
@@ -35201,6 +35554,96 @@ impl StudioController {
         };
     }
 
+    fn import_brush_package_json(&mut self, json: &str) {
+        let loc = self.locale;
+        match parse_brush_package_json(json) {
+            Ok(decoded) => {
+                let (presets, _, tex_cnt, _, textures_changed) =
+                    self.install_decoded_brush_package(decoded, &[]);
+                let first_name = presets.first().map(|p| p.name.clone()).unwrap_or_default();
+                let count = self.upsert_imported_custom_presets(presets, true, textures_changed);
+                if count > 0 {
+                    self.status_message = if count == 1 {
+                        format!(
+                            "{}: {}",
+                            loc.pick("已安装市场笔刷", "Installed marketplace brush"),
+                            first_name
+                        )
+                    } else {
+                        format!(
+                            "{} ({count} {})",
+                            loc.pick("已安装市场笔刷包", "Installed marketplace brush pack"),
+                            loc.pick("个笔刷", "brushes")
+                        )
+                    };
+                } else if tex_cnt > 0 {
+                    self.status_message = format!(
+                        "{} ({tex_cnt} {})",
+                        loc.pick("已导入笔刷包纹理", "Imported brush package textures"),
+                        loc.pick("张纸纹", "textures")
+                    );
+                }
+            }
+            Err(e) => {
+                self.status_message = format!(
+                    "{}: {e}",
+                    loc.pick("安装市场笔刷失败", "Marketplace brush install failed")
+                );
+            }
+        }
+    }
+
+    fn try_brush_package_json(&mut self, json: &str) {
+        let loc = self.locale;
+        match parse_brush_package_json(json) {
+            Ok(mut decoded) => {
+                let mut tip_remap: HashMap<String, String> = HashMap::new();
+                for tip in decoded.tips {
+                    let orig_id = tip.id.clone();
+                    let final_id = self.insert_imported_tip_dedup(tip);
+                    tip_remap.insert(orig_id, final_id);
+                }
+                let mut tex_remap: HashMap<String, String> = HashMap::new();
+                for (orig_id, tex) in decoded.texture_ids.into_iter().zip(decoded.textures) {
+                    let final_id = self.insert_imported_texture_dedup(orig_id.clone(), tex);
+                    tex_remap.insert(orig_id, final_id);
+                }
+                if let Some(mut preset) = decoded.presets.drain(..).next() {
+                    if let Some(mapped) = tip_remap.get(&preset.tip_id) {
+                        preset.tip_id = mapped.clone();
+                    }
+                    if let Some(ref dual_id) = preset.dual_tip_id {
+                        if let Some(mapped) = tip_remap.get(dual_id) {
+                            preset.dual_tip_id = Some(mapped.clone());
+                        }
+                    }
+                    if let Some(ref tex_id) = preset.texture_id {
+                        if let Some(mapped) = tex_remap.get(tex_id) {
+                            preset.texture_id = Some(mapped.clone());
+                        }
+                    }
+                    let name = preset.name.clone();
+                    self.activate_custom_brush_preset(&preset);
+                    self.active_custom_preset_id = None;
+                    self.status_message = format!(
+                        "{}: {}",
+                        loc.pick(
+                            "正在试画（未安装，可在画布直接落笔）",
+                            "Trying brush (not installed — draw on canvas)"
+                        ),
+                        name
+                    );
+                }
+            }
+            Err(e) => {
+                self.status_message = format!(
+                    "{}: {e}",
+                    loc.pick("载入试画笔刷失败", "Failed to load trial brush")
+                );
+            }
+        }
+    }
+
     fn import_brush_package_from_path(&mut self, path: &Path) {
         const MAX_SAIERBRUSH_BYTES: u64 = 32 * 1024 * 1024;
         const MAX_ABR_BYTES: u64 = 64 * 1024 * 1024;
@@ -37891,6 +38334,23 @@ impl StudioController {
     }
 
     fn new_document_tab(&mut self, width: u32, height: u32, viewport_w: f32, viewport_h: f32) {
+        self.new_document_tab_with_options(
+            width,
+            height,
+            viewport_w,
+            viewport_h,
+            NewCanvasOptions::default(),
+        );
+    }
+
+    fn new_document_tab_with_options(
+        &mut self,
+        width: u32,
+        height: u32,
+        viewport_w: f32,
+        viewport_h: f32,
+        options: NewCanvasOptions,
+    ) {
         self.commit_text_edit();
         self.swap_active_with_tab(self.active_tab_index);
         let tab_id = self.next_tab_id;
@@ -37908,7 +38368,7 @@ impl StudioController {
         let autosave_root = self.effective_autosave_dir();
         self.autosave_session_path = next_autosave_session_path_in_dir(&autosave_root);
         self.restored_recovery_path = None;
-        self.reset_to_new_canvas(width, height, viewport_w, viewport_h);
+        self.reset_to_new_canvas_with_options(width, height, viewport_w, viewport_h, options);
         self.status_message = format!(
             "{} ({}×{})",
             self.locale.pick("已新建文档标签页", "New document tab"),

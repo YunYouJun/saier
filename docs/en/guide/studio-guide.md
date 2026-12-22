@@ -68,6 +68,7 @@ Under **View → Color Management**:
 
 - **Working profiles**: Convert or assign `sRGB`, `Display P3`, `Adobe RGB (1998)`, or `ITU-R BT.2020`. PNG / JPEG / PSD I/O reads and embeds ICC v2/v4 profiles, with native `Display P3` rendering on wide-gamut displays.
 - **CMYK soft proofing**: Non-destructively preview `Japan Color 2001 Coated`, `FOGRA39`, `SWOP v2`, and `Uncoated Newsprint` with **Gamut Warning**, **Simulate Paper White**, and `Relative Colorimetric` / `Perceptual` intents.
+- **Print & merch template studio**: Press **`⌘⇧N`** on macOS, or open **File → New Print & Merch Canvas…** / **Welcome Hub → Print Templates…** to pick from 21 built-in presets (badges, doujinshi pages & adjustable-spine cover spreads, acrylic standees/keychains, postcards, shikishi, polaroids, clear cards, tickets). Toggle guides, trim mask dimming, or clear the template under **View → Print Template Guides** — exports never bake guides into pixels.
 
 ---
 

@@ -14,7 +14,8 @@ test-results
 playwright-report
 .last-run.json
 
-# Vitest browser failure artifacts
+# Vitest cache & browser failure artifacts
+.vitest
 .vitest-attachments
 **/__screenshots__
 

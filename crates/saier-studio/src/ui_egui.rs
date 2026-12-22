@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
 use egui::scroll_area::ScrollBarVisibility;
@@ -9,16 +10,22 @@ use egui::{
 };
 
 use saier_brush::{
-    BrushTextureKind, ColorMixSpace, DualBrushBlendMode, GlobalPressureCurve, LiquifyMode,
-    PressureCurvePreset, VectorEraseMode,
+    render_brush_package_preview_rgba, sanitize_https_url, BrushDistributionMode, BrushTextureKind,
+    ColorMixSpace, DualBrushBlendMode, GlobalPressureCurve, LiquifyMode, PressureCurvePreset,
+    VectorEraseMode,
 };
 use saier_scene::{
-    build_curve_lut, linear_to_srgb_u8, AdjustmentSpec, BlendMode, ColorGamut, NodeId,
+    build_curve_lut, builtin_print_templates, linear_to_srgb_u8, resolve_canvas_size,
+    AdjustmentSpec, BlendMode, ColorGamut, NodeId, PrintGuideRole, PrintTemplateCategory,
     RulerLayerKind, SelectionOp, SemanticRole, SoftProofProfile, TextAlign, TextLayerSpec,
     TextOrientation,
 };
 use saier_studio::ai_cleanup::{
     AiCleanupProviderKind, CleanupLineStyle, CredentialSource, GeminiImageSize, ProposalCompareMode,
+};
+use saier_studio::brush_marketplace::{
+    curated_marketplace_catalog, fetch_marketplace_catalog, MarketplaceCatalogItem,
+    MarketplaceCatalogResponse,
 };
 use saier_studio::controller::{
     ActivePopover, ActiveTool, BrushPressureMix, CustomBrushPresetView, LiveStrokeOverlayData,
@@ -28,7 +35,7 @@ use saier_studio::controller::{
 use saier_studio::filters::{poster_gradient_map_spec, GRADIENT_MAP_PRESETS};
 use saier_studio::i18n::{self, Locale};
 use saier_studio::keymap::{KeyCommand, KeyCommandCategory, KeymapPreset};
-use saier_studio::native_dialog::{pick_folder, pick_open_file, pick_save_file};
+use saier_studio::native_dialog::{open_external_url, pick_folder, pick_open_file, pick_save_file};
 use saier_studio::platform_ux::{clamp_modal_height, DialogButtonOrder, TopMenuMnemonic};
 use saier_studio::prefs::{
     compute_brush_display_slot_count, compute_brush_grid_columns, parse_brush_slot_ref,
@@ -158,6 +165,16 @@ pub struct UiRuntimeState {
     pub custom_brush_icon_textures: HashMap<String, TextureHandle>,
     pub brush_icons_rev: u64,
     pub brush_icon_picker_open: bool,
+    pub brush_marketplace_open: bool,
+    pub brush_marketplace_query: String,
+    pub brush_marketplace_category: String,
+    pub brush_marketplace_edition: String,
+    pub brush_marketplace_entries: Vec<MarketplaceCatalogItem>,
+    pub brush_marketplace_offline: bool,
+    pub brush_marketplace_loading: bool,
+    pub brush_marketplace_rx: Option<Receiver<MarketplaceCatalogResponse>>,
+    pub brush_marketplace_previews: HashMap<String, TextureHandle>,
+    pub brush_marketplace_installed: HashSet<String>,
     pub active_brush_shelf_tab: String,
     pub brush_shelf_tab_editor: Option<(Option<String>, String)>,
     pub brush_shelf_drag: Option<(String, usize)>,
@@ -178,6 +195,8 @@ pub struct UiRuntimeState {
     pub applied_theme: Option<ThemeSpec>,
     pub doc_edit_w: u32,
     pub doc_edit_h: u32,
+    pub print_template_category: PrintTemplateCategory,
+    pub print_template_soft_proof: bool,
     pub resize_anchor_center: bool,
     pub filter_hue_deg: f32,
     pub filter_sat_delta: f32,
@@ -249,6 +268,16 @@ impl Default for UiRuntimeState {
             custom_brush_icon_textures: HashMap::new(),
             brush_icons_rev: 0,
             brush_icon_picker_open: false,
+            brush_marketplace_open: false,
+            brush_marketplace_query: String::new(),
+            brush_marketplace_category: "all".to_owned(),
+            brush_marketplace_edition: "all".to_owned(),
+            brush_marketplace_entries: Vec::new(),
+            brush_marketplace_offline: false,
+            brush_marketplace_loading: false,
+            brush_marketplace_rx: None,
+            brush_marketplace_previews: HashMap::new(),
+            brush_marketplace_installed: HashSet::new(),
             active_brush_shelf_tab: "classic".to_owned(),
             brush_shelf_tab_editor: None,
             brush_shelf_drag: None,
@@ -269,6 +298,8 @@ impl Default for UiRuntimeState {
             applied_theme: None,
             doc_edit_w: 1024,
             doc_edit_h: 1024,
+            print_template_category: PrintTemplateCategory::Badge,
+            print_template_soft_proof: true,
             resize_anchor_center: true,
             filter_hue_deg: 0.0,
             filter_sat_delta: 0.0,
@@ -1140,6 +1171,7 @@ pub fn render_ui(
     // 6. Clipped Live Canvas Overlays
     draw_perspective_overlay(&ctx, &p, vm, canvas_rect);
     draw_ruler_and_symmetry_overlay(&ctx, &p, vm, canvas_rect);
+    draw_print_template_overlay(&ctx, vm, canvas_rect);
     draw_selection_overlay(&ctx, &p, vm, canvas_rect);
     if vm.ai_cleanup_running {
         draw_ai_cleanup_roi_overlay(&ctx, vm, canvas_rect);
@@ -1237,6 +1269,9 @@ pub fn render_ui(
     }
     if vm.ref_image.visible && vm.workspace_layout.split_view != SplitViewMode::ReferencePane {
         render_reference_image_window(&ctx, &p, vm, state, &mut actions);
+    }
+    if state.brush_marketplace_open {
+        render_brush_marketplace_window(&ctx, &p, vm, state, &mut actions);
     }
     if vm.animation.enabled {
         render_animation_timeline_bar(&ctx, &p, vm, bottom_offset, &mut actions);
@@ -2181,7 +2216,12 @@ fn render_left_tool_strip(
     });
 }
 
-fn render_brush_package_actions(ui: &mut Ui, loc: Locale, actions: &mut Vec<StudioAction>) {
+fn render_brush_package_actions(
+    ui: &mut Ui,
+    loc: Locale,
+    state: &mut UiRuntimeState,
+    actions: &mut Vec<StudioAction>,
+) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
         if ui
@@ -2189,6 +2229,27 @@ fn render_brush_package_actions(ui: &mut Ui, loc: Locale, actions: &mut Vec<Stud
             .clicked()
         {
             actions.push(StudioAction::SaveCustomBrushPreset);
+        }
+        if ui
+            .button(RichText::new(loc.pick("笔刷市场…", "Marketplace…")).size(10.0))
+            .on_hover_text(loc.pick(
+                "浏览开源笔刷市场，原生预览、画布试画并一键安装",
+                "Browse the open-source brush marketplace with native previews",
+            ))
+            .clicked()
+        {
+            state.brush_marketplace_open = true;
+            if state.brush_marketplace_entries.is_empty() {
+                state.brush_marketplace_entries = curated_marketplace_catalog().entries;
+            }
+            if !state.brush_marketplace_loading && state.brush_marketplace_rx.is_none() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                state.brush_marketplace_loading = true;
+                state.brush_marketplace_rx = Some(rx);
+                std::thread::spawn(move || {
+                    let _ = tx.send(fetch_marketplace_catalog(None, None));
+                });
+            }
         }
         if ui
             .button(RichText::new(loc.pick("导入笔刷…", "Import Brush…")).size(10.0))
@@ -4108,7 +4169,7 @@ fn render_brush_properties_section(
         });
 
         ui.add_space(4.0);
-        render_brush_package_actions(ui, loc, actions);
+        render_brush_package_actions(ui, loc, state, actions);
     });
 
     if vm.tool.is_selection_tool() || vm.has_selection || vm.free_transform_active {
@@ -10227,6 +10288,105 @@ fn render_actions_popover(
                 ui.add_space(6.0);
                 ui.separator();
                 ui.label(
+                    RichText::new(loc.pick("制品模板（吧唧 / 本子 / 立牌 / 纸品）", "Print & Merch Templates"))
+                        .size(11.0)
+                        .color(p.accent),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    for (cat, zh, en) in [
+                        (PrintTemplateCategory::Badge, "吧唧", "Badge"),
+                        (PrintTemplateCategory::Book, "本子", "Book"),
+                        (PrintTemplateCategory::Acrylic, "立牌/挂件", "Acrylic"),
+                        (PrintTemplateCategory::Paper, "纸品/票根", "Paper"),
+                    ] {
+                        if ui
+                            .selectable_label(state.print_template_category == cat, loc.pick(zh, en))
+                            .clicked()
+                        {
+                            state.print_template_category = cat;
+                        }
+                    }
+                });
+                studio_checkbox(
+                    ui,
+                    p,
+                    &mut state.print_template_soft_proof,
+                    loc.pick("同时开启 CMYK 软打样", "Enable CMYK soft proof"),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                    for preset in builtin_print_templates()
+                        .iter()
+                        .filter(|tpl| tpl.spec.category == state.print_template_category)
+                    {
+                        let label = loc.pick(&preset.spec.name_zh, &preset.spec.name_en);
+                        if studio_button(ui, p, ButtonVariant::Ghost, ButtonSize::Compact, label)
+                            .on_hover_text(format!(
+                                "{} · {}×{}px · {:.0} DPI",
+                                loc.pick(&preset.spec.note_zh, &preset.spec.note_en),
+                                preset.recommended_width_px,
+                                preset.recommended_height_px,
+                                preset.spec.dpi
+                            ))
+                            .clicked()
+                        {
+                            let (w, h) = resolve_canvas_size(&preset.spec, 16384);
+                            actions.push(StudioAction::NewDocumentTabWithTemplate {
+                                width: w,
+                                height: h,
+                                dpi: Some(preset.spec.dpi),
+                                transparent_bg: preset.spec.transparent_background,
+                                print_template: Some(preset.spec.clone()),
+                                enable_soft_proof: state.print_template_soft_proof
+                                    && preset.spec.recommended_soft_proof != "off",
+                                title: Some(label.to_owned()),
+                            });
+                            actions.push(StudioAction::ClosePopovers);
+                        }
+                    }
+                });
+                if let Some(active_tpl) = &vm.print_template {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                        if ui
+                            .compact_button(
+                                p,
+                                if active_tpl.visible {
+                                    loc.pick("隐藏参考线", "Hide Guides")
+                                } else {
+                                    loc.pick("显示参考线", "Show Guides")
+                                },
+                            )
+                            .clicked()
+                        {
+                            actions.push(StudioAction::TogglePrintTemplateGuides);
+                        }
+                        if ui
+                            .compact_button(
+                                p,
+                                if active_tpl.show_trim_mask {
+                                    loc.pick("关成品遮罩", "Hide Mask")
+                                } else {
+                                    loc.pick("开成品遮罩", "Show Mask")
+                                },
+                            )
+                            .clicked()
+                        {
+                            actions.push(StudioAction::TogglePrintTemplateMask);
+                        }
+                        if ui
+                            .compact_button(p, loc.pick("清除模板", "Clear Template"))
+                            .clicked()
+                        {
+                            actions.push(StudioAction::SetPrintTemplate(None));
+                        }
+                    });
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(
                     RichText::new(loc.pick("工程文件 (.saier) 与图片", "Projects & Images"))
                         .size(11.0)
                         .color(p.accent),
@@ -10795,6 +10955,142 @@ fn render_actions_popover(
                     });
             });
         });
+}
+
+fn draw_print_template_overlay(ctx: &egui::Context, vm: &StudioViewModel, canvas_rect: Rect) {
+    let Some(ov) = &vm.print_template_overlay else {
+        return;
+    };
+    if !ov.visible {
+        return;
+    }
+    let painter = ctx
+        .layer_painter(LayerId::new(
+            Order::Foreground,
+            Id::unique("saier_print_template_overlay"),
+        ))
+        .with_clip_rect(canvas_rect);
+
+    if ov.show_trim_mask && ov.trim_mask_screen.len() >= 3 && ov.mask_opacity > 0.01 {
+        let alpha = (ov.mask_opacity.clamp(0.0, 0.95) * 255.0).round() as u8;
+        let mask_color = Color32::from_rgba_unmultiplied(12, 14, 18, alpha);
+        let quad = ov.canvas_quad_screen;
+        let center = Pos2::new(
+            (quad[0][0] + quad[1][0] + quad[2][0] + quad[3][0]) * 0.25,
+            (quad[0][1] + quad[1][1] + quad[2][1] + quad[3][1]) * 0.25,
+        );
+        let ray_hit_quad = |pt: Pos2| -> Pos2 {
+            let dx = pt.x - center.x;
+            let dy = pt.y - center.y;
+            let mut best_t = f32::INFINITY;
+            for i in 0..4 {
+                let a = Pos2::new(quad[i][0], quad[i][1]);
+                let b = Pos2::new(quad[(i + 1) % 4][0], quad[(i + 1) % 4][1]);
+                let sx = b.x - a.x;
+                let sy = b.y - a.y;
+                let denom = dx * sy - dy * sx;
+                if denom.abs() <= 1e-6 {
+                    continue;
+                }
+                let qx = a.x - center.x;
+                let qy = a.y - center.y;
+                let t = (qx * sy - qy * sx) / denom;
+                let u = (qx * dy - qy * dx) / denom;
+                if t >= 0.0 && (-1e-3..=1.001).contains(&u) && t < best_t {
+                    best_t = t;
+                }
+            }
+            if best_t.is_finite() {
+                Pos2::new(center.x + dx * best_t, center.y + dy * best_t)
+            } else {
+                pt
+            }
+        };
+        let mut mesh = egui::Mesh::default();
+        let n = ov.trim_mask_screen.len();
+        for i in 0..n {
+            let p0 = Pos2::new(ov.trim_mask_screen[i][0], ov.trim_mask_screen[i][1]);
+            let p1 = Pos2::new(
+                ov.trim_mask_screen[(i + 1) % n][0],
+                ov.trim_mask_screen[(i + 1) % n][1],
+            );
+            let o0 = ray_hit_quad(p0);
+            let o1 = ray_hit_quad(p1);
+            let base = mesh.vertices.len() as u32;
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: p0,
+                uv: egui::epaint::WHITE_UV,
+                color: mask_color,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: o0,
+                uv: egui::epaint::WHITE_UV,
+                color: mask_color,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: o1,
+                uv: egui::epaint::WHITE_UV,
+                color: mask_color,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: p1,
+                uv: egui::epaint::WHITE_UV,
+                color: mask_color,
+            });
+            mesh.indices
+                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        painter.add(Shape::mesh(mesh));
+    }
+
+    for guide in &ov.guides {
+        if guide.points_screen.len() < 2 {
+            continue;
+        }
+        let (color, width, dashed) = match guide.role {
+            PrintGuideRole::Bleed => (
+                Color32::from_rgba_unmultiplied(0xef, 0x44, 0x44, 215),
+                1.3,
+                true,
+            ),
+            PrintGuideRole::Trim => (
+                Color32::from_rgba_unmultiplied(0x06, 0xb6, 0xd4, 235),
+                1.6,
+                false,
+            ),
+            PrintGuideRole::Safe => (
+                Color32::from_rgba_unmultiplied(0x22, 0xc5, 0x5e, 210),
+                1.2,
+                true,
+            ),
+            PrintGuideRole::Fold => (
+                Color32::from_rgba_unmultiplied(0xf5, 0x9e, 0x0b, 225),
+                1.3,
+                true,
+            ),
+            PrintGuideRole::Punch | PrintGuideRole::Slot => (
+                Color32::from_rgba_unmultiplied(0xa8, 0x55, 0xf7, 225),
+                1.3,
+                true,
+            ),
+        };
+        let mut pts: Vec<Pos2> = guide
+            .points_screen
+            .iter()
+            .map(|p| Pos2::new(p[0], p[1]))
+            .collect();
+        if guide.closed {
+            pts.push(pts[0]);
+        }
+        if dashed {
+            let stroke = Stroke::new(width, color);
+            for seg in pts.windows(2) {
+                painter.extend(Shape::dashed_line(&[seg[0], seg[1]], stroke, 6.0, 4.0));
+            }
+        } else {
+            painter.add(Shape::line(pts, Stroke::new(width, color)));
+        }
+    }
 }
 
 fn draw_ruler_and_symmetry_overlay(
@@ -13407,6 +13703,342 @@ fn render_reference_image_window(
         .show(ctx, |ui| {
             render_reference_image_contents(ui, p, vm, state, actions, false);
         });
+}
+
+fn spawn_marketplace_refresh(state: &mut UiRuntimeState) {
+    if state.brush_marketplace_loading || state.brush_marketplace_rx.is_some() {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.brush_marketplace_loading = true;
+    state.brush_marketplace_rx = Some(rx);
+    std::thread::spawn(move || {
+        let _ = tx.send(fetch_marketplace_catalog(None, None));
+    });
+}
+
+fn render_brush_marketplace_window(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    vm: &StudioViewModel,
+    state: &mut UiRuntimeState,
+    actions: &mut Vec<StudioAction>,
+) {
+    let loc = vm.locale;
+    let is_zh = loc == Locale::ZhCn;
+    let is_dark = p.is_dark;
+
+    if let Some(rx) = state.brush_marketplace_rx.take() {
+        match rx.try_recv() {
+            Ok(resp) => {
+                state.brush_marketplace_entries = resp.entries;
+                state.brush_marketplace_offline = resp.offline;
+                state.brush_marketplace_loading = false;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                state.brush_marketplace_rx = Some(rx);
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                state.brush_marketplace_loading = false;
+            }
+        }
+    }
+
+    let max_h = clamp_modal_height(ctx.content_rect().height(), 48.0, 280.0, 640.0);
+    let mut open = state.brush_marketplace_open;
+    let mut close_requested = false;
+    egui::Window::new(loc.pick("开源笔刷市场", "Open-Source Brush Marketplace"))
+        .open(&mut open)
+        .default_width(720.0)
+        .max_height(max_h)
+        .resizable(true)
+        .collapsible(false)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.brush_marketplace_query)
+                        .hint_text(
+                            loc.pick("搜索笔刷名、作者或标签…", "Search brushes, authors, tags…"),
+                        )
+                        .desired_width(240.0),
+                );
+                egui::ComboBox::from_id_salt("market_cat_combo")
+                    .selected_text(match state.brush_marketplace_category.as_str() {
+                        "lineart" => loc.pick("勾线", "Lineart"),
+                        "sketch" => loc.pick("草稿", "Sketch"),
+                        "painting" => loc.pick("厚涂", "Painting"),
+                        "watercolor" => loc.pick("水彩", "Watercolor"),
+                        "texture" => loc.pick("肌理", "Texture"),
+                        "fx" => loc.pick("特效", "FX"),
+                        "community" => loc.pick("社区", "Community"),
+                        _ => loc.pick("全部分类", "All categories"),
+                    })
+                    .show_ui(ui, |ui| {
+                        for (id, zh, en) in [
+                            ("all", "全部分类", "All categories"),
+                            ("lineart", "勾线", "Lineart"),
+                            ("sketch", "草稿", "Sketch"),
+                            ("painting", "厚涂", "Painting"),
+                            ("watercolor", "水彩", "Watercolor"),
+                            ("texture", "肌理", "Texture"),
+                            ("fx", "特效", "FX"),
+                            ("community", "社区", "Community"),
+                        ] {
+                            ui.selectable_value(
+                                &mut state.brush_marketplace_category,
+                                id.to_owned(),
+                                loc.pick(zh, en),
+                            );
+                        }
+                    });
+                egui::ComboBox::from_id_salt("market_edition_combo")
+                    .selected_text(match state.brush_marketplace_edition.as_str() {
+                        "free" => loc.pick("纯开源免费", "Free OSS"),
+                        "sample" => loc.pick("免费试画版", "Sample (+ Full)"),
+                        _ => loc.pick("全部版本", "All editions"),
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut state.brush_marketplace_edition,
+                            "all".to_owned(),
+                            loc.pick("全部版本", "All editions"),
+                        );
+                        ui.selectable_value(
+                            &mut state.brush_marketplace_edition,
+                            "free".to_owned(),
+                            loc.pick("纯开源免费", "Free OSS"),
+                        );
+                        ui.selectable_value(
+                            &mut state.brush_marketplace_edition,
+                            "sample".to_owned(),
+                            loc.pick("免费试画版", "Sample (+ Full)"),
+                        );
+                    });
+                if ui
+                    .add_enabled(
+                        !state.brush_marketplace_loading,
+                        egui::Button::new(if state.brush_marketplace_loading {
+                            loc.pick("加载中…", "Loading…")
+                        } else {
+                            loc.pick("刷新", "Refresh")
+                        }),
+                    )
+                    .clicked()
+                {
+                    spawn_marketplace_refresh(state);
+                }
+            });
+
+            if state.brush_marketplace_offline {
+                ui.colored_label(
+                    p.warning,
+                    loc.pick(
+                        "社区暂不可用，当前显示内置开源精选目录。",
+                        "Community unavailable. Showing built-in curated catalog.",
+                    ),
+                );
+            }
+
+            ui.separator();
+
+            let q = state.brush_marketplace_query.trim().to_ascii_lowercase();
+            let cat = state.brush_marketplace_category.as_str();
+            let ed = state.brush_marketplace_edition.as_str();
+            let filtered: Vec<MarketplaceCatalogItem> = state
+                .brush_marketplace_entries
+                .iter()
+                .filter(|item| {
+                    let is_sample = item.distribution == BrushDistributionMode::Sample
+                        || item.full_pack_url.is_some();
+                    if cat != "all" && item.category != cat {
+                        return false;
+                    }
+                    if ed == "free" && is_sample {
+                        return false;
+                    }
+                    if ed == "sample" && !is_sample {
+                        return false;
+                    }
+                    if q.is_empty() {
+                        return true;
+                    }
+                    let hay = format!(
+                        "{} {} {} {} {} {}",
+                        item.name,
+                        item.name_zh.as_deref().unwrap_or(""),
+                        item.description,
+                        item.description_zh.as_deref().unwrap_or(""),
+                        item.author_name,
+                        item.tags.join(" ")
+                    )
+                    .to_ascii_lowercase();
+                    hay.contains(&q)
+                })
+                .cloned()
+                .collect();
+
+            ScrollArea::vertical()
+                .max_height((max_h - 120.0).max(200.0))
+                .show(ui, |ui| {
+                    if filtered.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                loc.pick("没有找到匹配的笔刷。", "No matching brushes found."),
+                            )
+                            .color(p.text_muted),
+                        );
+                        return;
+                    }
+                    for item in &filtered {
+                        let is_sample = item.distribution == BrushDistributionMode::Sample
+                            || item.full_pack_url.is_some();
+                        let key = format!("{}:{}:{}", item.slug, item.revision, is_dark);
+                        let tex_handle = state
+                            .brush_marketplace_previews
+                            .entry(key.clone())
+                            .or_insert_with(|| {
+                                let (w, h, rgba) =
+                                    saier_brush::parse_brush_package_json(&item.package_json)
+                                        .map(|decoded| {
+                                            render_brush_package_preview_rgba(
+                                                &decoded, 200, 50, is_dark,
+                                            )
+                                        })
+                                        .unwrap_or_else(|_| (200, 50, vec![0u8; 200 * 50 * 4]));
+                                let img = ColorImage::from_rgba_unmultiplied(
+                                    [w as usize, h as usize],
+                                    &rgba,
+                                );
+                                ctx.load_texture(key, img, TextureOptions::LINEAR)
+                            })
+                            .clone();
+
+                        let installed = state.brush_marketplace_installed.contains(&item.slug)
+                            || item
+                                .preset_ids
+                                .iter()
+                                .any(|pid| vm.custom_presets.iter().any(|cp| cp.id == *pid));
+
+                        card_frame(p, 8).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                well_frame(p, 4).show(ui, |ui| {
+                                    ui.image((tex_handle.id(), Vec2::new(180.0, 45.0)));
+                                });
+                                ui.vertical(|ui| {
+                                    let title = if is_zh {
+                                        item.name_zh.as_deref().unwrap_or(&item.name)
+                                    } else {
+                                        &item.name
+                                    };
+                                    let desc = if is_zh {
+                                        item.description_zh.as_deref().unwrap_or(&item.description)
+                                    } else {
+                                        &item.description
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.strong(title);
+                                        if is_sample {
+                                            ui.colored_label(
+                                                p.accent,
+                                                loc.pick("[试画版]", "[Sample]"),
+                                            );
+                                        }
+                                        ui.label(
+                                            RichText::new(&item.license)
+                                                .size(10.0)
+                                                .color(p.text_muted),
+                                        );
+                                    });
+                                    ui.label(RichText::new(desc).size(11.0).color(p.text_muted));
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{} · {} {}",
+                                                item.author_name,
+                                                item.downloads,
+                                                loc.pick("次安装", "installs")
+                                            ))
+                                            .size(10.0)
+                                            .color(p.text_muted),
+                                        );
+                                        if let Some(ref full_url) = item.full_pack_url {
+                                            if let Some(safe) = sanitize_https_url(full_url) {
+                                                let platform =
+                                                    saier_brush::classify_support_platform(&safe)
+                                                        .display_label(is_zh, &safe);
+                                                let btn_label = match item.full_pack_label {
+                                                    Some(ref lbl) => {
+                                                        format!("{lbl} · {platform} ↗")
+                                                    }
+                                                    None => format!(
+                                                        "{} · {platform} ↗",
+                                                        loc.pick("完整包", "Full Pack")
+                                                    ),
+                                                };
+                                                if ui
+                                                    .small_button(btn_label)
+                                                    .on_hover_text(&safe)
+                                                    .clicked()
+                                                {
+                                                    let _ = open_external_url(&safe);
+                                                }
+                                            }
+                                        }
+                                        for link in &item.support_links {
+                                            if let Some(safe) = sanitize_https_url(&link.url) {
+                                                let text = link
+                                                    .label
+                                                    .as_deref()
+                                                    .filter(|s| !s.is_empty())
+                                                    .map(str::to_owned)
+                                                    .unwrap_or_else(|| {
+                                                        link.platform.display_label(is_zh, &safe)
+                                                    });
+                                                if ui
+                                                    .small_button(format!("{text} ↗"))
+                                                    .on_hover_text(&safe)
+                                                    .clicked()
+                                                {
+                                                    let _ = open_external_url(&safe);
+                                                }
+                                            }
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .button(if installed {
+                                                loc.pick("已安装", "Installed")
+                                            } else {
+                                                loc.pick("一键安装", "Install")
+                                            })
+                                            .clicked()
+                                        {
+                                            actions.push(StudioAction::ImportBrushPackageJson(
+                                                item.package_json.clone(),
+                                            ));
+                                            state
+                                                .brush_marketplace_installed
+                                                .insert(item.slug.clone());
+                                        }
+                                        if ui
+                                            .button(loc.pick("画布试画", "Try on Canvas"))
+                                            .clicked()
+                                        {
+                                            actions.push(StudioAction::TryBrushPackageJson(
+                                                item.package_json.clone(),
+                                            ));
+                                            close_requested = true;
+                                        }
+                                    });
+                                });
+                            });
+                        });
+                        ui.add_space(4.0);
+                    }
+                });
+        });
+    state.brush_marketplace_open = open && !close_requested;
 }
 
 fn render_animation_timeline_bar(

@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::input::PressureCurve;
 use crate::pigment::DEFAULT_PIGMENT_LUMINANCE_PRESERVE;
-use crate::stroke::{BrushAuthor, BrushPreset, DualBrushBlendMode};
+use crate::stroke::{
+    normalize_support_links, sanitize_https_url, BrushAuthor, BrushDistributionMode, BrushPreset,
+    BrushSupportLink, DualBrushBlendMode, MAX_FULL_PACK_LABEL_LEN,
+};
 use crate::texture::{fnv1a_64_hex, BrushTextureKind, CustomBrushTexture, CustomBrushTip};
 
 pub const SAIER_BRUSH_PACKAGE_FORMAT: &str = "saier.brush-package.v1";
@@ -240,6 +243,13 @@ pub struct BrushPackagePresetV1 {
     pub license: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrushPackageIntegrityV1 {
+    pub algorithm: String,
+    pub digest: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BrushPackageV1 {
@@ -253,9 +263,19 @@ pub struct BrushPackageV1 {
     pub author: Option<BrushAuthor>,
     #[serde(default = "default_license")]
     pub license: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distribution: Option<BrushDistributionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_pack_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_pack_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub support_links: Vec<BrushSupportLink>,
     pub presets: Vec<BrushPackagePresetV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assets: Option<BrushPackageAssetsV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<BrushPackageIntegrityV1>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -561,14 +581,208 @@ fn id_implies_binary_mode(id: &str) -> bool {
     matches!(id, "binary" | "binary_pen" | "binary-pen")
 }
 
+fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+fn scan_json_string_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i = i.checked_add(2)?,
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn scan_json_value_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let i = skip_json_ws(bytes, start);
+    let first = *bytes.get(i)?;
+    match first {
+        b'"' => scan_json_string_end(bytes, i),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut pos = i;
+            while pos < bytes.len() {
+                match bytes[pos] {
+                    b'"' => pos = scan_json_string_end(bytes, pos)?,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        pos += 1;
+                    }
+                    b'}' | b']' => {
+                        depth = depth.checked_sub(1)?;
+                        pos += 1;
+                        if depth == 0 {
+                            return Some(pos);
+                        }
+                    }
+                    _ => pos += 1,
+                }
+            }
+            None
+        }
+        _ => {
+            let mut pos = i;
+            while pos < bytes.len()
+                && !matches!(
+                    bytes[pos],
+                    b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n'
+                )
+            {
+                pos += 1;
+            }
+            (pos > i).then_some(pos)
+        }
+    }
+}
+
+/// Extracts top-level `(key, raw_value_slice)` pairs from a JSON object string
+/// while preserving exact nested key ordering and number formatting.
+#[must_use]
+pub fn extract_json_object_field_slices(raw_json: &str) -> Option<Vec<(String, &str)>> {
+    let bytes = raw_json.as_bytes();
+    let mut i = skip_json_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i = skip_json_ws(bytes, i + 1);
+    let mut fields = Vec::new();
+    if bytes.get(i) == Some(&b'}') {
+        return Some(fields);
+    }
+    loop {
+        i = skip_json_ws(bytes, i);
+        let key_end = scan_json_string_end(bytes, i)?;
+        let key: String = serde_json::from_str(&raw_json[i..key_end]).ok()?;
+        i = skip_json_ws(bytes, key_end);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        let val_start = skip_json_ws(bytes, i + 1);
+        let val_end = scan_json_value_end(bytes, val_start)?;
+        fields.push((key, &raw_json[val_start..val_end]));
+        i = skip_json_ws(bytes, val_end);
+        match bytes.get(i) {
+            Some(b',') => i += 1,
+            Some(b'}') => return Some(fields),
+            _ => return None,
+        }
+    }
+}
+
+/// Extracts raw JSON element slices from a JSON array string while preserving
+/// exact nested key ordering and number formatting.
+#[must_use]
+pub fn extract_json_array_element_slices(raw_json: &str) -> Option<Vec<&str>> {
+    let bytes = raw_json.as_bytes();
+    let mut i = skip_json_ws(bytes, 0);
+    if bytes.get(i) != Some(&b'[') {
+        return None;
+    }
+    i = skip_json_ws(bytes, i + 1);
+    let mut items = Vec::new();
+    if bytes.get(i) == Some(&b']') {
+        return Some(items);
+    }
+    loop {
+        let el_start = skip_json_ws(bytes, i);
+        let el_end = scan_json_value_end(bytes, el_start)?;
+        items.push(&raw_json[el_start..el_end]);
+        i = skip_json_ws(bytes, el_end);
+        match bytes.get(i) {
+            Some(b',') => i += 1,
+            Some(b']') => return Some(items),
+            _ => return None,
+        }
+    }
+}
+
+fn append_compact_json_slice(out: &mut Vec<u8>, raw: &str) -> Option<()> {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let end = scan_json_string_end(bytes, i)?;
+                out.extend_from_slice(&bytes[i..end]);
+                i = end;
+            }
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    Some(())
+}
+
+/// Computes the exact FNV-1a 64-bit digest compatible with `@saier/core`'s
+/// `computeBrushPackageDigest` and `api.yunle.fun`'s `fingerprint(pkg)` over
+/// `{ format, version, packageId, presets, assets }` (omitting `assets` when absent/null),
+/// preserving exact wire key order and number formatting.
+#[must_use]
+pub fn compute_brush_package_digest_from_raw_json(raw_pkg_json: &str) -> Option<String> {
+    let fields = extract_json_object_field_slices(raw_pkg_json)?;
+    let find = |name: &str| fields.iter().find(|(k, _)| k == name).map(|(_, v)| *v);
+    let format = find("format")?;
+    let version = find("version")?;
+    let package_id = find("packageId")?;
+    let presets = find("presets")?;
+    let mut out = Vec::with_capacity(raw_pkg_json.len());
+    out.extend_from_slice(br#"{"format":"#);
+    append_compact_json_slice(&mut out, format)?;
+    out.extend_from_slice(br#","version":"#);
+    append_compact_json_slice(&mut out, version)?;
+    out.extend_from_slice(br#","packageId":"#);
+    append_compact_json_slice(&mut out, package_id)?;
+    out.extend_from_slice(br#","presets":"#);
+    append_compact_json_slice(&mut out, presets)?;
+    if let Some(assets) = find("assets") {
+        if assets.trim() != "null" {
+            out.extend_from_slice(br#","assets":"#);
+            append_compact_json_slice(&mut out, assets)?;
+        }
+    }
+    out.push(b'}');
+    Some(fnv1a_64_hex(&out))
+}
+
 /// Parses a `saier.brush-package.v1` JSON string (shared with Web `@saier/core`) into Rust presets & bitmap assets.
 pub fn parse_brush_package_json(json: &str) -> Result<DecodedBrushPackage, BrushPackageError> {
-    let pkg: BrushPackageV1 = serde_json::from_str(json)?;
+    let mut pkg: BrushPackageV1 = serde_json::from_str(json)?;
     if pkg.format != SAIER_BRUSH_PACKAGE_FORMAT || pkg.version != SAIER_BRUSH_PACKAGE_VERSION {
         return Err(BrushPackageError::UnsupportedFormat);
     }
     if pkg.presets.is_empty() {
         return Err(BrushPackageError::EmptyPresets);
+    }
+    pkg.full_pack_url = pkg.full_pack_url.as_deref().and_then(sanitize_https_url);
+    pkg.full_pack_label = if pkg.full_pack_url.is_some() {
+        pkg.full_pack_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(MAX_FULL_PACK_LABEL_LEN).collect())
+    } else {
+        None
+    };
+    if pkg.full_pack_url.is_some() {
+        pkg.distribution = Some(BrushDistributionMode::Sample);
+    }
+    pkg.support_links = normalize_support_links(&pkg.support_links);
+    if let Some(author) = pkg.author.as_mut() {
+        author.url = author.url.as_deref().and_then(sanitize_https_url);
+        author.support_links = normalize_support_links(&author.support_links);
     }
 
     let mut tips = Vec::new();
@@ -1101,6 +1315,11 @@ pub fn export_brush_package_with_assets(
         _ => "custom".to_owned(),
     };
 
+    let support_links = first
+        .author
+        .as_ref()
+        .map(|a| normalize_support_links(&a.support_links))
+        .unwrap_or_default();
     let pkg = BrushPackageV1 {
         format: SAIER_BRUSH_PACKAGE_FORMAT.to_owned(),
         version: SAIER_BRUSH_PACKAGE_VERSION,
@@ -1109,6 +1328,10 @@ pub fn export_brush_package_with_assets(
         description: None,
         author: first.author.clone(),
         license: pkg_license,
+        distribution: None,
+        full_pack_url: None,
+        full_pack_label: None,
+        support_links,
         presets: presets.iter().map(preset_to_package_v1).collect(),
         assets: (!tip_assets.is_empty() || !texture_assets.is_empty()).then_some(
             BrushPackageAssetsV1 {
@@ -1116,6 +1339,7 @@ pub fn export_brush_package_with_assets(
                 textures: texture_assets,
             },
         ),
+        integrity: None,
     };
 
     let pretty = serde_json::to_string_pretty(&pkg)?;
@@ -1130,4 +1354,120 @@ pub fn export_brush_package_with_assets(
         "serialized size ({} bytes) exceeds {MAX_BRUSH_PACKAGE_BYTES}-byte limit",
         compact.len()
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stroke::{classify_support_platform, BrushSupportPlatform};
+
+    #[test]
+    fn url_sanitization_and_support_links_match_ts_rules() {
+        assert_eq!(
+            sanitize_https_url("https://afdian.com/a/saier").as_deref(),
+            Some("https://afdian.com/a/saier")
+        );
+        assert!(sanitize_https_url("http://afdian.com/a/saier").is_none());
+        assert!(sanitize_https_url("javascript:alert(1)").is_none());
+        assert!(sanitize_https_url("https://user:pass@ko-fi.com/a").is_none());
+        assert_eq!(
+            classify_support_platform("https://afdian.net/a/foo"),
+            BrushSupportPlatform::Afdian
+        );
+        assert_eq!(
+            classify_support_platform("https://foo.booth.pm/items/1"),
+            BrushSupportPlatform::Booth
+        );
+        assert_eq!(
+            classify_support_platform("https://github.com/sponsors/foo"),
+            BrushSupportPlatform::GithubSponsors
+        );
+        assert_eq!(
+            classify_support_platform("https://github.com/foo/bar"),
+            BrushSupportPlatform::Website
+        );
+        assert_eq!(
+            BrushSupportPlatform::Website.display_label(false, "https://www.example.org/pack"),
+            "example.org"
+        );
+    }
+
+    #[test]
+    fn roundtrips_sample_edition_and_support_links() {
+        let raw = r#"{
+          "format": "saier.brush-package.v1",
+          "version": 1,
+          "packageId": "sample-pack",
+          "name": "Sample Pack",
+          "license": "CC0-1.0",
+          "distribution": "sample",
+          "fullPackUrl": "https://booth.pm/en/items/99",
+          "fullPackLabel": "Full 18-brush set",
+          "supportLinks": [
+            { "platform": "afdian", "url": "https://afdian.com/a/demo" },
+            { "platform": "website", "url": "http://insecure.example/bad" }
+          ],
+          "presets": [{
+            "id": "p1",
+            "name": "P1",
+            "engine": "simple",
+            "tipId": "round-hard",
+            "size": 12,
+            "opacity": 1,
+            "spacing": 0.2,
+            "hardness": 0.1
+          }]
+        }"#;
+        let decoded = parse_brush_package_json(raw).expect("sample package parses");
+        assert_eq!(
+            decoded.package.distribution,
+            Some(BrushDistributionMode::Sample)
+        );
+        assert_eq!(
+            decoded.package.full_pack_url.as_deref(),
+            Some("https://booth.pm/en/items/99")
+        );
+        assert_eq!(
+            decoded.package.full_pack_label.as_deref(),
+            Some("Full 18-brush set")
+        );
+        assert_eq!(decoded.package.support_links.len(), 1);
+        assert_eq!(
+            decoded.package.support_links[0].platform,
+            BrushSupportPlatform::Afdian
+        );
+    }
+
+    #[test]
+    fn raw_json_digest_matches_every_curated_catalog_entry() {
+        let catalog = include_str!("../../../site/public/brushes/catalog.json");
+        let fields = extract_json_object_field_slices(catalog).expect("catalog root object");
+        let entries_raw = fields
+            .iter()
+            .find(|(k, _)| k == "entries")
+            .map(|(_, v)| *v)
+            .expect("entries field");
+        let entries = extract_json_array_element_slices(entries_raw).expect("entries array");
+        assert_eq!(entries.len(), 10);
+        for entry_raw in entries {
+            let ef = extract_json_object_field_slices(entry_raw).expect("entry object");
+            let slug = ef
+                .iter()
+                .find(|(k, _)| k == "slug")
+                .map(|(_, v)| *v)
+                .unwrap_or("?");
+            let pkg_raw = ef
+                .iter()
+                .find(|(k, _)| k == "package")
+                .map(|(_, v)| *v)
+                .expect("package field");
+            let pkg_val: serde_json::Value = serde_json::from_str(pkg_raw).expect("valid pkg json");
+            let expected = pkg_val["integrity"]["digest"]
+                .as_str()
+                .expect("integrity digest");
+            let computed =
+                compute_brush_package_digest_from_raw_json(pkg_raw).expect("computed raw digest");
+            assert_eq!(computed, expected, "digest mismatch for {slug}");
+        }
+    }
 }

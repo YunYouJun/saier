@@ -44,6 +44,8 @@ TS（`@saier/core`）与 Rust（`crates/saier-brush`）共享 [`schemas/brush-pr
    - **Web 即时试画链接（`?tryBrush=...` / `?brush=...`）**：打开网页即可在交互沙盒里直接试画并一键安装，无需先下载客户端。
 3. **开源笔刷市场（Open-Source Marketplace）**：
    - Web 的 `BrushMarketplaceProvider` 合并 Git 目录（`site/public/brushes/catalog.json`）和云乐坊统一社区服务。离线时仅显示内置目录。旧浏览器的本地投稿保留在原存储中，不会自动公开或绑定到当前账号。
+   - **创作者打赏与试画版外链导流**：在 `BrushAuthor.supportLinks` 与 `SaierBrushPackageV1` 顶层（`distribution: 'free' | 'sample'`、`fullPackUrl`、`fullPackLabel`、`supportLinks`）支持安全的 `https://` 创作者外链（自动识别爱发电 / Ko-fi / Gumroad / BOOTH / Patreon / GitHub Sponsors，其余域名显式展示主机名），不改变 `computeBrushPackageDigest` 摘要字段且兼容现有云乐坊服务端。
+   - **原生桌面端零 WebView 接入**：`crates/saier-brush/src/preview.rs` 与 `crates/saier-studio/src/brush_marketplace.rs` 提供跨平台原生 S 线预览渲染、内置目录 + 线上拉取（带原始 JSON 顺序 FNV-1a 摘要校验）、画布临时试画（`TryBrushPackageJson`）与一键安装（`ImportBrushPackageJson`），并通过 `saier-studio-ffi` 接入 macOS SwiftUI（`BrushMarketplaceSheet`）、Windows WinUI 3（AOT 安全 `BrushMarketplaceDialog`）与 SDL3/egui 面板。
    - **Remix 溯源**：基于任意市场笔刷二改时自动记录 `remixedFrom`（原笔刷 ID、名称、作者与包摘要），显式遵循 `CC0-1.0` / `CC-BY-4.0` / `CC-BY-SA-4.0` / `MPL-2.0` 等开源协议。
 
 ## Web 社区市场部署和验收

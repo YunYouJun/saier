@@ -1,3 +1,5 @@
+import type { PrintTemplateSpec } from '@saier/core'
+
 export type SitePainterTool = 'brush' | 'drag' | 'eraser' | 'image' | 'selection'
 
 export type SitePainterPanelId = 'controls' | 'diagnostics' | 'layers' | 'navigator' | 'options' | `plugin:${string}`
@@ -87,4 +89,8 @@ export interface SiteNewCanvasRequest {
   name: string
   width: number
   height: number
+  dpi?: number
+  transparentBackground?: boolean
+  printTemplate?: PrintTemplateSpec | null
+  enableSoftProof?: boolean
 }

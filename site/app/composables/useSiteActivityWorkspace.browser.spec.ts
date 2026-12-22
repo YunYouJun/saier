@@ -12,6 +12,9 @@ function documentState(id: string, active: boolean): PainterDocumentState {
     id,
     name: id,
     width: 1024,
+    dpi: 300,
+    transparentBackground: false,
+    printTemplate: null,
   }
 }
 

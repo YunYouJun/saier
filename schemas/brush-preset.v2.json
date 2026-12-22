@@ -120,13 +120,37 @@
     }
   },
   "$defs": {
+    "BrushSupportLink": {
+      "type": "object",
+      "required": ["platform", "url"],
+      "properties": {
+        "platform": {
+          "type": "string",
+          "enum": ["afdian", "kofi", "gumroad", "booth", "patreon", "github-sponsors", "website"]
+        },
+        "url": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 512
+        },
+        "label": {
+          "type": "string",
+          "maxLength": 64
+        }
+      }
+    },
     "BrushAuthor": {
       "type": "object",
       "required": ["name"],
       "properties": {
         "name": { "type": "string", "minLength": 1 },
         "handle": { "type": "string" },
-        "url": { "type": "string" }
+        "url": { "type": "string" },
+        "supportLinks": {
+          "type": "array",
+          "maxItems": 4,
+          "items": { "$ref": "#/$defs/BrushSupportLink" }
+        }
       }
     },
     "BrushRemixSource": {

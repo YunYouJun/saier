@@ -118,6 +118,9 @@ pub enum NativeMenuCommand {
     ResetRotation,
     ToggleGrid,
     TogglePerspectiveGuide,
+    TogglePrintTemplateGuides,
+    TogglePrintTemplateMask,
+    ClearPrintTemplate,
     SetRulerMode(RulerMode),
     SetDocumentColorGamut {
         gamut: ColorGamut,
@@ -314,6 +317,9 @@ pub struct NativeMenuSyncKey {
     rotation_nonzero: bool,
     show_grid: bool,
     perspective_active: bool,
+    has_print_template: bool,
+    print_guides_visible: bool,
+    print_mask_visible: bool,
     ruler_mode: RulerMode,
     document_gamut: ColorGamut,
     soft_proof: SoftProofConfig,
@@ -379,6 +385,9 @@ impl NativeMenuSyncKey {
             rotation_nonzero: vm.rotation_rad.abs() > 1e-4,
             show_grid: vm.show_grid,
             perspective_active: vm.perspective_overlay.enabled && vm.perspective_overlay.available,
+            has_print_template: vm.print_template.is_some(),
+            print_guides_visible: vm.print_template.as_ref().is_some_and(|t| t.visible),
+            print_mask_visible: vm.print_template.as_ref().is_some_and(|t| t.show_trim_mask),
             ruler_mode: vm.ruler_mode,
             document_gamut: vm.document_gamut,
             soft_proof: vm.soft_proof,
@@ -664,6 +673,11 @@ pub fn resolve_menu_command(
         NativeMenuCommand::ResetRotation => Some(StudioAction::ResetRotation),
         NativeMenuCommand::ToggleGrid => Some(StudioAction::ToggleGrid),
         NativeMenuCommand::TogglePerspectiveGuide => Some(StudioAction::TogglePerspectiveGuide),
+        NativeMenuCommand::TogglePrintTemplateGuides => {
+            Some(StudioAction::TogglePrintTemplateGuides)
+        }
+        NativeMenuCommand::TogglePrintTemplateMask => Some(StudioAction::TogglePrintTemplateMask),
+        NativeMenuCommand::ClearPrintTemplate => Some(StudioAction::SetPrintTemplate(None)),
         NativeMenuCommand::SetRulerMode(mode) => Some(StudioAction::SetRulerMode(mode)),
         NativeMenuCommand::SetDocumentColorGamut {
             gamut,
@@ -2160,6 +2174,37 @@ mod macos_impl {
             true,
             vm.perspective_overlay.enabled && vm.perspective_overlay.available,
         );
+        if let Some(tpl) = &vm.print_template {
+            let print_menu = b.add_submenu_to_parent(
+                view_menu,
+                loc.pick("制品模板参考线", "Print Template Guides"),
+            );
+            b.add_action_item(
+                print_menu,
+                loc.pick("显示参考线", "Show Print Guides"),
+                NativeMenuCommand::TogglePrintTemplateGuides,
+                None,
+                true,
+                tpl.visible,
+            );
+            b.add_action_item(
+                print_menu,
+                loc.pick("成品外围遮罩预览", "Trim Mask Preview"),
+                NativeMenuCommand::TogglePrintTemplateMask,
+                None,
+                true,
+                tpl.show_trim_mask,
+            );
+            b.add_separator(print_menu);
+            b.add_action_item(
+                print_menu,
+                loc.pick("清除制品模板", "Clear Print Template"),
+                NativeMenuCommand::ClearPrintTemplate,
+                None,
+                true,
+                false,
+            );
+        }
         let ruler_menu = b.add_submenu_to_parent(view_menu, loc.pick("辅助尺规", "Ruler Guide"));
         for (mode, label) in [
             (RulerMode::None, loc.pick("无尺规", "No Ruler")),

@@ -37,10 +37,28 @@ export type BrushPresetSource = 'builtin' | 'custom' | 'external' | 'mypaint' | 
 
 export type BrushLicense = 'CC0-1.0' | 'CC-BY-4.0' | 'CC-BY-SA-4.0' | 'CC-BY-NC-4.0' | 'MPL-2.0' | 'custom'
 
+export type BrushSupportPlatform
+  = | 'afdian'
+    | 'kofi'
+    | 'gumroad'
+    | 'booth'
+    | 'patreon'
+    | 'github-sponsors'
+    | 'website'
+
+export interface BrushSupportLink {
+  platform: BrushSupportPlatform
+  url: string
+  label?: string
+}
+
+export type BrushDistributionMode = 'free' | 'sample'
+
 export interface BrushAuthor {
   name: string
   handle?: string
   url?: string
+  supportLinks?: BrushSupportLink[]
 }
 
 export interface BrushRemixSource {
@@ -1206,7 +1224,12 @@ export function clonePreset(preset: BrushPreset): BrushPreset {
   return {
     ...preset,
     tags: preset.tags ? [...preset.tags] : undefined,
-    author: preset.author ? { ...preset.author } : undefined,
+    author: preset.author
+      ? {
+          ...preset.author,
+          ...(preset.author.supportLinks ? { supportLinks: preset.author.supportLinks.map(link => ({ ...link })) } : {}),
+        }
+      : undefined,
     remixedFrom: preset.remixedFrom ? { ...preset.remixedFrom } : undefined,
     capabilities: preset.capabilities ? [...preset.capabilities] : undefined,
     sizeCurve: clonePressureCurveConfig(preset.sizeCurve),

@@ -4,6 +4,7 @@ pub mod engine;
 pub mod media;
 pub mod pipeline;
 pub mod preview;
+pub mod print_mockup_3d;
 pub mod telemetry;
 pub mod tile_atlas;
 pub mod wet_mix;
@@ -21,6 +22,9 @@ pub use preview::{
     gpu_blend_mode_id, GpuFilterKind, GpuFilterPreviewSession, GpuFilterSpec, GpuLiquifyDab,
     GpuLiquifySession, GpuTransformPreviewSession, GpuTransformUniformData, PendingLiquifyTile,
     MAX_FILTER_PREVIEW_DIM,
+};
+pub use print_mockup_3d::{
+    PrintMockup3dFinish, PrintMockup3dParams, PrintMockup3dPreset, PrintMockup3dRenderer,
 };
 pub use telemetry::{FrameTelemetry, TelemetrySummary};
 pub use tile_atlas::{

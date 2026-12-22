@@ -287,18 +287,32 @@ const copy = computed(() => {
         },
         workflow: [
           {
+            kind: 'print',
+            eyebrow: 'PRINT & 3D MOCKUP',
+            title: '21 Print & Merch Templates',
+            desc: 'Round/heart badges, doujinshi spreads with live spine thickness, acrylic standees/keychains, polaroids & tickets — non-destructive guides, trim mask, CMYK proof & Blender 3D mockups.',
+            linkText: 'See Features →',
+            linkHref: '/en/guide/features',
+          },
+          {
+            kind: 'migrate',
+            eyebrow: 'ZERO FRICTION',
             title: 'Familiar Feel on Day One',
             desc: 'Instant switch between Saier, SAI2, CSP, and Photoshop keymaps — plus .saierbrush, .myb, .abr & layered PSD round-trips.',
             linkText: 'Desktop Guide →',
             linkHref: '/en/guide/studio-guide',
           },
           {
+            kind: 'autosave',
+            eyebrow: 'CONTENT-ADDRESSED',
             title: 'Crash-Proof .saier Autosave',
             desc: 'Content-addressed 256×256 SQLite WAL + zstd incremental saves with 60s background recovery and zero hot-path frame drops.',
             linkText: 'Native Architecture →',
             linkHref: '/design/native-engine',
           },
           {
+            kind: 'compare',
+            eyebrow: 'BENCHMARK',
             title: 'Compare with Mainstream Apps',
             desc: 'Honest architectural trade-offs vs. SAI2, CSP, Photoshop, Krita & Procreate — footprint, memory, native macOS UI & MCP.',
             linkText: 'Read Comparison →',
@@ -316,7 +330,7 @@ const copy = computed(() => {
           name: 'Saier Studio',
           engine: 'Rust + wgpu · Metal / Vulkan / DX12',
           desc: 'Built for serious illustration sessions, hardware tablet latency, 60s SQLite recovery, native 22-tool MCP, 0.25px trajectory video export & Blender 5.2 live sync.',
-          chips: ['macOS arm64', 'Windows x64', 'Linux CLI'],
+          chips: ['macOS arm64', 'Windows x64', 'Linux CLI', 'Print Templates'],
           pipeline: 'SwiftUI / WinUI 3  →  16-bit wgpu Compute  →  SQLite .saier',
           cta: 'Download Studio',
           href: '/en/guide/download',
@@ -326,7 +340,7 @@ const copy = computed(() => {
           name: 'Saier Web & saier npm SDK',
           engine: 'TypeScript + PixiJS v8 + @saier/core',
           desc: 'A separate browser-native engine crafted for zero-install sketching, cloud rooms, Quick Watermark Workbench, and embedding painting canvases into web apps.',
-          chips: ['PixiJS v8', '@saier/core', 'Cloud Rooms', 'Watermark Lab'],
+          chips: ['PixiJS v8', '@saier/core', 'Print Templates', 'Cloud Rooms', 'Watermark Lab'],
           copyCmd: 'pnpm add saier',
           copyLabel: 'Copy',
           copiedLabel: 'Copied',
@@ -436,18 +450,32 @@ const copy = computed(() => {
       },
       workflow: [
         {
+          kind: 'print',
+          eyebrow: 'PRINT & 3D MOCKUP',
+          title: '21 种同人 / 商稿制品模板 + 3D 样机',
+          desc: '覆盖圆/心/方吧唧、本子内页与可调书脊封面、亚克力立牌/挂件、明信片/色纸/拍立得/票根，联动非破坏性参考线、CMYK 软打样与 Blender 3D 实物渲染。',
+          linkText: '查看特色功能 →',
+          linkHref: '/guide/features',
+        },
+        {
+          kind: 'migrate',
+          eyebrow: 'ZERO FRICTION',
           title: '老画师零门槛迁徙',
           desc: '内置 Saier / SAI2 / CSP / Photoshop 四套快捷键预设，兼容 .saierbrush、.myb、.abr 笔刷及多图层 PSD 往返。',
           linkText: '桌面端指南 →',
           linkHref: '/guide/studio-guide',
         },
         {
+          kind: 'autosave',
+          eyebrow: 'CONTENT-ADDRESSED',
           title: '内容寻址防丢 .saier 工程',
           desc: '256×256 SQLite WAL + zstd 增量存盘与 60 秒后台自动恢复，热路径 240Hz 零卡顿。',
           linkText: '原生架构设计 →',
           linkHref: '/design/native-engine',
         },
         {
+          kind: 'compare',
+          eyebrow: 'BENCHMARK',
           title: '对比主流绘画软件',
           desc: '坦诚对照 SAI2、CSP、Photoshop、Krita 与 Procreate 在跨平台、体积、内存占用与 AI 协绘上的取舍。',
           linkText: '查看全景对比 →',
@@ -465,7 +493,7 @@ const copy = computed(() => {
         name: 'Saier Studio 原生客户端',
         engine: 'Rust + wgpu · Metal / Vulkan / DX12',
         desc: '专为专业插画长会话打造：原生硬件数位板压感、60s SQLite 自动保存、22 工具 MCP、0.25px 轨迹纯净视频导出与 Blender 5.2 实时桥接。',
-        chips: ['macOS arm64', 'Windows x64', 'Linux CLI'],
+        chips: ['macOS arm64', 'Windows x64', 'Linux CLI', '制品模板'],
         pipeline: 'SwiftUI / WinUI 3  →  16-bit wgpu Compute  →  SQLite .saier',
         cta: '下载 Saier Studio',
         href: '/guide/download',
@@ -475,7 +503,7 @@ const copy = computed(() => {
         name: 'Saier Web 工作台与 saier npm SDK',
         engine: 'TypeScript + PixiJS v8 + @saier/core',
         desc: '独立轻量化浏览器绘画运行时：面向零安装在线尝鲜、云端共享房间、快速水印工作台，并可作为开源 npm SDK 嵌入任意前端项目。',
-        chips: ['PixiJS v8', '@saier/core', '云端共享房间', '快速水印台'],
+        chips: ['PixiJS v8', '@saier/core', '制品模板', '云端共享房间', '快速水印台'],
         copyCmd: 'pnpm add saier',
         copyLabel: '复制',
         copiedLabel: '已复制',
@@ -1372,14 +1400,130 @@ onBeforeUnmount(() => {
             </p>
           </article>
 
-          <!-- Card 5: Pro Workflow Strip -->
-          <article class="saier-lp__card saier-lp__card--span12 saier-lp__workflow-strip">
-            <div v-for="item in copy.bento.workflow" :key="item.title" class="saier-lp__workflow-cell">
-              <h4>{{ item.title }}</h4>
-              <p>{{ item.desc }}</p>
-              <a :href="item.linkHref">{{ item.linkText }}</a>
-            </div>
-          </article>
+          <!-- Card 5: 2x2 Animated Workflow Bento Grid -->
+          <div class="saier-lp__workflow-grid saier-lp__card--span12">
+            <article
+              v-for="item in copy.bento.workflow"
+              :key="item.title"
+              class="saier-lp__card saier-lp__workflow-card"
+            >
+              <!-- Animated Micro-Stage -->
+              <div class="saier-wf-stage" :class="`is-${item.kind}`" aria-hidden="true">
+                <!-- 1. Print Templates -> 3D Mockup -->
+                <template v-if="item.kind === 'print'">
+                  <div class="saier-wf-print">
+                    <div class="saier-wf-print__flat">
+                      <span class="saier-wf-print__bleed" />
+                      <span class="saier-wf-print__trim" />
+                      <span class="saier-wf-print__safe" />
+                      <span class="saier-wf-print__dot" />
+                    </div>
+                    <span class="saier-wf-print__arrow">
+                      <svg viewBox="0 0 28 16" width="28" height="16" fill="none">
+                        <path d="M2 8h22m0 0l-5-5m5 5l-5 5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                    </span>
+                    <div class="saier-wf-print__mockup">
+                      <div class="saier-wf-print__badge3d">
+                        <span class="saier-wf-print__sheen" />
+                        <span class="saier-wf-print__label">SAIER</span>
+                      </div>
+                      <span class="saier-wf-print__dpi">350 DPI</span>
+                    </div>
+                  </div>
+                </template>
+
+                <!-- 2. Familiar Feel Keymap & Format Cycle -->
+                <template v-else-if="item.kind === 'migrate'">
+                  <div class="saier-wf-migrate">
+                    <div class="saier-wf-migrate__apps">
+                      <span class="saier-wf-pill saier-wf-cycle-1">Saier</span>
+                      <span class="saier-wf-pill saier-wf-cycle-2">SAI2</span>
+                      <span class="saier-wf-pill saier-wf-cycle-3">CSP</span>
+                      <span class="saier-wf-pill saier-wf-cycle-4">PS</span>
+                    </div>
+                    <div class="saier-wf-migrate__keys">
+                      <kbd class="saier-wf-kbd saier-wf-kbd-1">⌘Z</kbd>
+                      <kbd class="saier-wf-kbd saier-wf-kbd-2">B</kbd>
+                      <kbd class="saier-wf-kbd saier-wf-kbd-3">E</kbd>
+                      <kbd class="saier-wf-kbd saier-wf-kbd-4">H</kbd>
+                    </div>
+                    <div class="saier-wf-migrate__formats">
+                      <span class="saier-wf-fmt">.saierbrush</span>
+                      <span class="saier-wf-fmt">.myb</span>
+                      <span class="saier-wf-fmt">.abr</span>
+                      <span class="saier-wf-fmt">.psd</span>
+                    </div>
+                  </div>
+                </template>
+
+                <!-- 3. Sparse 256x256 Dirty Tiles Autosave -->
+                <template v-else-if="item.kind === 'autosave'">
+                  <div class="saier-wf-autosave">
+                    <div class="saier-wf-tiles">
+                      <span
+                        v-for="idx in 18"
+                        :key="idx"
+                        class="saier-wf-tile"
+                        :class="{
+                          'is-dirty': idx === 2 || idx === 3 || idx === 9 || idx === 10 || idx === 16,
+                          [`d-${idx}`]: idx === 2 || idx === 3 || idx === 9 || idx === 10 || idx === 16,
+                        }"
+                      />
+                      <svg class="saier-wf-stroke-svg" viewBox="0 0 198 99" fill="none">
+                        <path
+                          class="saier-wf-stroke-path"
+                          d="M36 18 C72 22, 86 52, 118 54 C136 56, 140 78, 162 84"
+                          stroke="#38bdf8"
+                          stroke-width="3.5"
+                          stroke-linecap="round"
+                        />
+                      </svg>
+                    </div>
+                    <div class="saier-wf-save-pill">
+                      <span class="saier-wf-pulse-dot" />
+                      <code>SQLite WAL · zstd · 60s</code>
+                    </div>
+                  </div>
+                </template>
+
+                <!-- 4. Footprint Comparison Bars -->
+                <template v-else>
+                  <div class="saier-wf-compare">
+                    <div class="saier-wf-bar-row">
+                      <div class="saier-wf-bar-meta">
+                        <span class="saier-wf-bar-name is-brand">Saier Studio</span>
+                        <span class="saier-wf-tags">
+                          <span class="saier-wf-tag">240Hz</span>
+                          <span class="saier-wf-tag">MCP</span>
+                          <code>~9.6 MB</code>
+                        </span>
+                      </div>
+                      <div class="saier-wf-track">
+                        <span class="saier-wf-fill is-brand" />
+                      </div>
+                    </div>
+                    <div class="saier-wf-bar-row">
+                      <div class="saier-wf-bar-meta">
+                        <span class="saier-wf-bar-name">{{ isEn ? 'Traditional Suites' : '主流重型绘画套件' }}</span>
+                        <code>~400 MB+</code>
+                      </div>
+                      <div class="saier-wf-track">
+                        <span class="saier-wf-fill is-muted" />
+                      </div>
+                    </div>
+                  </div>
+                </template>
+              </div>
+
+              <div class="saier-lp__workflow-body">
+                <span class="saier-lp__workflow-eyebrow">{{ item.eyebrow }}</span>
+                <h4>{{ item.title }}</h4>
+                <p>{{ item.desc }}</p>
+                <a :href="item.linkHref">{{ item.linkText }}</a>
+              </div>
+            </article>
+          </div>
         </div>
       </div>
     </section>
@@ -2260,35 +2404,474 @@ onBeforeUnmount(() => {
   cursor: grabbing;
 }
 
-/* Workflow Strip */
-.saier-lp__workflow-strip {
+/* Workflow 2x2 Animated Bento Grid */
+.saier-lp__workflow-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 24px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
 }
 
-.saier-lp__workflow-cell h4 {
+.saier-lp__workflow-card {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 20px;
+  transition: transform 0.25s ease, border-color 0.25s ease, box-shadow 0.25s ease;
+}
+
+.saier-lp__workflow-card:hover {
+  transform: translateY(-2px);
+  border-color: var(--saier-glass-border-strong);
+  box-shadow: 0 18px 36px -22px rgb(37 99 235 / 35%);
+}
+
+.saier-wf-stage {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 152px;
+  padding: 16px 20px;
+  border: 1px solid var(--saier-glass-border);
+  border-radius: 16px;
+  overflow: hidden;
+  background:
+    radial-gradient(240px circle at 20% 0%, rgb(56 189 248 / 12%), transparent 65%),
+    radial-gradient(220px circle at 85% 100%, rgb(99 102 241 / 12%), transparent 65%),
+    var(--vp-c-bg-alt);
+}
+
+.saier-lp__workflow-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+}
+
+.saier-lp__workflow-eyebrow {
+  display: inline-flex;
+  align-self: flex-start;
+  margin-bottom: 8px;
+  color: var(--vp-c-brand-1);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  font-family: var(--vp-font-family-mono);
+}
+
+.saier-lp__workflow-body h4 {
   margin: 0 0 6px;
-  font-size: 15.5px;
-  font-weight: 650;
+  font-size: 17px;
+  font-weight: 680;
+  letter-spacing: -0.015em;
 }
 
-.saier-lp__workflow-cell p {
-  margin: 0 0 10px;
+.saier-lp__workflow-body p {
+  margin: 0 0 12px;
+  flex: 1;
   color: var(--vp-c-text-2);
   font-size: 13.5px;
-  line-height: 1.55;
+  line-height: 1.58;
 }
 
-.saier-lp__workflow-cell a {
+.saier-lp__workflow-body a {
   color: var(--vp-c-brand-1);
   font-size: 13.5px;
   font-weight: 600;
   text-decoration: none;
 }
 
-.saier-lp__workflow-cell a:hover {
+.saier-lp__workflow-body a:hover {
   text-decoration: underline;
+}
+
+/* Stage 1: Print flat die-line -> glossy 3D badge */
+.saier-wf-print {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+}
+
+.saier-wf-print__flat {
+  position: relative;
+  width: 82px;
+  height: 82px;
+  border-radius: 10px;
+  background: var(--vp-c-bg);
+  border: 1px solid var(--saier-glass-border-strong);
+  box-shadow: 0 6px 14px -8px rgb(15 23 42 / 24%);
+}
+
+.saier-wf-print__bleed {
+  position: absolute;
+  inset: 7px;
+  border: 1.5px dashed #ef4444;
+  border-radius: 50%;
+  animation: wf-bleed-pulse 3.2s ease-in-out infinite;
+}
+
+.saier-wf-print__trim {
+  position: absolute;
+  inset: 14px;
+  border: 2px solid #06b6d4;
+  border-radius: 50%;
+}
+
+.saier-wf-print__safe {
+  position: absolute;
+  inset: 22px;
+  border: 1.25px dashed #22c55e;
+  border-radius: 50%;
+}
+
+.saier-wf-print__dot {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #6366f1;
+  transform: translate(-50%, -50%);
+}
+
+.saier-wf-print__arrow {
+  color: var(--vp-c-brand-1);
+  animation: wf-arrow-nudge 2.4s ease-in-out infinite;
+}
+
+.saier-wf-print__mockup {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.saier-wf-print__badge3d {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 84px;
+  height: 84px;
+  border-radius: 50%;
+  overflow: hidden;
+  background: linear-gradient(135deg, #06b6d4 0%, #6366f1 50%, #ec4899 100%);
+  box-shadow:
+    -6px 8px 0 rgb(148 163 184 / 45%),
+    -12px 16px 24px -8px rgb(15 23 42 / 38%),
+    inset 0 2px 6px rgb(255 255 255 / 55%);
+  transform: perspective(360px) rotateY(-18deg) rotateX(10deg);
+  animation: wf-badge-float 4.6s ease-in-out infinite;
+}
+
+.saier-wf-print__sheen {
+  position: absolute;
+  inset: -20px -40px;
+  background: linear-gradient(
+    115deg,
+    transparent 35%,
+    rgb(255 255 255 / 52%) 49%,
+    rgb(255 255 255 / 12%) 56%,
+    transparent 70%
+  );
+  animation: wf-sheen-sweep 3.4s ease-in-out infinite;
+}
+
+.saier-wf-print__label {
+  position: relative;
+  z-index: 1;
+  color: #fff;
+  font-size: 13px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-shadow: 0 2px 6px rgb(15 23 42 / 32%);
+}
+
+.saier-wf-print__dpi {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--vp-c-bg);
+  border: 1px solid var(--saier-glass-border-strong);
+  color: var(--vp-c-text-1);
+  font-size: 10px;
+  font-weight: 700;
+  font-family: var(--vp-font-family-mono);
+}
+
+/* Stage 2: Keymaps & Formats */
+.saier-wf-migrate {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 11px;
+  width: 100%;
+}
+
+.saier-wf-migrate__apps,
+.saier-wf-migrate__keys,
+.saier-wf-migrate__formats {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.saier-wf-pill {
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--saier-glass-border-strong);
+  background: var(--vp-c-bg);
+  color: var(--vp-c-text-2);
+  font-size: 11.5px;
+  font-weight: 650;
+}
+
+.saier-wf-cycle-1 { animation: wf-cycle-pill 6s ease-in-out infinite 0s; }
+.saier-wf-cycle-2 { animation: wf-cycle-pill 6s ease-in-out infinite 1.5s; }
+.saier-wf-cycle-3 { animation: wf-cycle-pill 6s ease-in-out infinite 3s; }
+.saier-wf-cycle-4 { animation: wf-cycle-pill 6s ease-in-out infinite 4.5s; }
+
+.saier-wf-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 34px;
+  height: 28px;
+  padding: 0 7px;
+  border-radius: 7px;
+  border: 1px solid var(--saier-glass-border-strong);
+  border-bottom-width: 2.5px;
+  background: var(--vp-c-bg);
+  color: var(--vp-c-text-1);
+  font-size: 11.5px;
+  font-weight: 700;
+  font-family: var(--vp-font-family-mono);
+  box-shadow: 0 3px 8px -4px rgb(15 23 42 / 25%);
+}
+
+.saier-wf-kbd-1 { animation: wf-kbd-tap 6s ease-in-out infinite 0.1s; }
+.saier-wf-kbd-2 { animation: wf-kbd-tap 6s ease-in-out infinite 1.6s; }
+.saier-wf-kbd-3 { animation: wf-kbd-tap 6s ease-in-out infinite 3.1s; }
+.saier-wf-kbd-4 { animation: wf-kbd-tap 6s ease-in-out infinite 4.6s; }
+
+.saier-wf-fmt {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgb(37 99 235 / 10%);
+  color: var(--vp-c-brand-1);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-family: var(--vp-font-family-mono);
+}
+
+/* Stage 3: Sparse 6x3 256x256 tile grid */
+.saier-wf-autosave {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.saier-wf-tiles {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(6, 28px);
+  grid-template-rows: repeat(3, 28px);
+  gap: 4px;
+}
+
+.saier-wf-tile {
+  border-radius: 5px;
+  border: 1px solid var(--saier-glass-border-strong);
+  background: var(--vp-c-bg);
+  opacity: 0.72;
+}
+
+.saier-wf-tile.is-dirty {
+  opacity: 1;
+  border-color: #0ea5e9;
+  background: rgb(14 165 233 / 18%);
+  animation: wf-tile-flash 4s ease-in-out infinite;
+}
+
+.saier-wf-tile.d-2 { animation-delay: 0.1s; }
+.saier-wf-tile.d-3 { animation-delay: 0.3s; }
+.saier-wf-tile.d-9 { animation-delay: 0.65s; }
+.saier-wf-tile.d-10 { animation-delay: 0.85s; }
+.saier-wf-tile.d-16 { animation-delay: 1.15s; }
+
+.saier-wf-stroke-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.saier-wf-stroke-path {
+  stroke-dasharray: 185;
+  stroke-dashoffset: 185;
+  animation: wf-stroke-draw 4s ease-in-out infinite;
+}
+
+.saier-wf-save-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--saier-glass-border-strong);
+  background: var(--vp-c-bg);
+  font-size: 10.5px;
+  color: var(--vp-c-text-1);
+}
+
+.saier-wf-pulse-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #22c55e;
+  box-shadow: 0 0 0 0 rgb(34 197 94 / 60%);
+  animation: wf-pulse-green 2s ease-out infinite;
+}
+
+/* Stage 4: Footprint comparison bars */
+.saier-wf-compare {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: 100%;
+  max-width: 390px;
+}
+
+.saier-wf-bar-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.saier-wf-bar-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--vp-c-text-2);
+}
+
+.saier-wf-bar-name.is-brand {
+  color: var(--vp-c-text-1);
+  font-weight: 700;
+}
+
+.saier-wf-tags {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.saier-wf-tag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgb(37 99 235 / 14%);
+  color: var(--vp-c-brand-1);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.saier-wf-track {
+  position: relative;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--vp-c-bg);
+  border: 1px solid var(--saier-glass-border);
+  overflow: hidden;
+}
+
+.saier-wf-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+}
+
+.saier-wf-fill.is-brand {
+  width: 16%;
+  min-width: 44px;
+  background: linear-gradient(90deg, #06b6d4, #2563eb, #6366f1);
+  box-shadow: 0 0 14px rgb(37 99 235 / 45%);
+  animation: wf-bar-pulse 3.2s ease-in-out infinite;
+}
+
+.saier-wf-fill.is-muted {
+  width: 92%;
+  background: linear-gradient(90deg, rgb(100 116 139 / 34%), rgb(100 116 139 / 56%));
+}
+
+@keyframes wf-bleed-pulse {
+  0%, 100% { opacity: 0.65; transform: scale(1); }
+  50% { opacity: 1; transform: scale(1.04); }
+}
+
+@keyframes wf-arrow-nudge {
+  0%, 100% { transform: translateX(0); opacity: 0.7; }
+  50% { transform: translateX(4px); opacity: 1; }
+}
+
+@keyframes wf-badge-float {
+  0%, 100% { transform: perspective(360px) rotateY(-20deg) rotateX(10deg) translateY(0); }
+  50% { transform: perspective(360px) rotateY(14deg) rotateX(-6deg) translateY(-4px); }
+}
+
+@keyframes wf-sheen-sweep {
+  0%, 20% { transform: translateX(-110%); }
+  55%, 100% { transform: translateX(130%); }
+}
+
+@keyframes wf-cycle-pill {
+  0%, 20% {
+    background: var(--vp-c-brand-1);
+    border-color: var(--vp-c-brand-1);
+    color: #fff;
+    transform: translateY(-2px);
+    box-shadow: 0 6px 14px -6px rgb(37 99 235 / 55%);
+  }
+  26%, 100% {
+    background: var(--vp-c-bg);
+    border-color: var(--saier-glass-border-strong);
+    color: var(--vp-c-text-2);
+    transform: translateY(0);
+    box-shadow: none;
+  }
+}
+
+@keyframes wf-kbd-tap {
+  0%, 12%, 22%, 100% { transform: translateY(0); border-bottom-width: 2.5px; }
+  16% { transform: translateY(2px); border-bottom-width: 1px; color: var(--vp-c-brand-1); }
+}
+
+@keyframes wf-tile-flash {
+  0%, 15% { background: var(--vp-c-bg); border-color: var(--saier-glass-border-strong); }
+  35%, 72% { background: rgb(14 165 233 / 28%); border-color: #0ea5e9; box-shadow: 0 0 10px rgb(14 165 233 / 35%); }
+  90%, 100% { background: rgb(34 197 94 / 20%); border-color: #22c55e; }
+}
+
+@keyframes wf-stroke-draw {
+  0% { stroke-dashoffset: 185; opacity: 0.4; }
+  45%, 78% { stroke-dashoffset: 0; opacity: 1; }
+  100% { stroke-dashoffset: 0; opacity: 0; }
+}
+
+@keyframes wf-pulse-green {
+  0% { box-shadow: 0 0 0 0 rgb(34 197 94 / 65%); }
+  70% { box-shadow: 0 0 0 6px rgb(34 197 94 / 0%); }
+  100% { box-shadow: 0 0 0 0 rgb(34 197 94 / 0%); }
+}
+
+@keyframes wf-bar-pulse {
+  0%, 100% { filter: brightness(1); }
+  50% { filter: brightness(1.18); }
 }
 
 /* 4. Two Clear Tracks */
@@ -2531,8 +3114,17 @@ onBeforeUnmount(() => {
   .saier-lp__mac-window,
   .saier-lp__spec-cell,
   .saier-lp__card,
-  .saier-lp__track-card {
+  .saier-lp__track-card,
+  .saier-lp__workflow-card {
     transition: none !important;
+  }
+
+  .saier-wf-stage * {
+    animation: none !important;
+  }
+
+  .saier-wf-stroke-path {
+    stroke-dashoffset: 0 !important;
   }
 }
 
@@ -2550,14 +3142,20 @@ onBeforeUnmount(() => {
     border-top: 1px solid var(--saier-glass-border);
   }
 
-  .saier-lp__workflow-strip {
-    grid-template-columns: 1fr;
+  .saier-lp__workflow-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .saier-lp__card--span7,
   .saier-lp__card--span5,
   .saier-lp__card--span6 {
     grid-column: span 12;
+  }
+}
+
+@media (max-width: 640px) {
+  .saier-lp__workflow-grid {
+    grid-template-columns: 1fr;
   }
 }
 

@@ -14,7 +14,14 @@ import os
 import sys
 from typing import Any
 
-VALID_TEMPLATES = ("folded_card", "double_sided_card", "acrylic_stand")
+VALID_TEMPLATES = (
+    "folded_card",
+    "double_sided_card",
+    "acrylic_stand",
+    "round_badge",
+    "heart_badge",
+    "book_cover",
+)
 VALID_OUTPUT_MODES = ("turntable_mp4", "preview_png", "usdz_3d", "open_blender")
 VALID_FOIL_FINISHES = ("gold", "silver", "rose_gold", "holographic")
 VALID_PAPER_STOCKS = ("matte_art", "textured_cotton", "glossy_coated")
@@ -332,6 +339,330 @@ def build_sheet_mesh_data(
     }
 
 
+def _heart_outline_point(theta: float) -> tuple[float, float]:
+    """Parametric smooth heart contour point (unnormalized)."""
+    s = math.sin(theta)
+    x = 16.0 * (s * s * s)
+    y = (
+        13.0 * math.cos(theta)
+        - 5.0 * math.cos(2.0 * theta)
+        - 2.0 * math.cos(3.0 * theta)
+        - math.cos(4.0 * theta)
+    )
+    return (x, y)
+
+
+def build_round_badge_mesh_data(
+    segments: int = 48,
+    rings: int = 10,
+    dome_height: float = 0.075,
+    rim_depth: float = 0.045,
+    radius: float = 0.5,
+) -> dict[str, Any]:
+    """Builds vertices, faces, material indices, and UVs for a round tinplate badge.
+
+    Material slots:
+      - ``0``: Domed front artwork (circular UV centered at ``(0.5, 0.5)``)
+      - ``1``: Brushed tinplate back shell
+      - ``2``: Wrapped metallic rim wall
+    """
+    seg = max(16, int(segments))
+    rng = max(3, int(rings))
+    r_outer = max(0.1, float(radius))
+    dome = max(0.01, float(dome_height))
+    depth = max(0.01, float(rim_depth))
+
+    verts: list[tuple[float, float, float]] = [(0.0, 0.0, dome)]
+    ring_uvs: list[tuple[float, float]] = [(0.5, 0.5)]
+
+    # Front dome concentric rings (ring 1..rng)
+    for r_idx in range(1, rng + 1):
+        t = r_idx / rng
+        rad = r_outer * t
+        # Smooth spherical cap dome tapering smoothly at the rolled rim.
+        z = dome * math.cos(t * math.pi * 0.5)
+        for s_idx in range(seg):
+            theta = (2.0 * math.pi * s_idx) / seg
+            x = rad * math.cos(theta)
+            y = rad * math.sin(theta)
+            verts.append((x, y, z))
+            ring_uvs.append((0.5 + x / (2.0 * r_outer), 0.5 + y / (2.0 * r_outer)))
+
+    # Rolled outer back rim lip ring
+    rim_back_start = len(verts)
+    for s_idx in range(seg):
+        theta = (2.0 * math.pi * s_idx) / seg
+        x = r_outer * 0.96 * math.cos(theta)
+        y = r_outer * 0.96 * math.sin(theta)
+        verts.append((x, y, -depth))
+        ring_uvs.append((s_idx / seg, 0.0))
+
+    # Recessed back shell ring & center
+    back_inner_start = len(verts)
+    for s_idx in range(seg):
+        theta = (2.0 * math.pi * s_idx) / seg
+        x = r_outer * 0.88 * math.cos(theta)
+        y = r_outer * 0.88 * math.sin(theta)
+        verts.append((x, y, -depth + 0.006))
+        ring_uvs.append((0.5 + x / (2.0 * r_outer), 0.5 + y / (2.0 * r_outer)))
+    back_center_idx = len(verts)
+    verts.append((0.0, 0.0, -depth + 0.006))
+    ring_uvs.append((0.5, 0.5))
+
+    faces: list[tuple[int, ...]] = []
+    mat_indices: list[int] = []
+    uvs: list[tuple[float, float]] = []
+
+    def _push(poly: tuple[int, ...], mat_idx: int, poly_uvs: list[tuple[float, float]]) -> None:
+        faces.append(poly)
+        mat_indices.append(mat_idx)
+        uvs.extend(poly_uvs)
+
+    # Center fan on front dome
+    for s_idx in range(seg):
+        n_idx = (s_idx + 1) % seg
+        a = 1 + s_idx
+        b = 1 + n_idx
+        _push((0, a, b), 0, [ring_uvs[0], ring_uvs[a], ring_uvs[b]])
+
+    # Outer front dome quads
+    for r_idx in range(1, rng):
+        r0 = 1 + (r_idx - 1) * seg
+        r1 = 1 + r_idx * seg
+        for s_idx in range(seg):
+            n_idx = (s_idx + 1) % seg
+            a, b, c, d = r0 + s_idx, r1 + s_idx, r1 + n_idx, r0 + n_idx
+            _push((a, b, c, d), 0, [ring_uvs[a], ring_uvs[b], ring_uvs[c], ring_uvs[d]])
+
+    # Wrapped metallic rim wall from front outer ring to back rim ring
+    front_outer = 1 + (rng - 1) * seg
+    for s_idx in range(seg):
+        n_idx = (s_idx + 1) % seg
+        fa, fb = front_outer + s_idx, front_outer + n_idx
+        ba, bb = rim_back_start + s_idx, rim_back_start + n_idx
+        u0 = s_idx / seg
+        u1 = (s_idx + 1) / seg
+        _push((fa, ba, bb, fb), 2, [(u0, 1.0), (u0, 0.0), (u1, 0.0), (u1, 1.0)])
+
+    # Rim lip bevel to recessed metal back
+    for s_idx in range(seg):
+        n_idx = (s_idx + 1) % seg
+        oa, ob = rim_back_start + s_idx, rim_back_start + n_idx
+        ia, ib = back_inner_start + s_idx, back_inner_start + n_idx
+        _push((oa, ia, ib, ob), 2, [ring_uvs[oa], ring_uvs[ia], ring_uvs[ib], ring_uvs[ob]])
+
+    # Flat brushed metal back shell (winding clockwise for -Z normal)
+    for s_idx in range(seg):
+        n_idx = (s_idx + 1) % seg
+        ia, ib = back_inner_start + s_idx, back_inner_start + n_idx
+        _push(
+            (back_center_idx, ib, ia),
+            1,
+            [ring_uvs[back_center_idx], ring_uvs[ib], ring_uvs[ia]],
+        )
+
+    diameter = r_outer * 2.0
+    return {
+        "vertices": verts,
+        "faces": faces,
+        "material_indices": mat_indices,
+        "uvs": uvs,
+        "width": diameter,
+        "height": diameter,
+    }
+
+
+def build_heart_badge_mesh_data(
+    segments: int = 72,
+    rings: int = 8,
+    dome_height: float = 0.065,
+    rim_depth: float = 0.045,
+) -> dict[str, Any]:
+    """Builds vertices, faces, material indices, and UVs for a heart-shaped badge.
+
+    Material slots:
+      - ``0``: Domed front artwork
+      - ``1``: Brushed tinplate back shell
+      - ``2``: Extruded metallic rim wall
+    """
+    seg = max(24, int(segments))
+    rng = max(3, int(rings))
+    dome = max(0.01, float(dome_height))
+    depth = max(0.01, float(rim_depth))
+
+    raw_pts = [_heart_outline_point((2.0 * math.pi * i) / seg) for i in range(seg)]
+    xs = [p[0] for p in raw_pts]
+    ys = [p[1] for p in raw_pts]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    span_x = max(1e-6, max_x - min_x)
+    span_y = max(1e-6, max_y - min_y)
+    # Normalize height to 1.0 unit preserving authentic heart proportions (~57x52mm).
+    scale = 1.0 / span_y
+    cx = (min_x + max_x) * 0.5
+    cy = (min_y + max_y) * 0.5
+    outline = [((x - cx) * scale, (y - cy) * scale) for x, y in raw_pts]
+    width = span_x * scale
+    height = 1.0
+
+    # Ensure counter-clockwise orientation so front normals point +Z.
+    signed_area = 0.5 * sum(
+        outline[i][0] * outline[(i + 1) % seg][1]
+        - outline[(i + 1) % seg][0] * outline[i][1]
+        for i in range(seg)
+    )
+    if signed_area < 0.0:
+        outline.reverse()
+
+    def _uv(x: float, y: float) -> tuple[float, float]:
+        return (0.5 + x / max(1e-6, width), 0.5 + y / max(1e-6, height))
+
+    verts: list[tuple[float, float, float]] = [(0.0, 0.0, dome)]
+    vert_uvs: list[tuple[float, float]] = [_uv(0.0, 0.0)]
+
+    for r_idx in range(1, rng + 1):
+        t = r_idx / rng
+        z = dome * math.cos(t * math.pi * 0.5)
+        for ox, oy in outline:
+            x = ox * t
+            y = oy * t
+            verts.append((x, y, z))
+            vert_uvs.append(_uv(x, y))
+
+    rim_back_start = len(verts)
+    for ox, oy in outline:
+        verts.append((ox * 0.985, oy * 0.985, -depth))
+        vert_uvs.append(_uv(ox, oy))
+
+    back_center_idx = len(verts)
+    verts.append((0.0, 0.0, -depth))
+    vert_uvs.append((0.5, 0.5))
+
+    faces: list[tuple[int, ...]] = []
+    mat_indices: list[int] = []
+    uvs: list[tuple[float, float]] = []
+
+    def _push(poly: tuple[int, ...], mat_idx: int, poly_uvs: list[tuple[float, float]]) -> None:
+        faces.append(poly)
+        mat_indices.append(mat_idx)
+        uvs.extend(poly_uvs)
+
+    # Center fan on front face
+    for s_idx in range(seg):
+        n_idx = (s_idx + 1) % seg
+        a = 1 + s_idx
+        b = 1 + n_idx
+        _push((0, a, b), 0, [vert_uvs[0], vert_uvs[a], vert_uvs[b]])
+
+    # Concentric dome rings
+    for r_idx in range(1, rng):
+        r0 = 1 + (r_idx - 1) * seg
+        r1 = 1 + r_idx * seg
+        for s_idx in range(seg):
+            n_idx = (s_idx + 1) % seg
+            a, b, c, d = r0 + s_idx, r1 + s_idx, r1 + n_idx, r0 + n_idx
+            _push((a, b, c, d), 0, [vert_uvs[a], vert_uvs[b], vert_uvs[c], vert_uvs[d]])
+
+    # Extruded metal rim wall
+    front_outer = 1 + (rng - 1) * seg
+    for s_idx in range(seg):
+        n_idx = (s_idx + 1) % seg
+        fa, fb = front_outer + s_idx, front_outer + n_idx
+        ba, bb = rim_back_start + s_idx, rim_back_start + n_idx
+        u0 = s_idx / seg
+        u1 = (s_idx + 1) / seg
+        _push((fa, ba, bb, fb), 2, [(u0, 1.0), (u0, 0.0), (u1, 0.0), (u1, 1.0)])
+
+    # Flat metal back shell (clockwise for -Z normal)
+    for s_idx in range(seg):
+        n_idx = (s_idx + 1) % seg
+        ba, bb = rim_back_start + s_idx, rim_back_start + n_idx
+        _push((back_center_idx, bb, ba), 1, [vert_uvs[back_center_idx], vert_uvs[bb], vert_uvs[ba]])
+
+    return {
+        "vertices": verts,
+        "faces": faces,
+        "material_indices": mat_indices,
+        "uvs": uvs,
+        "width": width,
+        "height": height,
+    }
+
+
+def build_book_cover_mesh_data(
+    aspect_ratio: float = 1.45,
+    spine_ratio: float = 0.055,
+    card_height: float = 1.0,
+    spine_segments: int = 8,
+) -> dict[str, Any]:
+    """Builds a wrapped book cover spread mesh (back + curved spine + front).
+
+    The input artwork texture is treated as a full horizontal spread:
+      ``[ back cover | spine | front cover ]`` mapped continuously in ``u = 0..1``
+      on material slot ``0``. Material slot ``1`` is used for subtle inner edge
+      caps.
+    """
+    ar = _clamp_float(aspect_ratio, 1.45, 0.8, 3.0)
+    sp_ratio = _clamp_float(spine_ratio, 0.055, 0.015, 0.25)
+    cover_h = max(0.2, float(card_height))
+    spread_w = cover_h * ar
+    spine_t = max(0.025, spread_w * sp_ratio)
+    cover_w = max(0.25, (spread_w - spine_t) * 0.5)
+    half_h = cover_h * 0.5
+    half_w = cover_w * 0.5
+    half_t = spine_t * 0.5
+    sp_seg = max(3, int(spine_segments))
+
+    back_u_end = cover_w / max(1e-6, spread_w)
+    front_u_start = (cover_w + spine_t) / max(1e-6, spread_w)
+
+    # Cross-section path along the cover wrap: back right edge -> spine -> front right edge.
+    section: list[tuple[float, float, float]] = []
+    # Back cover (from +half_w at u=0 to -half_w at u=back_u_end, facing -Z)
+    section.append((half_w, -half_t, 0.0))
+    section.append((-half_w, -half_t, back_u_end))
+    # Curved spine along x = -half_w (bulges slightly toward -X)
+    bulge = min(0.012, spine_t * 0.16)
+    for j in range(1, sp_seg):
+        t = j / sp_seg
+        z = -half_t + spine_t * t
+        x = -half_w - bulge * math.sin(t * math.pi)
+        u = back_u_end + (front_u_start - back_u_end) * t
+        section.append((x, z, u))
+    # Front cover (from -half_w at u=front_u_start to +half_w at u=1, facing +Z)
+    section.append((-half_w, half_t, front_u_start))
+    section.append((half_w, half_t, 1.0))
+
+    n = len(section)
+    verts: list[tuple[float, float, float]] = []
+    for y in (-half_h, half_h):
+        for x, z, _u in section:
+            verts.append((x, y, z))
+
+    faces: list[tuple[int, ...]] = []
+    mat_indices: list[int] = []
+    uvs: list[tuple[float, float]] = []
+
+    for i in range(n - 1):
+        u0 = section[i][2]
+        u1 = section[i + 1][2]
+        b0, b1 = i, i + 1
+        t0, t1 = n + i, n + i + 1
+        faces.append((b0, b1, t1, t0))
+        mat_indices.append(0)
+        uvs.extend([(u0, 0.0), (u1, 0.0), (u1, 1.0), (u0, 1.0)])
+
+    return {
+        "vertices": verts,
+        "faces": faces,
+        "material_indices": mat_indices,
+        "uvs": uvs,
+        "width": cover_w,
+        "height": cover_h,
+        "spine_thickness": spine_t,
+    }
+
+
 def _hero_frame(config: dict[str, Any], total_frames: int) -> int:
     has_back_foil = bool(config.get("back_foil_mask"))
     has_front_foil = bool(config.get("front_foil_mask"))
@@ -555,6 +886,141 @@ def _build_acrylic_material(bpy: Any) -> Any:
     return mat
 
 
+def _build_tinplate_metal_material(bpy: Any) -> Any:
+    mat = bpy.data.materials.new(name="SaierTinplateMetal")
+    mat.use_nodes = True
+    bsdf = mat.node_tree.nodes.get("Principled BSDF")
+    if bsdf is not None:
+        _set_input_if_present(bsdf, ("Base Color",), (0.83, 0.85, 0.89, 1.0))
+        _set_input_if_present(bsdf, ("Metallic",), 0.95)
+        _set_input_if_present(bsdf, ("Anisotropic IOR Level", "Anisotropic"), 0.48)
+        _set_input_if_present(bsdf, ("Coat Weight", "Clearcoat"), 0.18)
+        _set_input_if_present(bsdf, ("Coat Roughness", "Clearcoat Roughness"), 0.085)
+
+        # Generated coordinates keep the rolled edge and unwrapped shell on
+        # the same brushing axis, even where the mesh has no artwork UVs.
+        nt = mat.node_tree
+        coord = nt.nodes.new("ShaderNodeTexCoord")
+        coord.location = (-1120, 0)
+        grain = nt.nodes.new("ShaderNodeVectorMath")
+        grain.location = (-910, 0)
+        grain.operation = "MULTIPLY"
+        grain.inputs[1].default_value = (0.045, 1.0, 0.16)
+        nt.links.new(coord.outputs["Generated"], grain.inputs[0])
+        noise = nt.nodes.new("ShaderNodeTexNoise")
+        noise.location = (-700, 0)
+        noise.inputs["Scale"].default_value = 420.0
+        noise.inputs["Detail"].default_value = 2.0
+        nt.links.new(grain.outputs[0], noise.inputs["Vector"])
+        rough = nt.nodes.new("ShaderNodeMapRange")
+        rough.location = (-430, 180)
+        rough.inputs["To Min"].default_value = 0.15
+        rough.inputs["To Max"].default_value = 0.32
+        nt.links.new(noise.outputs["Fac"], rough.inputs["Value"])
+        nt.links.new(rough.outputs[0], bsdf.inputs["Roughness"])
+        bump = nt.nodes.new("ShaderNodeBump")
+        bump.location = (-420, -140)
+        bump.inputs["Strength"].default_value = 0.12
+        bump.inputs["Distance"].default_value = 0.000035
+        nt.links.new(noise.outputs["Fac"], bump.inputs["Height"])
+        nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+    return mat
+
+
+def _build_badge_face_material(bpy: Any, base_mat: Any) -> Any:
+    """Adds a crisp glossy film coat over artwork for tinplate badges."""
+    bsdf = base_mat.node_tree.nodes.get("Principled BSDF")
+    if bsdf is None:
+        for node in base_mat.node_tree.nodes:
+            if node.type == "BSDF_PRINCIPLED":
+                bsdf = node
+                break
+    if bsdf is not None:
+        _set_input_if_present(bsdf, ("Roughness",), 0.26)
+        _set_input_if_present(bsdf, ("Specular IOR Level", "Specular"), 0.38)
+        _set_input_if_present(bsdf, ("Coat Weight", "Clearcoat"), 0.96)
+        _set_input_if_present(bsdf, ("Coat IOR",), 1.52)
+        _set_input_if_present(bsdf, ("Coat Roughness", "Clearcoat Roughness"), 0.035)
+
+        # A shallow radial crown on the film alone preserves the ink bump
+        # and the existing foil and spot-UV socket links underneath.
+        coat_normal = _find_input(bsdf, ("Coat Normal", "Clearcoat Normal"))
+        if coat_normal is not None and not coat_normal.is_linked:
+            nt = base_mat.node_tree
+            coord = nt.nodes.new("ShaderNodeTexCoord")
+            coord.location = (-940, -810)
+            radial = nt.nodes.new("ShaderNodeVectorMath")
+            radial.location = (-660, -810)
+            radial.operation = "DISTANCE"
+            radial.inputs[1].default_value = (0.5, 0.5, 0.0)
+            nt.links.new(coord.outputs["UV"], radial.inputs[0])
+            crown = nt.nodes.new("ShaderNodeMath")
+            crown.location = (-400, -810)
+            crown.operation = "MULTIPLY"
+            for socket in crown.inputs[:2]:
+                nt.links.new(radial.outputs["Value"], socket)
+            bump = nt.nodes.new("ShaderNodeBump")
+            bump.location = (-120, -810)
+            bump.invert = True
+            bump.inputs["Strength"].default_value = 0.32
+            bump.inputs["Distance"].default_value = 0.001
+            nt.links.new(crown.outputs[0], bump.inputs["Height"])
+            nt.links.new(bump.outputs["Normal"], coat_normal)
+    return base_mat
+
+
+def _build_page_block_material(bpy: Any) -> Any:
+    mat = bpy.data.materials.new(name="SaierBookPages")
+    mat.use_nodes = True
+    nt = mat.node_tree
+    bsdf = nt.nodes.get("Principled BSDF")
+    if bsdf is not None:
+        _set_input_if_present(bsdf, ("Base Color",), (0.95, 0.93, 0.88, 1.0))
+        _set_input_if_present(bsdf, ("Roughness",), 0.88)
+        tc = nt.nodes.new("ShaderNodeTexCoord")
+        tc.location = (-520, -180)
+        wave = nt.nodes.new("ShaderNodeTexWave")
+        wave.location = (-300, -180)
+        wave.wave_type = "BANDS"
+        wave.bands_direction = "Z"
+        wave.inputs["Scale"].default_value = 95.0
+        wave.inputs["Distortion"].default_value = 0.6
+        nt.links.new(tc.outputs["Object"], wave.inputs["Vector"])
+        bump = nt.nodes.new("ShaderNodeBump")
+        bump.location = (-60, -180)
+        bump.inputs["Strength"].default_value = 0.14
+        bump.inputs["Distance"].default_value = 0.002
+        nt.links.new(wave.outputs["Fac"], bump.inputs["Height"])
+        nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+    return mat
+
+
+def _create_mesh_object(
+    bpy: Any,
+    name: str,
+    data: dict[str, Any],
+    materials: list[Any],
+    smooth_slots: tuple[int, ...] = (0, 1, 2),
+) -> tuple[Any, float, float]:
+    mesh = bpy.data.meshes.new(name)
+    mesh.from_pydata(data["vertices"], [], data["faces"])
+    mesh.update()
+
+    uv_layer = mesh.uv_layers.new(name="UVMap")
+    uvs = data["uvs"]
+    for idx, poly in enumerate(mesh.polygons):
+        poly.material_index = data["material_indices"][idx]
+        poly.use_smooth = poly.material_index in smooth_slots
+        for loop_idx in poly.loop_indices:
+            uv_layer.data[loop_idx].uv = uvs[loop_idx]
+
+    obj = bpy.data.objects.new(name, mesh)
+    for mat in materials:
+        obj.data.materials.append(mat)
+    bpy.context.scene.collection.objects.link(obj)
+    return obj, float(data["width"]), float(data["height"])
+
+
 def _create_sheet_object(
     bpy: Any,
     name: str,
@@ -569,23 +1035,7 @@ def _create_sheet_object(
         thickness=thickness,
         card_height=1.0,
     )
-    mesh = bpy.data.meshes.new(name)
-    mesh.from_pydata(data["vertices"], [], data["faces"])
-    mesh.update()
-
-    uv_layer = mesh.uv_layers.new(name="UVMap")
-    uvs = data["uvs"]
-    for idx, poly in enumerate(mesh.polygons):
-        poly.material_index = data["material_indices"][idx]
-        poly.use_smooth = poly.material_index in (0, 1)
-        for loop_idx in poly.loop_indices:
-            uv_layer.data[loop_idx].uv = uvs[loop_idx]
-
-    obj = bpy.data.objects.new(name, mesh)
-    for mat in materials:
-        obj.data.materials.append(mat)
-    bpy.context.scene.collection.objects.link(obj)
-    return obj, float(data["width"]), float(data["height"])
+    return _create_mesh_object(bpy, name, data, materials, smooth_slots=(0, 1))
 
 
 def _build_mockup_geometry(
@@ -622,6 +1072,55 @@ def _build_mockup_geometry(
             materials=[front_mat, back_mat, edge_mat],
         )
         card.parent = rig
+        return rig, w, h
+
+    if template == "round_badge":
+        metal_mat = _build_tinplate_metal_material(bpy)
+        badge_front = _build_badge_face_material(bpy, front_mat)
+        badge_data = build_round_badge_mesh_data()
+        badge, w, h = _create_mesh_object(
+            bpy,
+            "SaierRoundBadge",
+            badge_data,
+            materials=[badge_front, metal_mat, metal_mat],
+            smooth_slots=(0, 2),
+        )
+        badge.parent = rig
+        return rig, w, h
+
+    if template == "heart_badge":
+        metal_mat = _build_tinplate_metal_material(bpy)
+        badge_front = _build_badge_face_material(bpy, front_mat)
+        badge_data = build_heart_badge_mesh_data()
+        badge, w, h = _create_mesh_object(
+            bpy,
+            "SaierHeartBadge",
+            badge_data,
+            materials=[badge_front, metal_mat, metal_mat],
+            smooth_slots=(0, 2),
+        )
+        badge.parent = rig
+        return rig, w, h
+
+    if template == "book_cover":
+        book_data = build_book_cover_mesh_data(aspect_ratio=max(1.15, ar))
+        cover, w, h = _create_mesh_object(
+            bpy,
+            "SaierBookCover",
+            book_data,
+            materials=[front_mat, edge_mat],
+            smooth_slots=(0,),
+        )
+        cover.parent = rig
+
+        spine_t = float(book_data["spine_thickness"])
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=(-0.004, 0.0, 0.0))
+        pages = bpy.context.active_object
+        pages.name = "SaierBookPages"
+        pages.scale = (max(0.1, w - 0.012), max(0.1, h - 0.016), max(0.016, spine_t - 0.008))
+        bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+        pages.data.materials.append(_build_page_block_material(bpy))
+        pages.parent = rig
         return rig, w, h
 
     # acrylic_stand: thick beveled clear acrylic block + laminated art planes

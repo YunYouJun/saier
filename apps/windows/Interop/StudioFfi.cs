@@ -494,6 +494,162 @@ internal static partial class StudioFfi
         return new BgraImageBuffer(dst, dstW, dstH);
     }
 
+    [LibraryImport(LibName)]
+    internal static partial nint saier_studio_print_templates_json();
+
+    [LibraryImport(LibName)]
+    internal static partial nint saier_studio_brush_marketplace_curated_json();
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial nint saier_studio_brush_marketplace_fetch_json(
+        string? bearerToken,
+        string? expectedUid);
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    internal static partial bool saier_studio_render_brush_package_preview_rgba(
+        string packageJson,
+        uint width,
+        uint height,
+        [MarshalAs(UnmanagedType.I1)] bool darkMode,
+        nint outBuf,
+        nuint bufLen);
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    internal static partial bool saier_studio_render_print_mockup_3d_rgba(
+        nint handle,
+        string preset,
+        string finish,
+        float yaw,
+        float pitch,
+        float spineMm,
+        [MarshalAs(UnmanagedType.I1)] bool softProof,
+        [MarshalAs(UnmanagedType.I1)] bool darkMode,
+        float timeSec,
+        uint width,
+        uint height,
+        nint outBuf,
+        nuint bufLen);
+
+    internal static string GetBrushMarketplaceCuratedJson()
+    {
+        nint ptr = saier_studio_brush_marketplace_curated_json();
+        if (ptr == 0) return "{\"entries\":[],\"offline\":true,\"needsLogin\":false}";
+        try
+        {
+            return Marshal.PtrToStringUTF8(ptr) ?? "{\"entries\":[],\"offline\":true,\"needsLogin\":false}";
+        }
+        finally
+        {
+            saier_studio_free_string(ptr);
+        }
+    }
+
+    internal static string FetchBrushMarketplaceJson(string? bearerToken, string? expectedUid)
+    {
+        nint ptr = saier_studio_brush_marketplace_fetch_json(bearerToken, expectedUid);
+        if (ptr == 0) return GetBrushMarketplaceCuratedJson();
+        try
+        {
+            return Marshal.PtrToStringUTF8(ptr) ?? GetBrushMarketplaceCuratedJson();
+        }
+        finally
+        {
+            saier_studio_free_string(ptr);
+        }
+    }
+
+    internal static unsafe BgraImageBuffer? RenderBrushPackagePreviewBgra(
+        string packageJson,
+        uint width,
+        uint height,
+        bool darkMode)
+    {
+        ulong byteLen = (ulong)width * height * 4UL;
+        if (width == 0 || height == 0 || byteLen > 4UL * 1024UL * 1024UL)
+        {
+            return null;
+        }
+        byte[] buf = new byte[(int)byteLen];
+        fixed (byte* ptr = buf)
+        {
+            if (!saier_studio_render_brush_package_preview_rgba(packageJson, width, height, darkMode, (nint)ptr, (nuint)buf.Length))
+            {
+                return null;
+            }
+        }
+        for (int i = 0; i < buf.Length; i += 4)
+        {
+            (buf[i], buf[i + 2]) = (buf[i + 2], buf[i]);
+        }
+        return new BgraImageBuffer(buf, (int)width, (int)height);
+    }
+
+    internal static unsafe BgraImageBuffer? RenderPrintMockup3dBgra(
+        nint handle,
+        string preset,
+        string finish,
+        float yaw,
+        float pitch,
+        float spineMm,
+        bool softProof,
+        bool darkMode,
+        float timeSec,
+        uint width,
+        uint height)
+    {
+        if (handle == 0 || width == 0 || height == 0)
+        {
+            return null;
+        }
+        ulong byteLen = (ulong)width * height * 4UL;
+        if (byteLen > 16UL * 1024UL * 1024UL)
+        {
+            return null;
+        }
+        byte[] buf = new byte[(int)byteLen];
+        fixed (byte* ptr = buf)
+        {
+            if (!saier_studio_render_print_mockup_3d_rgba(
+                handle,
+                preset,
+                finish,
+                yaw,
+                pitch,
+                spineMm,
+                softProof,
+                darkMode,
+                timeSec,
+                width,
+                height,
+                (nint)ptr,
+                (nuint)buf.Length))
+            {
+                return null;
+            }
+        }
+        for (int i = 0; i < buf.Length; i += 4)
+        {
+            (buf[i], buf[i + 2]) = (buf[i + 2], buf[i]);
+        }
+        return new BgraImageBuffer(buf, (int)width, (int)height);
+    }
+
+    internal static string GetPrintTemplatesJson()
+    {
+        nint ptr = saier_studio_print_templates_json();
+        if (ptr == 0) return "[]";
+        try
+        {
+            return Marshal.PtrToStringUTF8(ptr) ?? "[]";
+        }
+        finally
+        {
+            saier_studio_free_string(ptr);
+        }
+    }
+
     internal static BgraImageBuffer? CopySplitPreviewBgra(nint handle)
     {
         if (!saier_studio_get_split_preview_size(handle, out uint w, out uint h) || w == 0 || h == 0)

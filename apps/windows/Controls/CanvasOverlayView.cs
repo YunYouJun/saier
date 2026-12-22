@@ -503,6 +503,60 @@ public sealed partial class CanvasOverlayView : Canvas
             }
         }
 
+        // 2b. Non-destructive print & merchandise template overlay (bleed, trim, safe, fold, punch, slot, even-odd mask)
+        if (snap.PrintTemplateOverlay is { Visible: true } printOv)
+        {
+            if (printOv.ShowTrimMask && printOv.MaskOpacity > 0.01f &&
+                printOv.CanvasQuadScreen.Count == 4 && printOv.TrimMaskScreen.Count >= 3)
+            {
+                var geo = new PathGeometry { FillRule = FillRule.EvenOdd };
+                var outerFig = BuildClosedFigure(printOv.CanvasQuadScreen);
+                var innerFig = BuildClosedFigure(printOv.TrimMaskScreen);
+                if (outerFig is not null) geo.Figures.Add(outerFig);
+                if (innerFig is not null) geo.Figures.Add(innerFig);
+                byte maskAlpha = (byte)Math.Clamp(Math.Round(printOv.MaskOpacity * 255.0), 0, 242);
+                _sceneOverlayLayer.Children.Add(new Microsoft.UI.Xaml.Shapes.Path
+                {
+                    Data = geo,
+                    Fill = new SolidColorBrush(Color.FromArgb(maskAlpha, 12, 14, 18)),
+                    IsHitTestVisible = false,
+                });
+            }
+
+            foreach (var guide in printOv.Guides)
+            {
+                if (guide.PointsScreen.Count < 2) continue;
+                var pts = new PointCollection();
+                foreach (var pt in guide.PointsScreen)
+                {
+                    if (pt.Length >= 2) pts.Add(new Point(pt[0], pt[1]));
+                }
+                if (pts.Count < 2) continue;
+                if (guide.Closed) pts.Add(pts[0]);
+
+                var (strokeColor, thickness, dashed) = guide.Role switch
+                {
+                    "bleed" => (Color.FromArgb(215, 239, 68, 68), 1.3, true),
+                    "trim" => (Color.FromArgb(235, 6, 182, 212), 1.6, false),
+                    "safe" => (Color.FromArgb(210, 34, 197, 94), 1.2, true),
+                    "fold" => (Color.FromArgb(225, 245, 158, 11), 1.3, true),
+                    _ => (Color.FromArgb(225, 168, 85, 247), 1.3, true),
+                };
+                var poly = new Polyline
+                {
+                    Points = pts,
+                    Stroke = new SolidColorBrush(strokeColor),
+                    StrokeThickness = thickness,
+                    IsHitTestVisible = false,
+                };
+                if (dashed)
+                {
+                    poly.StrokeDashArray = [6.0, 4.0];
+                }
+                _sceneOverlayLayer.Children.Add(poly);
+            }
+        }
+
         // 3. Shift straight-line preview
         if (snap.StraightLinePreviewScreen is { Count: >= 2 } sl &&
             sl[0].Length >= 2 && sl[1].Length >= 2)
@@ -854,5 +908,22 @@ public sealed partial class CanvasOverlayView : Canvas
             }
         }
         return col;
+    }
+
+    private static PathFigure? BuildClosedFigure(List<float[]> rawPts)
+    {
+        var pts = rawPts.Where(p => p.Length >= 2).ToList();
+        if (pts.Count < 3) return null;
+        var fig = new PathFigure
+        {
+            StartPoint = new Point(pts[0][0], pts[0][1]),
+            IsClosed = true,
+            IsFilled = true,
+        };
+        for (int i = 1; i < pts.Count; i++)
+        {
+            fig.Segments.Add(new LineSegment { Point = new Point(pts[i][0], pts[i][1]) });
+        }
+        return fig;
     }
 }

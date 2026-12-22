@@ -4,6 +4,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::node::{NodeContent, SceneNode, DEFAULT_WATERCOLOR_FRINGE_RADIUS};
+use crate::print_template::PrintTemplateSpec;
 use crate::tile::{linear_to_srgb_u8, u16_to_f32, TileBuffer, TileSource};
 use crate::types::{
     Affine2D, BlendMode, ColorGamut, ColorProfile, ImpastoLighting, LayerBlendSpace, NodeId, Rect,
@@ -58,6 +59,7 @@ pub struct DocumentSnapshot {
     pub layer_blend_space: LayerBlendSpace,
     pub dpi: f32,
     pub impasto_lighting: ImpastoLighting,
+    pub print_template: Option<PrintTemplateSpec>,
 }
 
 impl DocumentSnapshot {
@@ -100,6 +102,7 @@ impl DocumentSnapshot {
             layer_blend_space: LayerBlendSpace::default(),
             dpi: 300.0,
             impasto_lighting: ImpastoLighting::default(),
+            print_template: None,
         }
     }
 

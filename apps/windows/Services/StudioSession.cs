@@ -258,6 +258,61 @@ internal sealed partial class StudioSession : IDisposable
     // Files, Tabs, Recovery & Recent Artworks
     public void NewCanvas(uint width, uint height) => SendCommand("new_canvas", w => { w.WriteNumber("width", width); w.WriteNumber("height", height); });
     public void NewDocumentTab(uint width, uint height) => SendCommand("new_document_tab", w => { w.WriteNumber("width", width); w.WriteNumber("height", height); });
+
+    private List<PrintTemplatePresetDto>? _cachedPrintTemplates;
+    public IReadOnlyList<PrintTemplatePresetDto> GetPrintTemplatePresets()
+    {
+        if (_cachedPrintTemplates is not null) return _cachedPrintTemplates;
+        try
+        {
+            string json = StudioFfi.GetPrintTemplatesJson();
+            _cachedPrintTemplates = System.Text.Json.JsonSerializer.Deserialize<List<PrintTemplatePresetDto>>(json) ?? [];
+        }
+        catch
+        {
+            _cachedPrintTemplates = [];
+        }
+        return _cachedPrintTemplates;
+    }
+
+    public void NewDocumentTabWithTemplate(
+        uint width,
+        uint height,
+        float dpi,
+        bool transparentBg,
+        PrintTemplateSpecDto printTemplate,
+        bool enableSoftProof,
+        string? title = null) => SendCommand("new_document_tab_with_template", w =>
+    {
+        w.WriteNumber("width", width);
+        w.WriteNumber("height", height);
+        w.WriteNumber("dpi", dpi);
+        w.WriteBoolean("transparent_bg", transparentBg);
+        w.WritePropertyName("print_template");
+        System.Text.Json.JsonSerializer.Serialize(w, printTemplate);
+        w.WriteBoolean("enable_soft_proof", enableSoftProof);
+        if (!string.IsNullOrWhiteSpace(title))
+        {
+            w.WriteString("title", title);
+        }
+    });
+
+    public void TogglePrintTemplateGuides() => SendCommand("toggle_print_template_guides");
+    public void TogglePrintTemplateMask() => SendCommand("toggle_print_template_mask");
+    public void ClearPrintTemplate() => SendCommand("set_print_template", w => w.WriteNull("template"));
+
+    public BgraImageBuffer? RenderPrintMockup3dBgra(
+        string preset,
+        string finish,
+        float yaw,
+        float pitch,
+        float spineMm,
+        bool softProof,
+        bool darkMode,
+        float timeSec,
+        uint width,
+        uint height) =>
+        StudioFfi.RenderPrintMockup3dBgra(_handle, preset, finish, yaw, pitch, spineMm, softProof, darkMode, timeSec, width, height);
     public void SwitchDocumentTab(int index) => Send("switch_document_tab", "index", index);
     public void CloseDocumentTab(int index) => Send("close_document_tab", "index", index);
     public void OpenProject(string path) => Send("load_project_from", "path", path);
@@ -369,6 +424,8 @@ internal sealed partial class StudioSession : IDisposable
     public void ResetActiveBrushToDefault() => SendCommand("reset_active_brush_to_default");
     public void ExportBrushPackageToPath(string path) => Send("export_brush_package_to_path", "path", path);
     public void ImportBrushPackageFromPath(string path) => Send("import_brush_package_from_path", "path", path);
+    public void ImportBrushPackageJson(string json) => Send("import_brush_package_json", "json", json);
+    public void TryBrushPackageJson(string json) => Send("try_brush_package_json", "json", json);
     public void SetBrushRadius(float value) => Send("set_brush_radius", "value", value);
     public void SetBrushOpacity(float value) => Send("set_brush_opacity", "value", value);
     public void SetBrushHardness(float value) => Send("set_brush_hardness", "value", value);

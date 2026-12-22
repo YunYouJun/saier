@@ -19117,3 +19117,71 @@ fn immersive_mode_exits_via_escape_and_layout_actions() {
     assert!(ctrl.view_model().show_left_dock);
     assert!(ctrl.view_model().show_right_dock);
 }
+
+#[test]
+fn new_document_tab_with_print_template_configures_dpi_transparency_soft_proof_and_overlay() {
+    use saier_scene::{builtin_print_templates, SoftProofProfile};
+
+    let mut ctrl = StudioController::new();
+    let acrylic = builtin_print_templates()
+        .iter()
+        .find(|p| p.spec.id == "acrylic_standee_15cm")
+        .unwrap();
+
+    ctrl.apply_action(
+        StudioAction::NewDocumentTabWithTemplate {
+            width: acrylic.recommended_width_px.min(512),
+            height: acrylic.recommended_height_px.min(512),
+            dpi: Some(350.0),
+            transparent_bg: true,
+            print_template: Some(acrylic.spec.clone()),
+            enable_soft_proof: true,
+            title: Some("Test Standee".to_owned()),
+        },
+        1280.0,
+        800.0,
+    );
+
+    let vm = ctrl.view_model();
+    assert!((vm.canvas_dpi - 350.0).abs() < 1e-3);
+    assert_eq!(
+        vm.soft_proof.profile,
+        SoftProofProfile::JapanColor2001Coated
+    );
+    assert!(ctrl.has_non_selection_viewport_overlays());
+    assert_eq!(
+        vm.print_template.as_ref().map(|t| t.id.as_str()),
+        Some("acrylic_standee_15cm")
+    );
+    let ov = vm.print_template_overlay.as_ref().expect("overlay view");
+    assert!(ov.visible);
+    assert!(ov.guides.len() >= 4);
+
+    // Paper background layer should be initialized hidden for transparent_bg templates.
+    let snap = ctrl.store().snapshot("main").unwrap();
+    let paper = snap
+        .nodes
+        .values()
+        .find(|n| n.semantic.role == saier_scene::SemanticRole::Background)
+        .expect("paper layer");
+    assert!(!paper.visible);
+
+    // Toggling guides off hides the overlay and releases viewport overlay tracking.
+    ctrl.apply_action(StudioAction::TogglePrintTemplateGuides, 1280.0, 800.0);
+    assert!(!ctrl.view_model().print_template.as_ref().unwrap().visible);
+    assert!(!ctrl.has_non_selection_viewport_overlays());
+
+    // Toggling trim mask flips state independently.
+    ctrl.apply_action(StudioAction::TogglePrintTemplateMask, 1280.0, 800.0);
+    assert!(
+        ctrl.view_model()
+            .print_template
+            .as_ref()
+            .unwrap()
+            .show_trim_mask
+    );
+
+    // Clearing print template removes it from snapshot.
+    ctrl.apply_action(StudioAction::SetPrintTemplate(None), 1280.0, 800.0);
+    assert!(ctrl.view_model().print_template.is_none());
+}

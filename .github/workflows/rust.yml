@@ -13,7 +13,9 @@ on:
       - scripts/macos-document-types.plist
       - scripts/bundle-windows-native.ps1
       - scripts/test-windows-studio.ps1
+      - scripts/verify-windows-bundle.py
       - scripts/windows-winui-installer.nsi
+      - test/verify_windows_bundle.py
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
@@ -31,7 +33,9 @@ on:
       - scripts/macos-document-types.plist
       - scripts/bundle-windows-native.ps1
       - scripts/test-windows-studio.ps1
+      - scripts/verify-windows-bundle.py
       - scripts/windows-winui-installer.nsi
+      - test/verify_windows_bundle.py
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
@@ -70,6 +74,9 @@ jobs:
 
       - name: Test
         run: cargo test --workspace
+
+      - name: Verify Windows bundle checker unit tests
+        run: python3 -B test/verify_windows_bundle.py
 
   macos-native-build:
     runs-on: macos-15
@@ -184,68 +191,63 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Publish saier-studio-ffi and SaierWin (WinUI 3 Release Trimmed)
+      - name: Publish, package, and verify SaierWin (WinUI 3 Release Trimmed)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo build -p saier-studio-ffi --release
-          $publishOut = 'apps/windows/bin/x64/Release/net10.0-windows10.0.19041.0/win-x64/publish'
-          dotnet publish apps/windows/SaierWin.csproj -c Release -r win-x64 -p:Platform=x64 -p:SelfContained=true -p:PublishTrimmed=true -o $publishOut
-          foreach ($req in @('SaierWin.exe', 'SaierWin.dll', 'SaierWin.pri', 'MainWindow.xbf', 'saier_studio_ffi.dll')) {
-            $p = Join-Path $publishOut $req
-            if (-not (Test-Path -LiteralPath $p -PathType Leaf)) {
-              throw "Expected required file in WinUI trimmed publish output: $p"
-            }
-          }
-          foreach ($unwanted in @('Microsoft.Windows.Widgets.dll', 'Microsoft.Windows.AI.Text.dll', 'msquic.dll')) {
-            $p = Join-Path $publishOut $unwanted
-            if (Test-Path -LiteralPath $p -PathType Leaf) {
-              throw "Unexpected modular-excluded DLL found in WinUI publish output: $p"
-            }
-          }
-          $depsJson = Join-Path $publishOut 'SaierWin.deps.json'
-          if ((Test-Path -LiteralPath $depsJson -PathType Leaf) -and ((Get-Content -LiteralPath $depsJson -Raw) -match '(?i)msquic\.dll')) {
-            throw "Unexpected msquic.dll reference remained in $depsJson"
-          }
-          $allFiles = @(Get-ChildItem -LiteralPath $publishOut -Recurse -File)
-          $payloadFiles = @($allFiles | Where-Object { $_.Extension -ne '.pdb' })
-          $pdbPath = Join-Path $publishOut 'SaierWin.pdb'
+          ./scripts/bundle-windows-native.ps1 -Release -SelfContained -Zip
+          $zipPath = 'dist/Saier-Studio-WinUI-windows-x86_64.zip'
+          $pdbPath = 'dist/symbols/windows/SaierWin.pdb'
+          if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf)) { throw "Missing trimmed zip: $zipPath" }
           if (-not (Test-Path -LiteralPath $pdbPath -PathType Leaf)) {
-            throw "Expected private debug symbols in WinUI trimmed publish output: $pdbPath"
+            throw "Expected private debug symbols in WinUI trimmed bundle output: $pdbPath"
           }
+          $extractDir = Join-Path $env:RUNNER_TEMP ('saier-winui-extract-' + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::ExtractToDirectory((Resolve-Path $zipPath).Path, $extractDir)
+          "SAIER_TRIMMED_EXTRACT_DIR=$extractDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          python scripts/verify-windows-bundle.py $extractDir
+          $payloadFiles = @(Get-ChildItem -LiteralPath $extractDir -Recurse -File)
           $totalBytes = ($payloadFiles | Measure-Object -Property Length -Sum).Sum
           $totalMb = [math]::Round($totalBytes / 1MB, 2)
+          $zipBytes = (Get-Item -LiteralPath $zipPath).Length
+          $zipMb = [math]::Round($zipBytes / 1MB, 2)
           $pdbBytes = (Get-Item -LiteralPath $pdbPath).Length
           $pdbMb = [math]::Round($pdbBytes / 1MB, 2)
-          $ffiBytes = (Get-Item -LiteralPath (Join-Path $publishOut 'saier_studio_ffi.dll')).Length
+          $ffiBytes = (Get-Item -LiteralPath (Join-Path $extractDir 'saier_studio_ffi.dll')).Length
           $ffiMb = [math]::Round($ffiBytes / 1MB, 2)
           $summary = @(
             '### WinUI 3 Trimmed Publish Size Metrics'
             ''
             "| Metric | Value |"
             "| :--- | ---: |"
+            "| Portable ZIP | $zipMb MB ($zipBytes bytes) |"
             "| ``saier_studio_ffi.dll`` | $ffiMb MB ($ffiBytes bytes) |"
-            "| ``publish/`` uncompressed (excl. ``*.pdb``) | $totalMb MB ($totalBytes bytes) |"
+            "| Extracted payload (excl. ``*.pdb``) | $totalMb MB ($totalBytes bytes) |"
             "| ``SaierWin.pdb`` (private symbol artifact) | $pdbMb MB ($pdbBytes bytes) |"
-            "| ``publish/`` payload file count | $($payloadFiles.Count) |"
+            "| Extracted payload file count | $($payloadFiles.Count) |"
           )
           $summary | ForEach-Object { Write-Host $_ }
           $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
-      - name: Smoke-test published SaierWin (launch, DX12 frame present, WinRT, HTTP)
+      - name: Smoke-test extracted SaierWin ZIP (launch, DX12 frame present, dialog, WinRT, HTTP)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $publishOut = (Resolve-Path 'apps/windows/bin/x64/Release/net10.0-windows10.0.19041.0/win-x64/publish').Path
-          $exe = Join-Path $publishOut 'SaierWin.exe'
+          $extractDir = $env:SAIER_TRIMMED_EXTRACT_DIR
+          if (-not $extractDir -or -not (Test-Path -LiteralPath $extractDir -PathType Container)) {
+            throw "Extracted trimmed directory missing: $extractDir"
+          }
+          $exe = Join-Path $extractDir 'SaierWin.exe'
           $smokeRoot = Join-Path $env:RUNNER_TEMP ('saier-smoke-trimmed-' + [Guid]::NewGuid().ToString('N'))
           $appData = Join-Path $smokeRoot 'appdata'
           $reportPath = Join-Path $smokeRoot 'report.json'
           New-Item -ItemType Directory -Force -Path $appData | Out-Null
           $psi = [System.Diagnostics.ProcessStartInfo]::new()
           $psi.FileName = $exe
-          $psi.WorkingDirectory = $publishOut
+          $psi.WorkingDirectory = $extractDir
           $psi.UseShellExecute = $false
           $psi.ArgumentList.Add('--smoke-test')
           $psi.ArgumentList.Add('--smoke-report')
@@ -279,8 +281,8 @@ jobs:
               -not $report.surface_attached -or $report.rendered_frames -lt 1 -or $report.first_frame_unix_ms -lt $launchUnixMs -or
               $report.canvas_width -lt 1 -or $report.canvas_height -lt 1 -or $report.layer_count -lt 1 -or
               -not $report.layer_template_realized -or -not $report.brush_radius_roundtrip_ok -or
-              -not $report.preferences_roundtrip_ok -or -not $report.picker_choices_ok -or
-              -not $report.support_mock_ok -or -not $report.http_loopback_ok) {
+              -not $report.onboarding_dialog_ok -or -not $report.preferences_roundtrip_ok -or
+              -not $report.picker_choices_ok -or -not $report.support_mock_ok -or -not $report.http_loopback_ok) {
             if (Test-Path -LiteralPath "$reportPath.trace.log") { Write-Host "=== trace ==="; Get-Content -LiteralPath "$reportPath.trace.log" }
             Get-ChildItem -LiteralPath (Join-Path $appData 'crashes') -File -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== $($_.Name) ==="; Get-Content -LiteralPath $_.FullName }
             Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error'; Id = 1000 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== App Error ($($_.TimeCreated)) ==="; Write-Host $_.Message }
@@ -298,6 +300,103 @@ jobs:
           )
           $smokeSummary | ForEach-Object { Write-Host $_ }
           $smokeSummary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Normal-mode launch, single-instance handoff, and graceful shutdown test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $extractDir = $env:SAIER_TRIMMED_EXTRACT_DIR
+          $exe = Join-Path $extractDir 'SaierWin.exe'
+          $normalRoot = Join-Path $env:RUNNER_TEMP ('saier-normal-' + [Guid]::NewGuid().ToString('N'))
+          $appData = Join-Path $normalRoot 'appdata'
+          New-Item -ItemType Directory -Force -Path $appData | Out-Null
+
+          function Dump-Diagnostics {
+            Get-ChildItem -LiteralPath (Join-Path $appData 'crashes') -File -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== $($_.Name) ==="; Get-Content -LiteralPath $_.FullName }
+            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error'; Id = 1000 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== App Error ($($_.TimeCreated)) ==="; Write-Host $_.Message }
+            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Windows Error Reporting'; Id = 1001 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== WER ($($_.TimeCreated)) ==="; Write-Host $_.Message }
+          }
+
+          $psi = [System.Diagnostics.ProcessStartInfo]::new()
+          $psi.FileName = $exe
+          $psi.WorkingDirectory = $extractDir
+          $psi.UseShellExecute = $false
+          $psi.Environment['SAIER_APP_DATA_DIR'] = $appData
+          $psi.Environment['SAIER_DISABLE_AUTO_UPDATE'] = '1'
+          $psi.Environment['SAIER_HEADLESS_TEST'] = '1'
+          $primary = [System.Diagnostics.Process]::Start($psi)
+          try {
+            $deadline = [DateTime]::UtcNow.AddSeconds(90)
+            while ([DateTime]::UtcNow -lt $deadline) {
+              if ($primary.HasExited) {
+                Dump-Diagnostics
+                throw "Normal-mode SaierWin.exe exited prematurely with code $($primary.ExitCode) before creating a main window"
+              }
+              $primary.Refresh()
+              if ($primary.MainWindowHandle -ne [IntPtr]::Zero) {
+                break
+              }
+              Start-Sleep -Milliseconds 250
+            }
+            if ($primary.MainWindowHandle -eq [IntPtr]::Zero) {
+              Dump-Diagnostics
+              throw "Normal-mode SaierWin.exe did not expose MainWindowHandle within 90s"
+            }
+
+            Start-Sleep -Seconds 5
+            if ($primary.HasExited) {
+              Dump-Diagnostics
+              throw "Normal-mode SaierWin.exe crashed within 5s after startup (exit=$($primary.ExitCode))"
+            }
+
+            # Verify single-instance handoff exits 0 while primary stays alive.
+            $psi2 = [System.Diagnostics.ProcessStartInfo]::new()
+            $psi2.FileName = $exe
+            $psi2.WorkingDirectory = $extractDir
+            $psi2.UseShellExecute = $false
+            $psi2.Environment['SAIER_APP_DATA_DIR'] = $appData
+            $psi2.Environment['SAIER_DISABLE_AUTO_UPDATE'] = '1'
+            $psi2.Environment['SAIER_HEADLESS_TEST'] = '1'
+            $second = [System.Diagnostics.Process]::Start($psi2)
+            if (-not $second.WaitForExit(20000)) {
+              try { $second.Kill($true) } catch {}
+              Dump-Diagnostics
+              throw "Second SaierWin.exe instance did not hand off and exit within 20s"
+            }
+            if ($second.ExitCode -ne 0) {
+              Dump-Diagnostics
+              throw "Second SaierWin.exe instance exited with non-zero code $($second.ExitCode)"
+            }
+            if ($primary.HasExited) {
+              Dump-Diagnostics
+              throw "Primary SaierWin.exe exited unexpectedly during second-instance handoff (exit=$($primary.ExitCode))"
+            }
+
+            if (-not $primary.CloseMainWindow()) {
+              Dump-Diagnostics
+              throw "CloseMainWindow() returned false on primary SaierWin.exe"
+            }
+            if (-not $primary.WaitForExit(30000)) {
+              Dump-Diagnostics
+              throw "Primary SaierWin.exe did not close gracefully within 30s"
+            }
+            if ($primary.ExitCode -ne 0) {
+              Dump-Diagnostics
+              throw "Primary SaierWin.exe exited with non-zero code $($primary.ExitCode)"
+            }
+
+            $crashLogs = @(Get-ChildItem -LiteralPath (Join-Path $appData 'crashes') -File -Filter '*.log' -ErrorAction SilentlyContinue)
+            if ($crashLogs.Count -gt 0) {
+              Dump-Diagnostics
+              throw "Unexpected crash log(s) produced during normal-mode launch: $($crashLogs.Name -join ', ')"
+            }
+            Write-Host "Normal-mode launch, single-instance handoff, and graceful shutdown PASSED."
+          }
+          finally {
+            if ($null -ne $primary -and -not $primary.HasExited) {
+              try { $primary.Kill($true) } catch {}
+            }
+          }
 
   windows-native-winui-aot-check:
     runs-on: windows-2025
@@ -373,6 +472,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
+          python scripts/verify-windows-bundle.py --aot $extractDir
           $exe = Join-Path $extractDir 'SaierWin.exe'
           $firstFrames = [System.Collections.Generic.List[double]]::new()
           $lastReport = $null
@@ -412,8 +512,8 @@ jobs:
             if ($proc.ExitCode -ne 0 -or -not $report.ok -or -not $report.surface_attached -or $report.rendered_frames -lt 1 -or
                 $report.first_frame_unix_ms -lt $launchUnixMs -or
                 -not $report.layer_template_realized -or -not $report.brush_radius_roundtrip_ok -or
-                -not $report.preferences_roundtrip_ok -or -not $report.picker_choices_ok -or
-                -not $report.support_mock_ok -or -not $report.http_loopback_ok) {
+                -not $report.onboarding_dialog_ok -or -not $report.preferences_roundtrip_ok -or
+                -not $report.picker_choices_ok -or -not $report.support_mock_ok -or -not $report.http_loopback_ok) {
               if (Test-Path -LiteralPath "$reportPath.trace.log") { Write-Host "=== trace ==="; Get-Content -LiteralPath "$reportPath.trace.log" }
               Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error'; Id = 1000 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== App Error ($($_.TimeCreated)) ==="; Write-Host $_.Message }
               Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Windows Error Reporting'; Id = 1001 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== WER ($($_.TimeCreated)) ==="; Write-Host $_.Message }

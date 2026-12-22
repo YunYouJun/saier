@@ -1,5 +1,6 @@
 using System.IO;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.UI.Xaml;
 using SaierWin.Interop;
@@ -12,12 +13,22 @@ public partial class App : Application
     private const string SingleInstanceMutexName = "Local\\YunLeFun.SaierWin.SingleInstance";
     private const string OpenFilePipeName = "YunLeFun.SaierWin.OpenFilePipe";
     private const string ActivateSentinel = "__ACTIVATE__";
+    private const uint MbOkIconErrorTopmost = 0x00040010u;
+
+    [LibraryImport("user32.dll", EntryPoint = "MessageBoxW", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int MessageBoxW(nint hWnd, string text, string caption, uint type);
 
     private readonly SmokeTestOptions _smokeOptions;
     private readonly string[] _remainingArgs;
+    private int _fatalDialogShown;
+    private Exception? _ffiInitError;
     private Mutex? _instanceMutex;
     private CancellationTokenSource? _pipeCts;
     private MainWindow? _window;
+
+    private bool IsHeadlessTest =>
+        _smokeOptions.Enabled
+        || string.Equals(Environment.GetEnvironmentVariable("SAIER_HEADLESS_TEST"), "1", StringComparison.Ordinal);
 
     public App()
     {
@@ -37,9 +48,9 @@ public partial class App : Application
         {
             StudioFfi.saier_studio_install_panic_hook();
         }
-        catch
+        catch (Exception ex)
         {
-            // Ignore FFI panic hook failures before XAML initialization completes.
+            _ffiInitError = ex;
         }
         InitializeComponent();
     }
@@ -48,56 +59,122 @@ public partial class App : Application
     {
         string message = e.Message ?? "Unhandled exception";
         string detail = e.Exception?.ToString() ?? "";
-        RecordCrash("winui.unhandled", message, detail);
+        string? crashLocation = RecordCrash("winui.unhandled", message, detail);
         if (_smokeOptions.Enabled)
         {
             SmokeTestRunner.WriteErrorReport(_smokeOptions.ReportPath, _smokeOptions.StartTimestamp, $"winui.unhandled: {message}\n{detail}");
             Environment.Exit(1);
         }
+        ShowFatalErrorDialogIfInteractive("winui.unhandled", message, e.Exception, crashLocation);
     }
 
     private void OnAppDomainUnhandledException(object sender, System.UnhandledExceptionEventArgs e)
     {
-        string detail = e.ExceptionObject is Exception ex ? ex.ToString() : (e.ExceptionObject?.ToString() ?? "");
-        string message = e.ExceptionObject is Exception exMsg ? exMsg.Message : "Unhandled AppDomain exception";
-        RecordCrash("dotnet.unhandled", message, detail);
+        var ex = e.ExceptionObject as Exception;
+        string detail = ex?.ToString() ?? (e.ExceptionObject?.ToString() ?? "");
+        string message = ex?.Message ?? "Unhandled AppDomain exception";
+        string? crashLocation = RecordCrash("dotnet.unhandled", message, detail);
         if (_smokeOptions.Enabled)
         {
             SmokeTestRunner.WriteErrorReport(_smokeOptions.ReportPath, _smokeOptions.StartTimestamp, $"dotnet.unhandled: {message}\n{detail}");
             Environment.Exit(1);
         }
+        ShowFatalErrorDialogIfInteractive("dotnet.unhandled", message, ex, crashLocation);
     }
 
-    private static void RecordCrash(string source, string message, string detail)
+    private void ReportFatalStartupError(string source, Exception ex)
     {
+        string message = ex.Message;
+        string detail = ex.ToString();
+        string? crashLocation = RecordCrash(source, message, detail);
+        if (_smokeOptions.Enabled)
+        {
+            SmokeTestRunner.WriteErrorReport(_smokeOptions.ReportPath, _smokeOptions.StartTimestamp, $"{source}: {message}\n{detail}");
+        }
+        ShowFatalErrorDialogIfInteractive(source, message, ex, crashLocation);
+    }
+
+    private void ShowFatalErrorDialogIfInteractive(string source, string message, Exception? ex, string? crashLocation)
+    {
+        if (IsHeadlessTest || Interlocked.Exchange(ref _fatalDialogShown, 1) != 0)
+        {
+            return;
+        }
+
+        string headline = ex is DllNotFoundException or BadImageFormatException
+            ? "无法加载核心本地运行库（saier_studio_ffi.dll 或系统运行库）。\n请确认已将压缩包完整解压到普通文件夹，且所有文件保留在同一目录内后重试。\n\nFailed to load a required native library. Please extract the entire archive into a folder and keep all files together."
+            : $"程序在启动或运行期间遇到致命错误（{source}）。\n{(ex is not null ? ex.GetType().Name + ": " : "")}{message}";
+
+        string body = string.IsNullOrWhiteSpace(crashLocation)
+            ? headline
+            : $"{headline}\n\n崩溃日志位置：\n{crashLocation}";
+
+        try
+        {
+            _ = MessageBoxW(0, body, "云绘 (Saier Studio) 启动失败", MbOkIconErrorTopmost);
+        }
+        catch
+        {
+            // Ignore dialog display failures in headless or restricted environments.
+        }
+    }
+
+    private static string ResolveCrashDir()
+    {
+        string? overrideDir = Environment.GetEnvironmentVariable("SAIER_APP_DATA_DIR");
+        string appDir = !string.IsNullOrWhiteSpace(overrideDir)
+            ? overrideDir
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Saier");
+        return Path.Combine(appDir, "crashes");
+    }
+
+    private static string? RecordCrash(string source, string message, string detail)
+    {
+        string crashDir = ResolveCrashDir();
         try
         {
             StudioFfi.saier_studio_record_shell_crash(source, message, detail);
+            try
+            {
+                string? latest = Directory.Exists(crashDir)
+                    ? Directory.EnumerateFiles(crashDir, "crash-*.log")
+                        .OrderByDescending(File.GetLastWriteTimeUtc)
+                        .FirstOrDefault()
+                    : null;
+                return latest ?? crashDir;
+            }
+            catch
+            {
+                return crashDir;
+            }
         }
         catch
         {
             try
             {
-                string? overrideDir = Environment.GetEnvironmentVariable("SAIER_APP_DATA_DIR");
-                string appDir = !string.IsNullOrWhiteSpace(overrideDir)
-                    ? overrideDir
-                    : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Saier");
-                string crashDir = Path.Combine(appDir, "crashes");
                 Directory.CreateDirectory(crashDir);
                 string logPath = Path.Combine(crashDir, $"crash-{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}-{Environment.ProcessId}.log");
                 string entry = $"Saier Studio Crash Report\nPanic: {message}\nLocation: {source}\nBacktrace:\n{detail}\n";
                 File.WriteAllText(logPath, entry);
                 File.WriteAllText(Path.Combine(crashDir, "last_unseen_crash.txt"), Path.GetFileName(logPath));
+                return logPath;
             }
             catch
             {
-                // Ignore logging failures during crash handling.
+                return null;
             }
         }
     }
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
+        if (_ffiInitError is not null)
+        {
+            ReportFatalStartupError("ffi.load", _ffiInitError);
+            Environment.Exit(1);
+            return;
+        }
+
         var startupPaths = _remainingArgs
             .Where(a => !string.IsNullOrWhiteSpace(a) && !a.StartsWith('-') && File.Exists(a))
             .Select(Path.GetFullPath)
@@ -105,8 +182,16 @@ public partial class App : Application
 
         if (_smokeOptions.Enabled)
         {
-            _window = new MainWindow(startupPaths, _smokeOptions);
-            _window.Activate();
+            try
+            {
+                _window = new MainWindow(startupPaths, _smokeOptions);
+                _window.Activate();
+            }
+            catch (Exception ex)
+            {
+                ReportFatalStartupError("winui.launch", ex);
+                Environment.Exit(1);
+            }
             return;
         }
 
@@ -129,8 +214,17 @@ public partial class App : Application
             // Continue standalone if mutex creation fails in a restricted sandbox.
         }
 
-        _window = new MainWindow(startupPaths);
-        _window.Activate();
+        try
+        {
+            _window = new MainWindow(startupPaths);
+            _window.Activate();
+        }
+        catch (Exception ex)
+        {
+            ReportFatalStartupError("winui.launch", ex);
+            Environment.Exit(1);
+            return;
+        }
 
         _pipeCts = new CancellationTokenSource();
         _ = ListenForExternalLaunchesAsync(_pipeCts.Token);

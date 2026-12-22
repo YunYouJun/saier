@@ -60,10 +60,28 @@ try {
         if ($Release) {
             $cargoArgs += '--release'
         }
-        Write-Host "Building saier-studio-ffi ($Profile)..."
-        & cargo @cargoArgs
-        if ($LASTEXITCODE -ne 0) {
-            throw "cargo build -p saier-studio-ffi failed with exit code $LASTEXITCODE"
+        $useStaticCrt = $Release -or $SelfContained
+        $prevRustflags = $env:RUSTFLAGS
+        try {
+            if ($useStaticCrt) {
+                if ([string]::IsNullOrWhiteSpace($env:RUSTFLAGS)) {
+                    $env:RUSTFLAGS = '-C target-feature=+crt-static'
+                } elseif ($env:RUSTFLAGS -notmatch '(^|\s)target-feature=[^\s]*\+crt-static') {
+                    $env:RUSTFLAGS = "$($env:RUSTFLAGS) -C target-feature=+crt-static"
+                }
+            }
+            Write-Host "Building saier-studio-ffi ($Profile, staticCrt=$useStaticCrt)..."
+            & cargo @cargoArgs
+            if ($LASTEXITCODE -ne 0) {
+                throw "cargo build -p saier-studio-ffi failed with exit code $LASTEXITCODE"
+            }
+        }
+        finally {
+            if ($null -eq $prevRustflags) {
+                Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+            } else {
+                $env:RUSTFLAGS = $prevRustflags
+            }
         }
 
         $verCore = ($Version -split '[-+]')[0]
@@ -96,7 +114,7 @@ try {
             throw "dotnet publish failed with exit code $LASTEXITCODE"
         }
 
-        foreach ($xamlAsset in @('SaierWin.pri', 'MainWindow.xbf')) {
+        foreach ($xamlAsset in @('SaierWin.pri', 'App.xbf', 'MainWindow.xbf')) {
             $pubAsset = Join-Path $publishDir $xamlAsset
             if (-not (Test-Path -LiteralPath $pubAsset -PathType Leaf)) {
                 $parentAsset = Join-Path $rawOutDir $xamlAsset

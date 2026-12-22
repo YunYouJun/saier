@@ -598,6 +598,7 @@ public sealed partial class MainWindow : Window
         int layerCount = 0;
         bool layerTemplateRealized = false;
         bool brushRadiusRoundtripOk = false;
+        bool onboardingDialogOk = false;
         var func = new SmokeFunctionalResults(false, false, false, false, "");
         string gpuBackend = "unknown";
         string gpuAdapter = "unknown";
@@ -669,6 +670,51 @@ public sealed partial class MainWindow : Window
                 errors.Add($"brush radius round-trip failed (expected={targetRadius}, actual={_snapshot?.BrushRadius})");
             }
 
+            if (_snapshot is not null && RootGrid.XamlRoot is not null)
+            {
+                bool dialogOpened = false;
+                ContentDialog? openedDialog = null;
+                try
+                {
+                    var dialogTask = WorkspaceOnboardingDialog.ShowAsync(
+                        this,
+                        RootGrid.XamlRoot,
+                        _snapshot,
+                        _session,
+                        IsSystemLightTheme,
+                        onOpenedForSmoke: dlg =>
+                        {
+                            dialogOpened = true;
+                            openedDialog = dlg;
+                            DispatcherQueue.TryEnqueue(() => dlg.Hide());
+                        });
+                    var finished = await Task.WhenAny(dialogTask, Task.Delay(TimeSpan.FromSeconds(10)));
+                    if (finished == dialogTask)
+                    {
+                        await dialogTask;
+                        onboardingDialogOk = dialogOpened;
+                        if (!onboardingDialogOk)
+                        {
+                            errors.Add("WorkspaceOnboardingDialog closed without firing Opened");
+                        }
+                    }
+                    else
+                    {
+                        openedDialog?.Hide();
+                        errors.Add("WorkspaceOnboardingDialog smoke check timed out after 10s");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    openedDialog?.Hide();
+                    errors.Add($"WorkspaceOnboardingDialog: {ex.Message}");
+                }
+            }
+            else
+            {
+                errors.Add("WorkspaceOnboardingDialog skipped (snapshot or XamlRoot null)");
+            }
+
             func = await SmokeTestRunner.RunFunctionalChecksAsync(appVersion);
             if (!string.IsNullOrEmpty(func.Error))
             {
@@ -686,6 +732,7 @@ public sealed partial class MainWindow : Window
                 && layerCount >= 1
                 && layerTemplateRealized
                 && brushRadiusRoundtripOk
+                && onboardingDialogOk
                 && func.PreferencesRoundtripOk
                 && func.PickerChoicesOk
                 && func.SupportMockOk
@@ -714,6 +761,7 @@ public sealed partial class MainWindow : Window
                 LayerCount: layerCount,
                 LayerTemplateRealized: layerTemplateRealized,
                 BrushRadiusRoundtripOk: brushRadiusRoundtripOk,
+                OnboardingDialogOk: onboardingDialogOk,
                 PreferencesRoundtripOk: func.PreferencesRoundtripOk,
                 PickerChoicesOk: func.PickerChoicesOk,
                 SupportMockOk: func.SupportMockOk,

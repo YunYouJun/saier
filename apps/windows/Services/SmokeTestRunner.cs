@@ -71,6 +71,7 @@ internal sealed record SmokeTestReport(
     int LayerCount,
     bool LayerTemplateRealized,
     bool BrushRadiusRoundtripOk,
+    bool OnboardingDialogOk,
     bool PreferencesRoundtripOk,
     bool PickerChoicesOk,
     bool SupportMockOk,
@@ -359,6 +360,7 @@ internal static partial class SmokeTestRunner
                 LayerCount: 0,
                 LayerTemplateRealized: false,
                 BrushRadiusRoundtripOk: false,
+                OnboardingDialogOk: false,
                 PreferencesRoundtripOk: false,
                 PickerChoicesOk: false,
                 SupportMockOk: false,
@@ -401,6 +403,7 @@ internal static partial class SmokeTestRunner
                 writer.WriteNumber("layer_count", report.LayerCount);
                 writer.WriteBoolean("layer_template_realized", report.LayerTemplateRealized);
                 writer.WriteBoolean("brush_radius_roundtrip_ok", report.BrushRadiusRoundtripOk);
+                writer.WriteBoolean("onboarding_dialog_ok", report.OnboardingDialogOk);
                 writer.WriteBoolean("preferences_roundtrip_ok", report.PreferencesRoundtripOk);
                 writer.WriteBoolean("picker_choices_ok", report.PickerChoicesOk);
                 writer.WriteBoolean("support_mock_ok", report.SupportMockOk);

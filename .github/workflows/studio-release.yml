@@ -356,6 +356,7 @@ jobs:
                       "SaierWin.exe",
                       "SaierWin.dll",
                       "SaierWin.pri",
+                      "App.xbf",
                       "MainWindow.xbf",
                       "saier_studio_ffi.dll",
                       "AppIcon.ico",
@@ -432,6 +433,11 @@ jobs:
                   """)
                   for folder in (portable, installed):
                       subprocess.run(
+                          [sys.executable, "scripts/verify-windows-bundle.py", str(folder)],
+                          check=True,
+                          timeout=60,
+                      )
+                      subprocess.run(
                           [sys.executable, "-c", probe_code, str(folder), version],
                           check=True,
                           timeout=30,
@@ -480,6 +486,7 @@ jobs:
                           "surface_attached",
                           "layer_template_realized",
                           "brush_radius_roundtrip_ok",
+                          "onboarding_dialog_ok",
                           "preferences_roundtrip_ok",
                           "picker_choices_ok",
                           "support_mock_ok",
@@ -501,6 +508,59 @@ jobs:
                               f"version={report.get('app_version')}, frames={report.get('rendered_frames')}, "
                               f"error={report.get('error')})"
                           )
+
+                  # Verify normal-mode launch, single-instance handoff, and graceful close on portable bundle.
+                  normal_appdata = Path(tmp) / "normal-appdata"
+                  normal_appdata.mkdir(parents=True, exist_ok=True)
+                  normal_env = os.environ.copy()
+                  normal_env["SAIER_APP_DATA_DIR"] = str(normal_appdata)
+                  normal_env["SAIER_DISABLE_AUTO_UPDATE"] = "1"
+                  normal_env["SAIER_HEADLESS_TEST"] = "1"
+                  normal_ps = textwrap.dedent("""
+                      $ErrorActionPreference = 'Stop'
+                      $exe = $env:SAIER_NORMAL_EXE
+                      $work = Split-Path -Parent $exe
+                      $primary = Start-Process -FilePath $exe -WorkingDirectory $work -PassThru
+                      try {
+                        $deadline = [DateTime]::UtcNow.AddSeconds(90)
+                        while ([DateTime]::UtcNow -lt $deadline) {
+                          if ($primary.HasExited) { throw "Normal launch exited prematurely: $($primary.ExitCode)" }
+                          $primary.Refresh()
+                          if ($primary.MainWindowHandle -ne [IntPtr]::Zero) { break }
+                          Start-Sleep -Milliseconds 250
+                        }
+                        if ($primary.MainWindowHandle -eq [IntPtr]::Zero) { throw "MainWindowHandle did not appear within 90s" }
+                        Start-Sleep -Seconds 5
+                        if ($primary.HasExited) { throw "Normal launch crashed within 5s: $($primary.ExitCode)" }
+                        $second = Start-Process -FilePath $exe -WorkingDirectory $work -PassThru
+                        if (-not $second.WaitForExit(20000)) {
+                          try { $second.Kill($true) } catch {}
+                          throw "Second instance did not hand off and exit within 20s"
+                        }
+                        if ($second.ExitCode -ne 0) { throw "Second instance exited with $($second.ExitCode)" }
+                        if ($primary.HasExited) { throw "Primary exited during single-instance handoff: $($primary.ExitCode)" }
+                        if (-not $primary.CloseMainWindow()) { throw "CloseMainWindow() returned false" }
+                        if (-not $primary.WaitForExit(30000)) { throw "Primary did not close gracefully within 30s" }
+                        if ($primary.ExitCode -ne 0) { throw "Primary exited with non-zero code $($primary.ExitCode)" }
+                      } finally {
+                        if ($null -ne $primary -and -not $primary.HasExited) {
+                          try { $primary.Kill($true) } catch {}
+                        }
+                      }
+                  """)
+                  normal_env["SAIER_NORMAL_EXE"] = str(portable / "SaierWin.exe")
+                  normal_res = subprocess.run(
+                      ["pwsh", "-NoProfile", "-Command", normal_ps],
+                      env=normal_env,
+                      check=False,
+                      timeout=180,
+                  )
+                  crash_logs = sorted((normal_appdata / "crashes").glob("*.log")) if (normal_appdata / "crashes").exists() else []
+                  if normal_res.returncode != 0 or crash_logs:
+                      dump_crash_logs(normal_appdata)
+                      raise RuntimeError(
+                          f"portable normal-mode launch test failed (exit={normal_res.returncode}, crash_logs={[p.name for p in crash_logs]})"
+                      )
 
                   sentinel = installed / "user-preserve-test.saier"
                   sentinel.write_bytes(b"saier-user-data")
@@ -584,7 +644,12 @@ jobs:
       - name: Build headless saier-studio (MCP + Blender Bridge)
         env:
           SAIER_STUDIO_VERSION: ${{ needs.release-version.outputs.version }}
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
         run: cargo build --release -p saier-studio
+
+      - name: Verify Windows CLI static CRT dependencies
+        if: runner.os == 'Windows'
+        run: python scripts/verify-windows-bundle.py --cli-binary target/release/saier-studio.exe
 
       - name: Sign the Windows CLI
         if: runner.os == 'Windows' && needs.release-version.outputs.sign_windows == 'true'

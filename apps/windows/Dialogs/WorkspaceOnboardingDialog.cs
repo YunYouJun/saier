@@ -36,7 +36,8 @@ internal static class WorkspaceOnboardingDialog
         XamlRoot xamlRoot,
         StudioSnapshot snap,
         StudioSession session,
-        Func<bool> isSystemLight)
+        Func<bool> isSystemLight,
+        Action<ContentDialog>? onOpenedForSmoke = null)
     {
         string selectedPreset = snap.WorkspaceLayout.Preset;
         string selectedThemeMode = string.IsNullOrEmpty(snap.ThemeMode) ? "system" : snap.ThemeMode;
@@ -325,7 +326,16 @@ internal static class WorkspaceOnboardingDialog
             },
         };
 
+        if (onOpenedForSmoke is not null)
+        {
+            dialog.Opened += (s, _) => onOpenedForSmoke(s);
+        }
+
         var result = await dialog.ShowAsync();
+        if (onOpenedForSmoke is not null)
+        {
+            return;
+        }
         session.CompleteOnboarding();
         if (result == ContentDialogResult.Secondary)
         {

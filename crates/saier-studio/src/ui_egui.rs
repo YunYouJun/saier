@@ -11590,6 +11590,27 @@ fn render_plugins_keys_popover(
                                                     }
                                                 });
                                             }
+                                            saier_studio::plugin::PluginParamKind::Text => {
+                                                let mut s = entry.as_str().unwrap_or("").to_owned();
+                                                let max_chars = ps
+                                                    .max
+                                                    .map(|m| m.round() as usize)
+                                                    .unwrap_or(128)
+                                                    .clamp(1, 256);
+                                                ui.horizontal(|ui| {
+                                                    ui.label(RichText::new(&ps.label).size(10.5));
+                                                    if ui
+                                                        .add(
+                                                            egui::TextEdit::singleline(&mut s)
+                                                                .char_limit(max_chars)
+                                                                .desired_width(180.0),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        *entry = serde_json::Value::String(s);
+                                                    }
+                                                });
+                                            }
                                         }
                                     }
                                     ui.horizontal(|ui| {

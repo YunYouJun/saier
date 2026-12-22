@@ -13,8 +13,9 @@ use saier_command::{
     AuthorKind, CommitId, DocumentStore, KernelCommand, NodeKind, NodePropsPatch, TileDelta, TreeOp,
 };
 use saier_scene::{
-    f32_to_u16, u16_to_f32, BlendMode, LayerPaperTexture, NodeContent, NodeId, SelectionMask,
-    SemanticMeta, TileBuffer, TileCoord, TileId, TILE_SIZE,
+    composite_roi, f32_to_u16, linear_to_srgb_u8, srgb_u8_to_linear, u16_to_f32, BlendMode,
+    LayerPaperTexture, NodeContent, NodeId, RectU32, SelectionMask, SemanticMeta, TileBuffer,
+    TileCoord, TileId, TILE_SIZE,
 };
 use saier_storage::sha256_hex;
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,12 @@ use crate::filters::{
     apply_invert_colors, apply_levels, apply_outline_stroke,
 };
 use crate::theme::{ThemeRegistry, ThemeSpec};
+use crate::watermark::{
+    embed_invisible_watermark_rgba, extract_invisible_watermark_rgba,
+    render_visible_watermark_tiles, srgb_rgba8_diff_opaque_to_tiles, validate_swm1_key,
+    validate_watermark_canvas_budget, InvisibleWatermarkEmbedStats, VisibleWatermarkOptions,
+    WatermarkLayout, MAX_WATERMARK_INVISIBLE_PIXELS,
+};
 
 pub const SAIER_EXTENSION_FORMAT: &str = "saier.extension-package.v1";
 pub const SAIER_EXTENSION_SCHEMA_VERSION: u32 = 1;
@@ -39,11 +46,12 @@ pub const MAX_EXT_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_EXT_TEXTURE_DIM: u32 = 2048;
 pub const MAX_EXT_TEXTURE_PIXELS_BYTES: usize = 8 * 1024 * 1024;
 
-pub const BUILTIN_PLUGIN_IDS: [&str; 4] = [
+pub const BUILTIN_PLUGIN_IDS: [&str; 5] = [
     "sai2_line_extract",
     "saier_studio_pack",
     "saier_workflow_macros",
     "saier_print_mockup",
+    "saier_watermark",
 ];
 
 static INSTALL_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -144,6 +152,7 @@ pub enum PluginControllerEffect {
     InstallBlenderOnDemand,
     LaunchBlenderBridge,
     RenderBlenderMockup(Box<BlenderMockupRenderRequest>),
+    SetStatusMessage { zh: String, en: String },
 }
 
 /// Capability class declared by a [`StudioPlugin`] manifest.
@@ -216,6 +225,7 @@ pub enum PluginParamKind {
     Bool,
     Enum,
     Color,
+    Text,
 }
 
 impl PluginParamKind {
@@ -227,6 +237,7 @@ impl PluginParamKind {
             Self::Bool => "bool",
             Self::Enum => "enum",
             Self::Color => "color",
+            Self::Text => "text",
         }
     }
 }
@@ -726,6 +737,349 @@ impl<'a> PluginHost<'a> {
             }
         }
         Ok(final_deltas)
+    }
+
+    /// Returns the active document's canvas size `(width, height)`.
+    pub fn canvas_size(&self) -> Result<(u32, u32), String> {
+        let snap = self
+            .store
+            .snapshot("main")
+            .map_err(|e| format!("无法读取文档快照: {e}"))?;
+        Ok(snap.canvas_size)
+    }
+
+    /// Composites the entire document into straight sRGB RGBA8 bytes `(width, height, rgba)`,
+    /// enforcing the watermark pixel budget before allocating.
+    pub fn composite_canvas_rgba(&self) -> Result<(u32, u32, Vec<u8>), String> {
+        let snap = self
+            .store
+            .snapshot("main")
+            .map_err(|e| format!("无法读取文档快照: {e}"))?;
+        let (w, h) = snap.canvas_size;
+        validate_watermark_canvas_budget(w, h, MAX_WATERMARK_INVISIBLE_PIXELS)?;
+        let rgba = composite_roi(&snap, self.store.pool(), RectU32::new(0, 0, w, h));
+        Ok((w, h, rgba))
+    }
+
+    /// Embeds an `SWM1` blind watermark directly into the active raster layer while preserving
+    /// exact linear `u16` values on untouched pixels, original alpha values, selection bounds,
+    /// and off-canvas tiles. Rejects locked layers, non-raster layers, and missing tiles.
+    pub fn embed_invisible_watermark_on_active_layer(
+        &mut self,
+        commit_label: &str,
+        payload: &str,
+        key: &str,
+        strength: f64,
+    ) -> Result<InvisibleWatermarkEmbedStats, String> {
+        let snap = self
+            .store
+            .snapshot("main")
+            .map_err(|e| format!("无法读取文档快照: {e}"))?;
+        let Some(node) = snap.node(self.active_layer) else {
+            return Err("找不到当前活动图层".to_owned());
+        };
+        if node.locked {
+            return Err("图层已锁定，无法修改".to_owned());
+        }
+        let NodeContent::Raster { tiles } = &node.content else {
+            return Err("当前图层不是栅格图层，请先切换到栅格图层".to_owned());
+        };
+        let (w, h) = snap.canvas_size;
+        validate_watermark_canvas_budget(w, h, MAX_WATERMARK_INVISIBLE_PIXELS)?;
+        let total_bytes = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| "画布尺寸溢出".to_owned())?;
+
+        // Verify every referenced tile is resident before mutating anything.
+        for (&coord, &tid) in tiles.iter() {
+            if self.store.pool().get(tid).is_none() {
+                return Err(format!(
+                    "图层瓦片缺失 ({}, {})，已中止写入",
+                    coord.x, coord.y
+                ));
+            }
+        }
+
+        let existing_tiles: std::collections::BTreeMap<TileCoord, TileId> = (**tiles).clone();
+        let mut orig_rgba = vec![0u8; total_bytes];
+        let mut work_rgba = vec![0u8; total_bytes];
+
+        for (&coord, &tid) in &existing_tiles {
+            let buf =
+                self.store.pool().get(tid).ok_or_else(|| {
+                    format!("图层瓦片缺失 ({}, {})，已中止写入", coord.x, coord.y)
+                })?;
+            let (ox, oy) = coord.pixel_origin();
+            for ly in 0..TILE_SIZE {
+                let py = oy + ly as i32;
+                if py < 0 || py >= h as i32 {
+                    continue;
+                }
+                for lx in 0..TILE_SIZE {
+                    let px = ox + lx as i32;
+                    if px < 0 || px >= w as i32 {
+                        continue;
+                    }
+                    let raw = buf.get_pixel(lx, ly);
+                    let a = u16_to_f32(raw[3]).clamp(0.0, 1.0);
+                    if a <= 1e-6 {
+                        continue;
+                    }
+                    let a_u8 = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+                    let inv_a = 1.0 / a;
+                    let r = linear_to_srgb_u8((u16_to_f32(raw[0]) * inv_a).clamp(0.0, 1.0));
+                    let g = linear_to_srgb_u8((u16_to_f32(raw[1]) * inv_a).clamp(0.0, 1.0));
+                    let b = linear_to_srgb_u8((u16_to_f32(raw[2]) * inv_a).clamp(0.0, 1.0));
+                    let i = ((py as usize) * (w as usize) + (px as usize)) * 4;
+                    orig_rgba[i] = r;
+                    orig_rgba[i + 1] = g;
+                    orig_rgba[i + 2] = b;
+                    orig_rgba[i + 3] = a_u8;
+                    let selected = self
+                        .selection
+                        .is_none_or(|mask| mask.alpha_at(px, py) >= 0.999);
+                    if selected {
+                        work_rgba[i] = r;
+                        work_rgba[i + 1] = g;
+                        work_rgba[i + 2] = b;
+                        work_rgba[i + 3] = a_u8;
+                    }
+                }
+            }
+        }
+
+        let stats = embed_invisible_watermark_rgba(&mut work_rgba, w, h, payload, key, strength)?;
+
+        // Reconstruct the full resulting layer (restoring excluded/unselected pixels)
+        // and verify blind extraction matches before mutating any tile.
+        let mut final_rgba = orig_rgba.clone();
+        for i in (0..total_bytes).step_by(4) {
+            if work_rgba[i + 3] >= 240 {
+                final_rgba[i] = work_rgba[i];
+                final_rgba[i + 1] = work_rgba[i + 1];
+                final_rgba[i + 2] = work_rgba[i + 2];
+            }
+        }
+        match extract_invisible_watermark_rgba(&final_rgba, w, h, key) {
+            Some(det) if det.payload == payload => {}
+            _ => {
+                return Err(
+                    "选区或半透明区域外的像素导致合成后隐式水印校验未通过，请扩大选区或提高强度"
+                        .to_owned(),
+                );
+            }
+        }
+
+        // Patch ONLY modified selected pixels inside existing tiles; keep exact linear u16 elsewhere.
+        let mut modified_bufs: Vec<(TileCoord, TileId, TileBuffer)> = Vec::new();
+        for (&coord, &tid) in &existing_tiles {
+            let (ox, oy) = coord.pixel_origin();
+            if ox >= w as i32
+                || oy >= h as i32
+                || ox + TILE_SIZE as i32 <= 0
+                || oy + TILE_SIZE as i32 <= 0
+            {
+                continue;
+            }
+            let buf =
+                self.store.pool().get(tid).ok_or_else(|| {
+                    format!("图层瓦片缺失 ({}, {})，已中止写入", coord.x, coord.y)
+                })?;
+            let mut next_opt: Option<TileBuffer> = None;
+            for ly in 0..TILE_SIZE {
+                let py = oy + ly as i32;
+                if py < 0 || py >= h as i32 {
+                    continue;
+                }
+                for lx in 0..TILE_SIZE {
+                    let px = ox + lx as i32;
+                    if px < 0 || px >= w as i32 {
+                        continue;
+                    }
+                    let i = ((py as usize) * (w as usize) + (px as usize)) * 4;
+                    if work_rgba[i + 3] < 240 {
+                        continue;
+                    }
+                    if work_rgba[i] == orig_rgba[i]
+                        && work_rgba[i + 1] == orig_rgba[i + 1]
+                        && work_rgba[i + 2] == orig_rgba[i + 2]
+                    {
+                        continue;
+                    }
+                    let raw = buf.get_pixel(lx, ly);
+                    let a = u16_to_f32(raw[3]).clamp(0.0, 1.0);
+                    let nr = f32_to_u16(srgb_u8_to_linear(work_rgba[i]) * a);
+                    let ng = f32_to_u16(srgb_u8_to_linear(work_rgba[i + 1]) * a);
+                    let nb = f32_to_u16(srgb_u8_to_linear(work_rgba[i + 2]) * a);
+                    let updated = [nr, ng, nb, raw[3]];
+                    if updated != raw {
+                        let target = next_opt.get_or_insert_with(|| (*buf).clone());
+                        target.set_pixel(lx, ly, updated);
+                    }
+                }
+            }
+            if let Some(next_buf) = next_opt {
+                modified_bufs.push((coord, tid, next_buf));
+            }
+        }
+
+        let mut deltas = Vec::with_capacity(modified_bufs.len());
+        for (coord, before_tid, next_buf) in modified_bufs {
+            let after = self.store.pool_mut().insert(next_buf);
+            if after != Some(before_tid) {
+                deltas.push(TileDelta {
+                    coord,
+                    before: Some(before_tid),
+                    after,
+                });
+            }
+        }
+        if !deltas.is_empty() {
+            self.store
+                .commit(
+                    "main",
+                    commit_label,
+                    AuthorKind::Human,
+                    KernelCommand::PatchRasterTiles {
+                        layer_id: self.active_layer,
+                        deltas,
+                        source_meta: None,
+                    },
+                )
+                .map_err(|e| format!("写入图层像素失败: {e}"))?;
+            self.committed_tiles = true;
+            self.committed_document = true;
+        }
+        Ok(stats)
+    }
+
+    /// Creates a new raster layer populated with `tiles` as ONE atomic undoable transaction.
+    pub fn create_populated_raster_layer(
+        &mut self,
+        commit_label: &str,
+        name: String,
+        blend_mode: BlendMode,
+        opacity: f32,
+        tiles: HashMap<TileCoord, TileBuffer>,
+        at_top: bool,
+    ) -> Result<usize, String> {
+        let base_commit: CommitId = self
+            .store
+            .head_commit_id("main")
+            .map_err(|e| format!("无法读取当前提交: {e}"))?;
+        let saved_redo = self.store.snapshot_redo_stack("main");
+        let saved_active = self.active_layer;
+        let saved_active_changed = self.active_layer_changed;
+        let tile_count = tiles.len();
+
+        self.store.set_observers_paused(true);
+        let result = (|| -> Result<(), String> {
+            let snap = self
+                .store
+                .snapshot("main")
+                .map_err(|e| format!("无法读取文档快照: {e}"))?;
+            let (parent, insert_index) = if at_top {
+                (snap.root_id, None)
+            } else {
+                find_parent_and_insert_after(&snap, self.active_layer)
+                    .unwrap_or((snap.root_id, None))
+            };
+            let new_id = self.store.alloc_node_id();
+            self.store
+                .commit(
+                    "main",
+                    commit_label,
+                    AuthorKind::Human,
+                    KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                        id: new_id,
+                        parent,
+                        index: insert_index,
+                        name,
+                        kind: NodeKind::Raster,
+                        semantic: SemanticMeta::default(),
+                    }),
+                )
+                .map_err(|e| format!("创建图层失败: {e}"))?;
+            self.store
+                .commit(
+                    "main",
+                    commit_label,
+                    AuthorKind::Human,
+                    KernelCommand::MutateSceneTree(TreeOp::SetNodeProps {
+                        node_id: new_id,
+                        patch: NodePropsPatch {
+                            visible: Some(true),
+                            opacity: Some(opacity.clamp(0.0, 1.0)),
+                            blend_mode: Some(blend_mode),
+                            ..Default::default()
+                        },
+                    }),
+                )
+                .map_err(|e| format!("设置图层属性失败: {e}"))?;
+
+            let mut deltas = Vec::with_capacity(tiles.len());
+            for (coord, buf) in tiles {
+                let after = self.store.pool_mut().insert(buf);
+                if after.is_some() {
+                    deltas.push(TileDelta {
+                        coord,
+                        before: None,
+                        after,
+                    });
+                }
+            }
+            if !deltas.is_empty() {
+                self.store
+                    .commit(
+                        "main",
+                        commit_label,
+                        AuthorKind::Human,
+                        KernelCommand::PatchRasterTiles {
+                            layer_id: new_id,
+                            deltas,
+                            source_meta: None,
+                        },
+                    )
+                    .map_err(|e| format!("写入图层像素失败: {e}"))?;
+            }
+            self.active_layer = new_id;
+            self.active_layer_changed = true;
+            Ok(())
+        })();
+        self.store.set_observers_paused(false);
+
+        if let Err(err) = result {
+            let _ = self.store.rollback_branch_to("main", base_commit);
+            self.store.restore_redo_stack("main", saved_redo);
+            self.active_layer = saved_active;
+            self.active_layer_changed = saved_active_changed;
+            return Err(err);
+        }
+
+        match self.store.squash_branch_commits_since(
+            "main",
+            base_commit,
+            commit_label,
+            AuthorKind::Human,
+        ) {
+            Ok(Some(_)) => {
+                self.committed_document = true;
+                self.committed_tiles = true;
+                Ok(tile_count)
+            }
+            Ok(None) => {
+                self.store.restore_redo_stack("main", saved_redo);
+                Ok(0)
+            }
+            Err(err) => {
+                let _ = self.store.rollback_branch_to("main", base_commit);
+                self.store.restore_redo_stack("main", saved_redo);
+                self.active_layer = saved_active;
+                self.active_layer_changed = saved_active_changed;
+                Err(format!("提交图层事务失败: {err}"))
+            }
+        }
     }
 
     /// Executes a sequence of declarative macro steps as ONE atomic undoable
@@ -1966,6 +2320,7 @@ fn register_builtin_plugins_with_disabled(
         Box::new(SaierStudioPackPlugin),
         Box::new(SaierWorkflowMacrosPlugin),
         Box::new(SaierPrintMockupPlugin),
+        Box::new(SaierWatermarkPlugin),
     ];
     for plugin in builtins {
         let id = plugin.manifest().id;
@@ -2484,6 +2839,19 @@ fn merge_and_clamp_params(specs: &[PluginParamSpec], supplied: &Value) -> HashMa
                     .unwrap_or(1.0)
                     .clamp(0.0, 1.0);
                 Some(json!([r, g, b, a]))
+            }),
+            PluginParamKind::Text => raw.as_str().map(|s| {
+                let max_chars = spec
+                    .max
+                    .map(|m| m.round() as usize)
+                    .unwrap_or(128)
+                    .clamp(1, 256);
+                let cleaned: String = s
+                    .chars()
+                    .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+                    .take(max_chars)
+                    .collect();
+                Value::String(cleaned)
             }),
         };
         if let Some(val) = normalized {
@@ -4504,6 +4872,457 @@ impl StudioPlugin for SaierPrintMockupPlugin {
     }
 }
 
+struct SaierWatermarkPlugin;
+
+impl StudioPlugin for SaierWatermarkPlugin {
+    fn manifest(&self) -> PluginManifest {
+        PluginManifest {
+            id: "saier_watermark".to_owned(),
+            name: "一键水印与隐式盲水印".to_owned(),
+            version: "1.0.0".to_owned(),
+            author: "Saier Built-in".to_owned(),
+            description: "一键生成可撤销的可见文字水印图层（支持四角、居中、斜向平铺），以及跨平台互通的 SWM1 隐式盲水印写入与检测".to_owned(),
+            capabilities: vec![PluginCapability::CommandMacro, PluginCapability::RasterFilter],
+            actions: vec![
+                PluginActionSpec {
+                    id: "quick_visible_watermark".to_owned(),
+                    label: "一键添加可见水印".to_owned(),
+                    description: "在画布顶层新建独立可撤销水印图层（不破坏原画）".to_owned(),
+                    category: Some("watermark".to_owned()),
+                    params: vec![
+                        PluginParamSpec {
+                            id: "text".to_owned(),
+                            label: "水印文字".to_owned(),
+                            description: "显示在作品上的署名或版权文字".to_owned(),
+                            kind: PluginParamKind::Text,
+                            min: Some(1.0),
+                            max: Some(80.0),
+                            step: None,
+                            unit: None,
+                            options: Vec::new(),
+                            default_value: json!("© Saier"),
+                        },
+                        PluginParamSpec {
+                            id: "layout".to_owned(),
+                            label: "排布方式".to_owned(),
+                            description: "选择角落、居中或满幅斜向平铺".to_owned(),
+                            kind: PluginParamKind::Enum,
+                            min: None,
+                            max: None,
+                            step: None,
+                            unit: None,
+                            options: vec![
+                                PluginEnumOption {
+                                    value: "bottom_right".to_owned(),
+                                    label: "右下角".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "bottom_left".to_owned(),
+                                    label: "左下角".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "top_right".to_owned(),
+                                    label: "右上角".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "top_left".to_owned(),
+                                    label: "左上角".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "center".to_owned(),
+                                    label: "居中".to_owned(),
+                                },
+                                PluginEnumOption {
+                                    value: "diagonal_tile".to_owned(),
+                                    label: "斜向平铺".to_owned(),
+                                },
+                            ],
+                            default_value: json!("bottom_right"),
+                        },
+                        PluginParamSpec {
+                            id: "font_size".to_owned(),
+                            label: "字号".to_owned(),
+                            description: "水印文字像素大小".to_owned(),
+                            kind: PluginParamKind::Int,
+                            min: Some(12.0),
+                            max: Some(180.0),
+                            step: Some(2.0),
+                            unit: Some("px".to_owned()),
+                            options: Vec::new(),
+                            default_value: json!(36),
+                        },
+                        PluginParamSpec {
+                            id: "opacity".to_owned(),
+                            label: "不透明度".to_owned(),
+                            description: "水印图层整体透明度".to_owned(),
+                            kind: PluginParamKind::Number,
+                            min: Some(0.05),
+                            max: Some(1.0),
+                            step: Some(0.05),
+                            unit: None,
+                            options: Vec::new(),
+                            default_value: json!(0.45),
+                        },
+                        PluginParamSpec {
+                            id: "color".to_owned(),
+                            label: "文字颜色".to_owned(),
+                            description: "水印文字前景色".to_owned(),
+                            kind: PluginParamKind::Color,
+                            min: None,
+                            max: None,
+                            step: None,
+                            unit: None,
+                            options: Vec::new(),
+                            default_value: json!([1.0, 1.0, 1.0, 1.0]),
+                        },
+                        PluginParamSpec {
+                            id: "outline".to_owned(),
+                            label: "对比描边".to_owned(),
+                            description: "自动添加明暗反差描边，提高复杂背景可读性".to_owned(),
+                            kind: PluginParamKind::Bool,
+                            min: None,
+                            max: None,
+                            step: None,
+                            unit: None,
+                            options: Vec::new(),
+                            default_value: json!(true),
+                        },
+                        PluginParamSpec {
+                            id: "angle_deg".to_owned(),
+                            label: "平铺角度".to_owned(),
+                            description: "仅对斜向平铺模式生效".to_owned(),
+                            kind: PluginParamKind::Number,
+                            min: Some(-60.0),
+                            max: Some(60.0),
+                            step: Some(5.0),
+                            unit: Some("°".to_owned()),
+                            options: Vec::new(),
+                            default_value: json!(-25.0),
+                        },
+                    ],
+                },
+                PluginActionSpec {
+                    id: "embed_invisible_watermark".to_owned(),
+                    label: "嵌入隐式水印 (SWM1)".to_owned(),
+                    description: "将不可见版权标识写入 8×8 中频 DCT 系数（与 Web 端互通检测，导出 PNG 可保留）".to_owned(),
+                    category: Some("watermark".to_owned()),
+                    params: vec![
+                        PluginParamSpec {
+                            id: "payload".to_owned(),
+                            label: "隐式内容".to_owned(),
+                            description: "最多 55 字节 UTF-8（中文约 18 字）".to_owned(),
+                            kind: PluginParamKind::Text,
+                            min: Some(1.0),
+                            max: Some(120.0),
+                            step: None,
+                            unit: None,
+                            options: Vec::new(),
+                            default_value: json!("@saier"),
+                        },
+                        PluginParamSpec {
+                            id: "secret_key".to_owned(),
+                            label: "可选密钥".to_owned(),
+                            description: "留空使用公共掩码；填写后检测时须输入相同密钥（最多 64 字节）".to_owned(),
+                            kind: PluginParamKind::Text,
+                            min: Some(0.0),
+                            max: Some(128.0),
+                            step: None,
+                            unit: None,
+                            options: Vec::new(),
+                            default_value: json!(""),
+                        },
+                        PluginParamSpec {
+                            id: "strength".to_owned(),
+                            label: "嵌入强度".to_owned(),
+                            description: "越高越抗噪/抗裁切，建议 0.4–0.6".to_owned(),
+                            kind: PluginParamKind::Number,
+                            min: Some(0.15),
+                            max: Some(1.0),
+                            step: Some(0.05),
+                            unit: None,
+                            options: Vec::new(),
+                            default_value: json!(0.50),
+                        },
+                        PluginParamSpec {
+                            id: "create_stamped_layer".to_owned(),
+                            label: "新建盖印图层".to_owned(),
+                            description: "开启后不修改原图层，而是在顶层创建含隐式水印的合成图层".to_owned(),
+                            kind: PluginParamKind::Bool,
+                            min: None,
+                            max: None,
+                            step: None,
+                            unit: None,
+                            options: Vec::new(),
+                            default_value: json!(true),
+                        },
+                    ],
+                },
+                PluginActionSpec {
+                    id: "extract_invisible_watermark".to_owned(),
+                    label: "检测 / 提取隐式水印".to_owned(),
+                    description: "对当前合成画布执行 SWM1 盲检测（支持 8px 对齐裁切）".to_owned(),
+                    category: Some("watermark".to_owned()),
+                    params: vec![PluginParamSpec {
+                        id: "secret_key".to_owned(),
+                        label: "密钥".to_owned(),
+                        description: "与写入时保持一致；未加密请留空（最多 64 字节）".to_owned(),
+                        kind: PluginParamKind::Text,
+                        min: Some(0.0),
+                        max: Some(128.0),
+                        step: None,
+                        unit: None,
+                        options: Vec::new(),
+                        default_value: json!(""),
+                    }],
+                },
+            ],
+        }
+    }
+
+    fn execute_with_params(
+        &self,
+        action_id: &str,
+        params: &Value,
+        host: &mut PluginHost<'_>,
+    ) -> Result<String, String> {
+        let specs = self
+            .manifest()
+            .actions
+            .into_iter()
+            .find(|a| a.id == action_id)
+            .map(|a| a.params)
+            .unwrap_or_default();
+        let resolved = merge_and_clamp_params(&specs, params);
+
+        match action_id {
+            "quick_visible_watermark" => {
+                let text = resolved
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("© Saier")
+                    .to_owned();
+                let layout = WatermarkLayout::from_wire(
+                    resolved
+                        .get("layout")
+                        .and_then(Value::as_str)
+                        .unwrap_or("bottom_right"),
+                );
+                let font_size = resolved
+                    .get("font_size")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(36) as f32;
+                let opacity = resolved
+                    .get("opacity")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.45)
+                    .clamp(0.05, 1.0) as f32;
+                let color_srgb = resolved
+                    .get("color")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        [
+                            arr.first().and_then(Value::as_f64).unwrap_or(1.0) as f32,
+                            arr.get(1).and_then(Value::as_f64).unwrap_or(1.0) as f32,
+                            arr.get(2).and_then(Value::as_f64).unwrap_or(1.0) as f32,
+                            arr.get(3).and_then(Value::as_f64).unwrap_or(1.0) as f32,
+                        ]
+                    })
+                    .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+                let outline = resolved
+                    .get("outline")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let angle_deg = resolved
+                    .get("angle_deg")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(-25.0) as f32;
+
+                let (w, h) = host.canvas_size()?;
+                let opts = VisibleWatermarkOptions {
+                    text: text.clone(),
+                    layout,
+                    font_size,
+                    opacity,
+                    color_srgb,
+                    outline,
+                    angle_deg,
+                };
+                let tiles = render_visible_watermark_tiles(w, h, &opts)?;
+                let label: String = text.trim().chars().take(24).collect();
+                let count = host.create_populated_raster_layer(
+                    "插件: 一键添加可见水印",
+                    format!("水印 · {label}"),
+                    BlendMode::Normal,
+                    opacity,
+                    tiles,
+                    true,
+                )?;
+                let msg_zh =
+                    format!("已添加可见水印图层「水印 · {label}」（{count} 个瓦片，可撤销）");
+                let msg_en = format!(
+                    "Added visible watermark layer \"Watermark · {label}\" ({count} tile(s), undoable)"
+                );
+                host.stage_effect(PluginControllerEffect::SetStatusMessage {
+                    zh: msg_zh.clone(),
+                    en: msg_en,
+                });
+                Ok(msg_zh)
+            }
+            "embed_invisible_watermark" => {
+                let payload = resolved
+                    .get("payload")
+                    .and_then(Value::as_str)
+                    .unwrap_or("@saier")
+                    .to_owned();
+                let key = resolved
+                    .get("secret_key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let strength = resolved
+                    .get("strength")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.50);
+                let create_stamped = resolved
+                    .get("create_stamped_layer")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+
+                if create_stamped {
+                    let (w, h, orig_rgba) = host.composite_canvas_rgba()?;
+                    let mut working = orig_rgba.clone();
+                    // Force SWM1 to skip any pixel that is not fully opaque so SrcOver preserves original alpha.
+                    for px in working.as_chunks_mut::<4>().0 {
+                        if px[3] < 255 {
+                            px[3] = 0;
+                        }
+                    }
+                    let stats = embed_invisible_watermark_rgba(
+                        &mut working,
+                        w,
+                        h,
+                        &payload,
+                        &key,
+                        strength,
+                    )?;
+                    // Verify blind extraction on the true intended composite (including untouched alpha>=240 pixels).
+                    let mut final_rgba = orig_rgba.clone();
+                    for i in (0..orig_rgba.len()).step_by(4) {
+                        if orig_rgba[i + 3] == 255 {
+                            final_rgba[i] = working[i];
+                            final_rgba[i + 1] = working[i + 1];
+                            final_rgba[i + 2] = working[i + 2];
+                        }
+                    }
+                    match extract_invisible_watermark_rgba(&final_rgba, w, h, &key) {
+                        Some(det) if det.payload == payload => {}
+                        _ => {
+                            return Err(
+                                "半透明区域导致合成后隐式水印校验未通过，请提高强度或减少高对比半透明区域"
+                                    .to_owned(),
+                            );
+                        }
+                    }
+                    let tiles = srgb_rgba8_diff_opaque_to_tiles(&orig_rgba, &working, w, h);
+                    if tiles.is_empty() {
+                        let msg_zh = format!(
+                            "当前画布已包含相同隐式水印 (SWM1)：{payload}，无需重复创建图层"
+                        );
+                        let msg_en = format!(
+                            "Canvas already contains matching SWM1 watermark: {payload} (no duplicate layer created)"
+                        );
+                        host.stage_effect(PluginControllerEffect::SetStatusMessage {
+                            zh: msg_zh.clone(),
+                            en: msg_en,
+                        });
+                        return Ok(msg_zh);
+                    }
+                    host.create_populated_raster_layer(
+                        "插件: 嵌入隐式水印 (SWM1)",
+                        "隐式水印 (SWM1)".to_owned(),
+                        BlendMode::Normal,
+                        1.0,
+                        tiles,
+                        true,
+                    )?;
+                    let msg_zh = format!(
+                        "已创建「隐式水印 (SWM1)」盖印层：{payload}（{} 份冗余，强度 {:.2}，可导出 PNG）",
+                        stats.redundant_copies, stats.strength
+                    );
+                    let msg_en = format!(
+                        "Created \"SWM1 Watermark\" layer: {payload} ({} copies, strength {:.2})",
+                        stats.redundant_copies, stats.strength
+                    );
+                    host.stage_effect(PluginControllerEffect::SetStatusMessage {
+                        zh: msg_zh.clone(),
+                        en: msg_en,
+                    });
+                    Ok(msg_zh)
+                } else {
+                    let stats = host.embed_invisible_watermark_on_active_layer(
+                        "插件: 嵌入隐式水印 (SWM1)",
+                        &payload,
+                        &key,
+                        strength,
+                    )?;
+                    let msg_zh = format!(
+                        "已将隐式水印写入当前图层：{payload}（{} 份冗余，强度 {:.2}，可撤销）",
+                        stats.redundant_copies, stats.strength
+                    );
+                    let msg_en = format!(
+                        "Embedded SWM1 watermark into active layer: {payload} ({} copies, strength {:.2})",
+                        stats.redundant_copies, stats.strength
+                    );
+                    host.stage_effect(PluginControllerEffect::SetStatusMessage {
+                        zh: msg_zh.clone(),
+                        en: msg_en,
+                    });
+                    Ok(msg_zh)
+                }
+            }
+            "extract_invisible_watermark" => {
+                let key = resolved
+                    .get("secret_key")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                validate_swm1_key(key)?;
+                let (w, h, rgba) = host.composite_canvas_rgba()?;
+                let (msg_zh, msg_en) = match extract_invisible_watermark_rgba(&rgba, w, h, key) {
+                    Some(det) => (
+                        format!(
+                            "检测到隐式水印 (SWM1)：「{}」（置信度 {:.0}%，{} 份冗余）",
+                            det.payload,
+                            det.confidence * 100.0,
+                            det.redundant_copies
+                        ),
+                        format!(
+                            "Detected SWM1 watermark: \"{}\" ({:.0}% confidence, {} copies)",
+                            det.payload,
+                            det.confidence * 100.0,
+                            det.redundant_copies
+                        ),
+                    ),
+                    None => (
+                        "未检测到匹配的 SWM1 隐式水印（请确认图片已写入且密钥一致）".to_owned(),
+                        "No matching SWM1 watermark detected (check artwork and secret key)"
+                            .to_owned(),
+                    ),
+                };
+                host.stage_effect(PluginControllerEffect::SetStatusMessage {
+                    zh: msg_zh.clone(),
+                    en: msg_en,
+                });
+                Ok(msg_zh)
+            }
+            other => Err(format!("未知插件动作: {other}")),
+        }
+    }
+
+    fn execute(&self, action_id: &str, host: &mut PluginHost<'_>) -> Result<String, String> {
+        self.execute_with_params(action_id, &Value::Object(Default::default()), host)
+    }
+}
+
 /// Converts a [`LayerPaperTexture`] spec helper for tests/controllers.
 #[must_use]
 pub fn make_layer_paper_texture(
@@ -5061,6 +5880,296 @@ mod tests {
                 }
                 other => panic!("unexpected effect: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn builtin_saier_watermark_visible_and_invisible_roundtrip() {
+        let mut reg = PluginRegistry::new();
+        let mut themes = ThemeRegistry::new();
+        register_builtin_plugins(&mut reg, &mut themes);
+        assert!(reg
+            .plugins
+            .iter()
+            .any(|p| p.plugin.manifest().id == "saier_watermark" && p.enabled));
+
+        let (mut store, layer_id) = make_store_with_white_and_black_pixels();
+
+        // Seed base layer with opaque gradient plus an off-canvas tile to verify preservation.
+        let mut base_tile = TileBuffer::new_empty();
+        for ly in 0..TILE_SIZE {
+            for lx in 0..TILE_SIZE {
+                base_tile.set_pixel(
+                    lx,
+                    ly,
+                    [
+                        f32_to_u16(srgb_u8_to_linear(lx as u8)),
+                        f32_to_u16(srgb_u8_to_linear(ly as u8)),
+                        f32_to_u16(srgb_u8_to_linear(((lx + ly) / 2) as u8)),
+                        65535,
+                    ],
+                );
+            }
+        }
+        let off_coord = TileCoord::from_pixel(512, 512);
+        let mut off_tile = TileBuffer::new_empty();
+        let off_px = [10_000, 20_000, 30_000, 65_535];
+        off_tile.set_pixel(0, 0, off_px);
+        let base_tid = store.pool_mut().insert(base_tile).unwrap();
+        let off_tid = store.pool_mut().insert(off_tile).unwrap();
+        let old_tid = store
+            .snapshot("main")
+            .unwrap()
+            .node(layer_id)
+            .and_then(|n| match &n.content {
+                NodeContent::Raster { tiles } => tiles.get(&TileCoord::from_pixel(0, 0)).copied(),
+                _ => None,
+            });
+        store
+            .commit(
+                "main",
+                "seed-bg",
+                AuthorKind::Human,
+                KernelCommand::PatchRasterTiles {
+                    layer_id,
+                    deltas: vec![
+                        TileDelta {
+                            coord: TileCoord::from_pixel(0, 0),
+                            before: old_tid,
+                            after: Some(base_tid),
+                        },
+                        TileDelta {
+                            coord: off_coord,
+                            before: None,
+                            after: Some(off_tid),
+                        },
+                    ],
+                    source_meta: None,
+                },
+            )
+            .unwrap();
+        let head_before_vis = store.head_commit_id("main").unwrap();
+        let nodes_before_vis = store.snapshot("main").unwrap().nodes.len();
+
+        // 1. Quick visible watermark creates one undoable top raster layer.
+        {
+            let mut host = PluginHost::new(&mut store, layer_id, None);
+            let msg = reg
+                .execute_with_params(
+                    "saier_watermark",
+                    "quick_visible_watermark",
+                    &json!({
+                        "text": "© Saier 云绘",
+                        "layout": "diagonal_tile",
+                        "font_size": 24,
+                        "opacity": 0.4,
+                        "outline": true,
+                        "angle_deg": -25.0,
+                    }),
+                    &mut host,
+                )
+                .unwrap();
+            assert!(msg.contains("水印"));
+            assert!(host.did_commit_tiles());
+            assert!(host.did_commit_document());
+            assert!(matches!(
+                host.pending_effects().first(),
+                Some(PluginControllerEffect::SetStatusMessage { .. })
+            ));
+        }
+        assert_eq!(
+            store.snapshot("main").unwrap().nodes.len(),
+            nodes_before_vis + 1
+        );
+        store.undo("main").unwrap();
+        assert_eq!(store.head_commit_id("main").unwrap(), head_before_vis);
+        assert_eq!(
+            store.snapshot("main").unwrap().nodes.len(),
+            nodes_before_vis
+        );
+        store.redo("main").unwrap();
+        assert_eq!(
+            store.snapshot("main").unwrap().nodes.len(),
+            nodes_before_vis + 1
+        );
+
+        // 2. Embed invisible SWM1 watermark as sparse stamped layer & extract with matching key.
+        let stamped_active;
+        {
+            let mut host = PluginHost::new(&mut store, layer_id, None);
+            let msg = reg
+                .execute_with_params(
+                    "saier_watermark",
+                    "embed_invisible_watermark",
+                    &json!({
+                        "payload": "© Saier 云绘",
+                        "secret_key": "studio-key",
+                        "strength": 0.55,
+                        "create_stamped_layer": true,
+                    }),
+                    &mut host,
+                )
+                .unwrap();
+            assert!(msg.contains("SWM1"));
+            stamped_active = host.final_active_layer().unwrap();
+        }
+        assert_eq!(
+            store.snapshot("main").unwrap().nodes.len(),
+            nodes_before_vis + 2
+        );
+
+        // Extract with right key succeeds.
+        {
+            let mut host = PluginHost::new(&mut store, stamped_active, None);
+            let msg = reg
+                .execute_with_params(
+                    "saier_watermark",
+                    "extract_invisible_watermark",
+                    &json!({ "secret_key": "studio-key" }),
+                    &mut host,
+                )
+                .unwrap();
+            assert!(msg.contains("© Saier 云绘"), "expected payload, got: {msg}");
+        }
+
+        // Extract with wrong key reports not found.
+        {
+            let mut host = PluginHost::new(&mut store, stamped_active, None);
+            let msg = reg
+                .execute_with_params(
+                    "saier_watermark",
+                    "extract_invisible_watermark",
+                    &json!({ "secret_key": "wrong-key" }),
+                    &mut host,
+                )
+                .unwrap();
+            assert!(msg.contains("未检测到"), "expected miss, got: {msg}");
+        }
+
+        // 3. In-place embed preserves off-canvas tiles and rejects oversize payload (>55 UTF-8 bytes).
+        {
+            let mut host = PluginHost::new(&mut store, layer_id, None);
+            assert!(reg
+                .execute_with_params(
+                    "saier_watermark",
+                    "embed_invisible_watermark",
+                    &json!({
+                        "payload": "a".repeat(56),
+                        "create_stamped_layer": false,
+                    }),
+                    &mut host,
+                )
+                .is_err());
+            reg.execute_with_params(
+                "saier_watermark",
+                "embed_invisible_watermark",
+                &json!({
+                    "payload": "inplace-ok",
+                    "create_stamped_layer": false,
+                }),
+                &mut host,
+            )
+            .unwrap();
+        }
+        let after_snap = store.snapshot("main").unwrap();
+        let after_layer = after_snap.node(layer_id).unwrap();
+        match &after_layer.content {
+            NodeContent::Raster { tiles } => {
+                let retained = tiles
+                    .get(&off_coord)
+                    .expect("off-canvas tile must be preserved");
+                assert_eq!(store.pool().get(*retained).unwrap().get_pixel(0, 0), off_px);
+            }
+            _ => panic!("expected raster layer"),
+        }
+
+        // 4. Sparse stamped layer preserves translucent pixel alpha on mixed canvas.
+        let mut mixed_store = DocumentStore::new(256, 256, saier_scene::ColorProfile::default());
+        let root_id = mixed_store.snapshot("main").unwrap().root_id;
+        let mix_layer = mixed_store.alloc_node_id();
+        mixed_store
+            .commit(
+                "main",
+                "create mixed layer",
+                AuthorKind::Human,
+                KernelCommand::MutateSceneTree(TreeOp::CreateNode {
+                    id: mix_layer,
+                    parent: root_id,
+                    index: None,
+                    name: "Mixed".to_owned(),
+                    kind: NodeKind::Raster,
+                    semantic: SemanticMeta::default(),
+                }),
+            )
+            .unwrap();
+        let mut mix_tile = TileBuffer::new_empty();
+        for ly in 0..TILE_SIZE {
+            for lx in 0..TILE_SIZE {
+                // Keep a 128x128+ opaque region and a 50%-translucent region outside (y >= 200).
+                let a = if ly >= 200 { 0.5f32 } else { 1.0f32 };
+                mix_tile.set_pixel(
+                    lx,
+                    ly,
+                    [
+                        f32_to_u16(0.4 * a),
+                        f32_to_u16(0.6 * a),
+                        f32_to_u16(0.8 * a),
+                        f32_to_u16(a),
+                    ],
+                );
+            }
+        }
+        let mix_tid = mixed_store.pool_mut().insert(mix_tile).unwrap();
+        mixed_store
+            .commit(
+                "main",
+                "seed mixed",
+                AuthorKind::Human,
+                KernelCommand::PatchRasterTiles {
+                    layer_id: mix_layer,
+                    deltas: vec![TileDelta {
+                        coord: TileCoord::from_pixel(0, 0),
+                        before: None,
+                        after: Some(mix_tid),
+                    }],
+                    source_meta: None,
+                },
+            )
+            .unwrap();
+        let mixed_stamp_id;
+        {
+            let mut host = PluginHost::new(&mut mixed_store, mix_layer, None);
+            reg.execute_with_params(
+                "saier_watermark",
+                "embed_invisible_watermark",
+                &json!({
+                    "payload": "alpha-safe",
+                    "strength": 0.55,
+                    "create_stamped_layer": true,
+                }),
+                &mut host,
+            )
+            .unwrap();
+            mixed_stamp_id = host.final_active_layer().unwrap();
+        }
+        let mix_snap = mixed_store.snapshot("main").unwrap();
+        let comp = composite_roi(&mix_snap, mixed_store.pool(), RectU32::new(0, 0, 256, 256));
+        let semi_alpha = comp[((220 * 256 + 40) * 4) + 3];
+        assert!(
+            (126..=130).contains(&semi_alpha),
+            "expected translucent alpha ~128 preserved, got {semi_alpha}"
+        );
+        {
+            let mut host = PluginHost::new(&mut mixed_store, mixed_stamp_id, None);
+            let msg = reg
+                .execute_with_params(
+                    "saier_watermark",
+                    "extract_invisible_watermark",
+                    &json!({}),
+                    &mut host,
+                )
+                .unwrap();
+            assert!(msg.contains("alpha-safe"), "got: {msg}");
         }
     }
 }

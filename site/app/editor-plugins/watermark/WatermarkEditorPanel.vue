@@ -2,16 +2,27 @@
 import type { Painter } from 'saier'
 import type { WatermarkDocumentHost } from './useWatermarkDocuments'
 import type { PresetPlacement } from '~/features/watermark/preset-contract'
+import type { QuickWatermarkLayout } from '~/features/watermark/quick-stamp'
 import PainterFileInput from '@saier/vue/components/PainterFileInput.vue'
-import { computed, onMounted, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRuntimeConfig } from '#imports'
 import WatermarkLibraryPanel from '~/components/watermark/WatermarkLibraryPanel.vue'
 import WatermarkPresetControls from '~/components/watermark/WatermarkPresetControls.vue'
 import WatermarkWorkspaceInspector from '~/components/watermark/WatermarkWorkspaceInspector.vue'
 import { useYunlefunAuth } from '~/composables/useYunlefunAuth'
 import { createCloudWatermarkProvider } from '~/features/watermark/cloud-provider'
+import { MAX_WATERMARK_BYTES, WATERMARK_IMAGE_TYPES } from '~/features/watermark/custom-asset'
+import {
+  embedInvisibleWatermarkCanvas,
+  embedInvisibleWatermarkSparseCanvas,
+  extractInvisibleWatermarkCanvas,
+  SWM1_MAX_PAYLOAD_BYTES,
+  validateSwm1CanvasBudget,
+  validateSwm1Key,
+} from '~/features/watermark/invisible'
+import { renderQuickTextWatermarkCanvas } from '~/features/watermark/quick-stamp'
 import { useWatermarkLab } from '~/features/watermark/useWatermarkLab'
-import { serializeWatermarkWorkfile } from '~/features/watermark/workfile'
+import { downloadWatermarkBlob, serializeWatermarkWorkfile } from '~/features/watermark/workfile'
 import WatermarkDraftPanel from './WatermarkDraftPanel.vue'
 import '@saier/vue/styles/editor-form.css'
 
@@ -54,6 +65,17 @@ const {
 } = useWatermarkLab(cloud)
 provider.value = 'manual'
 const STORAGE_KEY = 'saier:watermark-settings:v1'
+const quickText = ref('© Saier')
+const quickLayout = ref<QuickWatermarkLayout>('bottom-right')
+const quickFontSize = ref(36)
+const quickOpacity = ref(0.45)
+const quickColor = ref('#ffffff')
+const quickOutline = ref(true)
+const quickAngleDeg = ref(-25)
+const invisibleExport = props.host.invisibleExport
+const utf8Encoder = new TextEncoder()
+const invisiblePayloadBytes = computed(() => utf8Encoder.encode(invisibleExport.payload).length)
+const quickStatus = ref('')
 const locked = computed(() => !props.available || props.host.busy.value || props.host.drafts.busy.value || busy.value || loading.value)
 const selected = computed(() => props.host.state.value?.layers.find(layer => layer.id === props.host.state.value?.selectedId))
 
@@ -64,13 +86,69 @@ onMounted(() => {
       rules.value = settings.rules.slice(0, 2000)
     if (['manual', 'codex', 'cloud'].includes(settings.provider))
       provider.value = settings.provider
+    if (typeof settings.quickText === 'string')
+      quickText.value = settings.quickText.slice(0, 80)
+    if (['bottom-right', 'bottom-left', 'top-right', 'top-left', 'center', 'diagonal-tile'].includes(settings.quickLayout))
+      quickLayout.value = settings.quickLayout
+    if (typeof settings.quickFontSize === 'number' && Number.isFinite(settings.quickFontSize))
+      quickFontSize.value = Math.min(180, Math.max(12, Math.round(settings.quickFontSize)))
+    if (typeof settings.quickOpacity === 'number' && Number.isFinite(settings.quickOpacity))
+      quickOpacity.value = Math.min(1, Math.max(0.05, settings.quickOpacity))
+    if (typeof settings.quickColor === 'string' && /^#[0-9a-f]{6}$/i.test(settings.quickColor))
+      quickColor.value = settings.quickColor
+    if (typeof settings.quickOutline === 'boolean')
+      quickOutline.value = settings.quickOutline
+    if (typeof settings.quickAngleDeg === 'number' && Number.isFinite(settings.quickAngleDeg))
+      quickAngleDeg.value = Math.min(60, Math.max(-60, settings.quickAngleDeg))
+    if (typeof settings.invisiblePayload === 'string')
+      invisibleExport.payload = settings.invisiblePayload.slice(0, 120)
+    if (typeof settings.invisibleStrength === 'number' && Number.isFinite(settings.invisibleStrength))
+      invisibleExport.strength = Math.min(1, Math.max(0.15, settings.invisibleStrength))
+    if (typeof settings.invisibleEnabledOnExport === 'boolean')
+      invisibleExport.enabled = settings.invisibleEnabledOnExport
+    if (typeof settings.invisibleHasKey === 'boolean')
+      invisibleExport.hasSavedKey = settings.invisibleHasKey
   }
-  catch { /* Settings are optional; never persist artwork or pairing credentials here. */ }
+  catch { /* Settings are optional; never persist artwork, pairing credentials, or secret keys here. */ }
   void auth.initialize().catch(report)
 })
-watch([rules, provider], () => {
+watch(() => invisibleExport.key, (nextKey) => {
+  if (nextKey)
+    invisibleExport.hasSavedKey = true
+  else
+    invisibleExport.hasSavedKey = false
+})
+watch([
+  rules,
+  provider,
+  quickText,
+  quickLayout,
+  quickFontSize,
+  quickOpacity,
+  quickColor,
+  quickOutline,
+  quickAngleDeg,
+  () => invisibleExport.payload,
+  () => invisibleExport.strength,
+  () => invisibleExport.enabled,
+  () => invisibleExport.hasSavedKey,
+], () => {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ rules: rules.value, provider: provider.value }))
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({
+      rules: rules.value,
+      provider: provider.value,
+      quickText: quickText.value,
+      quickLayout: quickLayout.value,
+      quickFontSize: quickFontSize.value,
+      quickOpacity: quickOpacity.value,
+      quickColor: quickColor.value,
+      quickOutline: quickOutline.value,
+      quickAngleDeg: quickAngleDeg.value,
+      invisiblePayload: invisibleExport.payload,
+      invisibleStrength: invisibleExport.strength,
+      invisibleEnabledOnExport: invisibleExport.enabled,
+      invisibleHasKey: invisibleExport.hasSavedKey,
+    }))
   }
   catch { /* Continue with in-memory settings. */ }
 })
@@ -120,6 +198,169 @@ function update(patch: Partial<PresetPlacement>): void {
   }
   catch (reason) { report(reason) }
 }
+function downloadWorkspacePng(): void {
+  void props.host.download('png')
+}
+async function stampVisibleWatermarkLayer(): Promise<void> {
+  const p = props.painter
+  if (!p || locked.value || props.host.active.value)
+    return
+  await props.host.withExternalBusy(async () => {
+    error.value = ''
+    quickStatus.value = ''
+    const targetDocId = p.getActiveDocumentId()
+    try {
+      const doc = p.document
+      const overlay = renderQuickTextWatermarkCanvas(doc.width, doc.height, {
+        text: quickText.value,
+        layout: quickLayout.value,
+        fontSize: quickFontSize.value,
+        opacity: quickOpacity.value,
+        color: quickColor.value,
+        outline: quickOutline.value,
+        angleDeg: quickAngleDeg.value,
+      })
+      const url = overlay.toDataURL('image/png')
+      if (p.getActiveDocumentId() !== targetDocId)
+        throw new Error('活动文档已切换，已取消盖印')
+      const label = `水印 · ${quickText.value.trim().slice(0, 24)}`
+      await p.loadImage(url, { label, autoToggleSelection: false })
+      if (p.getActiveDocumentId() === targetDocId)
+        p.confirmTransform()
+      quickStatus.value = `已盖印水印图层「${label}」`
+    }
+    catch (reason) { report(reason) }
+  })
+}
+async function quickWatermarkAndExportPng(): Promise<void> {
+  const p = props.painter
+  if (!p || locked.value)
+    return
+  await props.host.withExternalBusy(async () => {
+    error.value = ''
+    quickStatus.value = ''
+    try {
+      const cfg = props.host.resolveInvisibleExportConfig()
+      if (cfg)
+        validateSwm1CanvasBudget(p.document.width, p.document.height)
+      const workspace = props.host.active.value
+      const base = workspace
+        ? workspace.exportCanvas()
+        : await p.extractCanvas('canvas', { mode: 'content' }) as HTMLCanvasElement
+      const out = document.createElement('canvas')
+      out.width = base.width
+      out.height = base.height
+      const ctx = out.getContext('2d')!
+      ctx.drawImage(base, 0, 0)
+      const overlay = renderQuickTextWatermarkCanvas(out.width, out.height, {
+        text: quickText.value,
+        layout: quickLayout.value,
+        fontSize: quickFontSize.value,
+        opacity: quickOpacity.value,
+        color: quickColor.value,
+        outline: quickOutline.value,
+        angleDeg: quickAngleDeg.value,
+      })
+      ctx.drawImage(overlay, 0, 0)
+      let suffix = ''
+      if (cfg) {
+        const stats = embedInvisibleWatermarkCanvas(out, cfg.payload, cfg.key, cfg.strength)
+        suffix = `（已写入 SWM1，${stats.redundantCopies} 份冗余）`
+      }
+      const blob = await new Promise<Blob | null>(resolve => out.toBlob(resolve, 'image/png'))
+      if (!blob)
+        throw new Error('PNG 导出失败')
+      downloadWatermarkBlob(blob, 'saier-watermarked.png')
+      quickStatus.value = `已导出水印 PNG${suffix}`
+    }
+    catch (reason) { report(reason) }
+  })
+}
+async function stampInvisibleWatermarkLayer(): Promise<void> {
+  const p = props.painter
+  if (!p || locked.value || props.host.active.value)
+    return
+  await props.host.withExternalBusy(async () => {
+    error.value = ''
+    quickStatus.value = ''
+    const targetDocId = p.getActiveDocumentId()
+    try {
+      const key = props.host.validateInvisibleEmbedKey()
+      validateSwm1CanvasBudget(p.document.width, p.document.height)
+      const base = await p.extractCanvas('canvas', { mode: 'content' }) as HTMLCanvasElement
+      if (p.getActiveDocumentId() !== targetDocId)
+        throw new Error('活动文档已切换，已取消写入')
+      const { canvas: sparse, stats, changedPixels } = embedInvisibleWatermarkSparseCanvas(
+        base,
+        invisibleExport.payload,
+        key,
+        invisibleExport.strength,
+      )
+      if (changedPixels === 0) {
+        quickStatus.value = `当前画布已包含相同隐式水印 (SWM1)：「${invisibleExport.payload}」，无需重复创建图层`
+        return
+      }
+      if (p.getActiveDocumentId() !== targetDocId)
+        throw new Error('活动文档已切换，已取消写入')
+      await p.loadImage(sparse.toDataURL('image/png'), { label: '隐式水印 (SWM1)', autoToggleSelection: false })
+      if (p.getActiveDocumentId() === targetDocId)
+        p.confirmTransform()
+      quickStatus.value = `已写入「隐式水印 (SWM1)」盖印层（${stats.redundantCopies} 份冗余，强度 ${stats.strength.toFixed(2)}）`
+    }
+    catch (reason) { report(reason) }
+  })
+}
+async function verifyCurrentCanvasWatermark(): Promise<void> {
+  const p = props.painter
+  if (!p || locked.value)
+    return
+  await props.host.withExternalBusy(async () => {
+    error.value = ''
+    quickStatus.value = ''
+    try {
+      validateSwm1Key(invisibleExport.key)
+      validateSwm1CanvasBudget(p.document.width, p.document.height)
+      const canvas = props.host.active.value
+        ? props.host.active.value.exportCanvas()
+        : await p.extractCanvas('canvas', { mode: 'content' }) as HTMLCanvasElement
+      const det = extractInvisibleWatermarkCanvas(canvas, invisibleExport.key)
+      quickStatus.value = det
+        ? `检测到隐式水印 (SWM1)：「${det.payload}」（置信度 ${Math.round(det.confidence * 100)}%，${det.redundantCopies} 份冗余）`
+        : '未检测到匹配的 SWM1 隐式水印（请确认画布已写入且密钥一致）'
+    }
+    catch (reason) { report(reason) }
+  })
+}
+async function verifyUploadedImageWatermark(file: File): Promise<void> {
+  if (locked.value)
+    return
+  await props.host.withExternalBusy(async () => {
+    error.value = ''
+    quickStatus.value = ''
+    try {
+      validateSwm1Key(invisibleExport.key)
+      if (!WATERMARK_IMAGE_TYPES.includes(file.type) || !file.size || file.size > MAX_WATERMARK_BYTES)
+        throw new Error('请选择 25 MB 以内的 PNG / JPEG / WebP 图片')
+      const bitmap = await createImageBitmap(file)
+      try {
+        if (bitmap.width * bitmap.height > 32_000_000 || Math.max(bitmap.width, bitmap.height) > 8192)
+          throw new Error('检测图片最长边不能超过 8192px，总像素不能超过 3200 万')
+        const canvas = document.createElement('canvas')
+        canvas.width = bitmap.width
+        canvas.height = bitmap.height
+        canvas.getContext('2d')!.drawImage(bitmap, 0, 0)
+        const det = extractInvisibleWatermarkCanvas(canvas, invisibleExport.key)
+        quickStatus.value = det
+          ? `检测到隐式水印 (SWM1)：「${det.payload}」（置信度 ${Math.round(det.confidence * 100)}%，${det.redundantCopies} 份冗余）`
+          : '未在图片中检测到匹配的 SWM1 隐式水印'
+      }
+      finally {
+        bitmap.close()
+      }
+    }
+    catch (reason) { report(reason) }
+  })
+}
 </script>
 
 <template>
@@ -138,8 +379,13 @@ function update(patch: Partial<PresetPlacement>): void {
           <div class="export-label">
             导出作品 <span>原始分辨率</span>
           </div>
+          <p v-if="invisibleExport.enabled" role="status" class="editor-hint">
+            {{ invisibleExport.hasSavedKey && !invisibleExport.key
+              ? '已启用带密钥的 SWM1 隐式水印，请展开下方重新输入密钥后再导出 PNG。'
+              : `导出 PNG 将自动写入 SWM1 隐式水印：「${invisibleExport.payload}」` }}
+          </p>
           <div class="export-formats">
-            <button class="editor-primary" type="button" aria-label="下载 PNG" @click="host.download('png')">
+            <button class="editor-primary" type="button" aria-label="下载 PNG" @click="downloadWorkspacePng">
               <span class="i-ph-download-simple" aria-hidden="true" />PNG
             </button>
             <button type="button" aria-label="下载分层 PSD" title="下载分层 PSD · 可在 Krita 编辑" @click="host.download('psd')">
@@ -155,6 +401,63 @@ function update(patch: Partial<PresetPlacement>): void {
         </div>
       </fieldset>
     </template>
+    <details :open="!host.active.value">
+      <summary><span class="i-ph-caret-right disclosure-caret" aria-hidden="true" /><span>一键打水印</span><span class="i-ph-stamp" aria-hidden="true" /></summary>
+      <fieldset class="setup-fields" :disabled="locked">
+        <label>水印文字 <input v-model="quickText" type="text" maxlength="80" placeholder="© Saier"></label>
+        <div class="quick-row">
+          <label>排布
+            <select v-model="quickLayout">
+              <option value="bottom-right">右下角</option>
+              <option value="bottom-left">左下角</option>
+              <option value="top-right">右上角</option>
+              <option value="top-left">左上角</option>
+              <option value="center">居中</option>
+              <option value="diagonal-tile">斜向平铺</option>
+            </select>
+          </label>
+          <label>字号 <input v-model.number="quickFontSize" type="number" min="12" max="180" step="2"></label>
+        </div>
+        <div class="quick-row">
+          <label>不透明度 {{ Math.round(quickOpacity * 100) }}% <input v-model.number="quickOpacity" type="range" min="0.05" max="1" step="0.05"></label>
+          <label>颜色 <input v-model="quickColor" type="color"></label>
+        </div>
+        <div class="quick-row">
+          <label class="inline"><input v-model="quickOutline" type="checkbox"> 对比描边</label>
+          <label v-if="quickLayout === 'diagonal-tile'">角度 {{ quickAngleDeg }}° <input v-model.number="quickAngleDeg" type="range" min="-60" max="60" step="5"></label>
+        </div>
+        <button class="editor-primary" type="button" :disabled="!painter || !!host.active.value || !quickText.trim()" @click="stampVisibleWatermarkLayer">
+          一键盖印水印图层
+        </button>
+        <button type="button" :disabled="!painter || !quickText.trim()" @click="quickWatermarkAndExportPng">
+          一键打水印并导出 PNG
+        </button>
+        <hr class="section-divider">
+        <strong class="sub-heading">隐式水印 (盲水印 SWM1)</strong>
+        <label>隐式内容（{{ invisiblePayloadBytes }} / {{ SWM1_MAX_PAYLOAD_BYTES }} 字节） <input v-model="invisibleExport.payload" type="text" maxlength="120" placeholder="@saier"></label>
+        <label>隐式密钥（可选，仅内存保存） <input v-model="invisibleExport.key" type="password" autocomplete="off" maxlength="128" placeholder="留空使用公共掩码"></label>
+        <p v-if="invisibleExport.enabled && invisibleExport.hasSavedKey && !invisibleExport.key" role="status" class="editor-hint">
+          刷新后需重新输入原隐式密钥，避免导出时误用公共掩码。
+        </p>
+        <label>嵌入强度 {{ invisibleExport.strength.toFixed(2) }} <input v-model.number="invisibleExport.strength" type="range" min="0.15" max="1" step="0.05"></label>
+        <label class="inline"><input v-model="invisibleExport.enabled" type="checkbox"> 水印导出 PNG 时自动写入隐式水印</label>
+        <div class="quick-row">
+          <button type="button" :disabled="!painter || !!host.active.value || !invisibleExport.payload.trim() || invisiblePayloadBytes > SWM1_MAX_PAYLOAD_BYTES" @click="stampInvisibleWatermarkLayer">
+            写入当前画布
+          </button>
+          <button type="button" :disabled="!painter" @click="verifyCurrentCanvasWatermark">
+            检测当前画布
+          </button>
+        </div>
+        <PainterFileInput label="检测图片隐式水印" accept="image/png,image/jpeg,image/webp" :disabled="locked" @pick="verifyUploadedImageWatermark" />
+        <p class="editor-hint">
+          SWM1 盲水印与原生桌面端互通，可抗 8px 对齐裁切与轻微量化噪声。
+        </p>
+      </fieldset>
+    </details>
+    <p v-if="quickStatus" role="status">
+      {{ quickStatus }}
+    </p>
     <details :open="!host.active.value">
       <summary><span class="i-ph-caret-right disclosure-caret" aria-hidden="true" /><span>素材、布局与 AI 配置</span><span class="i-ph-sliders-horizontal" aria-hidden="true" /></summary>
       <fieldset class="setup-fields" :disabled="locked">
@@ -256,8 +559,29 @@ fieldset {
   align-items: center;
   gap: 6px;
 }
-.setup-fields :where(select, textarea, input[type='password']) {
+.setup-fields :where(select, textarea, input[type='password'], input[type='text'], input[type='number']) {
   width: 100%;
+}
+.quick-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px;
+  align-items: center;
+}
+.quick-row > label:not(.inline) {
+  display: grid;
+  gap: 4px;
+  color: var(--saier-color-text-muted);
+}
+.section-divider {
+  width: 100%;
+  margin: 2px 0;
+  border: 0;
+  border-top: 1px solid var(--saier-color-border);
+}
+.sub-heading {
+  font-size: 12px;
+  color: var(--saier-color-text);
 }
 textarea {
   resize: vertical;

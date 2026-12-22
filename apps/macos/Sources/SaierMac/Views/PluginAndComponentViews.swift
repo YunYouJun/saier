@@ -32,6 +32,8 @@ struct PluginActionParameterSheet: View {
             case "color":
                 let rgba = param.defaultColorRGBA ?? [1.0, 1.0, 1.0, 1.0]
                 colorValues[param.id] = Color(.sRGB, red: rgba[0], green: rgba[1], blue: rgba[2], opacity: rgba[3])
+            case "text":
+                stringValues[param.id] = param.defaultString ?? ""
             default:
                 break
             }
@@ -59,6 +61,8 @@ struct PluginActionParameterSheet: View {
                     Double(ns.blueComponent),
                     Double(ns.alphaComponent),
                 ]
+            case "text":
+                out[param.id] = stringValues[param.id] ?? param.defaultString ?? ""
             default:
                 break
             }
@@ -212,6 +216,21 @@ struct PluginActionParameterSheet: View {
                     supportsOpacity: true
                 )
                 .font(MacTypography.controlCompact)
+            case "text":
+                let maxChars = max(1, Int((param.max ?? 128.0).rounded()))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(param.label)
+                        .font(MacTypography.controlCompact)
+                    TextField(
+                        param.label,
+                        text: Binding(
+                            get: { stringValues[param.id] ?? param.defaultString ?? "" },
+                            set: { stringValues[param.id] = String($0.prefix(maxChars)) }
+                        )
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .font(MacTypography.controlCompact)
+                }
             default:
                 EmptyView()
             }

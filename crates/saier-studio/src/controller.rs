@@ -12095,15 +12095,22 @@ impl StudioController {
                 if res.is_ok() {
                     if let Some(new_active) = final_active_layer {
                         self.active_layer = new_active;
+                        self.selected_layers.clear();
+                        self.selected_layers.insert(new_active);
                     }
                     if let Some(pack) = staged_pack {
                         self.apply_plugin_brush_preset(pack);
                     }
                     let status_before = self.status_message.clone();
+                    let mut explicit_status_effect = false;
                     for eff in staged_effects {
+                        if matches!(eff, PluginControllerEffect::SetStatusMessage { .. }) {
+                            explicit_status_effect = true;
+                        }
                         self.apply_plugin_controller_effect(eff);
                     }
-                    effect_set_status = self.status_message != status_before;
+                    effect_set_status =
+                        explicit_status_effect || self.status_message != status_before;
                 }
                 if committed || committed_doc {
                     self.committed_dirty = true;
@@ -33240,6 +33247,9 @@ impl StudioController {
             }
             PluginControllerEffect::RenderBlenderMockup(req) => {
                 self.start_render_blender_mockup(*req);
+            }
+            PluginControllerEffect::SetStatusMessage { zh, en } => {
+                self.status_message = self.locale.pick(&zh, &en).to_owned();
             }
         }
     }

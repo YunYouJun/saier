@@ -147,7 +147,10 @@ fn theme_spec_keymap_presets_and_plugins_work_end_to_end() {
         .available_themes
         .iter()
         .any(|(id, _, _)| id == "saier_atelier_warm"));
-    assert_eq!(vm.plugins.len(), 4);
+    assert_eq!(
+        vm.plugins.len(),
+        saier_studio::plugin::BUILTIN_PLUGIN_IDS.len()
+    );
 
     ctrl.apply_action(
         StudioAction::RunPluginAction {
@@ -4578,4 +4581,68 @@ fn print_mockup_plugin_handles_missing_blender_gracefully() {
         msg.contains("Blender") && (msg.contains("安装") || msg.contains("Install")),
         "expected missing-Blender install prompt, got: {msg}"
     );
+}
+
+#[test]
+fn watermark_plugin_runs_through_controller_with_single_step_undo() {
+    let mut ctrl = StudioController::new();
+    let initial_layers = ctrl.view_model().layers.len();
+    let initial_active = ctrl.view_model().active_layer.map(|l| l.id);
+    ctrl.apply_action(
+        StudioAction::RunPluginAction {
+            plugin_id: "saier_watermark".to_owned(),
+            action_id: "quick_visible_watermark".to_owned(),
+            params: serde_json::json!({
+                "text": "© Saier Test",
+                "layout": "bottom_right",
+                "font_size": 28,
+                "opacity": 0.5,
+                "outline": true
+            }),
+        },
+        1280.0,
+        720.0,
+    );
+    assert_eq!(ctrl.view_model().layers.len(), initial_layers + 1);
+    let watermark_id = ctrl.view_model().active_layer.map(|l| l.id);
+    assert_ne!(watermark_id, initial_active);
+    let msg = ctrl.view_model().status_message;
+    assert!(
+        msg.contains("水印") || msg.contains("Watermark"),
+        "expected watermark status message, got: {msg}"
+    );
+
+    // Deleting selected layers immediately after stamping must delete the watermark, not original art.
+    ctrl.apply_action(StudioAction::DeleteSelectedLayers, 1280.0, 720.0);
+    assert_eq!(ctrl.view_model().layers.len(), initial_layers);
+    assert!(ctrl
+        .view_model()
+        .layers
+        .iter()
+        .any(|l| Some(l.id) == initial_active));
+    // First undo restores the deleted watermark layer; second undo removes the stamp in one step.
+    ctrl.apply_action(StudioAction::Undo, 1280.0, 720.0);
+    assert_eq!(ctrl.view_model().layers.len(), initial_layers + 1);
+    ctrl.apply_action(StudioAction::Undo, 1280.0, 720.0);
+    assert_eq!(ctrl.view_model().layers.len(), initial_layers);
+
+    // Repeated detection in English must always keep the explicit localized detection message.
+    ctrl.apply_action(StudioAction::SetLocale(Locale::En), 1280.0, 720.0);
+    for _ in 0..2 {
+        ctrl.apply_action(
+            StudioAction::RunPluginAction {
+                plugin_id: "saier_watermark".to_owned(),
+                action_id: "extract_invisible_watermark".to_owned(),
+                params: serde_json::json!({}),
+            },
+            1280.0,
+            720.0,
+        );
+        let en_msg = ctrl.view_model().status_message;
+        assert!(
+            en_msg.contains("No matching SWM1 watermark detected")
+                && !en_msg.contains("Executed plugin action"),
+            "expected explicit English detection message, got: {en_msg}"
+        );
+    }
 }

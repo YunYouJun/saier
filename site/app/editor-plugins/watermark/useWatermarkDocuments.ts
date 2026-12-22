@@ -4,10 +4,30 @@ import type { WatermarkDraft, WatermarkDraftRecord } from '~/features/watermark/
 import type { WatermarkWorkInput } from '~/features/watermark/workfile'
 import type { WatermarkWorkspaceState } from '~/features/watermark/workspace'
 import type { SitePainterCommand } from '~/types/painter-app'
-import { computed, onBeforeUnmount, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, shallowRef, watch } from 'vue'
+import { SWM1_MAX_KEY_BYTES, SWM1_MAX_PAYLOAD_BYTES } from '~/features/watermark/invisible'
 import { downloadWatermarkBlob, serializeWatermarkWorkfile } from '~/features/watermark/workfile'
 import { WatermarkWorkspace } from '~/features/watermark/workspace'
 import { useWatermarkDrafts } from './useWatermarkDrafts'
+
+const SETTINGS_STORAGE_KEY = 'saier:watermark-settings:v1'
+const utf8Encoder = new TextEncoder()
+
+export interface InvisibleExportSettings {
+  enabled: boolean
+  payload: string
+  strength: number
+  /** Memory-only secret key; never persisted to localStorage. */
+  key: string
+  /** Indicates whether the previous session had a secret key set so exports never silently downgrade. */
+  hasSavedKey: boolean
+}
+
+export interface InvisibleExportConfig {
+  payload: string
+  key: string
+  strength: number
+}
 
 /** Own document-scoped watermark adapters without creating another canvas or Painter. */
 export function useWatermarkDocuments(painter: ShallowRef<Painter | undefined>, report: (error: unknown) => void, canInteract: () => boolean = () => true) {
@@ -16,9 +36,68 @@ export function useWatermarkDocuments(painter: ShallowRef<Painter | undefined>, 
   const active = shallowRef<WatermarkWorkspace>()
   const state = shallowRef<WatermarkWorkspaceState>()
   const busy = shallowRef(false)
+  const externalBusy = shallowRef(false)
+  const invisibleExport = reactive<InvisibleExportSettings>({
+    enabled: false,
+    payload: '@saier',
+    strength: 0.5,
+    key: '',
+    hasSavedKey: false,
+  })
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(SETTINGS_STORAGE_KEY) : null
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>
+      if (typeof parsed.invisiblePayload === 'string')
+        invisibleExport.payload = parsed.invisiblePayload.slice(0, 120)
+      if (typeof parsed.invisibleStrength === 'number' && Number.isFinite(parsed.invisibleStrength))
+        invisibleExport.strength = Math.min(1, Math.max(0.15, parsed.invisibleStrength))
+      if (typeof parsed.invisibleEnabledOnExport === 'boolean')
+        invisibleExport.enabled = parsed.invisibleEnabledOnExport
+      if (typeof parsed.invisibleHasKey === 'boolean')
+        invisibleExport.hasSavedKey = parsed.invisibleHasKey
+    }
+  }
+  catch { /* Settings are optional; never persist secret keys here. */ }
+
+  function validateInvisibleEmbedKey(key = invisibleExport.key): string {
+    if (invisibleExport.hasSavedKey && !key)
+      throw new Error('已启用带密钥的隐式水印，请重新输入隐式密钥（或关闭自动写入）后再操作')
+    if (utf8Encoder.encode(key).length > SWM1_MAX_KEY_BYTES)
+      throw new Error(`隐式水印密钥超过 ${SWM1_MAX_KEY_BYTES} 字节`)
+    return key
+  }
+
+  function resolveInvisibleExportConfig(override?: Partial<InvisibleExportConfig>): InvisibleExportConfig | undefined {
+    const enabled = override ? Boolean(override.payload !== undefined) : invisibleExport.enabled
+    if (!enabled)
+      return undefined
+    const payload = override?.payload ?? invisibleExport.payload
+    const key = validateInvisibleEmbedKey(override?.key ?? invisibleExport.key)
+    const strength = override?.strength ?? invisibleExport.strength
+    if (!payload.trim())
+      throw new Error('已启用自动写入隐式水印，但隐式内容为空')
+    if (utf8Encoder.encode(payload).length > SWM1_MAX_PAYLOAD_BYTES)
+      throw new Error(`隐式水印内容超过 ${SWM1_MAX_PAYLOAD_BYTES} 字节`)
+    return { payload, key, strength }
+  }
+
+  async function withExternalBusy<T>(fn: () => Promise<T>): Promise<T | undefined> {
+    if (busy.value || drafts.busy.value || externalBusy.value)
+      return undefined
+    externalBusy.value = true
+    try {
+      return await fn()
+    }
+    finally {
+      externalBusy.value = false
+    }
+  }
+
   let disposed = false
   let pending: WatermarkWorkspace | undefined
   let unbind: (() => void) | undefined
+  const isBusy = computed(() => busy.value || drafts.busy.value || externalBusy.value)
   const refresh = (): void => {
     state.value = active.value?.getState()
     if (active.value)
@@ -45,18 +124,18 @@ export function useWatermarkDocuments(painter: ShallowRef<Painter | undefined>, 
       refresh()
     }
     const guardTool = (tool: string): void => {
-      if ((active.value || busy.value) && !['selection', 'drag'].includes(tool)) {
+      if ((active.value || isBusy.value) && !['selection', 'drag'].includes(tool)) {
         queueMicrotask(() => {
-          if (!disposed && (active.value || busy.value) && !['selection', 'drag'].includes(p.tool))
+          if (!disposed && (active.value || isBusy.value) && !['selection', 'drag'].includes(p.tool))
             p.useTool('selection')
         })
       }
     }
     const pointer = (e: PointerEvent): void => active.value?.pointerDown(e)
     const key = (e: KeyboardEvent): void => {
-      if (!canInteract() || (!active.value && !busy.value) || (e.target instanceof Element && e.target.closest('input,textarea,select,[contenteditable="true"],[role="dialog"],[role="menu"],[role="menubar"]')))
+      if (!canInteract() || (!active.value && !isBusy.value) || (e.target instanceof Element && e.target.closest('input,textarea,select,[contenteditable="true"],[role="dialog"],[role="menu"],[role="menubar"]')))
         return
-      if (busy.value) {
+      if (isBusy.value) {
         e.preventDefault()
         e.stopImmediatePropagation()
         return
@@ -122,7 +201,10 @@ export function useWatermarkDocuments(painter: ShallowRef<Painter | undefined>, 
     }
   }
 
-  async function download(format: 'png' | 'psd' | 'workfile'): Promise<void> {
+  async function download(
+    format: 'png' | 'psd' | 'workfile',
+    options?: { invisible?: { payload: string, key?: string, strength?: number } },
+  ): Promise<void> {
     const workspace = active.value
     if (!workspace || busy.value)
       return
@@ -139,7 +221,13 @@ export function useWatermarkDocuments(painter: ShallowRef<Painter | undefined>, 
         downloadWatermarkBlob(exportWatermarkPsd(input), 'saier-watermarked.psd')
       }
       else {
-        const blob = await new Promise<Blob | null>(resolve => workspace.exportCanvas().toBlob(resolve))
+        const canvas = workspace.exportCanvas()
+        const cfg = resolveInvisibleExportConfig(options?.invisible)
+        if (cfg) {
+          const { embedInvisibleWatermarkCanvas } = await import('~/features/watermark/invisible')
+          embedInvisibleWatermarkCanvas(canvas, cfg.payload, cfg.key, cfg.strength)
+        }
+        const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve))
         if (!blob)
           throw new Error('PNG 导出失败')
         downloadWatermarkBlob(blob, 'saier-watermarked.png')
@@ -193,7 +281,24 @@ export function useWatermarkDocuments(painter: ShallowRef<Painter | undefined>, 
     state.value = undefined
   }
   onBeforeUnmount(dispose)
-  return { active, state, busy: computed(() => busy.value || drafts.busy.value), drafts, restoreDraft: (record: WatermarkDraftRecord) => drafts.restore(record, open), dispose, open, download, allows, command, isManaged: (id: string) => sessions.has(id) || busy.value }
+  return {
+    active,
+    state,
+    busy: isBusy,
+    drafts,
+    invisibleExport,
+    validateInvisibleEmbedKey,
+    resolveInvisibleExportConfig,
+    withExternalBusy,
+    restoreDraft: (record: WatermarkDraftRecord) => drafts.restore(record, open),
+    dispose,
+    open,
+    download,
+    allows,
+    command,
+    // Keep external quick operations out of ownership so ordinary document autosaves still run.
+    isManaged: (id: string) => sessions.has(id) || busy.value,
+  }
 }
 
 export type WatermarkDocumentHost = ReturnType<typeof useWatermarkDocuments>

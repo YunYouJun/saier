@@ -279,6 +279,32 @@ internal static class PluginActionDialog
                     });
                     break;
                 }
+                case "text":
+                {
+                    string defVal = param.GetDefaultString("");
+                    int maxLen = Math.Clamp((int)Math.Round(param.Max ?? 128.0), 1, 256);
+                    stringValues[param.Id] = defVal;
+                    group.Children.Add(new TextBlock { Text = param.Label, FontSize = 12 });
+                    var tb = new TextBox
+                    {
+                        Text = defVal,
+                        MaxLength = maxLen,
+                        PlaceholderText = param.Label,
+                    };
+                    string pid = param.Id;
+                    tb.TextChanged += (_, _) =>
+                    {
+                        if (resetting) return;
+                        stringValues[pid] = tb.Text;
+                    };
+                    resetControls.Add(() =>
+                    {
+                        stringValues[pid] = defVal;
+                        tb.Text = defVal;
+                    });
+                    group.Children.Add(tb);
+                    break;
+                }
                 default:
                     continue;
             }
@@ -347,6 +373,9 @@ internal static class PluginActionDialog
                     case "color":
                         var rgba = colorValues.GetValueOrDefault(param.Id, param.GetDefaultColorRgba());
                         payload[param.Id] = new[] { rgba[0], rgba[1], rgba[2], rgba[3] };
+                        break;
+                    case "text":
+                        payload[param.Id] = stringValues.GetValueOrDefault(param.Id, param.GetDefaultString(""));
                         break;
                 }
             }

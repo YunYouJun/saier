@@ -2657,6 +2657,7 @@ pub fn build_snapshot(ctrl: &StudioController, revision: u64) -> MacStudioSnapsh
                                         PluginParamKind::Bool => "bool",
                                         PluginParamKind::Enum => "enum",
                                         PluginParamKind::Color => "color",
+                                        PluginParamKind::Text => "text",
                                     }
                                     .to_owned(),
                                     min: ps.min,

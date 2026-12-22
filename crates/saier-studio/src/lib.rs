@@ -40,6 +40,7 @@ pub mod text_edit;
 pub mod text_render;
 pub mod theme;
 pub mod updater;
+pub mod watermark;
 
 /// Removes stale temporary staged project directories left behind by crashed processes.
 pub fn cleanup_stale_cloud_staging(max_age: std::time::Duration) -> usize {

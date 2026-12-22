@@ -354,6 +354,7 @@ pub fn plugin_name(locale: Locale, plugin_id: &str, fallback: &str) -> String {
         (Locale::En, "saier_studio_pack") => "Watercolor & Atelier Pack".to_owned(),
         (Locale::En, "saier_workflow_macros") => "Illustration Macros & Finishing".to_owned(),
         (Locale::En, "saier_print_mockup") => "3D Print Mockup & Foil (Blender)".to_owned(),
+        (Locale::En, "saier_watermark") => "One-Click & Invisible Watermark".to_owned(),
         _ => fallback.to_owned(),
     }
 }
@@ -372,6 +373,9 @@ pub fn plugin_description(locale: Locale, plugin_id: &str, fallback: &str) -> St
         }
         (Locale::En, "saier_print_mockup") => {
             "Render folded flyers, double-sided cards, and acrylic stands with metallic foil & spot UV via local Blender (zero app bloat)".to_owned()
+        }
+        (Locale::En, "saier_watermark") => {
+            "Add undoable visible text watermarks (corners, center, diagonal tile) and cross-platform SWM1 invisible blind watermarks".to_owned()
         }
         _ => fallback.to_owned(),
     }
@@ -411,6 +415,15 @@ pub fn plugin_action_label(
         }
         (Locale::En, "saier_print_mockup", "open_blender_bridge") => {
             "Launch Blender Live Bridge".to_owned()
+        }
+        (Locale::En, "saier_watermark", "quick_visible_watermark") => {
+            "Quick Visible Watermark".to_owned()
+        }
+        (Locale::En, "saier_watermark", "embed_invisible_watermark") => {
+            "Embed Invisible Watermark (SWM1)".to_owned()
+        }
+        (Locale::En, "saier_watermark", "extract_invisible_watermark") => {
+            "Detect / Extract Invisible Watermark".to_owned()
         }
         _ => fallback.to_owned(),
     }
@@ -456,6 +469,15 @@ pub fn plugin_action_description(
         }
         (Locale::En, "saier_print_mockup", "open_blender_bridge") => {
             "Launches external Blender pre-wired to Saier's local live bridge server".to_owned()
+        }
+        (Locale::En, "saier_watermark", "quick_visible_watermark") => {
+            "Creates an undoable top watermark layer without modifying the original artwork".to_owned()
+        }
+        (Locale::En, "saier_watermark", "embed_invisible_watermark") => {
+            "Embeds a blind copyright payload into 8x8 mid-frequency DCT blocks (interoperable with Web PNG exports)".to_owned()
+        }
+        (Locale::En, "saier_watermark", "extract_invisible_watermark") => {
+            "Scans the composited canvas for an SWM1 blind watermark (survives 8px-aligned crops)".to_owned()
         }
         _ => fallback.to_owned(),
     }

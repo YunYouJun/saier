@@ -69,6 +69,16 @@ final class PluginsAndUpdatesTests: XCTestCase {
                     && $0.enabled
                     && $0.actions.contains(where: { $0.id == "luminance_to_alpha" })
             }))
+            XCTAssertTrue(decodedFull.plugins.contains(where: { plugin in
+                plugin.id == "saier_watermark"
+                    && plugin.enabled
+                    && plugin.actions.contains(where: { action in
+                        action.id == "quick_visible_watermark"
+                            && action.params.contains(where: { $0.id == "text" && $0.kind == "text" && $0.defaultString == "© Saier" })
+                    })
+                    && plugin.actions.contains(where: { $0.id == "embed_invisible_watermark" })
+                    && plugin.actions.contains(where: { $0.id == "extract_invisible_watermark" })
+            }))
             XCTAssertEqual(decodedFull.update.status, "idle")
             XCTAssertTrue(decodedFull.update.autoCheckUpdates)
             XCTAssertFalse(decodedFull.update.showBanner)

@@ -688,7 +688,10 @@ public sealed partial class MainWindow : Window
                             openedDialog = dlg;
                             DispatcherQueue.TryEnqueue(() => dlg.Hide());
                         });
-                    var finished = await Task.WhenAny(dialogTask, Task.Delay(TimeSpan.FromSeconds(10)));
+                    using var dialogTimeoutCts = new CancellationTokenSource();
+                    var delayTask = Task.Delay(TimeSpan.FromSeconds(10), dialogTimeoutCts.Token);
+                    var finished = await Task.WhenAny(dialogTask, delayTask);
+                    dialogTimeoutCts.Cancel();
                     if (finished == dialogTask)
                     {
                         await dialogTask;

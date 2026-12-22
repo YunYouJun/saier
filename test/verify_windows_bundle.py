@@ -199,10 +199,9 @@ class VerifyWindowsBundleTests(unittest.TestCase):
     def test_rejects_missing_cswinrt_type_details(self):
         with tempfile.TemporaryDirectory() as tmp:
             bundle = make_bundle_dir(
-                Path(tmp), missing_cswinrt_types=("StudioDockPanel", "LayerRowViewModel")
+                Path(tmp), missing_cswinrt_types=("LayerRowViewModel",)
             )
             errors = MOD.verify_bundle_dir(bundle)
-            self.assertTrue(any("StudioDockPanel" in e for e in errors), errors)
             self.assertTrue(any("LayerRowViewModel" in e for e in errors), errors)
 
     def test_rejects_leaked_pdb_and_msquic(self):

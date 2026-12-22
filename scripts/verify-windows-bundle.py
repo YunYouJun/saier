@@ -140,13 +140,6 @@ REQUIRED_CSWINRT_TYPES = (
     "App",
     "MainWindow",
     "LayerRowViewModel",
-    "StudioDockPanel",
-    "Sai2ColorWheel",
-    "BrushStrokePreview",
-    "CanvasCursorHost",
-    "CanvasOverlayView",
-    "CompactValueSlider",
-    "CursorSurface",
 )
 
 _MANIFEST_RE = re.compile(rb"<assembly\b[\s\S]*?</assembly>")

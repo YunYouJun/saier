@@ -723,10 +723,13 @@ public sealed partial class MainWindow : Window
                 ElapsedMs: elapsedMs,
                 Error: string.Join(" | ", errors)));
 
+        SmokeTestRunner.Trace(_smokeOptions, "report_written");
         await PrepareForShutdownAsync();
+        SmokeTestRunner.Trace(_smokeOptions, "before_window_close");
         Environment.ExitCode = (ok && reportWritten) ? 0 : 1;
         _allowClose = true;
         Close();
+        SmokeTestRunner.Trace(_smokeOptions, "after_window_close");
     }
 
     private static bool HasDescendantTextBlockWithText(DependencyObject root, string expectedText)
@@ -6335,12 +6338,14 @@ public sealed partial class MainWindow : Window
         {
             return;
         }
+        SmokeTestRunner.Trace(_smokeOptions, "prepare_shutdown_async_start");
         var input = _independentInput;
         _independentInput = null;
         if (input is not null)
         {
             await input.DisposeAsync();
         }
+        SmokeTestRunner.Trace(_smokeOptions, "independent_input_disposed");
         PrepareForShutdown();
     }
 
@@ -6351,6 +6356,7 @@ public sealed partial class MainWindow : Window
             return;
         }
         _shutdownPrepared = true;
+        SmokeTestRunner.Trace(_smokeOptions, "prepare_shutdown_start");
         _uiSettings.ColorValuesChanged -= OnSystemColorValuesChanged;
         Activated -= OnWindowActivated;
         if (_renderingHooked)
@@ -6366,15 +6372,20 @@ public sealed partial class MainWindow : Window
         _independentInput?.Dispose();
         _independentInput = null;
         _wintabService.Dispose();
+        SmokeTestRunner.Trace(_smokeOptions, "before_detach_surface");
         _session.DetachSurface();
+        SmokeTestRunner.Trace(_smokeOptions, "after_detach_surface");
         _session.Dispose();
+        SmokeTestRunner.Trace(_smokeOptions, "after_session_dispose");
     }
 
     private void OnWindowClosed(object sender, WindowEventArgs args)
     {
+        SmokeTestRunner.Trace(_smokeOptions, "on_window_closed_enter");
         PrepareForShutdown();
         SmokeTestRunner.CleanupTempAppData(_smokeOptions);
         (Application.Current as App)?.ShutdownSingleInstance();
+        SmokeTestRunner.Trace(_smokeOptions, "on_window_closed_exit");
 
         if (!string.IsNullOrWhiteSpace(_pendingUpdateInstallerPath) && File.Exists(_pendingUpdateInstallerPath))
         {

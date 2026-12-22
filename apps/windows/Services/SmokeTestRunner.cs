@@ -106,6 +106,23 @@ internal static partial class SmokeTestRunner
         return options with { CreatedTempAppDataDir = tempDir };
     }
 
+    public static void Trace(SmokeTestOptions options, string phase)
+    {
+        if (!options.Enabled || string.IsNullOrWhiteSpace(options.ReportPath))
+        {
+            return;
+        }
+        try
+        {
+            string tracePath = options.ReportPath + ".trace.log";
+            File.AppendAllText(tracePath, $"{DateTimeOffset.UtcNow:O} {phase}\n");
+        }
+        catch
+        {
+            // Never fail smoke test because of optional trace breadcrumbs.
+        }
+    }
+
     public static void CleanupTempAppData(SmokeTestOptions options)
     {
         if (string.IsNullOrWhiteSpace(options.CreatedTempAppDataDir))

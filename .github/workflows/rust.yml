@@ -259,13 +259,17 @@ jobs:
             try { $proc.Kill($true) } catch {}
             Write-Host "Smoke test timed out after 120s"
             if (Test-Path -LiteralPath $reportPath) { Get-Content -LiteralPath $reportPath }
+            if (Test-Path -LiteralPath "$reportPath.trace.log") { Write-Host "=== trace ==="; Get-Content -LiteralPath "$reportPath.trace.log" }
             Get-ChildItem -LiteralPath (Join-Path $appData 'crashes') -File -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== $($_.Name) ==="; Get-Content -LiteralPath $_.FullName }
-            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== Event 1000 ($($_.TimeCreated)) ==="; Write-Host $_.Message }
+            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error'; Id = 1000 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== App Error ($($_.TimeCreated)) ==="; Write-Host $_.Message }
+            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Windows Error Reporting'; Id = 1001 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== WER ($($_.TimeCreated)) ==="; Write-Host $_.Message }
             throw "SaierWin.exe trimmed smoke test timed out"
           }
           if (-not (Test-Path -LiteralPath $reportPath -PathType Leaf)) {
+            if (Test-Path -LiteralPath "$reportPath.trace.log") { Write-Host "=== trace ==="; Get-Content -LiteralPath "$reportPath.trace.log" }
             Get-ChildItem -LiteralPath (Join-Path $appData 'crashes') -File -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== $($_.Name) ==="; Get-Content -LiteralPath $_.FullName }
-            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== Event 1000 ($($_.TimeCreated)) ==="; Write-Host $_.Message }
+            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error'; Id = 1000 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== App Error ($($_.TimeCreated)) ==="; Write-Host $_.Message }
+            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Windows Error Reporting'; Id = 1001 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== WER ($($_.TimeCreated)) ==="; Write-Host $_.Message }
             throw "SaierWin.exe exited ($($proc.ExitCode)) without writing smoke report"
           }
           $rawReport = Get-Content -LiteralPath $reportPath -Raw
@@ -277,8 +281,10 @@ jobs:
               -not $report.layer_template_realized -or -not $report.brush_radius_roundtrip_ok -or
               -not $report.preferences_roundtrip_ok -or -not $report.picker_choices_ok -or
               -not $report.support_mock_ok -or -not $report.http_loopback_ok) {
+            if (Test-Path -LiteralPath "$reportPath.trace.log") { Write-Host "=== trace ==="; Get-Content -LiteralPath "$reportPath.trace.log" }
             Get-ChildItem -LiteralPath (Join-Path $appData 'crashes') -File -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== $($_.Name) ==="; Get-Content -LiteralPath $_.FullName }
-            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== Event 1000 ($($_.TimeCreated)) ==="; Write-Host $_.Message }
+            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error'; Id = 1000 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== App Error ($($_.TimeCreated)) ==="; Write-Host $_.Message }
+            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Windows Error Reporting'; Id = 1001 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== WER ($($_.TimeCreated)) ==="; Write-Host $_.Message }
             throw "SaierWin.exe trimmed smoke test failed (exit=$($proc.ExitCode)): $($report.error)"
           }
           $launchToFirstFrameMs = $report.first_frame_unix_ms - $launchUnixMs
@@ -389,11 +395,15 @@ jobs:
             $proc = [System.Diagnostics.Process]::Start($psi)
             if (-not $proc.WaitForExit(120000)) {
               try { $proc.Kill($true) } catch {}
-              Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== Event 1000 ($($_.TimeCreated)) ==="; Write-Host $_.Message }
+              if (Test-Path -LiteralPath "$reportPath.trace.log") { Write-Host "=== trace ==="; Get-Content -LiteralPath "$reportPath.trace.log" }
+              Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error'; Id = 1000 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== App Error ($($_.TimeCreated)) ==="; Write-Host $_.Message }
+              Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Windows Error Reporting'; Id = 1001 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== WER ($($_.TimeCreated)) ==="; Write-Host $_.Message }
               throw "NativeAOT smoke run #$run timed out after 120s"
             }
             if (-not (Test-Path -LiteralPath $reportPath -PathType Leaf)) {
-              Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== Event 1000 ($($_.TimeCreated)) ==="; Write-Host $_.Message }
+              if (Test-Path -LiteralPath "$reportPath.trace.log") { Write-Host "=== trace ==="; Get-Content -LiteralPath "$reportPath.trace.log" }
+              Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error'; Id = 1000 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== App Error ($($_.TimeCreated)) ==="; Write-Host $_.Message }
+              Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Windows Error Reporting'; Id = 1001 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== WER ($($_.TimeCreated)) ==="; Write-Host $_.Message }
               throw "NativeAOT smoke run #$run exited ($($proc.ExitCode)) without report"
             }
             $rawReport = Get-Content -LiteralPath $reportPath -Raw
@@ -404,7 +414,9 @@ jobs:
                 -not $report.layer_template_realized -or -not $report.brush_radius_roundtrip_ok -or
                 -not $report.preferences_roundtrip_ok -or -not $report.picker_choices_ok -or
                 -not $report.support_mock_ok -or -not $report.http_loopback_ok) {
-              Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== Event 1000 ($($_.TimeCreated)) ==="; Write-Host $_.Message }
+              if (Test-Path -LiteralPath "$reportPath.trace.log") { Write-Host "=== trace ==="; Get-Content -LiteralPath "$reportPath.trace.log" }
+              Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error'; Id = 1000 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== App Error ($($_.TimeCreated)) ==="; Write-Host $_.Message }
+              Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Windows Error Reporting'; Id = 1001 } -MaxEvents 3 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "=== WER ($($_.TimeCreated)) ==="; Write-Host $_.Message }
               throw "NativeAOT smoke run #$run failed (exit=$($proc.ExitCode)): $($report.error)"
             }
             $firstFrames.Add([double]($report.first_frame_unix_ms - $launchUnixMs))

@@ -79,6 +79,19 @@ internal sealed unsafe class SwapChainPanelDpiProxy
     {
         lock (_lock)
         {
+            if (_realPanelNative != 0)
+            {
+                try
+                {
+                    // Disassociate the DXGI swapchain from the WinUI SwapChainPanel before wgpu drops it.
+                    var setSwapChainFn = (delegate* unmanaged[Stdcall]<nint, nint, int>)(*(nint**)_realPanelNative)[3];
+                    _ = setSwapChainFn(_realPanelNative, 0);
+                }
+                catch
+                {
+                    // Ignore panel teardown errors when the visual tree is already gone.
+                }
+            }
             if (_swapChain2 != 0)
             {
                 Marshal.Release(_swapChain2);

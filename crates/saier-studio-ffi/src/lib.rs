@@ -23,11 +23,12 @@ use crate::protocol::{
 };
 
 struct GpuSurfaceState {
-    _instance: wgpu::Instance,
+    // Declare in drop order: render resources -> swapchain surface -> device/queue -> instance.
+    present: PresentRenderer,
     surface: wgpu::Surface<'static>,
     gpu: Arc<GpuEngine>,
+    _instance: wgpu::Instance,
     surface_config: wgpu::SurfaceConfiguration,
-    present: PresentRenderer,
     pixel_w: u32,
     pixel_h: u32,
     needs_reconfigure: bool,
@@ -251,7 +252,13 @@ impl SaierStudioHandle {
 
     fn detach_surface(&mut self) {
         self.ctrl.set_gpu_live_stroke_enabled(false);
-        self.gpu_state = None;
+        if let Some(gs) = self.gpu_state.take() {
+            let _ = gs.gpu.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(Duration::from_secs(2)),
+            });
+            drop(gs);
+        }
     }
 
     fn record_display(gpu: &GpuEngine, w: u32, h: u32, lw: f32, lh: f32) {

@@ -41,7 +41,8 @@ export default defineConfig({
           ],
           exclude: [
             '**/*.browser.spec.ts',
-            'node_modules/**',
+            '**/node_modules/**',
+            '**/dist/**',
           ],
         },
       },

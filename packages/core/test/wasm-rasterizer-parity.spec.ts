@@ -281,4 +281,49 @@ describe('wasmRasterizerKernel cross-language parity with JS_RASTERIZER_KERNEL',
       expect(Math.abs(wasmAvg.a - jsAvg.a), `${c.name}.a`).toBeLessThan(1e-6)
     }
   })
+
+  it('matches binarySinglePixel sampleRegion with custom paper valley and ridge', () => {
+    const texId = 'wasm-binary-valley-ridge'
+    const texData = new Uint8Array(8 * 8)
+    for (let y = 0; y < 8; y++) {
+      for (let x = 0; x < 8; x++)
+        texData[y * 8 + x] = x < 4 ? 0 : 255
+    }
+    registerCustomPaperTexture({
+      id: texId,
+      seed: 1,
+      scale: 1,
+      contrast: 0,
+      min: 0,
+      width: 8,
+      height: 8,
+      alpha: texData,
+    })
+
+    const surface = new TiledSurface({ width: 16, height: 16, tileSize: 8 })
+    surface.writeRegion({ x: 1, y: 4, width: 1, height: 1 }, new Uint8ClampedArray([255, 0, 0, 255]))
+    surface.writeRegion({ x: 5, y: 4, width: 1, height: 1 }, new Uint8ClampedArray([0, 0, 255, 255]))
+
+    const valleyDab = {
+      x: 1.5,
+      y: 4.5,
+      radius: 0.5,
+      hardness: 1,
+      binaryMode: true,
+      paperTextureId: texId,
+      paperTextureStrength: 1,
+    }
+    const ridgeDab = { ...valleyDab, x: 5.5 }
+
+    const jsValley = JS_RASTERIZER_KERNEL.sampleRegion!(surface, { x: 1, y: 4, width: 1, height: 1 }, { dab: valleyDab })
+    const wasmValley = wasmKernel.sampleRegion!(surface, { x: 1, y: 4, width: 1, height: 1 }, { dab: valleyDab })
+    expect(jsValley.a).toBe(0)
+    expect(wasmValley.a).toBe(0)
+
+    const jsRidge = JS_RASTERIZER_KERNEL.sampleRegion!(surface, { x: 5, y: 4, width: 1, height: 1 }, { dab: ridgeDab })
+    const wasmRidge = wasmKernel.sampleRegion!(surface, { x: 5, y: 4, width: 1, height: 1 }, { dab: ridgeDab })
+    expect(jsRidge.a).toBe(1)
+    expect(wasmRidge.a).toBe(1)
+    expect(Math.abs(wasmRidge.b - jsRidge.b)).toBeLessThan(1e-6)
+  })
 })

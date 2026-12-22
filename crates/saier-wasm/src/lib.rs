@@ -609,19 +609,20 @@ pub fn sample_region_rgba8(
             let doc_x = params.origin_x + col as i32;
             let weight = if !has_dab {
                 1.0
-            } else if binary_single_pixel {
-                if doc_x == anchor_x && doc_y == anchor_y {
-                    1.0
-                } else {
-                    0.0
-                }
             } else {
                 let px = doc_x as f64 + 0.5;
-                let dx = px - params.dab_x;
-                let rx = (dx * cos - dy * sin) * inv_radius;
-                let ry = (dx * sin + dy * cos) * inv_radius;
-                let mut cov =
-                    sample_tip_alpha(params, tip_bmp, rx, ry, inv_roundness, hardness, edge_size);
+                let mut cov = if binary_single_pixel {
+                    if doc_x == anchor_x && doc_y == anchor_y {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                } else {
+                    let dx = px - params.dab_x;
+                    let rx = (dx * cos - dy * sin) * inv_radius;
+                    let ry = (dx * sin + dy * cos) * inv_radius;
+                    sample_tip_alpha(params, tip_bmp, rx, ry, inv_roundness, hardness, edge_size)
+                };
                 if binary_mode && cov > 0.0 {
                     if wet_edge > 0.0 {
                         cov = apply_wet_edge(cov, wet_edge);
@@ -1103,6 +1104,34 @@ mod tests {
         assert!((avg[0] - 1.0).abs() < 1e-6);
         assert!(avg[1].abs() < 1e-6);
         assert!((avg[3] - 128.0 / 255.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn binary_single_pixel_sample_respects_paper_valley_and_ridge() {
+        // 4x1 bitmap paper: x=0..1 valley (0), x=2..3 ridge (255).
+        let paper = [0u8, 0u8, 255u8, 255u8];
+        let mut buf = vec![0u8; 4 * 4];
+        // All pixels opaque red.
+        for px in buf.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[255, 0, 0, 255]);
+        }
+
+        let mut valley = base_params(4, 1);
+        valley.dab_x = 0.5;
+        valley.dab_y = 0.5;
+        valley.radius = 0.5;
+        valley.mode_flags = FLAG_BINARY_MODE | FLAG_BINARY_SINGLE_PIXEL;
+        valley.paper_kind = PAPER_BITMAP;
+        valley.paper_strength = 1.0;
+        valley.paper_bmp_w = 4;
+        valley.paper_bmp_h = 1;
+        let valley_avg = sample_region_rgba8(&valley, &buf, &[], &paper);
+        assert_eq!(valley_avg[3], 0.0, "valley pixel must sample alpha 0");
+
+        let mut ridge = valley;
+        ridge.dab_x = 2.5;
+        let ridge_avg = sample_region_rgba8(&ridge, &buf, &[], &paper);
+        assert_eq!(ridge_avg[3], 1.0, "ridge pixel must sample alpha 1");
     }
 
     #[test]

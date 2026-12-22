@@ -8,6 +8,7 @@ on:
       - 'crates/**'
       - 'apps/macos/**'
       - 'apps/windows/**'
+      - 'addons/**'
       - 'schemas/**'
       - scripts/bundle-macos-native.sh
       - scripts/macos-document-types.plist
@@ -28,6 +29,7 @@ on:
       - 'crates/**'
       - 'apps/macos/**'
       - 'apps/windows/**'
+      - 'addons/**'
       - 'schemas/**'
       - scripts/bundle-macos-native.sh
       - scripts/macos-document-types.plist
@@ -77,6 +79,9 @@ jobs:
 
       - name: Verify Windows bundle checker unit tests
         run: python3 -B test/verify_windows_bundle.py
+
+      - name: Verify Blender bridge & mockup Python unit tests
+        run: python3 -m unittest discover -s addons/blender-saier-bridge/tests
 
   macos-native-build:
     runs-on: macos-15

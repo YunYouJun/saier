@@ -18,6 +18,7 @@ Separate npm library releases from desktop/native binary releases by tag namespa
 - **Workflow trigger isolation**: `.github/workflows/studio-release.yml` triggers only on `studio-v*` tags (never `v*`), and `publish-release` runs only on `push` to `refs/tags/studio-v*` in `YunYouJun/saier` (`workflow_dispatch` builds artifacts for verification without publishing production pointers).
 - **Job-level serialization**: `publish-release` uses `concurrency: { group: studio-release-publish, cancel-in-progress: false }` to prevent concurrent tag runs from racing on channel pointer updates or canceling an in-flight upload (avoid pushing more than two release tags back-to-back because GitHub Actions retains at most one pending job per concurrency group).
 - **Strict SemVer 2.0.0 pre-release rule**: `scripts/generate-release-manifest.ts` (`parseSemVer` / `isPrereleaseVersion`) strips `studio-v` / `v` first, then strips `+build` metadata, and finally splits `-prerelease`. That prevents build tags such as `studio-v1.2.3+build-1` from being misclassified as pre-releases.
+- **Avoid double-booking hosted macOS runners**: Push `main` and confirm `CI` and `Rust` are green before pushing a `studio-v*` tag so `Rust / macos-native-build` and `Studio Release / macos-native` do not compete simultaneously for GitHub-hosted `macos-arm64` runner capacity. If a hosted macOS runner acquisition times out before `publish-release`, rerun only failed jobs with `gh run rerun <run_id> --failed`.
 
 ---
 

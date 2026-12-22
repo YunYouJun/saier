@@ -104,15 +104,21 @@ function evalSampleWeight(docX: number, docY: number, state: ResolvedSamplerWeig
   const px = docX + 0.5
   const py = docY + 0.5
   if (state.binaryMode) {
-    if (state.binarySinglePixel)
-      return docX === state.anchorX && docY === state.anchorY ? 1 : 0
-    const dx = px - state.dabX
-    const dy = py - state.dabY
-    const rx = (dx * state.cos - dy * state.sin) / state.radius
-    const ry = (dx * state.sin + dy * state.cos) / state.radius
-    let coverage = sampleResolvedBrushTipAlpha(state.tip!, rx, ry, state.roundness, state.hardness, state.edgeSize)
-    if (coverage <= 0)
-      return 0
+    let coverage: number
+    if (state.binarySinglePixel) {
+      if (docX !== state.anchorX || docY !== state.anchorY)
+        return 0
+      coverage = 1
+    }
+    else {
+      const dx = px - state.dabX
+      const dy = py - state.dabY
+      const rx = (dx * state.cos - dy * state.sin) / state.radius
+      const ry = (dx * state.sin + dy * state.cos) / state.radius
+      coverage = sampleResolvedBrushTipAlpha(state.tip!, rx, ry, state.roundness, state.hardness, state.edgeSize)
+      if (coverage <= 0)
+        return 0
+    }
     if (state.wetEdge > 0) {
       const centerWash = coverage * (1 - state.wetEdge * 0.5)
       const edgeDeposit = coverage * (1 - coverage) * state.wetEdge * 1.3

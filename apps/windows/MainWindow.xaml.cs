@@ -35,7 +35,7 @@ public enum LayerDropIndicator
     BelowRoot,
 }
 
-public sealed class LayerRowViewModel : INotifyPropertyChanged
+public sealed partial class LayerRowViewModel : INotifyPropertyChanged
 {
     public event PropertyChangedEventHandler? PropertyChanged;
 
@@ -254,6 +254,8 @@ public sealed partial class MainWindow : Window
     private bool? _lastIconsColored;
     private bool? _lastMenuIconsDark;
     private readonly string[] _startupPaths;
+    private readonly SmokeTestOptions _smokeOptions;
+    private bool _smokeStarted;
 
     private bool _initialized;
     private bool _renderingHooked;
@@ -353,9 +355,14 @@ public sealed partial class MainWindow : Window
     [LibraryImport("user32.dll")]
     private static partial uint GetDpiForWindow(nint hwnd);
 
-    public MainWindow(string[]? startupPaths = null)
+    public MainWindow(string[]? startupPaths = null) : this(startupPaths, null)
+    {
+    }
+
+    internal MainWindow(string[]? startupPaths, SmokeTestOptions? smokeOptions)
     {
         _startupPaths = startupPaths ?? [];
+        _smokeOptions = smokeOptions ?? SmokeTestOptions.Disabled;
         InitializeComponent();
         LayerListView.ItemsSource = _layerRows;
 
@@ -538,6 +545,13 @@ public sealed partial class MainWindow : Window
 
     private async void OnRootGridLoaded(object sender, RoutedEventArgs e)
     {
+        if (_smokeOptions.Enabled)
+        {
+            if (_smokeStarted) return;
+            _smokeStarted = true;
+            _ = RunSmokeTestAsync();
+            return;
+        }
         if (!_startupUpdateCheckSent)
         {
             _startupUpdateCheckSent = true;
@@ -566,6 +580,169 @@ public sealed partial class MainWindow : Window
         {
             await WelcomeHubDialog.ShowAsync(this, RootGrid.XamlRoot, _snapshot, _session, IsSystemLightTheme);
         }
+    }
+
+    private async Task RunSmokeTestAsync()
+    {
+        bool ok = false;
+        string appVersion = "";
+        bool xamlLoaded = false;
+        bool ffiHandleValid = false;
+        bool surfaceAttached = false;
+        ulong renderedFrames = 0;
+        double firstFrameMs = 0;
+        long firstFrameUnixMs = 0;
+        uint canvasWidth = 0;
+        uint canvasHeight = 0;
+        int layerCount = 0;
+        bool layerTemplateRealized = false;
+        bool brushRadiusRoundtripOk = false;
+        var func = new SmokeFunctionalResults(false, false, false, false, "");
+        string gpuBackend = "unknown";
+        string gpuAdapter = "unknown";
+        var errors = new List<string>();
+
+        try
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            while (DateTime.UtcNow < deadline)
+            {
+                if (!_session.IsSurfaceAttached)
+                {
+                    UpdateCanvasSize();
+                }
+                else if (_session.PresentedFrames == 0)
+                {
+                    _session.RenderTick();
+                }
+                if (_session.IsSurfaceAttached && _session.PresentedFrames >= 1)
+                {
+                    long presentTs = _session.FirstPresentedFrameTimestamp != 0
+                        ? _session.FirstPresentedFrameTimestamp
+                        : Stopwatch.GetTimestamp();
+                    firstFrameMs = Stopwatch.GetElapsedTime(_smokeOptions.StartTimestamp, presentTs).TotalMilliseconds;
+                    firstFrameUnixMs = _session.FirstPresentedFrameUnixMs != 0
+                        ? _session.FirstPresentedFrameUnixMs
+                        : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    break;
+                }
+                await Task.Delay(25);
+            }
+
+            xamlLoaded = RootGrid.IsLoaded;
+            ffiHandleValid = _session.HasValidHandle;
+            surfaceAttached = _session.IsSurfaceAttached;
+            renderedFrames = _session.PresentedFrames;
+            if (!surfaceAttached || renderedFrames == 0)
+            {
+                errors.Add($"surface not presented (attached={surfaceAttached}, rendered_frames={renderedFrames})");
+            }
+
+            _session.SyncState(force: true);
+            appVersion = _snapshot?.Update.CurrentVersion ?? "";
+            canvasWidth = _snapshot?.CanvasWidth ?? 0;
+            canvasHeight = _snapshot?.CanvasHeight ?? 0;
+            layerCount = _layerRows.Count;
+            if (canvasWidth == 0 || canvasHeight == 0 || layerCount < 1)
+            {
+                errors.Add($"invalid document state ({canvasWidth}x{canvasHeight}, layers={layerCount})");
+            }
+
+            LayerListView.UpdateLayout();
+            string expectedLayerTitle = _layerRows.Count >= 1 ? _layerRows[0].DisplayTitle : "";
+            var firstLayerContainer = LayerListView.Items.Count >= 1 ? LayerListView.ContainerFromIndex(0) : null;
+            layerTemplateRealized = firstLayerContainer is not null
+                && !string.IsNullOrEmpty(expectedLayerTitle)
+                && HasDescendantTextBlockWithText(firstLayerContainer, expectedLayerTitle);
+            if (!layerTemplateRealized)
+            {
+                errors.Add($"LayerListView item template binding not realized (expected DisplayTitle='{expectedLayerTitle}')");
+            }
+
+            float targetRadius = MathF.Abs((_snapshot?.BrushRadius ?? 8f) - 23.5f) > 0.5f ? 23.5f : 17.5f;
+            _session.SetBrushRadius(targetRadius);
+            _session.SyncState(force: true);
+            brushRadiusRoundtripOk = _snapshot is not null && MathF.Abs(_snapshot.BrushRadius - targetRadius) < 0.25f;
+            if (!brushRadiusRoundtripOk)
+            {
+                errors.Add($"brush radius round-trip failed (expected={targetRadius}, actual={_snapshot?.BrushRadius})");
+            }
+
+            func = await SmokeTestRunner.RunFunctionalChecksAsync(appVersion);
+            if (!string.IsNullOrEmpty(func.Error))
+            {
+                errors.Add(func.Error);
+            }
+
+            (gpuBackend, gpuAdapter) = SmokeTestRunner.ExtractGpuDiagnostics(_session.CollectDiagnosticsV2Json("smoke"));
+
+            ok = xamlLoaded
+                && ffiHandleValid
+                && surfaceAttached
+                && renderedFrames >= 1
+                && canvasWidth > 0
+                && canvasHeight > 0
+                && layerCount >= 1
+                && layerTemplateRealized
+                && brushRadiusRoundtripOk
+                && func.PreferencesRoundtripOk
+                && func.PickerChoicesOk
+                && func.SupportMockOk
+                && func.HttpLoopbackOk;
+        }
+        catch (Exception ex)
+        {
+            ok = false;
+            errors.Add(ex.ToString());
+        }
+
+        double elapsedMs = Stopwatch.GetElapsedTime(_smokeOptions.StartTimestamp).TotalMilliseconds;
+        bool reportWritten = SmokeTestRunner.WriteReport(
+            _smokeOptions.ReportPath,
+            new SmokeTestReport(
+                Ok: ok,
+                AppVersion: appVersion,
+                XamlLoaded: xamlLoaded,
+                FfiHandleValid: ffiHandleValid,
+                SurfaceAttached: surfaceAttached,
+                RenderedFrames: renderedFrames,
+                FirstFrameMs: firstFrameMs,
+                FirstFrameUnixMs: firstFrameUnixMs,
+                CanvasWidth: canvasWidth,
+                CanvasHeight: canvasHeight,
+                LayerCount: layerCount,
+                LayerTemplateRealized: layerTemplateRealized,
+                BrushRadiusRoundtripOk: brushRadiusRoundtripOk,
+                PreferencesRoundtripOk: func.PreferencesRoundtripOk,
+                PickerChoicesOk: func.PickerChoicesOk,
+                SupportMockOk: func.SupportMockOk,
+                HttpLoopbackOk: func.HttpLoopbackOk,
+                GpuBackend: gpuBackend,
+                GpuAdapter: gpuAdapter,
+                ElapsedMs: elapsedMs,
+                Error: string.Join(" | ", errors)));
+
+        Environment.ExitCode = (ok && reportWritten) ? 0 : 1;
+        _allowClose = true;
+        Close();
+    }
+
+    private static bool HasDescendantTextBlockWithText(DependencyObject root, string expectedText)
+    {
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is TextBlock tb && string.Equals(tb.Text, expectedText, StringComparison.Ordinal))
+            {
+                return true;
+            }
+            if (HasDescendantTextBlockWithText(child, expectedText))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void PopulateQuickStabilizerCombo()
@@ -5920,8 +6097,8 @@ public sealed partial class MainWindow : Window
     private async void OnExportDiagnosticsClick(object sender, RoutedEventArgs e)
     {
         var picker = new Windows.Storage.Pickers.FileSavePicker { SuggestedFileName = $"saier-diagnostics-{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}.json" };
-        picker.FileTypeChoices.Add("JSON 诊断包", [".json"]);
-        picker.FileTypeChoices.Add("文本诊断报告", [".txt"]);
+        picker.FileTypeChoices.Add("JSON 诊断包", new List<string> { ".json" });
+        picker.FileTypeChoices.Add("文本诊断报告", new List<string> { ".txt" });
         WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
         var file = await picker.PickSaveFileAsync();
         if (file is null) return;
@@ -6164,6 +6341,7 @@ public sealed partial class MainWindow : Window
         _independentInput = null;
         _wintabService.Dispose();
         _session.Dispose();
+        SmokeTestRunner.CleanupTempAppData(_smokeOptions);
         (Application.Current as App)?.ShutdownSingleInstance();
 
         if (!string.IsNullOrWhiteSpace(_pendingUpdateInstallerPath) && File.Exists(_pendingUpdateInstallerPath))

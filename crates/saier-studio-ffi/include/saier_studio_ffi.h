@@ -106,6 +106,7 @@ bool saier_studio_sample_color_at(
     float *out_rgba4);
 
 uint64_t saier_studio_get_state_revision(const SaierStudioHandle *handle);
+uint64_t saier_studio_get_presented_frames(const SaierStudioHandle *handle);
 uint64_t saier_studio_get_selection_overlay_revision(const SaierStudioHandle *handle);
 char *saier_studio_copy_selection_overlay_json(const SaierStudioHandle *handle);
 bool saier_studio_get_viewport_state(

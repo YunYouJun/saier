@@ -2,7 +2,8 @@
 param(
     [switch]$Release,
     [switch]$NoRun,
-    [switch]$NoBuild
+    [switch]$NoBuild,
+    [switch]$Offline
 )
 
 $ErrorActionPreference = 'Stop'
@@ -20,6 +21,9 @@ try {
         if ($Release) {
             $cargoArgs += '--release'
         }
+        if ($Offline) {
+            $cargoArgs += '--offline'
+        }
         Write-Host "Building saier-studio-ffi ($Profile)..."
         & cargo @cargoArgs
         if ($LASTEXITCODE -ne 0) {
@@ -32,11 +36,11 @@ try {
             '-c', $Config,
             '-p:Platform=x64'
         )
-        $localNuget = Join-Path $env:USERPROFILE '.nuget\packages'
-        if ((Test-Path (Join-Path $localNuget 'microsoft.windowsappsdk.winui')) -and
-            (Test-Path (Join-Path $localNuget 'microsoft.windowsappsdk.dwrite')) -and
-            (Test-Path (Join-Path $localNuget 'microsoft.windowsappsdk.runtime')) -and
-            (Test-Path (Join-Path $localNuget 'microsoft.windows.sdk.buildtools'))) {
+        if ($Offline) {
+            $localNuget = Join-Path $env:USERPROFILE '.nuget\packages'
+            if (-not (Test-Path $localNuget)) {
+                throw "Offline NuGet cache not found at $localNuget"
+            }
             $dotnetArgs += @('--source', $localNuget)
         }
         Write-Host "Building SaierWin ($Config)..."

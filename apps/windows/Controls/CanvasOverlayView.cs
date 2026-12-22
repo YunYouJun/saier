@@ -13,7 +13,7 @@ namespace SaierWin.Controls;
 /// roundness/rotation and eraser tint), pinpoint center reticle, Ctrl+Alt resize HUD pill,
 /// SAI2 stabilizer tether string, and marching-ants selection previews.
 /// </summary>
-public sealed class CanvasOverlayView : Canvas
+public sealed partial class CanvasOverlayView : Canvas
 {
     private readonly Canvas _sceneOverlayLayer;
     private readonly Canvas _selectionLayer;

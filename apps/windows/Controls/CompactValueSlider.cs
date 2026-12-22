@@ -12,7 +12,7 @@ namespace SaierWin.Controls;
 /// Compact 22px Fluent 2 filled numeric slider inspired by SAI2's high-density parameter bars.
 /// Supports horizontal drag anywhere on the track, wheel step nudging, and double-tap inline edit.
 /// </summary>
-public sealed class CompactValueSlider : Grid
+public sealed partial class CompactValueSlider : Grid
 {
     private readonly Border _well;
     private readonly Canvas _fillHost;

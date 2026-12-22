@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using Microsoft.UI.Xaml.Controls;
@@ -24,7 +25,19 @@ internal sealed class StudioSession : IDisposable
 
     public bool IsSurfaceAttached => _surfaceAttached;
     public bool HasValidHandle => _handle != 0;
+    public ulong PresentedFrames => _handle != 0 ? StudioFfi.saier_studio_get_presented_frames(_handle) : 0;
+    public long FirstPresentedFrameTimestamp { get; private set; }
+    public long FirstPresentedFrameUnixMs { get; private set; }
     public StudioSnapshot? LatestSnapshot { get; private set; }
+
+    private void RecordFirstPresentedFrameIfNeeded()
+    {
+        if (FirstPresentedFrameTimestamp == 0 && _handle != 0 && StudioFfi.saier_studio_get_presented_frames(_handle) >= 1)
+        {
+            FirstPresentedFrameTimestamp = Stopwatch.GetTimestamp();
+            FirstPresentedFrameUnixMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        }
+    }
 
     public event Action<StudioSnapshot>? StateChanged;
     public event Action<SaierViewportState>? ViewportChanged;
@@ -60,6 +73,7 @@ internal sealed class StudioSession : IDisposable
             _dpiProxy = proxy;
             _dpiProxy?.UpdateScale(scaleX, scaleY);
             StudioFfi.saier_studio_render_frame(_handle);
+            RecordFirstPresentedFrameIfNeeded();
             SyncState(force: true);
         }
         return _surfaceAttached;
@@ -98,6 +112,7 @@ internal sealed class StudioSession : IDisposable
             StudioFfi.saier_studio_poll_background(_handle);
         }
         StudioFfi.saier_studio_render_frame(_handle);
+        RecordFirstPresentedFrameIfNeeded();
 
         ulong stateRev = StudioFfi.saier_studio_get_state_revision(_handle);
         if (stateRev != _lastStateRevision)

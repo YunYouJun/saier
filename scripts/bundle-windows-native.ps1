@@ -6,6 +6,7 @@ param(
     [switch]$Installer,
     [switch]$SelfContained,
     [switch]$NoTrim,
+    [switch]$Aot,
     [switch]$Offline,
     [switch]$CanonicalName,
     [switch]$PrepareSigning,
@@ -27,6 +28,15 @@ try {
     if ($UsePreparedBinaries -and (!$NoBuild -or !$Installer)) {
         throw 'Use -UsePreparedBinaries with -NoBuild -Installer'
     }
+    if ($Aot -and (-not $Release -or -not $SelfContained)) {
+        throw 'Use -Aot with -Release -SelfContained'
+    }
+    if ($Aot -and $NoTrim) {
+        throw 'Cannot combine -Aot with -NoTrim'
+    }
+    if ($Aot -and $Installer) {
+        throw 'Experimental -Aot packaging supports -Zip only until trimmed-to-AOT NSIS migration is implemented'
+    }
 
     $Config = if ($Release) { 'Release' } else { 'Debug' }
     $Profile = if ($Release) { 'release' } else { 'debug' }
@@ -40,8 +50,9 @@ try {
         }
     }
 
+    $flavor = if ($Aot) { 'aot' } else { 'trimmed' }
     $rawOutDir = Join-Path $RepoRoot "apps\windows\bin\x64\$Config\net10.0-windows10.0.19041.0\win-x64"
-    $publishDir = Join-Path $rawOutDir 'publish'
+    $publishDir = Join-Path $rawOutDir $(if ($Aot) { 'publish-aot' } else { 'publish' })
 
     if (-not $NoBuild) {
         $env:SAIER_STUDIO_VERSION = $Version
@@ -67,7 +78,9 @@ try {
             "-p:SelfContained=$($SelfContained.IsPresent.ToString().ToLowerInvariant())",
             '-o', $publishDir
         )
-        if ($useTrim) {
+        if ($Aot) {
+            $dotnetArgs += '-p:PublishAot=true'
+        } elseif ($useTrim) {
             $dotnetArgs += '-p:PublishTrimmed=true'
         }
         if ($Offline) {
@@ -77,7 +90,7 @@ try {
             }
             $dotnetArgs += @('--source', $localNuget)
         }
-        Write-Host "Publishing SaierWin WinUI 3 ($Config, SelfContained=$SelfContained, Trimmed=$useTrim)..."
+        Write-Host "Publishing SaierWin WinUI 3 ($Config, SelfContained=$SelfContained, Flavor=$flavor, Trimmed=$useTrim, Aot=$Aot)..."
         & dotnet @dotnetArgs
         if ($LASTEXITCODE -ne 0) {
             throw "dotnet publish failed with exit code $LASTEXITCODE"
@@ -98,7 +111,6 @@ try {
 
     $buildOutDir = $publishDir
     $exePath = Join-Path $buildOutDir 'SaierWin.exe'
-    $appDll = Join-Path $buildOutDir 'SaierWin.dll'
     $ffiDll = Join-Path $buildOutDir 'saier_studio_ffi.dll'
     if (-not (Test-Path $exePath)) {
         throw "Built SaierWin binary not found at $exePath"
@@ -130,11 +142,24 @@ try {
     }
 
     $baseName = if ($CanonicalName) { 'Saier-Studio-windows-x86_64' } else { 'Saier-Studio-WinUI-windows-x86_64' }
+    if ($Aot) {
+        $baseName = "$baseName-aot"
+    }
     $distDir = Join-Path $RepoRoot 'dist'
-    $signingDir = Join-Path $distDir 'signing\desktop'
+    $signingDir = Join-Path $distDir $(if ($Aot) { 'signing\desktop-aot' } else { 'signing\desktop' })
+    $signingManifestPath = Join-Path $distDir $(if ($Aot) { 'signing\desktop-aot-manifest.json' } else { 'signing\desktop-manifest.json' })
+    $symbolsDir = Join-Path $distDir $(if ($Aot) { 'symbols\windows-aot' } else { 'symbols\windows' })
     $uninstaller = Join-Path $signingDir 'Uninstall.exe'
     $stageDir = Join-Path $distDir $baseName
-    $ownedPeFiles = @('SaierWin.exe', 'SaierWin.dll', 'saier_studio_ffi.dll')
+    $ownedPeFiles = if ($Aot) { @('SaierWin.exe', 'saier_studio_ffi.dll') } else { @('SaierWin.exe', 'SaierWin.dll', 'saier_studio_ffi.dll') }
+
+    if ($Release) {
+        $pubPdb = Join-Path $publishDir 'SaierWin.pdb'
+        if (Test-Path -LiteralPath $pubPdb -PathType Leaf) {
+            New-Item -ItemType Directory -Force -Path $symbolsDir | Out-Null
+            Copy-Item -LiteralPath $pubPdb -Destination (Join-Path $symbolsDir 'SaierWin.pdb') -Force
+        }
+    }
 
     if ($Zip -or $Installer) {
         if (Test-Path $stageDir) {
@@ -144,6 +169,13 @@ try {
         Copy-Item -Path (Join-Path $buildOutDir '*') -Destination $stageDir -Recurse -Force
 
         if ($UsePreparedBinaries) {
+            if (-not (Test-Path -LiteralPath $signingManifestPath -PathType Leaf)) {
+                throw "Prepared signing manifest missing: $signingManifestPath"
+            }
+            $manifest = Get-Content -LiteralPath $signingManifestPath -Raw | ConvertFrom-Json
+            if ($manifest.flavor -ne $flavor -or $manifest.version -ne $Version -or (($manifest.files -join ',') -ne ($ownedPeFiles -join ','))) {
+                throw "Prepared signing manifest mismatch at $signingManifestPath (expected flavor=$flavor version=$Version files=$($ownedPeFiles -join ','))"
+            }
             foreach ($pe in $ownedPeFiles) {
                 $signedCandidate = Join-Path $signingDir $pe
                 if (-not (Test-Path -LiteralPath $signedCandidate -PathType Leaf)) {
@@ -162,9 +194,13 @@ try {
         }
 
         if ($Release) {
-            Get-ChildItem -LiteralPath $stageDir -Recurse -File -Filter '*.pdb' -ErrorAction SilentlyContinue |
-                Remove-Item -Force -ErrorAction SilentlyContinue
-            foreach ($diagPattern in @('createdump.exe', 'mscordaccore*.dll', 'mscordbi.dll', 'Microsoft.DiaSymReader.Native.amd64.dll', 'clrgcexp.dll', 'clretwrc.dll')) {
+            Get-ChildItem -LiteralPath $stageDir -Recurse -File -Filter '*.pdb' |
+                Remove-Item -Force -ErrorAction Stop
+            $leftoverPdbs = @(Get-ChildItem -LiteralPath $stageDir -Recurse -File -Filter '*.pdb')
+            if ($leftoverPdbs.Count -gt 0) {
+                throw "Failed to strip PDB files from staged package: $($leftoverPdbs.FullName -join ', ')"
+            }
+            foreach ($diagPattern in @('createdump.exe', 'mscordaccore*.dll', 'mscordbi.dll', 'Microsoft.DiaSymReader.Native.amd64.dll', 'clrgcexp.dll', 'clretwrc.dll', 'msquic.dll')) {
                 Get-ChildItem -LiteralPath $stageDir -File -Filter $diagPattern -ErrorAction SilentlyContinue |
                     Remove-Item -Force -ErrorAction SilentlyContinue
             }
@@ -284,6 +320,9 @@ try {
             if (Test-Path $signingDir) {
                 Remove-Item -Recurse -Force $signingDir
             }
+            if (Test-Path -LiteralPath $signingManifestPath -PathType Leaf) {
+                Remove-Item -LiteralPath $signingManifestPath -Force
+            }
             New-Item -ItemType Directory -Force -Path $signingDir | Out-Null
             foreach ($pe in $ownedPeFiles) {
                 $src = Join-Path $stageDir $pe
@@ -291,7 +330,14 @@ try {
                     Copy-Item -LiteralPath $src -Destination (Join-Path $signingDir $pe) -Force
                 }
             }
-            $installerOut = Join-Path $distDir 'signing\prepare.exe'
+            $manifestObj = [ordered]@{
+                flavor = $flavor
+                version = $Version
+                files = $ownedPeFiles
+            }
+            $manifestJson = $manifestObj | ConvertTo-Json -Depth 3
+            [System.IO.File]::WriteAllText($signingManifestPath, $manifestJson, [System.Text.UTF8Encoding]::new($false))
+            $installerOut = Join-Path $distDir $(if ($Aot) { 'signing\prepare-aot.exe' } else { 'signing\prepare.exe' })
             $defines += "/DEXPORT_UNINSTALLER=$uninstaller"
         } elseif ($UsePreparedBinaries) {
             if (-not (Test-Path -LiteralPath $uninstaller -PathType Leaf)) {

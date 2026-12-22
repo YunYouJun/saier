@@ -27,17 +27,26 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <LangVersion>latest</LangVersion>
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild Condition="'$(CI)' == 'true'">true</ContinuousIntegrationBuild>
+    <AnalysisLevel>latest-recommended</AnalysisLevel>
+    <NuGetAudit>true</NuGetAudit>
+    <NuGetAuditMode>all</NuGetAuditMode>
+    <NuGetAuditLevel>high</NuGetAuditLevel>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(Configuration)' == 'Release'">
-    <DebugType>none</DebugType>
-    <DebugSymbols>false</DebugSymbols>
+    <DebugSymbols>true</DebugSymbols>
+    <DebugType Condition="'$(PublishAot)' != 'true'">portable</DebugType>
+    <DebugType Condition="'$(PublishAot)' == 'true'">pdbonly</DebugType>
+    <Http3Support>false</Http3Support>
   </PropertyGroup>
 
-  <PropertyGroup Condition="'$(PublishTrimmed)' == 'true'">
-    <TrimMode>partial</TrimMode>
+  <PropertyGroup Condition="'$(PublishTrimmed)' == 'true' Or '$(PublishAot)' == 'true'">
     <IsTrimmable>true</IsTrimmable>
     <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <CsWinRTAotWarningLevel>2</CsWinRTAotWarningLevel>
+    <TrimmerSingleWarn>false</TrimmerSingleWarn>
     <DebuggerSupport>false</DebuggerSupport>
     <EventSourceSupport>false</EventSourceSupport>
     <HttpActivityPropagationSupport>false</HttpActivityPropagationSupport>
@@ -47,6 +56,20 @@
     <UseSystemResourceKeys>true</UseSystemResourceKeys>
     <XmlResolverIsNetworkingEnabledByDefault>false</XmlResolverIsNetworkingEnabledByDefault>
   </PropertyGroup>
+
+  <PropertyGroup Condition="'$(PublishTrimmed)' == 'true' And '$(PublishAot)' != 'true'">
+    <TrimMode>partial</TrimMode>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(PublishAot)' == 'true'">
+    <PublishTrimmed>true</PublishTrimmed>
+    <TrimMode>full</TrimMode>
+    <OptimizationPreference>Size</OptimizationPreference>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(PublishAot)' == 'true'">
+    <LinkerArg Include="/PDBALTPATH:%_PDB%" />
+  </ItemGroup>
 
   <ItemGroup>
     <Content Remove="Assets\AppIcon.ico" />
@@ -70,9 +93,10 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- Omit Microsoft.WindowsAppSDK.Runtime (unpacks monolithic MSIX with unused Widgets/AI DLLs) and Microsoft.WindowsAppSDK.DWrite (unused by SaierWin and missing runtimes-framework/package.appxfragment in 1.8.25090401) so MSBuild uses clean modular component payloads. -->
-    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="1.8.250906003" />
+    <!-- Pin Windows App SDK 2.x modular WinUI (1.8 EOL 2026-09-24) and BuildTools.MSIX >= 1.7.260930100 (WindowsAppSDK #6394 fix on EnableMsixTooling=false). Omit Microsoft.WindowsAppSDK.Runtime (monolithic MSIX with unused Widgets/AI DLLs) and Microsoft.WindowsAppSDK.DWrite (unused by SaierWin). -->
+    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.7.2" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.4654" />
+    <PackageReference Include="Microsoft.Windows.SDK.BuildTools.MSIX" Version="1.7.261201100" />
   </ItemGroup>
 
   <PropertyGroup>
@@ -88,8 +112,23 @@
     </None>
   </ItemGroup>
 
+  <Target Name="ExcludeMsQuicFromBuildDeps" BeforeTargets="GenerateBuildDependencyFile" Condition="'$(Configuration)' == 'Release'">
+    <ItemGroup>
+      <RuntimePackAsset Remove="@(RuntimePackAsset)" Condition="'%(RuntimePackAsset.Filename)%(RuntimePackAsset.Extension)' == 'msquic.dll'" />
+      <RuntimeTargetsCopyLocalItems Remove="@(RuntimeTargetsCopyLocalItems)" Condition="'%(RuntimeTargetsCopyLocalItems.Filename)%(RuntimeTargetsCopyLocalItems.Extension)' == 'msquic.dll'" />
+      <NativeCopyLocalItems Remove="@(NativeCopyLocalItems)" Condition="'%(NativeCopyLocalItems.Filename)%(NativeCopyLocalItems.Extension)' == 'msquic.dll'" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="ExcludeMsQuicFromPublish" AfterTargets="ComputeResolvedFilesToPublishList" BeforeTargets="GeneratePublishDependencyFile" Condition="'$(Configuration)' == 'Release'">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(ResolvedFileToPublish.Filename)%(ResolvedFileToPublish.Extension)' == 'msquic.dll'" />
+      <RuntimePackAsset Remove="@(RuntimePackAsset)" Condition="'%(RuntimePackAsset.Filename)%(RuntimePackAsset.Extension)' == 'msquic.dll'" />
+    </ItemGroup>
+  </Target>
+
   <Target Name="CopyWinUiPriAndXbfToPublishDir" AfterTargets="Publish" Condition="'$(PublishDir)' != ''">
-    <Copy SourceFiles="$(OutDir)SaierWin.pri" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" Condition="Exists('$(OutDir)SaierWin.pri') And !Exists('$(PublishDir)SaierWin.pri')" />
-    <Copy SourceFiles="$(OutDir)MainWindow.xbf" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" Condition="Exists('$(OutDir)MainWindow.xbf') And !Exists('$(PublishDir)MainWindow.xbf')" />
+    <Copy SourceFiles="$(OutDir)SaierWin.pri" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" Condition="Exists('$(OutDir)SaierWin.pri')" />
+    <Copy SourceFiles="$(OutDir)MainWindow.xbf" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" Condition="Exists('$(OutDir)MainWindow.xbf')" />
   </Target>
 </Project>

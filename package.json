@@ -67,6 +67,7 @@
     "studio:win:test": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/test-windows-studio.ps1",
     "studio:win:bundle": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/bundle-windows-native.ps1 -SelfContained -CanonicalName -Zip -Installer",
     "studio:win:release": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/bundle-windows-native.ps1 -Release -SelfContained -CanonicalName -Zip -Installer",
+    "studio:win:aot": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/bundle-windows-native.ps1 -Release -SelfContained -Aot -Zip",
     "test": "vitest",
     "test:e2e": "playwright test",
     "test:market:live": "node e2e/market-live.ts",

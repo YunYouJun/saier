@@ -164,6 +164,9 @@ internal static partial class StudioFfi
     internal static partial ulong saier_studio_get_state_revision(nint handle);
 
     [LibraryImport(LibName)]
+    internal static partial ulong saier_studio_get_presented_frames(nint handle);
+
+    [LibraryImport(LibName)]
     [return: MarshalAs(UnmanagedType.U1)]
     internal static partial bool saier_studio_get_viewport_state(nint handle, out SaierViewportState outState);
 

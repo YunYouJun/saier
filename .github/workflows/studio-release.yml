@@ -232,6 +232,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: YunLeFun/ylf
+          ref: d11a0df98f989ab421e2685782387bb0b4efe5e1
           path: .vendor/ylf
 
       - name: Cache Cargo
@@ -308,7 +309,29 @@ jobs:
           setup = dist / "Saier-Studio-windows-x86_64-setup.exe"
           with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as tmp:
               portable = Path(tmp) / "portable"
+              foreign = Path(tmp) / "foreign"
+              foreign.mkdir(parents=True, exist_ok=True)
+              (foreign / "SaierWin.exe").write_bytes(b"existing-saier-without-msquic")
+              (foreign / "SaierWin.deps.json").write_text('{"targets": {}}', encoding="utf-8")
+              foreign_msquic = foreign / "msquic.dll"
+              foreign_msquic.write_bytes(b"other-app-msquic")
+              subprocess.run([setup, "/S", f"/D={foreign}"], check=True, timeout=120)
+              try:
+                  if not foreign_msquic.exists() or foreign_msquic.read_bytes() != b"other-app-msquic":
+                      raise RuntimeError("Installer deleted unrelated msquic.dll not owned by previous Saier deps.json!")
+              finally:
+                  subprocess.run([foreign / "Uninstall.exe", "/S", f"_?={foreign}"], check=True, timeout=120)
+
               installed = Path(tmp) / "installed"
+              installed.mkdir(parents=True, exist_ok=True)
+              (installed / "SaierWin.exe").write_bytes(b"existing-saier-install")
+              (installed / "SaierWin.deps.json").write_text(
+                  '{\n  "runtimeTarget": {\n    "native": {\n      "msquic.dll": {}\n    }\n  }\n}\n',
+                  encoding="utf-8",
+              )
+              (installed / "msquic.dll").write_bytes(b"obsolete-msquic")
+              upgrade_sentinel = installed / "user-upgrade-preserve.saier"
+              upgrade_sentinel.write_bytes(b"saier-user-upgrade-data")
               with zipfile.ZipFile(dist / "Saier-Studio-windows-x86_64.zip") as archive:
                   archive.extractall(portable)
               subprocess.run([setup, "/S", f"/D={installed}"], check=True, timeout=120)
@@ -350,9 +373,25 @@ jobs:
                       "createdump.exe",
                       "Microsoft.Windows.Widgets.dll",
                       "Microsoft.Windows.AI.Text.dll",
+                      "msquic.dll",
                   ):
                       if (portable / unwanted).exists() or (installed / unwanted).exists():
                           raise RuntimeError(f"Unexpected bloated/debug file remained in package: {unwanted}")
+
+                  for folder in (portable, installed):
+                      deps_json = folder / "SaierWin.deps.json"
+                      if deps_json.exists() and "msquic.dll" in deps_json.read_text(encoding="utf-8").lower():
+                          raise RuntimeError(f"Unexpected msquic.dll reference remained in {deps_json}")
+                      leaked_pdbs = list(folder.rglob("*.pdb"))
+                      if leaked_pdbs:
+                          raise RuntimeError(f"Unexpected PDB files leaked into {folder.name}: {leaked_pdbs}")
+
+                  private_pdb = dist / "symbols" / "windows" / "SaierWin.pdb"
+                  if not private_pdb.exists() or not private_pdb.stat().st_size:
+                      raise RuntimeError(f"Expected private debug symbol archive at {private_pdb}")
+
+                  if not upgrade_sentinel.exists() or upgrade_sentinel.read_bytes() != b"saier-user-upgrade-data":
+                      raise RuntimeError("Upgrade installation failed to preserve existing user .saier project file!")
 
                   for name in ("SaierWin.exe", "SaierWin.dll", "saier_studio_ffi.dll", "Uninstall.exe"):
                       if not filecmp.cmp(dist / "signing" / "desktop" / name, installed / name, shallow=False):
@@ -398,6 +437,71 @@ jobs:
                           timeout=30,
                       )
 
+                  def dump_crash_logs(appdata_dir):
+                      crash_dir = appdata_dir / "crashes"
+                      if not crash_dir.exists():
+                          return
+                      for log in sorted(crash_dir.glob("*.log")):
+                          print(f"=== {log.name} ===")
+                          print(log.read_text(encoding="utf-8", errors="replace"))
+
+                  for folder in (portable, installed):
+                      smoke_root = Path(tmp) / f"smoke-{folder.name}"
+                      smoke_appdata = smoke_root / "appdata"
+                      smoke_report = smoke_root / "report.json"
+                      smoke_appdata.mkdir(parents=True, exist_ok=True)
+                      smoke_env = os.environ.copy()
+                      smoke_env["SAIER_APP_DATA_DIR"] = str(smoke_appdata)
+                      smoke_env["SAIER_DISABLE_AUTO_UPDATE"] = "1"
+                      smoke_env.pop("SAIER_DISABLE_PREFS", None)
+                      try:
+                          smoke_res = subprocess.run(
+                              [str(folder / "SaierWin.exe"), "--smoke-test", "--smoke-report", str(smoke_report)],
+                              cwd=str(folder),
+                              env=smoke_env,
+                              check=False,
+                              timeout=60,
+                          )
+                      except subprocess.TimeoutExpired as exc:
+                          if smoke_report.exists():
+                              print(smoke_report.read_text(encoding="utf-8", errors="replace"))
+                          dump_crash_logs(smoke_appdata)
+                          raise RuntimeError(f"{folder.name}: SaierWin.exe --smoke-test timed out after 60s") from exc
+                      if not smoke_report.exists():
+                          dump_crash_logs(smoke_appdata)
+                          raise RuntimeError(f"{folder.name}: SaierWin.exe exited ({smoke_res.returncode}) without smoke report")
+                      report_text = smoke_report.read_text(encoding="utf-8")
+                      print(f"{folder.name} smoke report: {report_text}")
+                      report = json.loads(report_text)
+                      required_true = (
+                          "ok",
+                          "xaml_loaded",
+                          "ffi_handle_valid",
+                          "surface_attached",
+                          "layer_template_realized",
+                          "brush_radius_roundtrip_ok",
+                          "preferences_roundtrip_ok",
+                          "picker_choices_ok",
+                          "support_mock_ok",
+                          "http_loopback_ok",
+                      )
+                      failed = [k for k in required_true if not report.get(k)]
+                      if (
+                          smoke_res.returncode != 0
+                          or failed
+                          or report.get("app_version") != version
+                          or int(report.get("rendered_frames", 0)) < 1
+                          or int(report.get("canvas_width", 0)) < 1
+                          or int(report.get("canvas_height", 0)) < 1
+                          or int(report.get("layer_count", 0)) < 1
+                      ):
+                          dump_crash_logs(smoke_appdata)
+                          raise RuntimeError(
+                              f"{folder.name}: smoke test failed (exit={smoke_res.returncode}, failed={failed}, "
+                              f"version={report.get('app_version')}, frames={report.get('rendered_frames')}, "
+                              f"error={report.get('error')})"
+                          )
+
                   sentinel = installed / "user-preserve-test.saier"
                   sentinel.write_bytes(b"saier-user-data")
               finally:
@@ -407,6 +511,8 @@ jobs:
                   raise RuntimeError("Uninstall left packaged binaries behind")
               if not (installed / "user-preserve-test.saier").exists():
                   raise RuntimeError("Uninstall deleted user .saier project file!")
+              if not upgrade_sentinel.exists() or upgrade_sentinel.read_bytes() != b"saier-user-upgrade-data":
+                  raise RuntimeError("Uninstall deleted or altered pre-existing user .saier project file!")
 
       - name: Record Windows x64 WinUI 3 Studio size metrics
         shell: pwsh
@@ -437,6 +543,14 @@ jobs:
           path: |
             dist/Saier-Studio-windows-x86_64.zip
             dist/Saier-Studio-windows-x86_64-setup.exe
+          if-no-files-found: error
+
+      - name: Upload Windows Studio debug symbols (never published to Releases or R2)
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-studio-symbols
+          path: dist/symbols/windows/*.pdb
+          retention-days: 90
           if-no-files-found: error
 
   headless-cli:

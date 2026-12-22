@@ -30,6 +30,7 @@ InstallDir "$LOCALAPPDATA\Programs\Saier Studio"
 InstallDirRegKey HKCU "Software\SaierStudio" "InstallDir"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
+SetCompressorDictSize 32
 ShowInstDetails show
 ShowUninstDetails show
 
@@ -143,6 +144,32 @@ Section "MainApplication" SecMain
   Delete "$INSTDIR\saier-studio.exe"
   Delete "$INSTDIR\SDL3.dll"
   DeleteRegKey HKCU "Software\Classes\Applications\saier-studio.exe"
+
+  ; Clean obsolete HTTP/3 native runtime only when upgrading a previous Saier build whose deps.json owned msquic.dll
+  IfFileExists "$INSTDIR\SaierWin.deps.json" 0 skip_del_msquic
+    ClearErrors
+    FileOpen $1 "$INSTDIR\SaierWin.deps.json" r
+    IfErrors skip_del_msquic
+    msquic_scan_loop:
+      ClearErrors
+      FileRead $1 $2
+      IfErrors msquic_scan_done
+      StrLen $3 $2
+      IntOp $3 $3 - 10
+      IntCmp $3 0 0 msquic_scan_loop 0
+      StrCpy $4 0
+      msquic_substr_loop:
+        StrCpy $5 $2 10 $4
+        StrCmp $5 "msquic.dll" msquic_owned
+        IntOp $4 $4 + 1
+        IntCmp $4 $3 msquic_substr_loop msquic_substr_loop msquic_scan_loop
+    msquic_owned:
+      FileClose $1
+      Delete "$INSTDIR\msquic.dll"
+      Goto skip_del_msquic
+    msquic_scan_done:
+      FileClose $1
+  skip_del_msquic:
 
   File /r "${STAGE_DIR}\*.*"
 

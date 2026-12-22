@@ -8,7 +8,7 @@ namespace SaierWin.Controls;
 /// draggable panel headers, floating resize grips, and dock splitters can declare semantic
 /// cursors directly in XAML or code-behind.
 /// </summary>
-public sealed class CursorSurface : Grid
+public sealed partial class CursorSurface : Grid
 {
     private InputSystemCursorShape? _appliedShape;
     private InputSystemCursor? _ownedCursor;

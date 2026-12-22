@@ -7,7 +7,7 @@ namespace SaierWin.Controls;
 /// Thin <see cref="Grid"/> wrapper exposing <c>ProtectedCursor</c> safely so the canvas viewport
 /// can switch between crosshair, hand, and horizontal resize cursors dynamically.
 /// </summary>
-public sealed class CanvasCursorHost : Grid
+public sealed partial class CanvasCursorHost : Grid
 {
     private InputSystemCursorShape? _currentShape;
 

@@ -13,7 +13,7 @@ namespace SaierWin.Controls;
 /// a side dock or the floating overlay canvas. Supports dragging the slim 28px header bar to
 /// detach/reposition/dock panels and resizing via the bottom-right grip when floating.
 /// </summary>
-public sealed class StudioDockPanel : Grid
+public sealed partial class StudioDockPanel : Grid
 {
     private readonly Border _chromeBorder;
     private readonly Grid _rootGrid;

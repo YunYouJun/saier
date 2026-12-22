@@ -16,7 +16,7 @@ namespace SaierWin.Controls;
 /// (<c>procreate_disc</c>), and Painter/Krita Hue Ring + rotating SV Triangle (<c>triangle</c>),
 /// with Red (H=0) anchored at 10 o'clock matching SAI2.
 /// </summary>
-public sealed class Sai2ColorWheel : Grid
+public sealed partial class Sai2ColorWheel : Grid
 {
     private const int WheelPx = 360;
     private const float RingOuter = 0.485f;

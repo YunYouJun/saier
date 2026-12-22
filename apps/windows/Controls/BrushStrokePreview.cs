@@ -13,7 +13,7 @@ namespace SaierWin.Controls;
 /// Reflects diameter, opacity, hardness, roundness, deterministic scatter, paper texture, dual-tip grain,
 /// and wet blending. Supports horizontal drag-to-scrub and mouse-wheel diameter nudging.
 /// </summary>
-public sealed class BrushStrokePreview : Grid
+public sealed partial class BrushStrokePreview : Grid
 {
     private const int TexWidth = 480;
     private const int TexHeight = 84;

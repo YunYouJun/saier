@@ -63,6 +63,7 @@ pub struct SaierStudioHandle {
     state_revision: u64,
     viewport_revision: u64,
     selection_overlay_revision: u64,
+    presented_frames: u64,
     viewport_dirty: bool,
     has_centered: bool,
     last_frame_instant: Instant,
@@ -92,6 +93,7 @@ impl SaierStudioHandle {
             state_revision: 1,
             viewport_revision: 1,
             selection_overlay_revision: 1,
+            presented_frames: 0,
             viewport_dirty: false,
             has_centered: false,
             last_frame_instant: now,
@@ -497,6 +499,7 @@ impl SaierStudioHandle {
         frame.render(&gs.gpu.device, &gs.gpu.queue, &mut encoder, &view);
         gs.gpu.queue.submit(Some(encoder.finish()));
         frame.present(&gs.gpu.queue);
+        self.presented_frames = self.presented_frames.saturating_add(1);
         self.viewport_dirty = false;
 
         let more_work = gs.needs_reconfigure;
@@ -1000,6 +1003,21 @@ pub unsafe extern "C" fn saier_studio_get_state_revision(handle: *const SaierStu
         return 0;
     };
     studio.state_revision
+}
+
+/// Returns the cumulative number of frames actually presented via `frame.present()` on this handle.
+///
+/// # Safety
+///
+/// `handle` must be null or a valid pointer from [`saier_studio_create`].
+#[no_mangle]
+pub unsafe extern "C" fn saier_studio_get_presented_frames(
+    handle: *const SaierStudioHandle,
+) -> u64 {
+    let Some(studio) = (unsafe { handle.as_ref() }) else {
+        return 0;
+    };
+    studio.presented_frames
 }
 
 /// Copies the lightweight canvas viewport transform and overlay presence flag into `out_state`.
@@ -4145,6 +4163,24 @@ mod tests {
             );
 
             assert!(run_cmd(handle, r#"{"type":"discard_owned_autosaves"}"#));
+            saier_studio_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn presented_frames_starts_at_zero_and_handles_null() {
+        let _env_guard = FFI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _data_guard = IsolatedAppDataDirGuard::enter("presented_frames");
+        std::env::set_var("SAIER_DISABLE_PREFS", "1");
+        unsafe {
+            assert_eq!(saier_studio_get_presented_frames(std::ptr::null()), 0);
+            let handle = saier_studio_create();
+            assert!(!handle.is_null());
+            assert_eq!(saier_studio_get_presented_frames(handle), 0);
+            assert!(!saier_studio_render_frame(handle));
+            assert_eq!(saier_studio_get_presented_frames(handle), 0);
+            let discard = CString::new(r#"{"type":"discard_owned_autosaves"}"#).unwrap();
+            assert!(saier_studio_dispatch_command_json(handle, discard.as_ptr()));
             saier_studio_destroy(handle);
         }
     }

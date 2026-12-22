@@ -3,6 +3,7 @@ using System.IO.Pipes;
 using System.Text;
 using Microsoft.UI.Xaml;
 using SaierWin.Interop;
+using SaierWin.Services;
 
 namespace SaierWin;
 
@@ -12,23 +13,66 @@ public partial class App : Application
     private const string OpenFilePipeName = "YunLeFun.SaierWin.OpenFilePipe";
     private const string ActivateSentinel = "__ACTIVATE__";
 
+    private readonly SmokeTestOptions _smokeOptions;
+    private readonly string[] _remainingArgs;
     private Mutex? _instanceMutex;
     private CancellationTokenSource? _pipeCts;
     private MainWindow? _window;
 
     public App()
     {
-        InitializeComponent();
-        UnhandledException += OnUnhandledException;
-        StudioFfi.saier_studio_install_panic_hook();
-    }
-
-    private static void OnUnhandledException(object sender, Microsoft.UI.Xaml.UnhandledExceptionEventArgs e)
-    {
-        string detail = e.Exception?.ToString() ?? "";
+        (_smokeOptions, _remainingArgs) = SmokeTestOptions.Parse(Environment.GetCommandLineArgs().Skip(1).ToArray());
         try
         {
-            StudioFfi.saier_studio_record_shell_crash("winui.unhandled", e.Message ?? "Unhandled exception", detail);
+            _smokeOptions = SmokeTestRunner.EnsureIsolatedAppData(_smokeOptions);
+        }
+        catch (Exception ex)
+        {
+            SmokeTestRunner.WriteErrorReport(_smokeOptions.ReportPath, _smokeOptions.StartTimestamp, ex.Message);
+            Environment.Exit(1);
+        }
+        UnhandledException += OnUnhandledException;
+        AppDomain.CurrentDomain.UnhandledException += OnAppDomainUnhandledException;
+        try
+        {
+            StudioFfi.saier_studio_install_panic_hook();
+        }
+        catch
+        {
+            // Ignore FFI panic hook failures before XAML initialization completes.
+        }
+        InitializeComponent();
+    }
+
+    private void OnUnhandledException(object sender, Microsoft.UI.Xaml.UnhandledExceptionEventArgs e)
+    {
+        string message = e.Message ?? "Unhandled exception";
+        string detail = e.Exception?.ToString() ?? "";
+        RecordCrash("winui.unhandled", message, detail);
+        if (_smokeOptions.Enabled)
+        {
+            SmokeTestRunner.WriteErrorReport(_smokeOptions.ReportPath, _smokeOptions.StartTimestamp, $"winui.unhandled: {message}\n{detail}");
+            Environment.Exit(1);
+        }
+    }
+
+    private void OnAppDomainUnhandledException(object sender, System.UnhandledExceptionEventArgs e)
+    {
+        string detail = e.ExceptionObject is Exception ex ? ex.ToString() : (e.ExceptionObject?.ToString() ?? "");
+        string message = e.ExceptionObject is Exception exMsg ? exMsg.Message : "Unhandled AppDomain exception";
+        RecordCrash("dotnet.unhandled", message, detail);
+        if (_smokeOptions.Enabled)
+        {
+            SmokeTestRunner.WriteErrorReport(_smokeOptions.ReportPath, _smokeOptions.StartTimestamp, $"dotnet.unhandled: {message}\n{detail}");
+            Environment.Exit(1);
+        }
+    }
+
+    private static void RecordCrash(string source, string message, string detail)
+    {
+        try
+        {
+            StudioFfi.saier_studio_record_shell_crash(source, message, detail);
         }
         catch
         {
@@ -41,7 +85,7 @@ public partial class App : Application
                 string crashDir = Path.Combine(appDir, "crashes");
                 Directory.CreateDirectory(crashDir);
                 string logPath = Path.Combine(crashDir, $"crash-{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}-{Environment.ProcessId}.log");
-                string entry = $"Saier Studio Crash Report\nPanic: {e.Message}\nLocation: winui.unhandled\nBacktrace:\n{detail}\n";
+                string entry = $"Saier Studio Crash Report\nPanic: {message}\nLocation: {source}\nBacktrace:\n{detail}\n";
                 File.WriteAllText(logPath, entry);
                 File.WriteAllText(Path.Combine(crashDir, "last_unseen_crash.txt"), Path.GetFileName(logPath));
             }
@@ -54,11 +98,17 @@ public partial class App : Application
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
-        var startupPaths = Environment.GetCommandLineArgs()
-            .Skip(1)
+        var startupPaths = _remainingArgs
             .Where(a => !string.IsNullOrWhiteSpace(a) && !a.StartsWith('-') && File.Exists(a))
             .Select(Path.GetFullPath)
             .ToArray();
+
+        if (_smokeOptions.Enabled)
+        {
+            _window = new MainWindow(startupPaths, _smokeOptions);
+            _window.Activate();
+            return;
+        }
 
         try
         {

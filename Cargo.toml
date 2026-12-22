@@ -34,7 +34,7 @@ serde_json = "1.0"
 skrifa = "0.50"
 thiserror = "2.0"
 wgpu = { version = "30.0", default-features = false, features = ["std", "parking_lot", "wgsl"] }
-zstd = "0.14"
+zstd = { version = "0.14", default-features = false }
 saier-scene = { path = "crates/saier-scene" }
 saier-brush = { path = "crates/saier-brush" }
 saier-command = { path = "crates/saier-command" }

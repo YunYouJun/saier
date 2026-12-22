@@ -4,58 +4,10 @@ on:
   push:
     branches:
       - main
-    paths-ignore:
-      - 'crates/**'
-      - 'apps/macos/**'
-      - 'apps/windows/**'
-      - 'addons/**'
-      - scripts/benchmark-studio.ps1
-      - scripts/bundle-macos-native.sh
-      - scripts/bundle-windows-native.ps1
-      - scripts/ci-macos-keychain.sh
-      - scripts/lib-macos-codesign.sh
-      - 'scripts/macos-*.py'
-      - 'scripts/macos-*.plist'
-      - scripts/package-blender-addon.sh
-      - scripts/run-windows-native.ps1
-      - scripts/test-windows-studio.ps1
-      - scripts/verify-windows-release.py
-      - scripts/windows-winui-installer.nsi
-      - Cargo.toml
-      - Cargo.lock
-      - rust-toolchain.toml
-      - .github/workflows/rust.yml
-      - .github/workflows/studio-release.yml
-      - .github/workflows/studio-verify.yml
-      - .github/workflows/compatibility.yml
-
   pull_request:
     branches:
       - main
-    paths-ignore:
-      - 'crates/**'
-      - 'apps/macos/**'
-      - 'apps/windows/**'
-      - 'addons/**'
-      - scripts/benchmark-studio.ps1
-      - scripts/bundle-macos-native.sh
-      - scripts/bundle-windows-native.ps1
-      - scripts/ci-macos-keychain.sh
-      - scripts/lib-macos-codesign.sh
-      - 'scripts/macos-*.py'
-      - 'scripts/macos-*.plist'
-      - scripts/package-blender-addon.sh
-      - scripts/run-windows-native.ps1
-      - scripts/test-windows-studio.ps1
-      - scripts/verify-windows-release.py
-      - scripts/windows-winui-installer.nsi
-      - Cargo.toml
-      - Cargo.lock
-      - rust-toolchain.toml
-      - .github/workflows/rust.yml
-      - .github/workflows/studio-release.yml
-      - .github/workflows/studio-verify.yml
-      - .github/workflows/compatibility.yml
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -65,7 +17,66 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      web_lint: ${{ steps.detect.outputs.web_lint }}
+      web_quality: ${{ steps.detect.outputs.web_quality }}
+      web_test: ${{ steps.detect.outputs.web_test }}
+      rust_core: ${{ steps.detect.outputs.rust_core }}
+      macos_native: ${{ steps.detect.outputs.macos_native }}
+      windows_native: ${{ steps.detect.outputs.windows_native }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+
+      - name: Detect changed modules
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          python3 -B scripts/ci-detect-changes.py \
+            --event "$EVENT_NAME" \
+            --before "$BEFORE_SHA" \
+            --base "$BASE_SHA" \
+            --head "$HEAD_SHA" \
+            --github-output "$GITHUB_OUTPUT"
+
+  web-lint:
+    needs: changes
+    if: needs.changes.outputs.web_lint == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: lts/*
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm lint
+
   quality:
+    needs: changes
+    if: needs.changes.outputs.web_quality == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -92,6 +103,8 @@ jobs:
         run: pnpm typecheck
 
   test:
+    needs: changes
+    if: needs.changes.outputs.web_test == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -119,3 +132,46 @@ jobs:
 
       - name: Test
         run: pnpm test
+
+  native:
+    needs: changes
+    if: >-
+      needs.changes.outputs.rust_core == 'true' ||
+      needs.changes.outputs.macos_native == 'true' ||
+      needs.changes.outputs.windows_native == 'true'
+    uses: ./.github/workflows/rust.yml
+    with:
+      run_rust_core: ${{ needs.changes.outputs.rust_core == 'true' }}
+      run_macos: ${{ needs.changes.outputs.macos_native == 'true' }}
+      run_windows: ${{ needs.changes.outputs.windows_native == 'true' }}
+
+  ci-gate:
+    name: CI Gate
+    needs: [changes, web-lint, quality, test, native]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Aggregate job results
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          WEB_LINT_RESULT: ${{ needs.web-lint.result }}
+          QUALITY_RESULT: ${{ needs.quality.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+          NATIVE_RESULT: ${{ needs.native.result }}
+        run: |
+          for pair in \
+            "changes:$CHANGES_RESULT" \
+            "web-lint:$WEB_LINT_RESULT" \
+            "quality:$QUALITY_RESULT" \
+            "test:$TEST_RESULT" \
+            "native:$NATIVE_RESULT"; do
+            name="${pair%%:*}"
+            result="${pair#*:}"
+            echo "$name: $result"
+            if [[ "$result" != "success" && "$result" != "skipped" ]]; then
+              echo "::error::CI gate failed because '$name' ended with '$result'"
+              exit 1
+            fi
+          done

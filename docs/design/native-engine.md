@@ -59,7 +59,7 @@ saier-gpu ───────────┴───────────�
 
 - `saier-scene`、`saier-brush`、`saier-command` 与窗口、GPU 驱动和网络传输完全解耦，可在无显卡 CI 环境 100% 确定性运行。
 - `eslint.config.js` 显式忽略 `crates/**`、`target/**`、`Cargo.toml`、`Cargo.lock`，保证 `pnpm lint` 与 `lint-staged` 对 Rust 代码零干扰。
-- `.github/workflows/rust.yml` 通过 `paths` 过滤仅在 Rust 变更时触发，不拖慢前端 CI。
+- 统一入口 `.github/workflows/ci.yml` 通过 `scripts/ci-detect-changes.py` 按模块精细分流，仅在原生/核心 crate 变更时调用可复用的 `.github/workflows/rust.yml`，避免前端、文档或 `saier-wasm` 改动拖慢 CI 或争抢托管 macOS/Windows runner。
 - **未来拆仓退出条件**：当 `crates/` 进入高频桌面安装包（DMG / MSI / AppImage）独立发版周期时，再使用 `git subtree` 拆出独立仓库。
 
 ---

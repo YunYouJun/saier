@@ -1,57 +1,24 @@
-name: Rust
+name: Rust (Reusable)
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - 'crates/**'
-      - 'apps/macos/**'
-      - 'apps/windows/**'
-      - 'addons/**'
-      - 'schemas/**'
-      - scripts/bundle-macos-native.sh
-      - scripts/macos-document-types.plist
-      - scripts/bundle-windows-native.ps1
-      - scripts/test-windows-studio.ps1
-      - scripts/verify-windows-bundle.py
-      - scripts/windows-winui-installer.nsi
-      - test/verify_windows_bundle.py
-      - Cargo.toml
-      - Cargo.lock
-      - rust-toolchain.toml
-      - .github/workflows/rust.yml
-
-  pull_request:
-    branches:
-      - main
-    paths:
-      - 'crates/**'
-      - 'apps/macos/**'
-      - 'apps/windows/**'
-      - 'addons/**'
-      - 'schemas/**'
-      - scripts/bundle-macos-native.sh
-      - scripts/macos-document-types.plist
-      - scripts/bundle-windows-native.ps1
-      - scripts/test-windows-studio.ps1
-      - scripts/verify-windows-bundle.py
-      - scripts/windows-winui-installer.nsi
-      - test/verify_windows_bundle.py
-      - Cargo.toml
-      - Cargo.lock
-      - rust-toolchain.toml
-      - .github/workflows/rust.yml
+  workflow_call:
+    inputs:
+      run_rust_core:
+        type: boolean
+        default: true
+      run_macos:
+        type: boolean
+        default: true
+      run_windows:
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   rust-core:
+    if: ${{ inputs.run_rust_core }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -83,7 +50,11 @@ jobs:
       - name: Verify Blender bridge & mockup Python unit tests
         run: python3 -m unittest discover -s addons/blender-saier-bridge/tests
 
+      - name: Verify CI change detector unit tests
+        run: python3 -B test/ci_detect_changes.py
+
   macos-native-build:
+    if: ${{ inputs.run_macos }}
     runs-on: macos-15
     timeout-minutes: 25
 
@@ -124,6 +95,7 @@ jobs:
           test -x target/bundle/SaierNative.app/Contents/MacOS/SaierMac
 
   windows-desktop-check:
+    if: ${{ inputs.run_windows }}
     runs-on: windows-2025
     timeout-minutes: 35
 
@@ -168,6 +140,7 @@ jobs:
           pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/test-windows-studio.ps1 -Sdl3Dir $sdlWork
 
   windows-native-winui-check:
+    if: ${{ inputs.run_windows }}
     runs-on: windows-2025
     timeout-minutes: 30
 
@@ -404,6 +377,7 @@ jobs:
           }
 
   windows-native-winui-aot-check:
+    if: ${{ inputs.run_windows }}
     runs-on: windows-2025
     timeout-minutes: 45
     continue-on-error: true

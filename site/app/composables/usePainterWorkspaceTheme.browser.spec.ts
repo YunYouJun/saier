@@ -20,7 +20,7 @@ function createPainterProbe(): {
   document.body.appendChild(canvas)
   mounted.push(canvas)
 
-  const background = { alpha: 0, color: '' }
+  const background = { alpha: 1, color: '' }
   const render = vi.fn()
   const painter = {
     app: {
@@ -46,7 +46,7 @@ describe('painter workspace theme', () => {
 
     expect(canvas.dataset.saierTheme).toBe(theme)
     expect(background.color).toBe(color)
-    expect(background.alpha).toBe(1)
+    expect(background.alpha).toBe(0)
     expect(render).toHaveBeenCalledOnce()
   })
 })

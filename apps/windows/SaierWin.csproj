@@ -96,7 +96,7 @@
   <ItemGroup>
     <!-- Pin Windows App SDK 2.x modular WinUI (1.8 EOL 2026-09-24) and BuildTools.MSIX >= 1.7.260930100 (WindowsAppSDK #6394 fix on EnableMsixTooling=false). Omit Microsoft.WindowsAppSDK.Runtime (monolithic MSIX with unused Widgets/AI DLLs) and Microsoft.WindowsAppSDK.DWrite (unused by SaierWin). -->
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.7.2" />
-    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.4654" />
+    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.28000.3231" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools.MSIX" Version="1.7.261201100" />
   </ItemGroup>
 

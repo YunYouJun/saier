@@ -24,7 +24,8 @@ pub use preview::{
     MAX_FILTER_PREVIEW_DIM,
 };
 pub use print_mockup_3d::{
-    PrintMockup3dFinish, PrintMockup3dParams, PrintMockup3dPreset, PrintMockup3dRenderer,
+    AcrylicPrintMode, PrintMockup3dFinish, PrintMockup3dParams, PrintMockup3dPreset,
+    PrintMockup3dRenderer,
 };
 pub use telemetry::{FrameTelemetry, TelemetrySummary};
 pub use tile_atlas::{

@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices.WindowsRuntime;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
@@ -18,9 +19,13 @@ internal static class PrintMockup3DDialog
         string preset = ResolveInitialPreset(session.LatestSnapshot);
         string finish = "foil";
         float spineMm = Math.Clamp(session.LatestSnapshot?.PrintTemplate?.SpineWidthMm ?? 8f, 2f, 20f);
+        bool acrylicDieCut = true;
+        uint acrylicPrintMode = 0;
+        bool acrylicGlare = true;
+        float acrylicMarginMm = 3.5f;
         bool softProof = false;
-        float yaw = preset == "book_cover" ? -0.46f : -0.34f;
-        float pitch = preset == "acrylic_standee" ? 0.12f : 0.18f;
+        float yaw = preset == "book_cover" ? -0.46f : (preset == "acrylic_standee" ? -0.44f : -0.34f);
+        float pitch = preset == "acrylic_standee" ? 0.14f : 0.18f;
         bool dragging = false;
         double lastX = 0;
         double lastY = 0;
@@ -40,7 +45,9 @@ internal static class PrintMockup3DDialog
             FontSize = 12,
             Opacity = 0.72,
             HorizontalAlignment = HorizontalAlignment.Center,
-            Text = "拖拽 360° 旋转查看金属卷边、凹凸烫金、双闪细闪与背面 3D 别针",
+            Text = preset == "acrylic_standee"
+                ? "拖拽 360° 旋转查看异形刀模切割边、透明亚克力折光与白墨/全透效果"
+                : "拖拽 360° 旋转查看金属卷边、凹凸烫金、双闪细闪与背面 3D 别针",
         };
 
         void Rerender()
@@ -55,6 +62,10 @@ internal static class PrintMockup3DDialog
                 softProof,
                 darkMode,
                 timeSec,
+                acrylicDieCut,
+                acrylicPrintMode,
+                acrylicGlare,
+                acrylicMarginMm,
                 previewW,
                 previewH);
             if (bgra is null)
@@ -110,6 +121,22 @@ internal static class PrintMockup3DDialog
         spinePanel.Children.Add(spineLabel);
         spinePanel.Children.Add(spineSlider);
 
+        var dieCutCheck = new CheckBox { Content = "异形刀模", IsChecked = acrylicDieCut, MinWidth = 0 };
+        var marginLabel = new TextBlock { Text = $"留边 {acrylicMarginMm:0.0}mm", VerticalAlignment = VerticalAlignment.Center, FontSize = 12 };
+        var marginSlider = new Slider { Minimum = 2, Maximum = 8, StepFrequency = 0.5, Value = acrylicMarginMm, Width = 92, VerticalAlignment = VerticalAlignment.Center };
+        AutomationProperties.SetLabeledBy(marginSlider, marginLabel);
+        var printModeCombo = new ComboBox { Width = 124, SelectedIndex = 0 };
+        printModeCombo.Items.Add(new ComboBoxItem { Content = "双面夹层", Tag = 0u });
+        printModeCombo.Items.Add(new ComboBoxItem { Content = "白墨背印", Tag = 1u });
+        printModeCombo.Items.Add(new ComboBoxItem { Content = "全透无白墨", Tag = 2u });
+        var glareCheck = new CheckBox { Content = "炫光", IsChecked = acrylicGlare, MinWidth = 0 };
+        var acrylicPanel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Visibility = preset == "acrylic_standee" ? Visibility.Visible : Visibility.Collapsed };
+        acrylicPanel.Children.Add(dieCutCheck);
+        acrylicPanel.Children.Add(marginLabel);
+        acrylicPanel.Children.Add(marginSlider);
+        acrylicPanel.Children.Add(printModeCombo);
+        acrylicPanel.Children.Add(glareCheck);
+
         var proofCheck = new CheckBox { Content = "CMYK 校样", IsChecked = softProof, MinWidth = 0 };
         var resetBtn = new Button { Content = "重置视角" };
 
@@ -119,11 +146,28 @@ internal static class PrintMockup3DDialog
             {
                 preset = tag;
                 spinePanel.Visibility = preset == "book_cover" ? Visibility.Visible : Visibility.Collapsed;
-                yaw = preset == "book_cover" ? -0.46f : -0.34f;
-                pitch = preset == "acrylic_standee" ? 0.12f : 0.18f;
+                acrylicPanel.Visibility = preset == "acrylic_standee" ? Visibility.Visible : Visibility.Collapsed;
+                statusText.Text = preset == "acrylic_standee"
+                    ? "拖拽 360° 旋转查看异形刀模切割边、透明亚克力折光与白墨/全透效果"
+                    : "拖拽 360° 旋转查看金属卷边、凹凸烫金、双闪细闪与背面 3D 别针";
+                yaw = preset == "book_cover" ? -0.46f : (preset == "acrylic_standee" ? -0.44f : -0.34f);
+                pitch = preset == "acrylic_standee" ? 0.14f : 0.18f;
                 Rerender();
             }
         };
+        dieCutCheck.Checked += (_, _) => { acrylicDieCut = true; marginLabel.Visibility = Visibility.Visible; marginSlider.Visibility = Visibility.Visible; Rerender(); };
+        dieCutCheck.Unchecked += (_, _) => { acrylicDieCut = false; marginLabel.Visibility = Visibility.Collapsed; marginSlider.Visibility = Visibility.Collapsed; Rerender(); };
+        marginSlider.ValueChanged += (_, e) => { acrylicMarginMm = (float)e.NewValue; marginLabel.Text = $"留边 {acrylicMarginMm:0.0}mm"; Rerender(); };
+        printModeCombo.SelectionChanged += (_, _) =>
+        {
+            if (printModeCombo.SelectedItem is ComboBoxItem item && item.Tag is uint mode)
+            {
+                acrylicPrintMode = mode;
+                Rerender();
+            }
+        };
+        glareCheck.Checked += (_, _) => { acrylicGlare = true; Rerender(); };
+        glareCheck.Unchecked += (_, _) => { acrylicGlare = false; Rerender(); };
         finishCombo.SelectionChanged += (_, _) =>
         {
             if (finishCombo.SelectedItem is ComboBoxItem item && item.Tag is string tag)
@@ -142,8 +186,8 @@ internal static class PrintMockup3DDialog
         proofCheck.Unchecked += (_, _) => { softProof = false; Rerender(); };
         resetBtn.Click += (_, _) =>
         {
-            yaw = preset == "book_cover" ? -0.46f : -0.34f;
-            pitch = preset == "acrylic_standee" ? 0.12f : 0.18f;
+            yaw = preset == "book_cover" ? -0.46f : (preset == "acrylic_standee" ? -0.44f : -0.34f);
+            pitch = preset == "acrylic_standee" ? 0.14f : 0.18f;
             Rerender();
         };
 
@@ -156,6 +200,7 @@ internal static class PrintMockup3DDialog
 
         var root = new StackPanel { Spacing = 10 };
         root.Children.Add(controls);
+        root.Children.Add(acrylicPanel);
         root.Children.Add(new Border
         {
             CornerRadius = new CornerRadius(10),

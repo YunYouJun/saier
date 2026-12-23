@@ -148,6 +148,24 @@ bool saier_studio_render_print_mockup_3d_rgba(
     uint32_t height,
     uint8_t *out_buf,
     size_t buf_len);
+bool saier_studio_render_print_mockup_3d_rgba_v2(
+    SaierStudioHandle *handle,
+    const char *preset,
+    const char *finish,
+    float yaw,
+    float pitch,
+    float spine_mm,
+    bool soft_proof,
+    bool dark_mode,
+    float time_sec,
+    bool acrylic_die_cut,
+    uint32_t acrylic_print_mode,
+    bool acrylic_glare,
+    float acrylic_margin_mm,
+    uint32_t width,
+    uint32_t height,
+    uint8_t *out_buf,
+    size_t buf_len);
 bool saier_studio_dispatch_command_json(
     SaierStudioHandle *handle,
     const char *json);

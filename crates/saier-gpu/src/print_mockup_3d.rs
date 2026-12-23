@@ -98,8 +98,48 @@ impl PrintMockup3dFinish {
     }
 }
 
+/// Acrylic sandwich printing craft matching core's `AcrylicPrintMode`.
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcrylicPrintMode {
+    #[default]
+    DoubleSided = 0,
+    WhiteBack = 1,
+    Translucent = 2,
+}
+
+impl AcrylicPrintMode {
+    /// Parse wire integer (`0` = double-sided, `1` = white-back, `2` = translucent).
+    pub const fn from_code(code: u32) -> Self {
+        match code {
+            1 => Self::WhiteBack,
+            2 => Self::Translucent,
+            _ => Self::DoubleSided,
+        }
+    }
+}
+
+/// Shared mechanical dimensions keeping the standee plug tab and acrylic socket
+/// aligned independently of decorative margin.
+const STANDEE_SOCKET_TOP_Y: f64 = -0.866;
+const STANDEE_SOCKET_FLOOR_Y: f64 = -0.905;
+const STANDEE_PLUG_TARGET_BOTTOM_Y: f64 = -0.903;
+const STANDEE_SOCKET_HALF_W: f64 = 0.27;
+const STANDEE_PLUG_HALF_W: f64 = 0.245;
+const STANDEE_TAB_MAX_CENTER_X: f64 = 0.18;
+
+const ART_HALF_W: f64 = 0.56;
+const ART_HALF_H: f64 = 0.85;
+const ART_CENTER_Y: f64 = 0.055;
+const STANDEE_TAB_MIN_NORM_X: f64 = 0.5 - STANDEE_TAB_MAX_CENTER_X / (ART_HALF_W * 2.);
+const STANDEE_TAB_MAX_NORM_X: f64 = 0.5 + STANDEE_TAB_MAX_CENTER_X / (ART_HALF_W * 2.);
+const STANDEE_PLUG_BOTTOM_NORM_Y: f64 =
+    0.5 + (ART_CENTER_Y - STANDEE_PLUG_TARGET_BOTTOM_Y) / (ART_HALF_H * 2.);
+const STANDEE_PLUG_HALF_W_NORM: f64 = STANDEE_PLUG_HALF_W / (ART_HALF_W * 2.);
+
 /// Angles are in radians. Time is supplied by the caller for reproducible sparkles.
-#[derive(Copy, Clone, Debug, PartialEq, Default)]
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub struct PrintMockup3dParams {
     pub preset: PrintMockup3dPreset,
     pub finish: PrintMockup3dFinish,
@@ -109,6 +149,41 @@ pub struct PrintMockup3dParams {
     pub soft_proof: bool,
     pub dark_mode: bool,
     pub time_sec: f32,
+    /// Enable automatic alpha-silhouette die-cut border on acrylic standees.
+    pub acrylic_die_cut: bool,
+    /// Die-cut margin around artwork in millimeters (for 15cm standee).
+    pub acrylic_margin_mm: f32,
+    /// Acrylic UV printing craft: double-sided sandwich (default), white-ink back, or translucent.
+    pub acrylic_print_mode: AcrylicPrintMode,
+    /// Enable localized diagonal prismatic rainbow glare on the acrylic standee plate (never on the base).
+    pub acrylic_glare: bool,
+}
+
+impl Default for PrintMockup3dParams {
+    fn default() -> Self {
+        Self {
+            preset: PrintMockup3dPreset::default(),
+            finish: PrintMockup3dFinish::default(),
+            yaw: 0.0,
+            pitch: 0.0,
+            spine_mm: 0.0,
+            soft_proof: false,
+            dark_mode: false,
+            time_sec: 0.0,
+            acrylic_die_cut: true,
+            acrylic_margin_mm: 3.5,
+            acrylic_print_mode: AcrylicPrintMode::DoubleSided,
+            acrylic_glare: true,
+        }
+    }
+}
+
+/// Extracted outer silhouette die-cut contour in normalized top-left `[0, 1]` coordinates.
+/// Margin and bottom standee plug tab coordinates may legitimately exceed `[0, 1]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DieCutContour {
+    pub points_norm: Vec<[f64; 2]>,
+    pub tab_center_x_norm: f64,
 }
 
 /// Interleaved model-space vertex. UV origin is bottom left.
@@ -125,8 +200,10 @@ pub struct MockupVertex {
 pub struct MockupMesh {
     pub vertices: Vec<MockupVertex>,
     pub indices: Vec<u32>,
-    /// First transparent index, or the index count for opaque products.
+    /// First transparent base index, or the index count for opaque products.
     pub glass_start: u32,
+    /// First transparent standee slab index (equals `indices.len()` when absent).
+    pub slab_glass_start: u32,
 }
 
 // Differentiate in double precision before packing GPU vertices. The tiny
@@ -451,111 +528,1155 @@ impl MockupMesh {
             None,
         );
     }
-    fn acrylic(&mut self) {
-        for (mat, side) in [(5, -1.), (0, 1.)] {
-            self.grid(
-                mat,
-                1,
-                1,
-                |u, v| {
-                    [
-                        0.56 * (2. * u - 1.),
-                        0.85 * (2. * v - 1.) + 0.055,
-                        side * 0.02,
-                    ]
-                },
-                |_, u, v| [u, v],
-                None,
-            );
-        }
+    fn acrylic_with_contour(&mut self, die_cut: Option<&DieCutContour>) {
+        // Registered artwork sandwich: front (mat 0) + mirrored back (mat 5)
+        self.grid(
+            0,
+            1,
+            1,
+            |u, v| [0.56 * (2. * u - 1.), 0.85 * (2. * v - 1.) + 0.055, 0.005],
+            |_, u, v| [u, v],
+            Some(&|_, _| [0., 0., 1.]),
+        );
+        self.grid(
+            5,
+            1,
+            1,
+            |u, v| [0.56 * (1. - 2. * u), 0.85 * (2. * v - 1.) + 0.055, -0.005],
+            |_, u, v| [1. - u, v],
+            Some(&|_, _| [0., 0., -1.]),
+        );
+
+        let tab_x = die_cut
+            .map(|c| (c.tab_center_x_norm - 0.5) * 1.12)
+            .unwrap_or(0.)
+            .clamp(-STANDEE_TAB_MAX_CENTER_X, STANDEE_TAB_MAX_CENTER_X);
+        let slot_half_d = 0.050_f64;
         let slot = |v: f64| {
             let (s, x) = (TAU * v).sin_cos();
             let scale = 1. / x.abs().max(s.abs());
-            [0.27 * x * scale, -0.049 * s * scale]
+            [
+                tab_x + STANDEE_SOCKET_HALF_W * x * scale,
+                -slot_half_d * s * scale,
+            ]
         };
+
+        // Neutral clear acrylic base index range (mat 6)
+        self.glass_start = self.indices.len() as u32;
+        let base_h = 0.056_f64;
+        let socket_floor = STANDEE_SOCKET_FLOOR_Y;
+        let socket_h = STANDEE_SOCKET_TOP_Y - socket_floor + 0.018;
+
         self.grid(
-            1,
+            6,
             1,
             128,
             |u, v| {
                 let [x, z] = slot(v);
-                [x, -0.905 + u * 0.027, z]
+                [x, socket_floor + u * socket_h, z]
             },
-            planar,
+            |_, _, _| [0.95, 0.5],
             None,
         );
         self.grid(
+            6,
             1,
             1,
-            1,
-            |u, v| [(u - 0.5) * 0.54, -0.905, (0.5 - v) * 0.098],
-            planar,
-            None,
+            |u, v| {
+                [
+                    tab_x + (u - 0.5) * STANDEE_SOCKET_HALF_W * 2.,
+                    socket_floor,
+                    (0.5 - v) * slot_half_d * 2.,
+                ]
+            },
+            |_, _, _| [0.95, 0.5],
+            Some(&|_, _| [0., 1., 0.]),
         );
-        self.glass_start = self.indices.len() as u32;
-        for base in [true, false] {
-            let h: f64 = if base { 0.062 } else { 0.034 };
-            let profile = [
-                [0., h],
-                [0.976, h],
-                [1., h - 0.014],
-                [1., 0.014 - h],
-                [0.976, -h],
-                [0., -h],
-            ];
-            for i in 1..profile.len() {
-                let [a, b] = profile[i - 1];
-                let [c, d] = profile[i];
-                let face = |_: f64, _: f64| {
-                    if base {
-                        [0., b.signum(), 0.]
+
+        let base_profile = [
+            [0., base_h, 0.0, 0.5],
+            [0.972, base_h, 0.42, 0.0],
+            [1., base_h - 0.013, 0.84, 0.18],
+            [1., 0.013 - base_h, 1.0, 0.82],
+            [0.972, -base_h, 0.42, 1.0],
+            [0., -base_h, 0.0, 0.5],
+        ];
+        for i in 1..base_profile.len() {
+            let [a, b, edge_a, depth_a] = base_profile[i - 1];
+            let [c, d, edge_b, depth_b] = base_profile[i];
+            let is_wall = i == 3;
+            let wall_cut = if is_wall { 1.0 } else { edge_a };
+            let face = |_: f64, _: f64| [0., b.signum(), 0.];
+            self.grid(
+                6,
+                1,
+                128,
+                |u, v| {
+                    let r = a + (c - a) * u;
+                    let z = b + (d - b) * u;
+                    let (sin, cos) = (TAU * v).sin_cos();
+                    if i == 1 {
+                        let [sx, sz] = slot(v);
+                        [
+                            sx * (1. - u) + 0.68 * r * cos,
+                            z - 0.94,
+                            sz * (1. - u) - 0.39 * r * sin,
+                        ]
                     } else {
-                        [0., 0., b.signum()]
+                        [0.68 * r * cos, z - 0.94, -0.39 * r * sin]
                     }
-                };
-                self.grid(
-                    4,
-                    1,
-                    128,
-                    |u, v| {
-                        let r = a + (c - a) * u;
-                        let z = b + (d - b) * u;
-                        let (sin, cos) = (TAU * v).sin_cos();
-                        if base {
-                            let [sx, sz] = if i == 1 { slot(v) } else { [0., 0.] };
-                            [
-                                sx * (1. - u) + 0.68 * r * cos,
-                                z - 0.94,
-                                sz * (1. - u) - 0.39 * r * sin,
-                            ]
+                },
+                |_, u, _| {
+                    [
+                        if is_wall {
+                            wall_cut
                         } else {
-                            [
-                                r * 0.608 * cos * (1. + 0.78 * sin * sin).sqrt(),
-                                r * 0.932 * sin * (1. + 0.94 * cos * cos).sqrt() + 0.04,
-                                z,
-                            ]
+                            edge_a + (edge_b - edge_a) * u
+                        },
+                        if is_wall {
+                            u
+                        } else {
+                            depth_a + (depth_b - depth_a) * u
+                        },
+                    ]
+                },
+                if a * c == 0. { Some(&face) } else { None },
+            );
+        }
+
+        // Die-cut standee acrylic slab index range (mat 4)
+        self.slab_glass_start = self.indices.len() as u32;
+
+        let mut outer: Vec<Pair> = if let Some(c) = die_cut.filter(|c| c.points_norm.len() >= 6) {
+            c.points_norm
+                .iter()
+                .map(|&[u, v]| [0.56 * (2. * u - 1.), 0.85 * (1. - 2. * v) + 0.055])
+                .collect()
+        } else {
+            (0..128)
+                .map(|i| {
+                    let (sin, cos) = (TAU * i as f64 / 128.).sin_cos();
+                    [
+                        0.608 * cos * (1. + 0.78 * sin * sin).sqrt(),
+                        (0.932 * sin * (1. + 0.94 * cos * cos).sqrt() + 0.04)
+                            .max(socket_floor + 0.002),
+                    ]
+                })
+                .collect()
+        };
+        if signed_area_2d(&outer) < 0. {
+            outer.reverse();
+        }
+
+        let n = outer.len();
+        let slab_h = 0.044_f64;
+        let max_bevel_z = 0.011_f64;
+        let mut edge_normals = Vec::with_capacity(n);
+        let mut edge_lengths = Vec::with_capacity(n);
+        for i in 0..n {
+            let p = outer[i];
+            let q = outer[(i + 1) % n];
+            let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+            let len = dx.hypot(dy).max(1e-9);
+            edge_lengths.push(len);
+            edge_normals.push([dy / len, -dx / len]);
+        }
+
+        let compute_safe_inset = |inset: f64| -> Vec<Pair> {
+            (0..n)
+                .map(|i| {
+                    let pi = outer[i];
+                    let n0 = edge_normals[(i + n - 1) % n];
+                    let n1 = edge_normals[i];
+                    let mut ax = n0[0] + n1[0];
+                    let mut ay = n0[1] + n1[1];
+                    let alen = ax.hypot(ay);
+                    if alen < 1e-5 {
+                        ax = n1[0];
+                        ay = n1[1];
+                    } else {
+                        ax /= alen;
+                        ay /= alen;
+                    }
+                    let dot = (ax * n1[0] + ay * n1[1]).max(0.45);
+                    let mut min_non_adj = f64::INFINITY;
+                    for (j, pj) in outer.iter().enumerate().take(n) {
+                        let d_idx = i.abs_diff(j);
+                        if d_idx <= 2 || d_idx >= n - 2 {
+                            continue;
                         }
-                    },
-                    planar,
-                    if a * c == 0. { Some(&face) } else { None },
+                        let d = (pj[0] - pi[0]).hypot(pj[1] - pi[1]);
+                        if d < min_non_adj {
+                            min_non_adj = d;
+                        }
+                    }
+                    let adj_max = 0.30 * edge_lengths[(i + n - 1) % n].min(edge_lengths[i]);
+                    let local_max = adj_max.min(min_non_adj * 0.30);
+                    let dist = (inset / dot).min(inset * 1.35).min(local_max);
+                    [pi[0] - ax * dist, pi[1] - ay * dist]
+                })
+                .collect()
+        };
+
+        let mut inner = outer.clone();
+        let mut tri_indices = Vec::new();
+        let mut bevel_z = 0.0_f64;
+        for candidate in [0.014_f64, 0.010, 0.006, 0.003, 0.0] {
+            if candidate == 0.0 {
+                let tris = triangulate_simple_polygon_2d(&outer);
+                if !tris.is_empty() {
+                    inner = outer.clone();
+                    tri_indices = tris;
+                    bevel_z = 0.0;
+                }
+                break;
+            }
+            let ring = compute_safe_inset(candidate);
+            let reversed = (0..n).any(|i| {
+                let (p0, p1) = (outer[i], outer[(i + 1) % n]);
+                let (q0, q1) = (ring[i], ring[(i + 1) % n]);
+                (p1[0] - p0[0]) * (q1[0] - q0[0]) + (p1[1] - p0[1]) * (q1[1] - q0[1]) <= 1e-10
+            });
+            if reversed || polygon_has_self_intersection(&ring) {
+                continue;
+            }
+            let tris = triangulate_simple_polygon_2d(&ring);
+            if !tris.is_empty() {
+                inner = ring;
+                tri_indices = tris;
+                bevel_z = max_bevel_z * (candidate / 0.012).min(1.0);
+                break;
+            }
+        }
+
+        let push_vert =
+            |verts: &mut Vec<MockupVertex>, pos: [f64; 3], norm: [f64; 3], uv: [f64; 2]| -> u32 {
+                let idx = verts.len() as u32;
+                let un = unit(norm);
+                verts.push(MockupVertex {
+                    position: pos.map(|x| x as f32),
+                    normal: un.map(|x| x as f32),
+                    uv: uv.map(|x| x as f32),
+                    material: 4,
+                });
+                idx
+            };
+
+        if !tri_indices.is_empty() {
+            let front_start = self.vertices.len() as u32;
+            for pt in &inner {
+                push_vert(
+                    &mut self.vertices,
+                    [pt[0], pt[1], slab_h],
+                    [0., 0., 1.],
+                    [0., 0.5],
                 );
+            }
+            for tri in tri_indices.as_chunks::<3>().0 {
+                self.indices.extend([
+                    front_start + tri[0],
+                    front_start + tri[1],
+                    front_start + tri[2],
+                ]);
+            }
+
+            let back_start = self.vertices.len() as u32;
+            for pt in &inner {
+                push_vert(
+                    &mut self.vertices,
+                    [pt[0], pt[1], -slab_h],
+                    [0., 0., -1.],
+                    [0., 0.5],
+                );
+            }
+            for tri in tri_indices.as_chunks::<3>().0 {
+                self.indices.extend([
+                    back_start + tri[0],
+                    back_start + tri[2],
+                    back_start + tri[1],
+                ]);
+            }
+        }
+
+        // Perimeter strips with actual geometric normals (no hardcoded 45 deg slope).
+        #[allow(clippy::too_many_arguments)]
+        let mut push_geom_strip = |ring_a: &[Pair],
+                                   z_a: f64,
+                                   ring_b: &[Pair],
+                                   z_b: f64,
+                                   cut_a: f64,
+                                   cut_b: f64,
+                                   depth_a: f64,
+                                   depth_b: f64| {
+            for i in 0..n {
+                let j = (i + 1) % n;
+                let pa = [ring_a[i][0], ring_a[i][1], z_a];
+                let pb = [ring_b[i][0], ring_b[i][1], z_b];
+                let pc = [ring_b[j][0], ring_b[j][1], z_b];
+                let pd = [ring_a[j][0], ring_a[j][1], z_a];
+                let face = cross(diff(pb, pa), diff(pc, pa));
+                let flen = (face[0] * face[0] + face[1] * face[1] + face[2] * face[2]).sqrt();
+                let nrm = if flen > 1e-10 {
+                    face.map(|v| v / flen)
+                } else {
+                    [edge_normals[i][0], edge_normals[i][1], 0.]
+                };
+                let a = push_vert(&mut self.vertices, pa, nrm, [cut_a, depth_a]);
+                let b = push_vert(&mut self.vertices, pb, nrm, [cut_b, depth_b]);
+                let c = push_vert(&mut self.vertices, pc, nrm, [cut_b, depth_b]);
+                let d = push_vert(&mut self.vertices, pd, nrm, [cut_a, depth_a]);
+                self.indices.extend([a, b, c, a, c, d]);
+            }
+        };
+
+        if bevel_z > 1e-4 {
+            push_geom_strip(
+                &inner,
+                slab_h,
+                &outer,
+                slab_h - bevel_z,
+                0.42,
+                0.84,
+                0.0,
+                0.18,
+            );
+            push_geom_strip(
+                &outer,
+                slab_h - bevel_z,
+                &outer,
+                -slab_h + bevel_z,
+                1.0,
+                1.0,
+                0.0,
+                1.0,
+            );
+            push_geom_strip(
+                &outer,
+                -slab_h + bevel_z,
+                &inner,
+                -slab_h,
+                0.84,
+                0.42,
+                0.82,
+                1.0,
+            );
+        } else {
+            push_geom_strip(&outer, slab_h, &outer, -slab_h, 1.0, 1.0, 0.0, 1.0);
+        }
+    }
+}
+
+const EDT_INF: f64 = 1e20;
+
+fn signed_area_2d(points: &[Pair]) -> f64 {
+    let n = points.len();
+    let mut sum = 0.0;
+    for i in 0..n {
+        let [x0, y0] = points[i];
+        let [x1, y1] = points[(i + 1) % n];
+        sum += x0 * y1 - x1 * y0;
+    }
+    sum * 0.5
+}
+
+fn edt_1d(f: &[f64], n: usize, out: &mut [f64], v: &mut [usize], z: &mut [f64]) {
+    let mut k = 0usize;
+    v[0] = 0;
+    z[0] = -EDT_INF;
+    z[1] = EDT_INF;
+    for q in 1..n {
+        let qf = q as f64;
+        let mut s;
+        loop {
+            let r = v[k];
+            let rf = r as f64;
+            s = ((f[q] + qf * qf) - (f[r] + rf * rf)) / (2. * qf - 2. * rf);
+            if s <= z[k] && k > 0 {
+                k -= 1;
+            } else {
+                break;
+            }
+        }
+        k += 1;
+        v[k] = q;
+        z[k] = s;
+        z[k + 1] = EDT_INF;
+    }
+    k = 0;
+    for (q, slot) in out.iter_mut().enumerate().take(n) {
+        let qf = q as f64;
+        while z[k + 1] < qf {
+            k += 1;
+        }
+        let r = v[k];
+        let d = qf - r as f64;
+        *slot = d * d + f[r];
+    }
+}
+
+fn compute_squared_distance_field(solid: &[u8], w: usize, h: usize) -> Vec<f64> {
+    let mut dist2: Vec<f64> = solid
+        .iter()
+        .map(|&s| if s != 0 { 0. } else { EDT_INF })
+        .collect();
+    let max_dim = w.max(h);
+    let mut f = vec![0.0; max_dim];
+    let mut d = vec![0.0; max_dim];
+    let mut v = vec![0usize; max_dim];
+    let mut z = vec![0.0; max_dim + 1];
+
+    for y in 0..h {
+        let row = y * w;
+        f[..w].copy_from_slice(&dist2[row..row + w]);
+        edt_1d(&f, w, &mut d, &mut v, &mut z);
+        dist2[row..row + w].copy_from_slice(&d[..w]);
+    }
+    for x in 0..w {
+        for y in 0..h {
+            f[y] = dist2[y * w + x];
+        }
+        edt_1d(&f, h, &mut d, &mut v, &mut z);
+        for y in 0..h {
+            dist2[y * w + x] = d[y];
+        }
+    }
+    dist2
+}
+
+fn draw_disk(solid: &mut [u8], w: usize, h: usize, cx: f64, cy: f64, r: f64) {
+    let r2 = r * r;
+    let x0 = (cx - r).floor().max(1.) as usize;
+    let x1 = ((cx + r).ceil().max(1.) as usize).min(w.saturating_sub(2));
+    let y0 = (cy - r).floor().max(1.) as usize;
+    let y1 = ((cy + r).ceil().max(1.) as usize).min(h.saturating_sub(2));
+    for y in y0..=y1 {
+        let dy = y as f64 - cy;
+        for x in x0..=x1 {
+            let dx = x as f64 - cx;
+            if dx * dx + dy * dy <= r2 {
+                solid[y * w + x] = 1;
             }
         }
     }
 }
 
+fn draw_bridge_line(solid: &mut [u8], w: usize, h: usize, from: Pair, to: Pair, r: f64) {
+    let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+    let steps = (dx.hypot(dy) * 1.5).ceil().max(1.) as usize;
+    for i in 0..=steps {
+        let t = i as f64 / steps as f64;
+        draw_disk(solid, w, h, from[0] + dx * t, from[1] + dy * t, r);
+    }
+}
+
+fn bridge_disconnected_islands(
+    solid: &mut [u8],
+    w: usize,
+    h: usize,
+    margin_cells: f64,
+) -> Vec<usize> {
+    let dist2 = compute_squared_distance_field(solid, w, h);
+    let thr2 = margin_cells * margin_cells;
+    let dilated: Vec<u8> = dist2.iter().map(|&d| u8::from(d <= thr2)).collect();
+    let mut labels = vec![-1_i32; w * h];
+    let mut comp_counts = Vec::<usize>::new();
+    let mut comp_bounds = Vec::<Vec<(usize, usize)>>::new();
+    let mut queue = std::collections::VecDeque::<usize>::new();
+
+    for y in 0..h {
+        for x in 0..w {
+            let start = y * w + x;
+            if dilated[start] == 0 || labels[start] != -1 {
+                continue;
+            }
+            let lbl = comp_counts.len() as i32;
+            labels[start] = lbl;
+            queue.clear();
+            queue.push_back(start);
+            let mut count = 0usize;
+            let mut boundary = Vec::new();
+            while let Some(idx) = queue.pop_front() {
+                let cx = idx % w;
+                let cy = idx / w;
+                if solid[idx] != 0 {
+                    count += 1;
+                    let is_b = cx == 0
+                        || cx + 1 == w
+                        || cy == 0
+                        || cy + 1 == h
+                        || solid[idx - 1] == 0
+                        || solid[idx + 1] == 0
+                        || solid[idx - w] == 0
+                        || solid[idx + w] == 0;
+                    if is_b {
+                        boundary.push((cx, cy));
+                    }
+                }
+                for (nx, ny) in [
+                    (cx.wrapping_sub(1), cy),
+                    (cx + 1, cy),
+                    (cx, cy.wrapping_sub(1)),
+                    (cx, cy + 1),
+                ] {
+                    if nx < w && ny < h {
+                        let nidx = ny * w + nx;
+                        if dilated[nidx] != 0 && labels[nidx] == -1 {
+                            labels[nidx] = lbl;
+                            queue.push_back(nidx);
+                        }
+                    }
+                }
+            }
+            comp_counts.push(count);
+            comp_bounds.push(boundary);
+        }
+    }
+
+    let Some((main_lbl, _)) = comp_counts.iter().enumerate().max_by_key(|&(_, c)| c) else {
+        return Vec::new();
+    };
+    let main_boundary = &comp_bounds[main_lbl];
+    let main_stride = (main_boundary.len() / 260).max(1);
+    for (lbl, &count) in comp_counts.iter().enumerate() {
+        if lbl == main_lbl || count < 12 {
+            continue;
+        }
+        let other = &comp_bounds[lbl];
+        if other.is_empty() || main_boundary.is_empty() {
+            continue;
+        }
+        let other_stride = (other.len() / 180).max(1);
+        let mut best_d2 = EDT_INF;
+        let mut best_a = main_boundary[0];
+        let mut best_b = other[0];
+        for &pa in main_boundary.iter().step_by(main_stride) {
+            for &pb in other.iter().step_by(other_stride) {
+                let dx = pa.0 as f64 - pb.0 as f64;
+                let dy = pa.1 as f64 - pb.1 as f64;
+                let dd = dx * dx + dy * dy;
+                if dd < best_d2 {
+                    best_d2 = dd;
+                    best_a = pa;
+                    best_b = pb;
+                }
+            }
+        }
+        draw_bridge_line(
+            solid,
+            w,
+            h,
+            [best_a.0 as f64, best_a.1 as f64],
+            [best_b.0 as f64, best_b.1 as f64],
+            1.1,
+        );
+    }
+    solid
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &s)| (s != 0 && labels[idx] == main_lbl as i32).then_some(idx))
+        .collect()
+}
+
+fn interpolate_iso(a: f64, b: f64) -> f64 {
+    let denom = a - b;
+    if denom.abs() < 1e-12 {
+        0.5
+    } else {
+        (a / denom).clamp(0.001, 0.999)
+    }
+}
+
+fn extract_marching_squares_loops(phi: &[f64], w: usize, h: usize) -> Vec<Vec<Pair>> {
+    struct Seg {
+        a_key: usize,
+        b_key: usize,
+        ax: f64,
+        ay: f64,
+    }
+    let stride = w + 1;
+    let h_key = |x: usize, y: usize| (y * stride + x) * 2;
+    let v_key = |x: usize, y: usize| (y * stride + x) * 2 + 1;
+    let mut segs = Vec::<Seg>::new();
+    let mut adj = std::collections::HashMap::<usize, Vec<usize>>::new();
+    let mut push = |a_key: usize, ax: f64, ay: f64, b_key: usize| {
+        let idx = segs.len();
+        segs.push(Seg {
+            a_key,
+            b_key,
+            ax,
+            ay,
+        });
+        adj.entry(a_key).or_default().push(idx);
+    };
+
+    for y in 0..h.saturating_sub(1) {
+        for x in 0..w.saturating_sub(1) {
+            let p0 = phi[y * w + x];
+            let p1 = phi[y * w + x + 1];
+            let p2 = phi[(y + 1) * w + x + 1];
+            let p3 = phi[(y + 1) * w + x];
+            let mask = (u8::from(p0 <= 0.))
+                | (u8::from(p1 <= 0.) << 1)
+                | (u8::from(p2 <= 0.) << 2)
+                | (u8::from(p3 <= 0.) << 3);
+            if mask == 0 || mask == 15 {
+                continue;
+            }
+            let xf = x as f64;
+            let yf = y as f64;
+            let (tx, ty, tk) = (xf + interpolate_iso(p0, p1), yf, h_key(x, y));
+            let (rx, ry, rk) = (xf + 1., yf + interpolate_iso(p1, p2), v_key(x + 1, y));
+            let (bx, by, bk) = (xf + interpolate_iso(p3, p2), yf + 1., h_key(x, y + 1));
+            let (lx, ly, lk) = (xf, yf + interpolate_iso(p0, p3), v_key(x, y));
+            match mask {
+                1 => push(tk, tx, ty, lk),
+                2 => push(rk, rx, ry, tk),
+                3 => push(rk, rx, ry, lk),
+                4 => push(bk, bx, by, rk),
+                5 => {
+                    if (p0 + p1 + p2 + p3) * 0.25 <= 0. {
+                        push(tk, tx, ty, rk);
+                        push(bk, bx, by, lk);
+                    } else {
+                        push(tk, tx, ty, lk);
+                        push(bk, bx, by, rk);
+                    }
+                }
+                6 => push(bk, bx, by, tk),
+                7 => push(bk, bx, by, lk),
+                8 => push(lk, lx, ly, bk),
+                9 => push(tk, tx, ty, bk),
+                10 => {
+                    if (p0 + p1 + p2 + p3) * 0.25 <= 0. {
+                        push(rk, rx, ry, bk);
+                        push(lk, lx, ly, tk);
+                    } else {
+                        push(rk, rx, ry, tk);
+                        push(lk, lx, ly, bk);
+                    }
+                }
+                11 => push(rk, rx, ry, bk),
+                12 => push(lk, lx, ly, rk),
+                13 => push(tk, tx, ty, rk),
+                14 => push(lk, lx, ly, tk),
+                _ => {}
+            }
+        }
+    }
+
+    let mut used = vec![false; segs.len()];
+    let mut loops = Vec::new();
+    for i in 0..segs.len() {
+        if used[i] {
+            continue;
+        }
+        let mut lp = Vec::new();
+        let start = segs[i].a_key;
+        let mut cur = i;
+        for _ in 0..=segs.len() {
+            if used[cur] {
+                break;
+            }
+            used[cur] = true;
+            let s = &segs[cur];
+            lp.push([s.ax, s.ay]);
+            if s.b_key == start {
+                break;
+            }
+            let Some(next) = adj
+                .get(&s.b_key)
+                .and_then(|list| list.iter().copied().find(|&c| !used[c]))
+            else {
+                break;
+            };
+            cur = next;
+        }
+        if lp.len() >= 6 {
+            loops.push(lp);
+        }
+    }
+    loops
+}
+
+fn taubin_smooth_closed(mut cur: Vec<Pair>, iterations: usize) -> Vec<Pair> {
+    let n = cur.len();
+    if n < 4 || iterations == 0 {
+        return cur;
+    }
+    let mut next = vec![[0., 0.]; n];
+    for _ in 0..iterations {
+        for factor in [0.45_f64, -0.47_f64] {
+            for i in 0..n {
+                let p = cur[(i + n - 1) % n];
+                let s = cur[i];
+                let q = cur[(i + 1) % n];
+                let ax = (p[0] + q[0]) * 0.5;
+                let ay = (p[1] + q[1]) * 0.5;
+                next[i] = [s[0] + factor * (ax - s[0]), s[1] + factor * (ay - s[1])];
+            }
+            std::mem::swap(&mut cur, &mut next);
+        }
+    }
+    cur
+}
+
+fn resample_closed_loop(points: &[Pair], max_points: usize) -> Vec<Pair> {
+    let n = points.len();
+    if n <= 3 {
+        return points.to_vec();
+    }
+    let count = max_points.min(n).max(8);
+    let mut cum = vec![0.0; n + 1];
+    for i in 0..n {
+        let a = points[i];
+        let b = points[(i + 1) % n];
+        cum[i + 1] = cum[i] + (b[0] - a[0]).hypot(b[1] - a[1]);
+    }
+    let total = cum[n];
+    if total < 1e-6 {
+        return points[..count].to_vec();
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut seg = 0usize;
+    for i in 0..count {
+        let dist = (i as f64 / count as f64) * total;
+        while seg + 1 < n && cum[seg + 1] < dist {
+            seg += 1;
+        }
+        let span = (cum[seg + 1] - cum[seg]).max(1e-9);
+        let t = ((dist - cum[seg]) / span).clamp(0., 1.);
+        let a = points[seg];
+        let b = points[(seg + 1) % n];
+        out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+    }
+    out
+}
+
+/// Conservatively max-pool source RGBA alpha into a single-channel square
+/// coverage grid using the same aspect-fit transform as the 3D artwork sampler.
+pub fn downsample_alpha_coverage(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    grid_size: usize,
+    contain: bool,
+) -> Vec<u8> {
+    let g = grid_size.max(8);
+    let mut out = vec![0u8; g * g];
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || rgba.len() < w.saturating_mul(h).saturating_mul(4) {
+        return out;
+    }
+    let span = if contain { w.max(h) } else { w.min(h) } as f64;
+    let ox = (span - w as f64) * 0.5;
+    let oy = (span - h as f64) * 0.5;
+    for gy in 0..g {
+        let fy0 = (gy as f64 / g as f64) * span - oy;
+        let fy1 = ((gy + 1) as f64 / g as f64) * span - oy;
+        if fy1 <= 0. || fy0 >= h as f64 {
+            continue;
+        }
+        let sy0 = fy0.floor().max(0.) as usize;
+        let sy1 = (fy1.ceil().max((sy0 + 1) as f64) as usize).min(h);
+        for gx in 0..g {
+            let fx0 = (gx as f64 / g as f64) * span - ox;
+            let fx1 = ((gx + 1) as f64 / g as f64) * span - ox;
+            if fx1 <= 0. || fx0 >= w as f64 {
+                continue;
+            }
+            let sx0 = fx0.floor().max(0.) as usize;
+            let sx1 = (fx1.ceil().max((sx0 + 1) as f64) as usize).min(w);
+            let mut max_a = 0u8;
+            'cell: for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let a = rgba[(sy * w + sx) * 4 + 3];
+                    if a > max_a {
+                        max_a = a;
+                        if max_a == 255 {
+                            break 'cell;
+                        }
+                    }
+                }
+            }
+            out[gy * g + gx] = max_a;
+        }
+    }
+    out
+}
+
+/// Extract a smooth single-loop die-cut contour from a pre-pooled single-channel
+/// square alpha coverage grid (`grid_size × grid_size`).
+pub fn extract_die_cut_contour_from_alpha(
+    alpha: &[u8],
+    grid_size: usize,
+    margin_ratio: f32,
+    include_tab: bool,
+) -> Option<DieCutContour> {
+    let grid = grid_size.clamp(32, 256);
+    if alpha.len() < grid * grid {
+        return None;
+    }
+    let margin_r = f64::from(margin_ratio).clamp(0.012, 0.14);
+    let margin_cells = (margin_r * grid as f64).max(1.5);
+    let tab_extra = if include_tab {
+        ((STANDEE_PLUG_BOTTOM_NORM_Y - 1.0).max(0.085) * grid as f64).ceil() as usize
+    } else {
+        0
+    };
+    let pad = margin_cells.ceil() as usize + tab_extra + 6;
+    let w = grid + pad * 2;
+    let h = grid + pad * 2;
+    let mut solid = vec![0u8; w * h];
+    let mut solid_count = 0usize;
+    for gy in 0..grid {
+        let src_row = gy * grid;
+        let dst_row = (pad + gy) * w + pad;
+        for gx in 0..grid {
+            if alpha[src_row + gx] >= 38 {
+                solid[dst_row + gx] = 1;
+                solid_count += 1;
+            }
+        }
+    }
+    extract_contour_from_solid(
+        &mut solid,
+        w,
+        h,
+        pad,
+        grid,
+        solid_count,
+        margin_cells,
+        include_tab,
+    )
+}
+
+/// Extract a smooth single-loop die-cut acrylic contour around opaque pixels
+/// using conservative max-pooled alpha downsampling.
+pub fn extract_die_cut_contour(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    margin_ratio: f32,
+    include_tab: bool,
+) -> Option<DieCutContour> {
+    if width == 0
+        || height == 0
+        || rgba.len()
+            < (width as usize)
+                .checked_mul(height as usize)?
+                .checked_mul(4)?
+    {
+        return None;
+    }
+    let alpha = downsample_alpha_coverage(rgba, width, height, 128, true);
+    extract_die_cut_contour_from_alpha(&alpha, 128, margin_ratio, include_tab)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_contour_from_solid(
+    solid: &mut [u8],
+    w: usize,
+    h: usize,
+    pad: usize,
+    grid: usize,
+    solid_count: usize,
+    margin_cells: f64,
+    include_tab: bool,
+) -> Option<DieCutContour> {
+    if solid_count < 8 || solid_count as f64 > 0.94 * (grid * grid) as f64 {
+        return None;
+    }
+    let main_cells = bridge_disconnected_islands(solid, w, h, margin_cells);
+    let mut tab_center_x_norm = 0.5_f64;
+    if include_tab && !main_cells.is_empty() {
+        let max_gy = main_cells.iter().map(|&idx| idx / w).max().unwrap_or(pad);
+        let (mut sum_x, mut cnt) = (0.0, 0usize);
+        for &idx in &main_cells {
+            if idx / w >= max_gy.saturating_sub(4) {
+                sum_x += (idx % w) as f64;
+                cnt += 1;
+            }
+        }
+        let nearest_x = if cnt > 0 {
+            sum_x / cnt as f64
+        } else {
+            (pad + grid / 2) as f64
+        };
+        tab_center_x_norm = ((nearest_x - pad as f64) / grid as f64)
+            .clamp(STANDEE_TAB_MIN_NORM_X, STANDEE_TAB_MAX_NORM_X);
+
+        // Subtract margin_cells so the dilated outer plug matches the mechanical socket
+        // regardless of decorative margin width.
+        let tab_cx = pad as f64 + tab_center_x_norm * grid as f64;
+        let plug_target_bottom = pad as f64 + STANDEE_PLUG_BOTTOM_NORM_Y * grid as f64;
+        let plug_half_w = (STANDEE_PLUG_HALF_W_NORM * grid as f64 - margin_cells).max(1.5);
+        let plug_solid_bottom =
+            (plug_target_bottom - margin_cells).max(pad as f64 + grid as f64 * 0.5);
+        let neck_top = max_gy.saturating_sub(2).max(pad) as f64;
+        let plug_top = neck_top.min((pad + grid) as f64 - margin_cells);
+        let x0 = (tab_cx - plug_half_w).floor().max(1.) as usize;
+        let x1 = ((tab_cx + plug_half_w).ceil().max(1.) as usize).min(w - 2);
+        let y0 = plug_top.floor().max(1.) as usize;
+        let y1 =
+            (plug_solid_bottom.ceil().max(1.) as usize).min(h - margin_cells.ceil() as usize - 2);
+
+        let mut bridge_x = tab_cx;
+        let mut best_d2 = EDT_INF;
+        for &idx in &main_cells {
+            let cx = (idx % w) as f64;
+            let cy = (idx / w) as f64;
+            if cy >= max_gy.saturating_sub(6) as f64 {
+                let dd = (cx - tab_cx).powi(2) + (cy - max_gy as f64).powi(2);
+                if dd < best_d2 {
+                    best_d2 = dd;
+                    bridge_x = cx;
+                }
+            }
+        }
+        draw_bridge_line(
+            solid,
+            w,
+            h,
+            [bridge_x, max_gy as f64],
+            [tab_cx, y1.min(y0 + 1) as f64],
+            (margin_cells * 0.55).max(1.5),
+        );
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                solid[y * w + x] = 1;
+            }
+        }
+    }
+
+    let final_d2 = compute_squared_distance_field(solid, w, h);
+    let phi: Vec<f64> = final_d2
+        .into_iter()
+        .map(|d| d.sqrt() - margin_cells)
+        .collect();
+    let loops = extract_marching_squares_loops(&phi, w, h);
+    let best = loops
+        .into_iter()
+        .max_by(|a, b| signed_area_2d(a).abs().total_cmp(&signed_area_2d(b).abs()))?;
+    let smoothed = taubin_smooth_closed(best, 6);
+    let resampled = resample_closed_loop(&smoothed, 160);
+    if resampled.len() < 6 {
+        return None;
+    }
+
+    let mut deduped = Vec::<Pair>::with_capacity(resampled.len());
+    for pt in resampled {
+        if deduped
+            .last()
+            .is_none_or(|p| (pt[0] - p[0]).hypot(pt[1] - p[1]) > 1e-4)
+        {
+            deduped.push(pt);
+        }
+    }
+    if deduped.len() > 1
+        && (deduped[0][0] - deduped.last().unwrap()[0])
+            .hypot(deduped[0][1] - deduped.last().unwrap()[1])
+            <= 1e-4
+    {
+        deduped.pop();
+    }
+    if deduped.len() < 6 {
+        return None;
+    }
+    let simplified = if deduped.len() > 24 {
+        let m = deduped.len();
+        let kept: Vec<Pair> = (0..m)
+            .filter_map(|i| {
+                let a = deduped[(i + m - 1) % m];
+                let b = deduped[i];
+                let c = deduped[(i + 1) % m];
+                let (abx, aby) = (b[0] - a[0], b[1] - a[1]);
+                let (bcx, bcy) = (c[0] - b[0], c[1] - b[1]);
+                let cr = (abx * bcy - aby * bcx).abs();
+                let sc = abx.hypot(aby) * bcx.hypot(bcy);
+                if sc > 1e-9 && cr / sc < 1e-4 {
+                    None
+                } else {
+                    Some(b)
+                }
+            })
+            .collect();
+        if kept.len() >= 6 {
+            kept
+        } else {
+            deduped
+        }
+    } else {
+        deduped
+    };
+
+    let points_norm = simplified
+        .into_iter()
+        .map(|[gx, gy]| {
+            let nx = (gx - pad as f64 + 0.5) / grid as f64;
+            let raw_ny = (gy - pad as f64 + 0.5) / grid as f64;
+            let ny = if include_tab {
+                raw_ny.min(STANDEE_PLUG_BOTTOM_NORM_Y)
+            } else {
+                raw_ny
+            };
+            [nx, ny]
+        })
+        .collect();
+    Some(DieCutContour {
+        points_norm,
+        tab_center_x_norm,
+    })
+}
+
+fn cross_2d(a: Pair, b: Pair, c: Pair) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+fn segments_properly_intersect(a: Pair, b: Pair, c: Pair, d: Pair) -> bool {
+    let d1 = cross_2d(a, b, c);
+    let d2 = cross_2d(a, b, d);
+    let d3 = cross_2d(c, d, a);
+    let d4 = cross_2d(c, d, b);
+    ((d1 > 1e-10 && d2 < -1e-10) || (d1 < -1e-10 && d2 > 1e-10))
+        && ((d3 > 1e-10 && d4 < -1e-10) || (d3 < -1e-10 && d4 > 1e-10))
+}
+
+/// Returns `true` if any two non-adjacent edges of the closed polygon intersect.
+pub fn polygon_has_self_intersection(points: &[Pair]) -> bool {
+    let n = points.len();
+    if n < 4 {
+        return false;
+    }
+    for i in 0..n {
+        let a = points[i];
+        let b = points[(i + 1) % n];
+        for j in (i + 2)..n {
+            if i == 0 && j == n - 1 {
+                continue;
+            }
+            if segments_properly_intersect(a, b, points[j], points[(j + 1) % n]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Validates triangle count, strictly positive CCW area, and total area preservation.
+pub fn validate_triangulation(points: &[Pair], indices: &[u32]) -> bool {
+    let n = points.len();
+    if n < 3 || indices.len() != (n - 2) * 3 {
+        return false;
+    }
+    let target = signed_area_2d(points).abs() * 2.;
+    if target <= 1e-10 {
+        return false;
+    }
+    let mut sum = 0.0;
+    for tri in indices.as_chunks::<3>().0 {
+        let [ia, ib, ic] = tri.map(|k| k as usize);
+        if ia >= n || ib >= n || ic >= n {
+            return false;
+        }
+        let a2 = cross_2d(points[ia], points[ib], points[ic]);
+        if a2 <= 1e-10 {
+            return false;
+        }
+        sum += a2;
+    }
+    (sum - target).abs() <= target * 0.02 + 1e-6
+}
+
+/// Strict deterministic ear-clipping triangulator for simple (including concave) 2D polygons.
+/// Returns an empty vector if the polygon self-intersects or fails strict area invariants.
+pub fn triangulate_simple_polygon_2d(points: &[Pair]) -> Vec<u32> {
+    let n = points.len();
+    if n < 3 || polygon_has_self_intersection(points) {
+        return Vec::new();
+    }
+    let area2 = signed_area_2d(points);
+    if area2.abs() <= 1e-10 {
+        return Vec::new();
+    }
+    let mut ring: Vec<usize> = (0..n).collect();
+    if area2 < 0. {
+        ring.reverse();
+    }
+    let eps_scale = (area2.abs() * 1e-9).max(1e-10);
+    let mut indices = Vec::with_capacity((n - 2) * 3);
+    let mut guard = n * n + 16;
+    while ring.len() > 3 && guard > 0 {
+        guard -= 1;
+        let m = ring.len();
+        let mut clipped = false;
+        for eps in [eps_scale, 1e-12_f64] {
+            if clipped {
+                break;
+            }
+            for i in 0..m {
+                let ip = ring[(i + m - 1) % m];
+                let ic = ring[i];
+                let inx = ring[(i + 1) % m];
+                let (a, b, c) = (points[ip], points[ic], points[inx]);
+                if cross_2d(a, b, c) <= eps {
+                    continue;
+                }
+                let blocked = ring.iter().copied().any(|idx| {
+                    if idx == ip || idx == ic || idx == inx {
+                        return false;
+                    }
+                    let p = points[idx];
+                    cross_2d(a, b, p) >= -1e-9
+                        && cross_2d(b, c, p) >= -1e-9
+                        && cross_2d(c, a, p) >= -1e-9
+                });
+                if !blocked {
+                    indices.extend([ip as u32, ic as u32, inx as u32]);
+                    ring.remove(i);
+                    clipped = true;
+                    break;
+                }
+            }
+        }
+        if !clipped {
+            return Vec::new();
+        }
+    }
+    if ring.len() == 3 {
+        if cross_2d(points[ring[0]], points[ring[1]], points[ring[2]]) <= 1e-10 {
+            return Vec::new();
+        }
+        indices.extend([ring[0] as u32, ring[1] as u32, ring[2] as u32]);
+    }
+    if validate_triangulation(points, &indices) {
+        indices
+    } else {
+        Vec::new()
+    }
+}
+
 /// Tessellate a product, quantizing book thickness to half-millimeter steps.
 pub fn build_mockup_mesh(preset: PrintMockup3dPreset, spine_mm: f32) -> MockupMesh {
+    build_mockup_mesh_with_contour(preset, spine_mm, None)
+}
+
+/// Tessellate a product with an optional die-cut silhouette contour for acrylic standees.
+pub fn build_mockup_mesh_with_contour(
+    preset: PrintMockup3dPreset,
+    spine_mm: f32,
+    contour: Option<&DieCutContour>,
+) -> MockupMesh {
     let mut mesh = MockupMesh::default();
     match preset {
         PrintMockup3dPreset::BookCover => mesh.cover(preset.half_mm(spine_mm) as f64 / 2.),
         PrintMockup3dPreset::AcrylicStandee => {
-            mesh.acrylic();
+            mesh.acrylic_with_contour(contour);
             return mesh;
         }
         _ => mesh.badge(preset == PrintMockup3dPreset::HeartBadge),
     }
     mesh.glass_start = mesh.indices.len() as u32;
+    mesh.slab_glass_start = mesh.glass_start;
     mesh
 }
 
@@ -709,7 +1830,9 @@ struct Frame {
     stand: u32,
     time_sec: f32,
     studio: u32,
-    padding: [u32; 3],
+    print_mode: u32,
+    glare: u32,
+    padding: u32,
 }
 impl Frame {
     fn new(params: PrintMockup3dParams, vertices: &[MockupVertex], aspect: f32) -> Self {
@@ -774,7 +1897,14 @@ impl Frame {
             stand: (params.preset == PrintMockup3dPreset::AcrylicStandee) as u32,
             time_sec: params.time_sec,
             studio: 0,
-            padding: [0; 3],
+            print_mode: if params.preset == PrintMockup3dPreset::AcrylicStandee {
+                params.acrylic_print_mode as u32
+            } else {
+                0
+            },
+            glare: (params.preset == PrintMockup3dPreset::AcrylicStandee && params.acrylic_glare)
+                as u32,
+            padding: 0,
         }
     }
 }
@@ -851,14 +1981,18 @@ impl Target {
 }
 
 struct Geometry {
-    key: (PrintMockup3dPreset, u8),
+    key: (PrintMockup3dPreset, u8, bool, u16, u64),
     mesh: MockupMesh,
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
 }
 impl Geometry {
-    fn new(device: &wgpu::Device, key: (PrintMockup3dPreset, u8)) -> Self {
-        let mesh = build_mockup_mesh(key.0, key.1 as f32 / 2.);
+    fn new(
+        device: &wgpu::Device,
+        key: (PrintMockup3dPreset, u8, bool, u16, u64),
+        contour: Option<&DieCutContour>,
+    ) -> Self {
+        let mesh = build_mockup_mesh_with_contour(key.0, key.1 as f32 / 2., contour);
         let buffer = |label, usage, contents| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(label),
@@ -932,6 +2066,7 @@ fn upload_sheet(
 struct Artwork {
     key: (u64, PrintMockup3dPreset, bool, bool),
     groups: [wgpu::BindGroup; 2],
+    coverage_128: Option<Vec<u8>>,
 }
 
 /// Reusable offscreen renderer. Use one device and queue for its lifetime.
@@ -941,7 +2076,8 @@ pub struct PrintMockup3dRenderer {
     uniforms: [wgpu::Buffer; 2],
     studio: wgpu::RenderPipeline,
     opaque: wgpu::RenderPipeline,
-    double_sided: wgpu::RenderPipeline,
+    art_blend_depth: wgpu::RenderPipeline,
+    art_blend_translucent: wgpu::RenderPipeline,
     glass: [wgpu::RenderPipeline; 2],
     artwork: Option<Artwork>,
     geometry: Option<Geometry>,
@@ -993,7 +2129,7 @@ impl PrintMockup3dRenderer {
         });
         let attributes =
             wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Uint32];
-        let pipeline = |label, studio: bool, glass: bool, cull_mode| {
+        let pipeline = |label, studio: bool, blend: bool, depth_write: bool, cull_mode| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
@@ -1013,7 +2149,7 @@ impl PrintMockup3dRenderer {
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: COLOR,
-                        blend: glass.then_some(wgpu::BlendState::ALPHA_BLENDING),
+                        blend: blend.then_some(wgpu::BlendState::ALPHA_BLENDING),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
@@ -1023,7 +2159,7 @@ impl PrintMockup3dRenderer {
                 },
                 depth_stencil: (!studio).then_some(wgpu::DepthStencilState {
                     format: DEPTH,
-                    depth_write_enabled: Some(!glass),
+                    depth_write_enabled: Some(depth_write),
                     depth_compare: Some(wgpu::CompareFunction::Less),
                     stencil: Default::default(),
                     bias: Default::default(),
@@ -1051,12 +2187,19 @@ impl PrintMockup3dRenderer {
                     mapped_at_creation: false,
                 })
             }),
-            studio: pipeline("mockup studio", true, false, None),
-            opaque: pipeline("mockup opaque", false, false, back),
-            double_sided: pipeline("mockup printed layers", false, false, None),
+            studio: pipeline("mockup studio", true, false, false, None),
+            opaque: pipeline("mockup opaque", false, false, true, back),
+            art_blend_depth: pipeline("mockup art blend depth", false, true, true, back),
+            art_blend_translucent: pipeline("mockup art blend clear", false, true, false, back),
             glass: [
-                pipeline("mockup glass back", false, true, Some(wgpu::Face::Front)),
-                pipeline("mockup glass front", false, true, back),
+                pipeline(
+                    "mockup glass back",
+                    false,
+                    true,
+                    false,
+                    Some(wgpu::Face::Front),
+                ),
+                pipeline("mockup glass front", false, true, false, back),
             ],
             artwork: None,
             geometry: None,
@@ -1094,6 +2237,7 @@ impl PrintMockup3dRenderer {
         let size = width.max(height).clamp(256, 1024).next_power_of_two();
         let stand = preset == PrintMockup3dPreset::AcrylicStandee;
         let mut art = fit(rgba, width, height, size, stand, !stand);
+        let coverage_128 = stand.then(|| downsample_alpha_coverage(rgba, width, height, 128, true));
         let mask = if let Some(source) = foil_mask_rgba {
             // Transparent masks encode coverage in alpha, opaque masks in grayscale.
             let use_alpha = source.as_chunks::<4>().0.iter().any(|p| p[3] != 255);
@@ -1136,7 +2280,11 @@ impl PrintMockup3dRenderer {
                 ],
             })
         });
-        self.artwork = Some(Artwork { key, groups });
+        self.artwork = Some(Artwork {
+            key,
+            groups,
+            coverage_128,
+        });
     }
 
     /// Render the matching upload and synchronously read tightly packed
@@ -1155,9 +2303,30 @@ impl PrintMockup3dRenderer {
             .as_ref()
             .filter(|a| a.key.1 == params.preset && a.key.2 == params.soft_proof)
             .ok_or("Upload matching artwork before rendering")?;
-        let key = (params.preset, params.preset.half_mm(params.spine_mm));
+        let is_stand = params.preset == PrintMockup3dPreset::AcrylicStandee;
+        let die_cut_active = is_stand && params.acrylic_die_cut;
+        let margin_q = if die_cut_active {
+            (params.acrylic_margin_mm * 10.).round().clamp(12., 80.) as u16
+        } else {
+            0
+        };
+        let key = (
+            params.preset,
+            params.preset.half_mm(params.spine_mm),
+            die_cut_active,
+            margin_q,
+            if is_stand { art.key.0 } else { 0 },
+        );
         if self.geometry.as_ref().is_none_or(|g| g.key != key) {
-            self.geometry = Some(Geometry::new(device, key));
+            let contour = if die_cut_active {
+                art.coverage_128.as_deref().and_then(|buf| {
+                    let margin_ratio = (margin_q as f32 / 10.) / 150.;
+                    extract_die_cut_contour_from_alpha(buf, 128, margin_ratio, true)
+                })
+            } else {
+                None
+            };
+            self.geometry = Some(Geometry::new(device, key, contour.as_ref()));
         }
         let g = self.geometry.as_ref().unwrap();
         if self
@@ -1221,18 +2390,39 @@ impl PrintMockup3dRenderer {
             pass.set_vertex_buffer(0, g.vertices.slice(..));
             pass.set_index_buffer(g.indices.slice(..), wgpu::IndexFormat::Uint32);
             let end = g.mesh.indices.len() as u32;
-            let glass = g.mesh.glass_start;
-            pass.set_pipeline(if glass < end {
-                &self.double_sided
-            } else {
-                &self.opaque
-            });
-            pass.draw_indexed(0..glass, 0, 0..1);
-            if glass < end {
-                for pipeline in &self.glass {
-                    pass.set_pipeline(pipeline);
-                    pass.draw_indexed(glass..end, 0, 0..1);
+            let base_glass = g.mesh.glass_start;
+            let slab_glass = g.mesh.slab_glass_start;
+            if base_glass < end {
+                // 1. Back faces of neutral clear oval base & socket
+                pass.set_pipeline(&self.glass[0]);
+                if base_glass < slab_glass {
+                    pass.draw_indexed(base_glass..slab_glass, 0, 0..1);
                 }
+                // 2. Back faces of die-cut standee acrylic slab
+                if slab_glass < end {
+                    pass.draw_indexed(slab_glass..end, 0, 0..1);
+                }
+                // 3. Artwork sandwich (front + back)
+                pass.set_pipeline(
+                    if params.acrylic_print_mode == AcrylicPrintMode::Translucent {
+                        &self.art_blend_translucent
+                    } else {
+                        &self.art_blend_depth
+                    },
+                );
+                pass.draw_indexed(0..base_glass, 0, 0..1);
+                // 4. Front faces of die-cut standee acrylic slab
+                pass.set_pipeline(&self.glass[1]);
+                if slab_glass < end {
+                    pass.draw_indexed(slab_glass..end, 0, 0..1);
+                }
+                // 5. Front faces of neutral clear oval base & socket
+                if base_glass < slab_glass {
+                    pass.draw_indexed(base_glass..slab_glass, 0, 0..1);
+                }
+            } else {
+                pass.set_pipeline(&self.opaque);
+                pass.draw_indexed(0..end, 0, 0..1);
             }
         }
         encoder.copy_texture_to_buffer(
@@ -1303,7 +2493,10 @@ mod tests {
                 let [a, b, c] = tri.map(|k| mesh.vertices[k as usize]);
                 assert_eq!(a.material, b.material);
                 assert_eq!(a.material, c.material);
-                assert_eq!(a.material == 4, i * 3 >= mesh.glass_start as usize);
+                assert_eq!(
+                    a.material == 4 || a.material == 6,
+                    i * 3 >= mesh.glass_start as usize
+                );
                 let [p, q, r] = [a, b, c].map(|v| v.position.map(f64::from));
                 let face = cross(diff(q, p), diff(r, p));
                 assert!(face.iter().any(|&x| x != 0.), "{preset:?} triangle {i}");
@@ -1433,6 +2626,93 @@ mod tests {
         }
     }
     #[test]
+    fn die_cut_contour_and_triangulation() {
+        let mut rgba = vec![0u8; 128 * 128 * 4];
+        for y in 20..108 {
+            for x in 28..62 {
+                rgba[(y * 128 + x) * 4 + 3] = 255;
+            }
+        }
+        for y in 76..108 {
+            for x in 28..100 {
+                rgba[(y * 128 + x) * 4 + 3] = 255;
+            }
+        }
+        let contour = extract_die_cut_contour(&rgba, 128, 128, 0.05, true).unwrap();
+        assert!(contour.points_norm.len() >= 24);
+        assert!(contour.points_norm.iter().any(|&[_, y]| y > 1.0));
+        assert!((0.32..=0.68).contains(&contour.tab_center_x_norm));
+
+        let mesh = build_mockup_mesh_with_contour(AcrylicStandee, 0., Some(&contour));
+        assert!(!mesh.vertices.is_empty() && mesh.glass_start < mesh.indices.len() as u32);
+        for v in &mesh.vertices {
+            assert!(v.position.iter().chain(&v.uv).all(|x| x.is_finite()));
+            assert!((v.normal.iter().map(|x| x * x).sum::<f32>() - 1.).abs() < 1e-5);
+        }
+        for (i, tri) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
+            let [a, b, c] = tri.map(|k| mesh.vertices[k as usize]);
+            assert_eq!(
+                a.material == 4 || a.material == 6,
+                i * 3 >= mesh.glass_start as usize
+            );
+            let [p, q, r] = [a, b, c].map(|v| v.position.map(f64::from));
+            let face = cross(diff(q, p), diff(r, p));
+            assert!(face.iter().any(|&x| x != 0.), "die_cut triangle {i}");
+            let normal: Point =
+                std::array::from_fn(|k| (a.normal[k] + b.normal[k] + c.normal[k]) as f64 / 3.);
+            let dot = (0..3).map(|k| face[k] * normal[k]).sum::<f64>();
+            assert!(dot > -1e-4, "die_cut triangle {i} dot {dot}");
+        }
+
+        // Thin adjacent strands + socket fit regression across 2mm, 3.5mm, 8mm margins
+        let mut thin = vec![0u8; 128 * 128 * 4];
+        for y in 85..111 {
+            for x in 6..122 {
+                thin[(y * 128 + x) * 4 + 3] = 255;
+            }
+        }
+        for y in 6..86 {
+            thin[(y * 128 + 9) * 4 + 3] = 255;
+            thin[(y * 128 + 15) * 4 + 3] = 255;
+        }
+        for margin_mm in [2.0_f32, 3.5, 8.0] {
+            let c = extract_die_cut_contour(&thin, 128, 128, margin_mm / 150., true).unwrap();
+            assert!(!polygon_has_self_intersection(&c.points_norm));
+            let tab_x = (c.tab_center_x_norm - 0.5) * 1.12;
+            assert!(tab_x.abs() <= STANDEE_TAB_MAX_CENTER_X + 1e-6);
+            let min_y = c
+                .points_norm
+                .iter()
+                .map(|&[_, v]| 0.85 * (1. - 2. * v) + 0.055)
+                .fold(f64::INFINITY, f64::min);
+            assert!(
+                min_y >= STANDEE_SOCKET_FLOOR_Y,
+                "margin {margin_mm}: min_y={min_y}"
+            );
+            let m = build_mockup_mesh_with_contour(AcrylicStandee, 0., Some(&c));
+            assert!(
+                m.slab_glass_start > m.glass_start && m.slab_glass_start < m.indices.len() as u32
+            );
+        }
+
+        // Reject bowtie self-intersection explicitly
+        let bowtie = [[0., 0.], [1., 1.], [1., 0.], [0., 1.]];
+        assert!(polygon_has_self_intersection(&bowtie));
+        assert!(triangulate_simple_polygon_2d(&bowtie).is_empty());
+
+        // Concave 5-point star triangulation
+        let star: Vec<Pair> = (0..10)
+            .map(|i| {
+                let a = i as f64 / 10. * TAU;
+                let r = if i % 2 == 0 { 1. } else { 0.42 };
+                [a.cos() * r, a.sin() * r]
+            })
+            .collect();
+        let tris = triangulate_simple_polygon_2d(&star);
+        assert!(validate_triangulation(&star, &tris));
+    }
+
+    #[test]
     fn gpu_readback() {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
@@ -1478,6 +2758,80 @@ mod tests {
                 .unwrap();
             assert!(out[0] < 32);
             assert!(out[(64 * 129 + 64) * 4..][..3].iter().any(|&v| v > 60));
+            if preset == AcrylicStandee {
+                // Verify all 3 acrylic print modes & glare toggle with transparent L-shape
+                let mut l_art = vec![0u8; 64 * 64 * 4];
+                for y in 10..56 {
+                    for x in 14..32 {
+                        let i = (y * 64 + x) * 4;
+                        l_art[i..i + 4].copy_from_slice(&[230, 80, 140, 255]);
+                    }
+                }
+                for y in 40..56 {
+                    for x in 14..50 {
+                        let i = (y * 64 + x) * 4;
+                        l_art[i..i + 4].copy_from_slice(&[60, 150, 240, 255]);
+                    }
+                }
+                renderer.upload_artwork(&device, &queue, 2, 64, 64, &l_art, None, preset, false);
+                for mode in [
+                    AcrylicPrintMode::DoubleSided,
+                    AcrylicPrintMode::WhiteBack,
+                    AcrylicPrintMode::Translucent,
+                ] {
+                    params.acrylic_print_mode = mode;
+                    params.acrylic_glare = mode != AcrylicPrintMode::WhiteBack;
+                    renderer
+                        .render_to_rgba(&device, &queue, params, 129, 129, &mut out)
+                        .unwrap();
+                    assert!(out.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+                }
+
+                // Front vs back vivid red color fidelity regression (DoubleSided, Glossy & Holo)
+                let mut red_sq = vec![0u8; 64 * 64 * 4];
+                for y in 24..40 {
+                    for x in 24..40 {
+                        let i = (y * 64 + x) * 4;
+                        red_sq[i..i + 4].copy_from_slice(&[226, 62, 54, 255]);
+                    }
+                }
+                renderer.upload_artwork(&device, &queue, 3, 64, 64, &red_sq, None, preset, false);
+                for test_finish in [Glossy, Holo] {
+                    let mut sample_center = |yaw: f32| -> [u8; 3] {
+                        let p = PrintMockup3dParams {
+                            preset,
+                            finish: test_finish,
+                            yaw,
+                            pitch: 0.14,
+                            dark_mode: true,
+                            acrylic_print_mode: AcrylicPrintMode::DoubleSided,
+                            acrylic_glare: true,
+                            ..Default::default()
+                        };
+                        renderer
+                            .render_to_rgba(&device, &queue, p, 129, 129, &mut out)
+                            .unwrap();
+                        let i = (64 * 129 + 64) * 4;
+                        [out[i], out[i + 1], out[i + 2]]
+                    };
+                    let front = sample_center(-0.44);
+                    let back = sample_center(-0.44 + std::f32::consts::PI);
+                    assert!(
+                        front[0] > front[1].saturating_add(60)
+                            && front[0] > front[2].saturating_add(60),
+                        "{test_finish:?} front not vivid red: {front:?}"
+                    );
+                    assert!(
+                        back[0] > back[1].saturating_add(60)
+                            && back[0] > back[2].saturating_add(60),
+                        "{test_finish:?} back not vivid red: {back:?}"
+                    );
+                    assert!(
+                        (front[0] as i16 - back[0] as i16).abs() <= 24,
+                        "{test_finish:?} front/back red drift: front={front:?}, back={back:?}"
+                    );
+                }
+            }
         }
     }
 }

@@ -8,6 +8,26 @@ export {
 } from './Document'
 
 export {
+  buildDieCutSvgPath,
+  type DieCutContourOptions,
+  type DieCutContourResult,
+  type DieCutPunchHole,
+  downsampleAlphaCoverage,
+  extractDieCutContour,
+  extractDieCutContourFromAlpha,
+  polygonHasSelfIntersection,
+  STANDEE_PLUG_HALF_W,
+  STANDEE_PLUG_TARGET_BOTTOM_Y,
+  STANDEE_SOCKET_FLOOR_Y,
+  STANDEE_SOCKET_HALF_W,
+  STANDEE_SOCKET_TOP_Y,
+  STANDEE_TAB_MAX_CENTER_X,
+  triangulateSimplePolygon2D,
+  validateTriangulation,
+} from './printDieCut'
+
+export {
+  type AcrylicPrintMode,
   createPrintMockup3DRenderer,
   type PrintCraftFinish,
   type PrintMockup3DRenderer,

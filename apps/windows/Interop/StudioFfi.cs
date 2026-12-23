@@ -517,7 +517,7 @@ internal static partial class StudioFfi
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     [return: MarshalAs(UnmanagedType.I1)]
-    internal static partial bool saier_studio_render_print_mockup_3d_rgba(
+    internal static partial bool saier_studio_render_print_mockup_3d_rgba_v2(
         nint handle,
         string preset,
         string finish,
@@ -527,6 +527,10 @@ internal static partial class StudioFfi
         [MarshalAs(UnmanagedType.I1)] bool softProof,
         [MarshalAs(UnmanagedType.I1)] bool darkMode,
         float timeSec,
+        [MarshalAs(UnmanagedType.I1)] bool acrylicDieCut,
+        uint acrylicPrintMode,
+        [MarshalAs(UnmanagedType.I1)] bool acrylicGlare,
+        float acrylicMarginMm,
         uint width,
         uint height,
         nint outBuf,
@@ -596,6 +600,10 @@ internal static partial class StudioFfi
         bool softProof,
         bool darkMode,
         float timeSec,
+        bool acrylicDieCut,
+        uint acrylicPrintMode,
+        bool acrylicGlare,
+        float acrylicMarginMm,
         uint width,
         uint height)
     {
@@ -611,7 +619,7 @@ internal static partial class StudioFfi
         byte[] buf = new byte[(int)byteLen];
         fixed (byte* ptr = buf)
         {
-            if (!saier_studio_render_print_mockup_3d_rgba(
+            if (!saier_studio_render_print_mockup_3d_rgba_v2(
                 handle,
                 preset,
                 finish,
@@ -621,6 +629,10 @@ internal static partial class StudioFfi
                 softProof,
                 darkMode,
                 timeSec,
+                acrylicDieCut,
+                acrylicPrintMode,
+                acrylicGlare,
+                acrylicMarginMm,
                 width,
                 height,
                 (nint)ptr,

@@ -9,6 +9,8 @@ struct Frame {
     stand: u32,
     time_sec: f32,
     studio: u32,
+    print_mode: u32,
+    glare: u32,
 }
 @group(0) @binding(0) var<uniform> u: Frame;
 @group(0) @binding(1) var art_tex: texture_2d<f32>;
@@ -151,49 +153,147 @@ fn flakes(p: vec2f, h: vec3f, seed: f32) -> vec3f {
     let det = dot(dx,sx);
     let slope = (dpdx(mask)*sx+dpdy(mask)*sy)*sign(det)/max(abs(det),1.e-9);
     let stand = u.stand!=0u;
-    if s.material==4u {
+    let glare_on = u.glare!=0u;
+    if s.material==4u || s.material==6u {
+        let is_base = s.material==6u;
+        let cut_edge = saturate(uv.x);
+        let depth_t = saturate(uv.y);
         let nv = saturate(dot(N,V));
-        let F = fresnel(vec3f(sq(.49/2.49)),nv).r;
-        let edge = 1.-pow(nv,.4);
-        let reflection = environment(reflect(-V,N),.05);
-        let tint = exp(-vec3f(1.82,.32,.16)*(.09+edge*1.8));
-        let alpha = min(.96,.027+F*.82+.48*edge+.014*reflection.g);
-        return vec4f(film(tint*.59+reflection*(F+.028)/alpha),alpha);
-    }
-    if s.material==0u || s.material==5u {
-        if stand && art.a<.42 { discard; }
-        if s.material==5u {
-            base = vec3f(.93,.93,.91);
-            rough = .64;
-        } else if u.finish==0u {
-            coat_weight = .96;
-            coat_roughness = .035;
-            N = normalize(N+u.rotation*vec3f((uv-.5)*.036,0.));
-        } else if u.finish==1u {
-            let gold = smoothstep(.18,.77,mask);
-            base = mix(base*(1.+.14*grain),pow(vec3f(229,185,92)/255.,vec3f(2.2)),gold);
-            rough = mix(.72,.11,gold);
-            metallic = .96*gold;
-            let fiber = vec2f(grain,hash(floor(uv*910.)+17.)-.5);
-            N = normalize(N-.004*slope+u.rotation*vec3f(fiber*mix(.12,.021,gold),0.));
-        } else if u.finish==2u {
-            rough = .37;
-            metallic = .33+.22*mask;
-            coat_weight = .65;
-            let h = transpose(u.rotation)*normalize(H+.037*vec3f(sin(u.time_sec),cos(u.time_sec*.73),0.));
-            extra = (flakes(uv*128.,h,11.)+flakes(uv*238.,h,5.)*.59)*(.64+mask);
-        } else {
-            let nv = saturate(dot(N,V));
-            let nh = saturate(dot(N,H));
-            let wave = sin(dot(uv,vec2f(39.,75.))+.7*sin(uv.y*39.));
-            let phase = 27.*nv+16.*nh+wave*.85+dot(uv,vec2f(7.,-9.));
-            let spectral = .5+.5*cos(phase*vec3f(1.,1.17,1.38)+vec3f(0.,2.,4.));
-            let strength = .11+.64*mask+.25*sq(1.-nv);
-            extra = spectral*strength*(.34+nh*.32);
-            metallic = .16+.58*mask;
-            rough = .21;
-            coat_weight = .75;
+        let nl = saturate(dot(N,L));
+        let nh = saturate(dot(N,H));
+        // PMMA acrylic IOR = 1.49 -> F0 = 0.0387
+        let F = fresnel(vec3f(.0387),nv).r;
+        let R = reflect(-V,N);
+        let refl_flat = environment(R,.015);
+        let refl_edge = environment(R,.035);
+        // True internal refracted ray bouncing off the cut sidewall (TIR!)
+        let entry_n = normalize(u.rotation*vec3f(0.,0.,select(-1.,1.,front)));
+        let inside_ray = refract(-V,entry_n,1./1.49);
+        let cos_i = abs(dot(inside_ray,N));
+        let sin_t2 = 1.49*1.49*(1.-cos_i*cos_i);
+        let tir = smoothstep(.95,1.03,sin_t2);
+        let internal_refl = environment(reflect(inside_ray,N),.025);
+        let inner_crease = exp(-sq((cut_edge-.44)/.08));
+        let outer_lip = exp(-sq((cut_edge-.84)/.075));
+        let wall_mask = smoothstep(.86,.98,cut_edge);
+        let bevel_mask = smoothstep(.28,.46,cut_edge)*(1.-wall_mask);
+        let flat_mask = 1.-smoothstep(.15,.38,cut_edge);
+        let wall_rim = saturate(exp(-sq(depth_t/.15))+exp(-sq((1.-depth_t)/.15)));
+        let wall_core = 1.-wall_rim;
+        let spec_key = ggx(nh,nv,nl,.038)*nl*.55;
+        let highlight = smoothstep(2.2,7.,refl_flat.g);
+        // Water-clear polished PMMA face (zero diffuse white pedestal)
+        let flat_alpha = clamp(.008+.11*F+.035*highlight,.008,.12);
+        let flat_rgb = refl_flat*(F*.72+.006)+vec3f(spec_key*.16);
+        let pmma_tint = exp(-vec3f(.18,.06,.03)*(.14+.52*wall_mask));
+        let edge_dark_card = 1.-smoothstep(.25,1.15,internal_refl.g);
+        var bevel_alpha = clamp(.16+.28*inner_crease+.22*outer_lip+.24*F+.14*tir,.14,.74);
+        var bevel_rgb = mix(pmma_tint*(.18+.38*internal_refl),pmma_tint*(.55+.35*refl_edge),outer_lip)
+            +vec3f(spec_key*.48);
+        if u.dark==0u {
+            bevel_rgb = mix(bevel_rgb,vec3f(.09,.12,.16),.42*inner_crease*edge_dark_card+.18*inner_crease);
         }
+        var wall_alpha = clamp(.32+.28*tir+.18*wall_rim+.20*F,.28,.86);
+        var wall_rgb = pmma_tint*(internal_refl*(.32+.58*tir)+refl_edge*.22)*wall_core
+            +pmma_tint*(.62+.38*refl_edge)*wall_rim*.55
+            +vec3f(spec_key*.65);
+        if u.dark==0u {
+            wall_rgb = mix(wall_rgb,vec3f(.10,.14,.19),.38*wall_core*edge_dark_card);
+        }
+        if !front && (wall_mask>.2 || bevel_mask>.2) {
+            wall_alpha = min(.90,wall_alpha+.10);
+            bevel_alpha = min(.80,bevel_alpha+.08);
+            let back_edge = select(vec3f(.10,.13,.18),vec3f(.18,.22,.28),u.dark!=0u);
+            wall_rgb = mix(wall_rgb,back_edge,.26*wall_core);
+            bevel_rgb = mix(bevel_rgb,back_edge,.24*inner_crease);
+        }
+        var rgb = flat_rgb*flat_mask+bevel_rgb*bevel_mask+wall_rgb*wall_mask;
+        var alpha = flat_alpha*flat_mask+bevel_alpha*bevel_mask+wall_alpha*wall_mask;
+        if glare_on && !is_base {
+            let diag = dot(s.model.xy,vec2f(.78,.62));
+            let band_center = -.15+.42*R.x+.18*R.y;
+            let diag_band = exp(-sq((diag-band_center)/.24));
+            let spectral = .5+.5*cos(diag*4.4+nv*5.2+dot(V,R)*1.8+vec3f(0.,2.094,4.189));
+            let flat_str = select(.11,.28,u.finish==3u);
+            let edge_str = select(.20,.42,u.finish==3u);
+            let flat_gate = diag_band*(.35+.65*smoothstep(.3,2.2,refl_flat.g));
+            let edge_gate = diag_band*(.40+.60*tir);
+            rgb += spectral*(flat_mask*flat_str*flat_gate+(bevel_mask*.75+wall_mask)*edge_str*edge_gate);
+            alpha = clamp(alpha+flat_mask*.04*flat_gate+(bevel_mask+wall_mask)*.06*edge_gate,.012,.88);
+        }
+        return vec4f(film(rgb),alpha);
+    }
+    var out_alpha = 1.;
+    if s.material==0u || s.material==5u {
+        let is_back = s.material==5u;
+        let is_white_back = stand && u.print_mode==1u && is_back;
+        let is_translucent = stand && u.print_mode==2u;
+        if is_white_back {
+            base = vec3f(.95,.95,.93);
+            rough = .62;
+            out_alpha = smoothstep(.08,.55,art.a);
+        } else if is_translucent {
+            let lum = dot(base,vec3f(.299,.587,.114));
+            base = mix(base,pow(art.rgb,vec3f(1.85)),.25);
+            out_alpha = art.a*mix(.58,.84,1.-lum);
+            if u.finish==0u {
+                coat_weight = .88;
+                coat_roughness = .04;
+                rough = .28;
+            } else if u.finish==1u {
+                let gold = smoothstep(.18,.77,mask);
+                base = mix(base,pow(vec3f(229,185,92)/255.,vec3f(2.2)),gold);
+                rough = mix(.36,.11,gold);
+                metallic = .92*gold;
+            } else if u.finish==2u {
+                rough = .32;
+                coat_weight = .72;
+                let h = transpose(u.rotation)*normalize(H+.037*vec3f(sin(u.time_sec),cos(u.time_sec*.73),0.));
+                extra = (flakes(uv*128.,h,11.)+flakes(uv*238.,h,5.)*.59)*(.64+mask);
+            } else {
+                let nv = saturate(dot(N,V));
+                let nh = saturate(dot(N,H));
+                let phase = 22.*nv+14.*nh+dot(uv,vec2f(8.,-10.));
+                let spectral = .5+.5*cos(phase*vec3f(1.,1.17,1.38)+vec3f(0.,2.,4.));
+                extra = spectral*(.12+.48*mask+.18*sq(1.-nv))*(.32+nh*.30);
+                rough = .22;
+                coat_weight = .78;
+            }
+        } else {
+            if stand {
+                out_alpha = art.a;
+            }
+            if u.finish==0u {
+                coat_weight = .96;
+                coat_roughness = .035;
+                N = normalize(N+u.rotation*vec3f((uv-.5)*.036,0.));
+            } else if u.finish==1u {
+                let gold = smoothstep(.18,.77,mask);
+                base = mix(base*(1.+.14*grain),pow(vec3f(229,185,92)/255.,vec3f(2.2)),gold);
+                rough = mix(.72,.11,gold);
+                metallic = .96*gold;
+                let fiber = vec2f(grain,hash(floor(uv*910.)+17.)-.5);
+                N = normalize(N-.004*slope+u.rotation*vec3f(fiber*mix(.12,.021,gold),0.));
+            } else if u.finish==2u {
+                rough = .37;
+                metallic = .33+.22*mask;
+                coat_weight = .65;
+                let h = transpose(u.rotation)*normalize(H+.037*vec3f(sin(u.time_sec),cos(u.time_sec*.73),0.));
+                extra = (flakes(uv*128.,h,11.)+flakes(uv*238.,h,5.)*.59)*(.64+mask);
+            } else {
+                let nv = saturate(dot(N,V));
+                let nh = saturate(dot(N,H));
+                let wave = sin(dot(uv,vec2f(39.,75.))+.7*sin(uv.y*39.));
+                let phase = 27.*nv+16.*nh+wave*.85+dot(uv,vec2f(7.,-9.));
+                let spectral = .5+.5*cos(phase*vec3f(1.,1.17,1.38)+vec3f(0.,2.,4.));
+                let strength = select(.11+.64*mask+.25*sq(1.-nv),.06+.32*mask+.14*sq(1.-nv),stand);
+                extra = spectral*strength*select(.34+nh*.32,.28+nh*.24,stand);
+                metallic = select(.16+.58*mask,.04+.30*mask,stand);
+                rough = .21;
+                coat_weight = .75;
+            }
+        }
+        if stand && out_alpha<.02 { discard; }
     } else if s.material==1u {
         let axis = u.rotation*vec3f(0,1,0);
         let brush = hash(vec2f(floor(s.model.y*1300.),floor(s.model.x*6.)))-.5;
@@ -217,15 +317,21 @@ fn flakes(p: vec2f, h: vec3f, seed: f32) -> vec3f {
         rough = .83;
     }
     let nl = saturate(dot(N,L));
+    let L2 = normalize(vec3f(.56,.48,.92));
+    let nl2 = saturate(dot(N,L2));
     let nv = max(.001,dot(N,V));
     let nh = saturate(dot(N,H));
     let f0 = mix(vec3f(.04),base,metallic);
     let F = fresnel(f0,dot(V,H));
     let R = reflect(-V,N);
-    let diffuse = (1.-F)*(1.-metallic)*base*(.27+.58*nl+.08*N.y);
+    let light_term = select(.27+.58*nl+.08*N.y,.34+.46*nl+.28*nl2+.06*max(0.,N.y),stand);
+    let diffuse = (1.-F)*(1.-metallic)*base*light_term;
     var spec = environment(R,rough)*fresnel(f0,nv)*(.97-.72*rough);
     spec += F*ggx(nh,nv,nl,rough)*nl*.36;
+    if stand {
+        spec *= mix(.14,.68,metallic);
+    }
     var coat = environment(R,coat_roughness)*fresnel(vec3f(.04),nv);
     coat += vec3f(.014*ggx(nh,nv,nl,coat_roughness)*nl);
-    return vec4f(film(diffuse+spec+coat_weight*coat*select(1.,.18,stand)+extra),1.);
+    return vec4f(film(diffuse+spec+coat_weight*coat*select(1.,.04,stand)+extra),out_alpha);
 }

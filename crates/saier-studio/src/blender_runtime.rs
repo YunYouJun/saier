@@ -1566,7 +1566,7 @@ impl BlenderMockupTemplate {
     pub fn from_wire(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "double_sided_card" | "card" => Self::DoubleSidedCard,
-            "acrylic_stand" | "acrylic" => Self::AcrylicStand,
+            "acrylic_stand" | "acrylic_standee" | "acrylic" => Self::AcrylicStand,
             "round_badge" | "badge" => Self::RoundBadge,
             "heart_badge" => Self::HeartBadge,
             "book_cover" | "book" => Self::BookCover,

@@ -7,12 +7,12 @@ use std::slice;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
+use saier_gpu::{
+    AcrylicPrintMode, GpuEngine, PresentRenderer, PrintMockup3dFinish, PrintMockup3dParams,
+    PrintMockup3dPreset, PrintMockup3dRenderer,
+};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use saier_gpu::{GpuConfig, SwapchainLatencyMode};
-use saier_gpu::{
-    GpuEngine, PresentRenderer, PrintMockup3dFinish, PrintMockup3dParams, PrintMockup3dPreset,
-    PrintMockup3dRenderer,
-};
 use saier_scene::NodeId;
 use saier_studio::blender_runtime::BlenderMockupFoilSide;
 use saier_studio::controller::{
@@ -1763,6 +1763,13 @@ pub unsafe extern "C" fn saier_studio_render_brush_package_preview_rgba(
 /// `handle` must be a valid handle returned by [`saier_studio_create`]. `preset` and `finish`
 /// may be null or valid NUL-terminated UTF-8 strings. `out_buf` must point to at least
 /// `buf_len` writable bytes.
+/// Backward-compatible v1 entry point using default acrylic die-cut, double-sided sandwich, and glare options.
+///
+/// # Safety
+///
+/// `handle` must be a valid handle returned by [`saier_studio_create`]. `preset` and `finish`
+/// may be null or valid NUL-terminated UTF-8 strings. `out_buf` must point to at least
+/// `buf_len` writable bytes.
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn saier_studio_render_print_mockup_3d_rgba(
@@ -1775,6 +1782,58 @@ pub unsafe extern "C" fn saier_studio_render_print_mockup_3d_rgba(
     soft_proof: bool,
     dark_mode: bool,
     time_sec: f32,
+    width: u32,
+    height: u32,
+    out_buf: *mut u8,
+    buf_len: usize,
+) -> bool {
+    unsafe {
+        saier_studio_render_print_mockup_3d_rgba_v2(
+            handle,
+            preset,
+            finish,
+            yaw,
+            pitch,
+            spine_mm,
+            soft_proof,
+            dark_mode,
+            time_sec,
+            true,
+            AcrylicPrintMode::DoubleSided as u32,
+            true,
+            3.5,
+            width,
+            height,
+            out_buf,
+            buf_len,
+        )
+    }
+}
+
+/// Extended v2 entry point exposing acrylic die-cut, print mode (`0` = double-sided, `1` = white-back, `2` = translucent),
+/// prismatic glare toggle, and decorative margin width in millimeters.
+///
+/// # Safety
+///
+/// `handle` must be a valid handle returned by [`saier_studio_create`]. `preset` and `finish`
+/// may be null or valid NUL-terminated UTF-8 strings. `out_buf` must point to at least
+/// `buf_len` writable bytes.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn saier_studio_render_print_mockup_3d_rgba_v2(
+    handle: *mut SaierStudioHandle,
+    preset: *const c_char,
+    finish: *const c_char,
+    yaw: f32,
+    pitch: f32,
+    spine_mm: f32,
+    soft_proof: bool,
+    dark_mode: bool,
+    time_sec: f32,
+    acrylic_die_cut: bool,
+    acrylic_print_mode: u32,
+    acrylic_glare: bool,
+    acrylic_margin_mm: f32,
     width: u32,
     height: u32,
     out_buf: *mut u8,
@@ -1845,6 +1904,10 @@ pub unsafe extern "C" fn saier_studio_render_print_mockup_3d_rgba(
         soft_proof,
         dark_mode,
         time_sec,
+        acrylic_die_cut,
+        acrylic_margin_mm,
+        acrylic_print_mode: AcrylicPrintMode::from_code(acrylic_print_mode),
+        acrylic_glare,
     };
     if renderer
         .render_to_rgba(

@@ -10,7 +10,17 @@ import type { SiteKeyboardShortcutRow, SiteNewCanvasRequest, SitePainterColorSec
 import type { SitePainterShellMode } from '~/types/painter-shell'
 import type { SiteActivityPluginRequest } from '~/utils/activityPluginRoutes'
 import type { SaierProjectDraftFile } from '~/utils/projectDraft'
-import { decodeBrushSharePayload, DEFAULT_BRUSH_PRESETS, installBrushPackage, loadWasmRasterizerKernel, parseBrushPackage } from '@saier/core'
+import {
+  buildDieCutSvgPath,
+  decodeBrushSharePayload,
+  DEFAULT_BRUSH_PRESETS,
+  extractDieCutContour,
+  installBrushPackage,
+  loadWasmRasterizerKernel,
+  parseBrushPackage,
+  printTemplateTotalHeightMm,
+  printTemplateTotalWidthMm,
+} from '@saier/core'
 import saierWasmUrl from '../../../packages/core/wasm/saier_wasm.wasm?url'
 import BrushMarketplaceDialog from '@saier/vue/components/BrushMarketplaceDialog.vue'
 import BrushStudioDialog from '@saier/vue/components/BrushStudioDialog.vue'
@@ -1099,6 +1109,102 @@ function toggleWebSoftProof(): void {
 }
 
 const printMockup3dOpen = ref(false)
+const acrylicDieCutEnabled = ref(true)
+const acrylicDieCutPath = ref<string | null>(null)
+let dieCutTimer: ReturnType<typeof setTimeout> | undefined
+let dieCutSeq = 0
+let dieCutScratchCanvas: HTMLCanvasElement | null = null
+
+function toggleAcrylicDieCut(): void {
+  acrylicDieCutEnabled.value = !acrylicDieCutEnabled.value
+}
+
+async function refreshAcrylicDieCutPath(): Promise<void> {
+  const tpl = activePrintTemplate.value
+  const vp = viewport.value
+  if (!tpl || tpl.category !== 'acrylic' || !acrylicDieCutEnabled.value || !vp || !painter.value) {
+    acrylicDieCutPath.value = null
+    return
+  }
+  const seq = ++dieCutSeq
+  try {
+    const artwork = await capturePrintMockupArtwork()
+    if (seq !== dieCutSeq || !artwork || artwork.width <= 0 || artwork.height <= 0) {
+      if (seq === dieCutSeq)
+        acrylicDieCutPath.value = null
+      return
+    }
+    const maxDim = 160
+    const scale = Math.min(1, maxDim / Math.max(artwork.width, artwork.height))
+    const sw = Math.max(8, Math.round(artwork.width * scale))
+    const sh = Math.max(8, Math.round(artwork.height * scale))
+    if (!dieCutScratchCanvas)
+      dieCutScratchCanvas = document.createElement('canvas')
+    dieCutScratchCanvas.width = sw
+    dieCutScratchCanvas.height = sh
+    const ctx = dieCutScratchCanvas.getContext('2d', { willReadFrequently: true })
+    if (!ctx)
+      return
+    ctx.clearRect(0, 0, sw, sh)
+    ctx.drawImage(artwork, 0, 0, sw, sh)
+    const pixels = ctx.getImageData(0, 0, sw, sh).data
+    const totalH = Math.max(1, printTemplateTotalHeightMm(tpl))
+    const totalW = Math.max(1, printTemplateTotalWidthMm(tpl))
+    const marginRatio = Math.max(0.02, Math.min(0.12, (tpl.bleed_mm || 3.5) / totalH))
+    const punchHole = tpl.punch_hole_mm
+      ? {
+          cxNorm: 0.5,
+          cyNorm: (tpl.bleed_mm + tpl.punch_hole_mm.offset_top_mm) / totalH,
+          radiusNorm: Math.max(tpl.punch_hole_mm.diameter_mm, 3) / Math.min(totalW, totalH),
+        }
+      : null
+    const extracted = extractDieCutContour(pixels, sw, sh, {
+      marginRatio,
+      gridSize: 128,
+      includeStandeeTab: Boolean(tpl.standee_slot_mm),
+      tabWidthRatio: tpl.standee_slot_mm ? Math.max(0.18, Math.min(0.55, tpl.standee_slot_mm.width_mm / totalW)) : 0.36,
+      punchHole,
+    })
+    if (seq !== dieCutSeq)
+      return
+    acrylicDieCutPath.value = extracted
+      ? buildDieCutSvgPath(extracted.pointsNorm, [vp.documentWidth, vp.documentHeight])
+      : null
+  }
+  catch {
+    if (seq === dieCutSeq)
+      acrylicDieCutPath.value = null
+  }
+}
+
+watch(
+  [activePrintTemplate, navigatorThumbnail, acrylicDieCutEnabled, () => viewport.value?.documentWidth, () => viewport.value?.documentHeight],
+  () => {
+    dieCutSeq += 1
+    if (dieCutTimer !== undefined) {
+      clearTimeout(dieCutTimer)
+      dieCutTimer = undefined
+    }
+    const tpl = activePrintTemplate.value
+    if (!tpl || tpl.category !== 'acrylic' || !acrylicDieCutEnabled.value) {
+      acrylicDieCutPath.value = null
+      return
+    }
+    dieCutTimer = setTimeout(() => {
+      dieCutTimer = undefined
+      void refreshAcrylicDieCutPath()
+    }, 200)
+  },
+)
+
+onBeforeUnmount(() => {
+  dieCutSeq += 1
+  if (dieCutTimer !== undefined) {
+    clearTimeout(dieCutTimer)
+    dieCutTimer = undefined
+  }
+  dieCutScratchCanvas = null
+})
 
 function openPrintMockup3d(): void {
   printMockup3dOpen.value = true
@@ -3129,9 +3235,12 @@ installSiteCloudRoomE2eBridge()
           :soft-proof-enabled="webSoftProofEnabled"
           :transparent-background="activeTransparentBackground"
           :locale="locale"
+          :die-cut-path="acrylicDieCutPath"
+          :die-cut-enabled="acrylicDieCutEnabled"
           @toggle-guides="togglePrintTemplateGuides"
           @toggle-mask="togglePrintTemplateMask"
           @toggle-soft-proof="toggleWebSoftProof"
+          @toggle-die-cut="toggleAcrylicDieCut"
           @open3d-mockup="openPrintMockup3d"
           @clear-template="clearActivePrintTemplate"
         />

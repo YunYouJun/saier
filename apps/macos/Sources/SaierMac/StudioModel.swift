@@ -5198,6 +5198,10 @@ final class StudioModel {
         spineMm: Float,
         softProof: Bool,
         darkMode: Bool,
+        acrylicDieCut: Bool = true,
+        acrylicPrintMode: UInt32 = 0,
+        acrylicGlare: Bool = true,
+        acrylicMarginMm: Float = 3.5,
         width: UInt32 = 960,
         height: UInt32 = 540
     ) -> CGImage? {
@@ -5207,7 +5211,7 @@ final class StudioModel {
         let ok = preset.withCString { presetPtr in
             finish.withCString { finishPtr in
                 buffer.withUnsafeMutableBufferPointer { dst in
-                    saier_studio_render_print_mockup_3d_rgba(
+                    saier_studio_render_print_mockup_3d_rgba_v2(
                         handle,
                         presetPtr,
                         finishPtr,
@@ -5217,6 +5221,10 @@ final class StudioModel {
                         softProof,
                         darkMode,
                         Float(CACurrentMediaTime().truncatingRemainder(dividingBy: 3600.0)),
+                        acrylicDieCut,
+                        acrylicPrintMode,
+                        acrylicGlare,
+                        acrylicMarginMm,
                         width,
                         height,
                         dst.baseAddress,

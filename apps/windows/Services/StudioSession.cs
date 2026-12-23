@@ -310,9 +310,13 @@ internal sealed partial class StudioSession : IDisposable
         bool softProof,
         bool darkMode,
         float timeSec,
+        bool acrylicDieCut,
+        uint acrylicPrintMode,
+        bool acrylicGlare,
+        float acrylicMarginMm,
         uint width,
         uint height) =>
-        StudioFfi.RenderPrintMockup3dBgra(_handle, preset, finish, yaw, pitch, spineMm, softProof, darkMode, timeSec, width, height);
+        StudioFfi.RenderPrintMockup3dBgra(_handle, preset, finish, yaw, pitch, spineMm, softProof, darkMode, timeSec, acrylicDieCut, acrylicPrintMode, acrylicGlare, acrylicMarginMm, width, height);
     public void SwitchDocumentTab(int index) => Send("switch_document_tab", "index", index);
     public void CloseDocumentTab(int index) => Send("close_document_tab", "index", index);
     public void OpenProject(string path) => Send("load_project_from", "path", path);

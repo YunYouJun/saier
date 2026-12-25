@@ -2,7 +2,8 @@
 import type { BrushPreset, BrushPresetId, BrushPresetSummary } from '@saier/core'
 import type { CSSProperties } from 'vue'
 import { renderBrushPreview } from '@saier/core'
-import { computed, onBeforeUnmount, onMounted, shallowRef, watch } from 'vue'
+import { computed, shallowRef, watch } from 'vue'
+import { useScrollEdgeFade } from '../composables/useScrollEdgeFade'
 import '../styles/tokens.css'
 
 const props = withDefaults(defineProps<{
@@ -96,29 +97,8 @@ const activeGroupId = shallowRef(groupIdForPreset(props.presets.find(preset => p
 const previewPresetId = shallowRef<BrushPresetId>()
 const groupsEl = shallowRef<HTMLElement>()
 const previewCanvasEl = shallowRef<HTMLCanvasElement>()
-const canScrollGroupsRight = shallowRef(false)
-const previewPixelCache = new Map<string, Uint8ClampedArray>()
-
-function updateGroupsScrollFade(): void {
-  const el = groupsEl.value
-  if (!el) {
-    canScrollGroupsRight.value = false
-    return
-  }
-  canScrollGroupsRight.value = el.scrollWidth - el.clientWidth - el.scrollLeft > 1
-}
-
-let groupsResizeObserver: ResizeObserver | undefined
-onMounted(() => {
-  updateGroupsScrollFade()
-  if (typeof ResizeObserver !== 'undefined' && groupsEl.value) {
-    groupsResizeObserver = new ResizeObserver(updateGroupsScrollFade)
-    groupsResizeObserver.observe(groupsEl.value)
-  }
-})
-onBeforeUnmount(() => {
-  groupsResizeObserver?.disconnect()
-})
+const canScrollGroupsRight = useScrollEdgeFade(groupsEl)
+const previewImageDataCache = new Map<string, ImageData>()
 
 watch(() => [props.activePresetId, props.activeGroupLabel, groups.value] as const, () => {
   const requestedGroupId = props.activeGroupLabel ? groupIdForLabel(props.activeGroupLabel) : undefined
@@ -191,31 +171,28 @@ function drawCanonicalPreview(): void {
     canvas.height = h
 
   const cacheKey = `${preset.id}:${preset.engine}:${preset.tipId}:${Math.round(preset.size)}:${Math.round(preset.opacity * 100)}:${Math.round(preset.hardness * 100)}:${Math.round((preset.roundness ?? 1) * 100)}:${preset.paperTextureId ?? ''}:${Math.round((preset.paperTextureStrength ?? 0) * 100)}:${Math.round((preset.scatter ?? 0) * 100)}`
-  let pixels = previewPixelCache.get(cacheKey)
-  if (!pixels) {
-    pixels = renderBrushPreview(preset, {
+  let imageData = previewImageDataCache.get(cacheKey)
+  if (!imageData) {
+    const pixels = renderBrushPreview(preset, {
       width: w,
       height: h,
       color: { r: 0.94, g: 0.96, b: 1, a: 1 },
       secondaryColor: { r: 0.42, g: 0.72, b: 1, a: 1 },
       baseSize: Math.max(4, Math.min(18, preset.size * 0.65)),
     }).pixels
-    if (previewPixelCache.size > 80)
-      previewPixelCache.clear()
-    previewPixelCache.set(cacheKey, pixels)
+    imageData = new ImageData(new Uint8ClampedArray(pixels), w, h)
+    if (previewImageDataCache.size > 80)
+      previewImageDataCache.clear()
+    previewImageDataCache.set(cacheKey, imageData)
   }
 
   ctx.clearRect(0, 0, w, h)
-  ctx.putImageData(new ImageData(new Uint8ClampedArray(pixels), w, h), 0, 0)
+  ctx.putImageData(imageData, 0, 0)
 }
 
 watch([previewCanvasEl, previewFullPreset], () => {
   drawCanonicalPreview()
 }, { immediate: true, flush: 'post' })
-
-watch(() => [groups.value.length, props.groupLabels], () => {
-  setTimeout(updateGroupsScrollFade, 0)
-})
 const previewMetrics = computed(() => {
   const preset = previewPreset.value
   if (!preset)
@@ -394,7 +371,6 @@ function clamp(value: number, min: number, max: number): number {
         :class="{ 'can-scroll-right': canScrollGroupsRight }"
         role="tablist"
         :aria-label="props.brushGroupsLabel"
-        @scroll.passive="updateGroupsScrollFade"
       >
         <button
           v-for="group in groups"

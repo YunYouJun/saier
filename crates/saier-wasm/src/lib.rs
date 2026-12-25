@@ -141,6 +141,60 @@ pub unsafe extern "C" fn saier_wasm_rasterize_dab_rgba8(
     rasterize_dab_rgba8(params, buf, tip_bmp, paper_bmp);
 }
 
+/// Rasterizes a batch of dabs sharing optional tip/paper bitmaps directly into a
+/// single tile-resident premultiplied RGBA8 sub-rect buffer.
+///
+/// # Safety
+/// `dabs_ptr` must reference `dab_count` valid contiguous [`WasmDabParams`] values.
+/// `buf_ptr` must point to at least `buf_width * buf_height * 4` mutable bytes.
+/// Optional bitmap pointers must match the dimensions referenced by dabs in the batch.
+#[no_mangle]
+pub unsafe extern "C" fn saier_wasm_rasterize_dab_batch_rgba8(
+    dabs_ptr: *const WasmDabParams,
+    dab_count: u32,
+    buf_ptr: *mut u8,
+    buf_origin_x: i32,
+    buf_origin_y: i32,
+    buf_width: u32,
+    buf_height: u32,
+    tip_bmp_ptr: *const u8,
+    paper_bmp_ptr: *const u8,
+) {
+    if dabs_ptr.is_null() || buf_ptr.is_null() || dab_count == 0 {
+        return;
+    }
+    let pixel_count = match buf_width.checked_mul(buf_height) {
+        Some(n) => n as usize,
+        None => return,
+    };
+    let byte_len = match pixel_count.checked_mul(4) {
+        Some(n) => n,
+        None => return,
+    };
+    if byte_len == 0 {
+        return;
+    }
+    let dabs = std::slice::from_raw_parts(dabs_ptr, dab_count as usize);
+    let buf = std::slice::from_raw_parts_mut(buf_ptr, byte_len);
+    for params in dabs {
+        if params.coverage_alpha <= 0.0 || params.width == 0 || params.height == 0 {
+            continue;
+        }
+        let tip_bmp = optional_slice(tip_bmp_ptr, params.tip_bmp_w, params.tip_bmp_h);
+        let paper_bmp = optional_slice(paper_bmp_ptr, params.paper_bmp_w, params.paper_bmp_h);
+        rasterize_dab_rgba8_strided(
+            params,
+            buf,
+            buf_origin_x,
+            buf_origin_y,
+            buf_width as usize,
+            buf_height as usize,
+            tip_bmp,
+            paper_bmp,
+        );
+    }
+}
+
 /// Computes the weighted premultiplied average over a contiguous RGBA8 sub-rect buffer
 /// and writes straight `[r, g, b, a]` `f64` values to `out_rgba_ptr`.
 ///
@@ -198,13 +252,51 @@ pub fn rasterize_dab_rgba8(
     tip_bmp: &[u8],
     paper_bmp: &[u8],
 ) {
-    let width = params.width as usize;
-    let height = params.height as usize;
-    if width == 0 || height == 0 || buf.len() < width * height * 4 {
+    rasterize_dab_rgba8_strided(
+        params,
+        buf,
+        params.origin_x,
+        params.origin_y,
+        params.width as usize,
+        params.height as usize,
+        tip_bmp,
+        paper_bmp,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_dab_rgba8_strided(
+    params: &WasmDabParams,
+    buf: &mut [u8],
+    buf_origin_x: i32,
+    buf_origin_y: i32,
+    buf_width: usize,
+    buf_height: usize,
+    tip_bmp: &[u8],
+    paper_bmp: &[u8],
+) {
+    if buf_width == 0 || buf_height == 0 || buf.len() < buf_width * buf_height * 4 {
         return;
     }
     let coverage_alpha = params.coverage_alpha;
     if coverage_alpha <= 0.0 {
+        return;
+    }
+
+    let dab_left = params.origin_x as i64;
+    let dab_top = params.origin_y as i64;
+    let dab_right = dab_left + params.width as i64;
+    let dab_bottom = dab_top + params.height as i64;
+    let buf_left = buf_origin_x as i64;
+    let buf_top = buf_origin_y as i64;
+    let buf_right = buf_left + buf_width as i64;
+    let buf_bottom = buf_top + buf_height as i64;
+
+    let left = dab_left.max(buf_left);
+    let top = dab_top.max(buf_top);
+    let right = dab_right.min(buf_right);
+    let bottom = dab_bottom.min(buf_bottom);
+    if right <= left || bottom <= top {
         return;
     }
 
@@ -229,7 +321,7 @@ pub fn rasterize_dab_rgba8(
     let cos = params.cos_rot;
     let sin = params.sin_rot;
 
-    // Fast specialized path for standard round tips (zero per-pixel branch, zero sqrt inside interior).
+    // Fast specialized path for standard round tips (chord clipping + SIMD128 solid interior).
     if params.tip_shape == TIP_ROUND
         && !binary_single_pixel
         && !binary_mode
@@ -245,10 +337,18 @@ pub fn rasterize_dab_rgba8(
         };
         let inner_sq = inner * inner;
         let inv_span = 1.0 / (outer - inner).max(0.000_001);
-        rasterize_round_fast(
+        rasterize_round_fast_strided(
             params,
             buf,
+            buf_origin_x,
+            buf_origin_y,
+            buf_width,
+            left as i32,
+            top as i32,
+            right as i32,
+            bottom as i32,
             mode,
+            radius,
             inv_radius,
             inv_roundness,
             outer,
@@ -265,13 +365,20 @@ pub fn rasterize_dab_rgba8(
         return;
     }
 
-    for row in 0..height {
-        let py = (params.origin_y + row as i32) as f64 + 0.5;
-        let dy = py - params.dab_y;
-        let row_offset = row * width * 4;
+    let row_stride_bytes = buf_width * 4;
+    let start_x = left as i32;
+    let end_x = right as i32;
+    let start_y = top as i32;
+    let end_y = bottom as i32;
+    let inv_255 = 1.0 / 255.0;
 
-        for col in 0..width {
-            let px = (params.origin_x + col as i32) as f64 + 0.5;
+    for doc_y in start_y..end_y {
+        let py = doc_y as f64 + 0.5;
+        let dy = py - params.dab_y;
+        let row_offset = (doc_y - buf_origin_y) as usize * row_stride_bytes;
+
+        for doc_x in start_x..end_x {
+            let px = doc_x as f64 + 0.5;
             let coverage = if binary_single_pixel {
                 1.0
             } else {
@@ -308,54 +415,33 @@ pub fn rasterize_dab_rgba8(
             }
 
             let src_alpha = final_cov * coverage_alpha;
-            let off = row_offset + col * 4;
+            let off = row_offset + (doc_x - buf_origin_x) as usize * 4;
 
             match mode {
-                MODE_ERASE => {
-                    let inv = 1.0 - src_alpha;
-                    buf[off] = to_byte((buf[off] as f64 / 255.0) * inv);
-                    buf[off + 1] = to_byte((buf[off + 1] as f64 / 255.0) * inv);
-                    buf[off + 2] = to_byte((buf[off + 2] as f64 / 255.0) * inv);
-                    buf[off + 3] = to_byte((buf[off + 3] as f64 / 255.0) * inv);
-                }
+                MODE_ERASE => blend_erase(buf, off, src_alpha, dab_r, dab_g, dab_b, inv_255),
                 MODE_LOCK_ALPHA => {
-                    let dst_alpha = buf[off + 3] as f64;
-                    if dst_alpha <= 0.0 {
-                        continue;
-                    }
-                    let inv = 1.0 - src_alpha;
-                    let keep = src_alpha * dst_alpha;
-                    buf[off] = to_byte((buf[off] as f64 * inv + dab_r * keep) / 255.0);
-                    buf[off + 1] = to_byte((buf[off + 1] as f64 * inv + dab_g * keep) / 255.0);
-                    buf[off + 2] = to_byte((buf[off + 2] as f64 * inv + dab_b * keep) / 255.0);
+                    blend_lock_alpha(buf, off, src_alpha, dab_r, dab_g, dab_b, inv_255)
                 }
-                MODE_MAX_ALPHA => {
-                    let dst_alpha = buf[off + 3] as f64 / 255.0;
-                    if src_alpha <= dst_alpha {
-                        continue;
-                    }
-                    buf[off] = to_byte(dab_r * src_alpha);
-                    buf[off + 1] = to_byte(dab_g * src_alpha);
-                    buf[off + 2] = to_byte(dab_b * src_alpha);
-                    buf[off + 3] = to_byte(src_alpha);
-                }
-                _ => {
-                    let inv = 1.0 - src_alpha;
-                    buf[off] = to_byte(dab_r * src_alpha + (buf[off] as f64 / 255.0) * inv);
-                    buf[off + 1] = to_byte(dab_g * src_alpha + (buf[off + 1] as f64 / 255.0) * inv);
-                    buf[off + 2] = to_byte(dab_b * src_alpha + (buf[off + 2] as f64 / 255.0) * inv);
-                    buf[off + 3] = to_byte(src_alpha + (buf[off + 3] as f64 / 255.0) * inv);
-                }
+                MODE_MAX_ALPHA => blend_max_alpha(buf, off, src_alpha, dab_r, dab_g, dab_b, inv_255),
+                _ => blend_source_over(buf, off, src_alpha, dab_r, dab_g, dab_b, inv_255),
             }
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rasterize_round_fast(
+fn rasterize_round_fast_strided(
     params: &WasmDabParams,
     buf: &mut [u8],
+    buf_origin_x: i32,
+    buf_origin_y: i32,
+    buf_width: usize,
+    start_x: i32,
+    start_y: i32,
+    end_x: i32,
+    end_y: i32,
     mode: u32,
+    radius: f64,
     inv_radius: f64,
     inv_roundness: f64,
     outer: f64,
@@ -369,49 +455,477 @@ fn rasterize_round_fast(
     cos: f64,
     sin: f64,
 ) {
-    let width = params.width as usize;
-    let height = params.height as usize;
-    let origin_x = params.origin_x;
-    let origin_y = params.origin_y;
     let dab_x = params.dab_x;
     let dab_y = params.dab_y;
     let scaled_cos = cos * inv_radius;
     let scaled_sin = sin * inv_radius;
     let inv_255 = 1.0 / 255.0;
+    let row_stride_bytes = buf_width * 4;
+    let solid_inv = 1.0 - coverage_alpha;
+    let solid_r_255 = dab_r * coverage_alpha * 255.0;
+    let solid_g_255 = dab_g * coverage_alpha * 255.0;
+    let solid_b_255 = dab_b * coverage_alpha * 255.0;
+    let solid_a_255 = coverage_alpha * 255.0;
+    let solid_r_u8 = to_byte(dab_r * coverage_alpha);
+    let solid_g_u8 = to_byte(dab_g * coverage_alpha);
+    let solid_b_u8 = to_byte(dab_b * coverage_alpha);
+    let solid_a_u8 = to_byte(coverage_alpha);
+    let is_unrotated = scaled_sin == 0.0;
 
-    macro_rules! round_loop {
-        ($blend:expr) => {
-            for row in 0..height {
-                let dy = (origin_y + row as i32) as f64 + 0.5 - dab_y;
-                let row_offset = row * width * 4;
-                let neg_dy_sin = -dy * scaled_sin;
-                let dy_cos = dy * scaled_cos;
+    for doc_y in start_y..end_y {
+        let dy = doc_y as f64 + 0.5 - dab_y;
+        let row_offset = (doc_y - buf_origin_y) as usize * row_stride_bytes;
+        let neg_dy_sin = -dy * scaled_sin;
+        let dy_cos = dy * scaled_cos;
 
-                for col in 0..width {
-                    let dx = (origin_x + col as i32) as f64 + 0.5 - dab_x;
-                    let nx = dx * scaled_cos + neg_dy_sin;
-                    let ny = (dx * scaled_sin + dy_cos) * inv_roundness;
-                    let dist_sq = nx * nx + ny * ny;
-                    if dist_sq >= outer_sq {
-                        continue;
-                    }
-                    let src_alpha = if dist_sq <= inner_sq {
-                        coverage_alpha
-                    } else {
-                        ((outer - dist_sq.sqrt()) * inv_span).clamp(0.0, 1.0) * coverage_alpha
-                    };
-                    let off = row_offset + col * 4;
-                    $blend(buf, off, src_alpha, dab_r, dab_g, dab_b, inv_255);
+        if is_unrotated {
+            let ny = dy_cos * inv_roundness;
+            let rem_outer = outer_sq - ny * ny;
+            if rem_outer <= 0.0 {
+                continue;
+            }
+            let max_dx = rem_outer.sqrt() * radius;
+            let row_left = start_x.max((dab_x - max_dx).floor() as i32);
+            let row_right = end_x.min((dab_x + max_dx).ceil() as i32);
+            if row_right <= row_left {
+                continue;
+            }
+
+            let rem_inner = inner_sq - ny * ny;
+            let (in_lo, in_hi) = if rem_inner > 0.0 {
+                let max_dx_in = (rem_inner.sqrt() * radius - 1e-6).max(0.0);
+                let lo = row_left.max((dab_x - 0.5 - max_dx_in).ceil() as i32);
+                let hi = row_right.min((dab_x - 0.5 + max_dx_in).floor() as i32 + 1);
+                if hi > lo {
+                    (lo, hi)
+                } else {
+                    (row_left, row_left)
+                }
+            } else {
+                (row_left, row_left)
+            };
+
+            if in_hi > in_lo {
+                // Left AA fringe
+                for doc_x in row_left..in_lo {
+                    blend_round_fringe_pixel(
+                        buf,
+                        row_offset + (doc_x - buf_origin_x) as usize * 4,
+                        doc_x as f64 + 0.5 - dab_x,
+                        scaled_cos,
+                        ny,
+                        outer,
+                        outer_sq,
+                        inner_sq,
+                        inv_span,
+                        coverage_alpha,
+                        dab_r,
+                        dab_g,
+                        dab_b,
+                        inv_255,
+                        mode,
+                    );
+                }
+
+                // Contiguous solid constant-alpha interior (SIMD128 fast path on wasm32)
+                let solid_byte_start = row_offset + (in_lo - buf_origin_x) as usize * 4;
+                let solid_pixels = (in_hi - in_lo) as usize;
+                let solid_slice = &mut buf[solid_byte_start..solid_byte_start + solid_pixels * 4];
+                blend_solid_span(
+                    solid_slice,
+                    mode,
+                    solid_inv,
+                    coverage_alpha,
+                    dab_r,
+                    dab_g,
+                    dab_b,
+                    solid_r_255,
+                    solid_g_255,
+                    solid_b_255,
+                    solid_a_255,
+                    solid_r_u8,
+                    solid_g_u8,
+                    solid_b_u8,
+                    solid_a_u8,
+                    inv_255,
+                );
+
+                // Right AA fringe
+                for doc_x in in_hi..row_right {
+                    blend_round_fringe_pixel(
+                        buf,
+                        row_offset + (doc_x - buf_origin_x) as usize * 4,
+                        doc_x as f64 + 0.5 - dab_x,
+                        scaled_cos,
+                        ny,
+                        outer,
+                        outer_sq,
+                        inner_sq,
+                        inv_span,
+                        coverage_alpha,
+                        dab_r,
+                        dab_g,
+                        dab_b,
+                        inv_255,
+                        mode,
+                    );
+                }
+            } else {
+                for doc_x in row_left..row_right {
+                    blend_round_fringe_pixel(
+                        buf,
+                        row_offset + (doc_x - buf_origin_x) as usize * 4,
+                        doc_x as f64 + 0.5 - dab_x,
+                        scaled_cos,
+                        ny,
+                        outer,
+                        outer_sq,
+                        inner_sq,
+                        inv_span,
+                        coverage_alpha,
+                        dab_r,
+                        dab_g,
+                        dab_b,
+                        inv_255,
+                        mode,
+                    );
                 }
             }
-        };
+            continue;
+        }
+
+        for doc_x in start_x..end_x {
+            let dx = doc_x as f64 + 0.5 - dab_x;
+            let nx = dx * scaled_cos + neg_dy_sin;
+            let ny = (dx * scaled_sin + dy_cos) * inv_roundness;
+            let dist_sq = nx * nx + ny * ny;
+            if dist_sq >= outer_sq {
+                continue;
+            }
+            let src_alpha = if dist_sq <= inner_sq {
+                coverage_alpha
+            } else {
+                ((outer - dist_sq.sqrt()) * inv_span).clamp(0.0, 1.0) * coverage_alpha
+            };
+            let off = row_offset + (doc_x - buf_origin_x) as usize * 4;
+            match mode {
+                MODE_ERASE => blend_erase(buf, off, src_alpha, dab_r, dab_g, dab_b, inv_255),
+                MODE_LOCK_ALPHA => {
+                    blend_lock_alpha(buf, off, src_alpha, dab_r, dab_g, dab_b, inv_255)
+                }
+                MODE_MAX_ALPHA => blend_max_alpha(buf, off, src_alpha, dab_r, dab_g, dab_b, inv_255),
+                _ => blend_source_over(buf, off, src_alpha, dab_r, dab_g, dab_b, inv_255),
+            }
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn blend_round_fringe_pixel(
+    buf: &mut [u8],
+    off: usize,
+    dx: f64,
+    scaled_cos: f64,
+    ny: f64,
+    outer: f64,
+    outer_sq: f64,
+    inner_sq: f64,
+    inv_span: f64,
+    coverage_alpha: f64,
+    dab_r: f64,
+    dab_g: f64,
+    dab_b: f64,
+    inv_255: f64,
+    mode: u32,
+) {
+    let nx = dx * scaled_cos;
+    let dist_sq = nx * nx + ny * ny;
+    if dist_sq >= outer_sq {
+        return;
+    }
+    let src_alpha = if dist_sq <= inner_sq {
+        coverage_alpha
+    } else {
+        ((outer - dist_sq.sqrt()) * inv_span).clamp(0.0, 1.0) * coverage_alpha
+    };
+    match mode {
+        MODE_ERASE => blend_erase(buf, off, src_alpha, dab_r, dab_g, dab_b, inv_255),
+        MODE_LOCK_ALPHA => blend_lock_alpha(buf, off, src_alpha, dab_r, dab_g, dab_b, inv_255),
+        MODE_MAX_ALPHA => blend_max_alpha(buf, off, src_alpha, dab_r, dab_g, dab_b, inv_255),
+        _ => blend_source_over(buf, off, src_alpha, dab_r, dab_g, dab_b, inv_255),
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn blend_solid_span(
+    slice: &mut [u8],
+    mode: u32,
+    solid_inv: f64,
+    coverage_alpha: f64,
+    dab_r: f64,
+    dab_g: f64,
+    dab_b: f64,
+    solid_r_255: f64,
+    solid_g_255: f64,
+    solid_b_255: f64,
+    solid_a_255: f64,
+    solid_r_u8: u8,
+    solid_g_u8: u8,
+    solid_b_u8: u8,
+    solid_a_u8: u8,
+    inv_255: f64,
+) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let consumed = blend_solid_span_simd128(
+            slice,
+            mode,
+            solid_inv as f32,
+            solid_r_255 as f32,
+            solid_g_255 as f32,
+            solid_b_255 as f32,
+            solid_a_255 as f32,
+            solid_r_u8,
+            solid_g_u8,
+            solid_b_u8,
+            solid_a_u8,
+        );
+        if consumed == slice.len() {
+            return;
+        }
+        blend_solid_span_scalar(
+            &mut slice[consumed..],
+            mode,
+            solid_inv,
+            coverage_alpha,
+            dab_r,
+            dab_g,
+            dab_b,
+            solid_r_255,
+            solid_g_255,
+            solid_b_255,
+            solid_a_255,
+            solid_r_u8,
+            solid_g_u8,
+            solid_b_u8,
+            solid_a_u8,
+            inv_255,
+        );
+        return;
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    blend_solid_span_scalar(
+        slice,
+        mode,
+        solid_inv,
+        coverage_alpha,
+        dab_r,
+        dab_g,
+        dab_b,
+        solid_r_255,
+        solid_g_255,
+        solid_b_255,
+        solid_a_255,
+        solid_r_u8,
+        solid_g_u8,
+        solid_b_u8,
+        solid_a_u8,
+        inv_255,
+    );
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[allow(clippy::too_many_arguments)]
+fn blend_solid_span_simd128(
+    slice: &mut [u8],
+    mode: u32,
+    inv_f: f32,
+    src_r: f32,
+    src_g: f32,
+    src_b: f32,
+    src_a: f32,
+    solid_r_u8: u8,
+    solid_g_u8: u8,
+    solid_b_u8: u8,
+    solid_a_u8: u8,
+) -> usize {
+    use core::arch::wasm32::*;
+
+    let vec_len = slice.len() & !15;
+    if vec_len == 0 {
+        return 0;
     }
 
     match mode {
-        MODE_ERASE => round_loop!(blend_erase),
-        MODE_LOCK_ALPHA => round_loop!(blend_lock_alpha),
-        MODE_MAX_ALPHA => round_loop!(blend_max_alpha),
-        _ => round_loop!(blend_source_over),
+        MODE_SOURCE_OVER => {
+            let inv_v = f32x4_splat(inv_f);
+            let src_v = f32x4(src_r, src_g, src_b, src_a);
+            let half = f32x4_splat(0.5);
+            let mut i = 0;
+            while i < vec_len {
+                unsafe {
+                    let ptr = slice.as_mut_ptr().add(i) as *mut v128;
+                    let v = v128_load(ptr);
+                    let lo16 = u16x8_extend_low_u8x16(v);
+                    let hi16 = u16x8_extend_high_u8x16(v);
+                    let p0 = f32x4_convert_u32x4(u32x4_extend_low_u16x8(lo16));
+                    let p1 = f32x4_convert_u32x4(u32x4_extend_high_u16x8(lo16));
+                    let p2 = f32x4_convert_u32x4(u32x4_extend_low_u16x8(hi16));
+                    let p3 = f32x4_convert_u32x4(u32x4_extend_high_u16x8(hi16));
+                    let o0 = u32x4_trunc_sat_f32x4(f32x4_floor(f32x4_add(
+                        f32x4_add(f32x4_mul(p0, inv_v), src_v),
+                        half,
+                    )));
+                    let o1 = u32x4_trunc_sat_f32x4(f32x4_floor(f32x4_add(
+                        f32x4_add(f32x4_mul(p1, inv_v), src_v),
+                        half,
+                    )));
+                    let o2 = u32x4_trunc_sat_f32x4(f32x4_floor(f32x4_add(
+                        f32x4_add(f32x4_mul(p2, inv_v), src_v),
+                        half,
+                    )));
+                    let o3 = u32x4_trunc_sat_f32x4(f32x4_floor(f32x4_add(
+                        f32x4_add(f32x4_mul(p3, inv_v), src_v),
+                        half,
+                    )));
+                    let n_lo = u16x8_narrow_i32x4(o0, o1);
+                    let n_hi = u16x8_narrow_i32x4(o2, o3);
+                    v128_store(ptr, u8x16_narrow_i16x8(n_lo, n_hi));
+                }
+                i += 16;
+            }
+            vec_len
+        }
+        MODE_ERASE => {
+            let inv_v = f32x4_splat(inv_f);
+            let half = f32x4_splat(0.5);
+            let mut i = 0;
+            while i < vec_len {
+                unsafe {
+                    let ptr = slice.as_mut_ptr().add(i) as *mut v128;
+                    let v = v128_load(ptr);
+                    let lo16 = u16x8_extend_low_u8x16(v);
+                    let hi16 = u16x8_extend_high_u8x16(v);
+                    let p0 = f32x4_convert_u32x4(u32x4_extend_low_u16x8(lo16));
+                    let p1 = f32x4_convert_u32x4(u32x4_extend_high_u16x8(lo16));
+                    let p2 = f32x4_convert_u32x4(u32x4_extend_low_u16x8(hi16));
+                    let p3 = f32x4_convert_u32x4(u32x4_extend_high_u16x8(hi16));
+                    let o0 = u32x4_trunc_sat_f32x4(f32x4_floor(f32x4_add(f32x4_mul(p0, inv_v), half)));
+                    let o1 = u32x4_trunc_sat_f32x4(f32x4_floor(f32x4_add(f32x4_mul(p1, inv_v), half)));
+                    let o2 = u32x4_trunc_sat_f32x4(f32x4_floor(f32x4_add(f32x4_mul(p2, inv_v), half)));
+                    let o3 = u32x4_trunc_sat_f32x4(f32x4_floor(f32x4_add(f32x4_mul(p3, inv_v), half)));
+                    let n_lo = u16x8_narrow_i32x4(o0, o1);
+                    let n_hi = u16x8_narrow_i32x4(o2, o3);
+                    v128_store(ptr, u8x16_narrow_i16x8(n_lo, n_hi));
+                }
+                i += 16;
+            }
+            vec_len
+        }
+        MODE_MAX_ALPHA => {
+            let solid_px = u8x16(
+                solid_r_u8, solid_g_u8, solid_b_u8, solid_a_u8,
+                solid_r_u8, solid_g_u8, solid_b_u8, solid_a_u8,
+                solid_r_u8, solid_g_u8, solid_b_u8, solid_a_u8,
+                solid_r_u8, solid_g_u8, solid_b_u8, solid_a_u8,
+            );
+            let solid_a_v = u8x16_splat(solid_a_u8);
+            let mut i = 0;
+            while i < vec_len {
+                unsafe {
+                    let ptr = slice.as_mut_ptr().add(i) as *mut v128;
+                    let dst = v128_load(ptr);
+                    let dst_a = u8x16_shuffle::<3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15>(dst, dst);
+                    let mask = u8x16_gt(solid_a_v, dst_a);
+                    v128_store(ptr, v128_bitselect(solid_px, dst, mask));
+                }
+                i += 16;
+            }
+            vec_len
+        }
+        _ => 0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blend_solid_span_scalar(
+    slice: &mut [u8],
+    mode: u32,
+    solid_inv: f64,
+    coverage_alpha: f64,
+    dab_r: f64,
+    dab_g: f64,
+    dab_b: f64,
+    solid_r_255: f64,
+    solid_g_255: f64,
+    solid_b_255: f64,
+    solid_a_255: f64,
+    solid_r_u8: u8,
+    solid_g_u8: u8,
+    solid_b_u8: u8,
+    solid_a_u8: u8,
+    inv_255: f64,
+) {
+    match mode {
+        MODE_SOURCE_OVER => {
+            for px in slice.as_chunks_mut::<4>().0 {
+                px[0] = clamp_u8(solid_r_255 + px[0] as f64 * solid_inv);
+                px[1] = clamp_u8(solid_g_255 + px[1] as f64 * solid_inv);
+                px[2] = clamp_u8(solid_b_255 + px[2] as f64 * solid_inv);
+                px[3] = clamp_u8(solid_a_255 + px[3] as f64 * solid_inv);
+            }
+        }
+        MODE_ERASE => {
+            for px in slice.as_chunks_mut::<4>().0 {
+                px[0] = clamp_u8(px[0] as f64 * solid_inv);
+                px[1] = clamp_u8(px[1] as f64 * solid_inv);
+                px[2] = clamp_u8(px[2] as f64 * solid_inv);
+                px[3] = clamp_u8(px[3] as f64 * solid_inv);
+            }
+        }
+        MODE_LOCK_ALPHA => {
+            for px in slice.as_chunks_mut::<4>().0 {
+                let dst_alpha = px[3] as f64;
+                if dst_alpha <= 0.0 {
+                    continue;
+                }
+                let keep = coverage_alpha * dst_alpha;
+                px[0] = clamp_u8(px[0] as f64 * solid_inv + dab_r * keep);
+                px[1] = clamp_u8(px[1] as f64 * solid_inv + dab_g * keep);
+                px[2] = clamp_u8(px[2] as f64 * solid_inv + dab_b * keep);
+            }
+        }
+        MODE_MAX_ALPHA => {
+            for px in slice.as_chunks_mut::<4>().0 {
+                if coverage_alpha <= px[3] as f64 * inv_255 {
+                    continue;
+                }
+                px[0] = solid_r_u8;
+                px[1] = solid_g_u8;
+                px[2] = solid_b_u8;
+                px[3] = solid_a_u8;
+            }
+        }
+        _ => {}
+    }
+}
+
+#[inline(always)]
+fn clamp_u8(value: f64) -> u8 {
+    clamp_range(value, 0.0, 255.0).add_half_floor_u8()
+}
+
+trait FastRoundU8 {
+    fn add_half_floor_u8(self) -> u8;
+}
+
+impl FastRoundU8 for f64 {
+    #[inline(always)]
+    fn add_half_floor_u8(self) -> u8 {
+        (self + 0.5).floor() as u8
     }
 }
 
@@ -555,12 +1069,108 @@ pub fn sample_region_rgba8(
         let scaled_cos = cos * inv_radius;
         let scaled_sin = sin * inv_radius;
         let inv_255 = 1.0 / 255.0;
+        let is_unrotated = scaled_sin == 0.0;
 
         for row in 0..height {
             let dy = (params.origin_y + row as i32) as f64 + 0.5 - params.dab_y;
             let neg_dy_sin = -dy * scaled_sin;
             let dy_cos = dy * scaled_cos;
             let row_offset = row * width * 4;
+
+            if is_unrotated {
+                let ny = dy_cos * inv_roundness;
+                let rem_outer = outer_sq - ny * ny;
+                if rem_outer <= 0.0 {
+                    continue;
+                }
+                let max_dx = rem_outer.sqrt() * radius;
+                let start_col = (0_i32)
+                    .max((params.dab_x - max_dx).floor() as i32 - params.origin_x)
+                    as usize;
+                let end_col = (width as i32)
+                    .min((params.dab_x + max_dx).ceil() as i32 - params.origin_x)
+                    as usize;
+                if end_col <= start_col {
+                    continue;
+                }
+
+                let rem_inner = inner_sq - ny * ny;
+                let (in_lo, in_hi) = if rem_inner > 0.0 {
+                    let max_dx_in = (rem_inner.sqrt() * radius - 1e-6).max(0.0);
+                    let lo = (start_col as i32)
+                        .max((params.dab_x - 0.5 - max_dx_in).ceil() as i32 - params.origin_x)
+                        as usize;
+                    let hi = (end_col as i32).min(
+                        (params.dab_x - 0.5 + max_dx_in).floor() as i32 + 1 - params.origin_x,
+                    ) as usize;
+                    if hi > lo {
+                        (lo, hi)
+                    } else {
+                        (start_col, start_col)
+                    }
+                } else {
+                    (start_col, start_col)
+                };
+
+                for col in start_col..in_lo {
+                    let dx = (params.origin_x + col as i32) as f64 + 0.5 - params.dab_x;
+                    let nx = dx * scaled_cos;
+                    let dist_sq = nx * nx + ny * ny;
+                    if dist_sq >= outer_sq {
+                        continue;
+                    }
+                    let weight = if dist_sq <= inner_sq {
+                        1.0
+                    } else {
+                        ((outer - dist_sq.sqrt()) * inv_span).clamp(0.0, 1.0)
+                    };
+                    let off = row_offset + col * 4;
+                    let alpha = buf[off + 3] as f64 * inv_255;
+                    weight_sum += weight;
+                    alpha_sum += alpha * weight;
+                    if alpha <= 0.0 {
+                        continue;
+                    }
+                    r_sum += (buf[off] as f64 * inv_255) * weight;
+                    g_sum += (buf[off + 1] as f64 * inv_255) * weight;
+                    b_sum += (buf[off + 2] as f64 * inv_255) * weight;
+                }
+
+                if in_hi > in_lo {
+                    let slice = &buf[row_offset + in_lo * 4..row_offset + in_hi * 4];
+                    let [sr, sg, sb, sa] = sum_rgba_interior(slice);
+                    weight_sum += (in_hi - in_lo) as f64;
+                    r_sum += sr as f64 * inv_255;
+                    g_sum += sg as f64 * inv_255;
+                    b_sum += sb as f64 * inv_255;
+                    alpha_sum += sa as f64 * inv_255;
+                }
+
+                for col in in_hi..end_col {
+                    let dx = (params.origin_x + col as i32) as f64 + 0.5 - params.dab_x;
+                    let nx = dx * scaled_cos;
+                    let dist_sq = nx * nx + ny * ny;
+                    if dist_sq >= outer_sq {
+                        continue;
+                    }
+                    let weight = if dist_sq <= inner_sq {
+                        1.0
+                    } else {
+                        ((outer - dist_sq.sqrt()) * inv_span).clamp(0.0, 1.0)
+                    };
+                    let off = row_offset + col * 4;
+                    let alpha = buf[off + 3] as f64 * inv_255;
+                    weight_sum += weight;
+                    alpha_sum += alpha * weight;
+                    if alpha <= 0.0 {
+                        continue;
+                    }
+                    r_sum += (buf[off] as f64 * inv_255) * weight;
+                    g_sum += (buf[off + 1] as f64 * inv_255) * weight;
+                    b_sum += (buf[off + 2] as f64 * inv_255) * weight;
+                }
+                continue;
+            }
 
             for col in 0..width {
                 let dx = (params.origin_x + col as i32) as f64 + 0.5 - params.dab_x;
@@ -969,6 +1579,61 @@ fn clamp01(value: f64) -> f64 {
 }
 
 #[inline]
+fn sum_rgba_interior(slice: &[u8]) -> [u32; 4] {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        let vec_len = slice.len() & !15;
+        let mut acc = u32x4_splat(0);
+        let zero = u8x16_splat(0);
+        let mut i = 0;
+        while i < vec_len {
+            unsafe {
+                let v_raw = v128_load(slice.as_ptr().add(i) as *const v128);
+                let a_splat = u8x16_shuffle::<3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15>(v_raw, v_raw);
+                let v = v128_and(v_raw, u8x16_gt(a_splat, zero));
+                let lo = u16x8_extend_low_u8x16(v);
+                let hi = u16x8_extend_high_u8x16(v);
+                let pair = u16x8_add(lo, hi);
+                acc = u32x4_add(acc, u32x4_extend_low_u16x8(pair));
+                acc = u32x4_add(acc, u32x4_extend_high_u16x8(pair));
+            }
+            i += 16;
+        }
+        let mut sr = u32x4_extract_lane::<0>(acc);
+        let mut sg = u32x4_extract_lane::<1>(acc);
+        let mut sb = u32x4_extract_lane::<2>(acc);
+        let mut sa = u32x4_extract_lane::<3>(acc);
+        for px in slice[vec_len..].as_chunks::<4>().0 {
+            if px[3] > 0 {
+                sr += px[0] as u32;
+                sg += px[1] as u32;
+                sb += px[2] as u32;
+                sa += px[3] as u32;
+            }
+        }
+        return [sr, sg, sb, sa];
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let mut sr = 0_u32;
+        let mut sg = 0_u32;
+        let mut sb = 0_u32;
+        let mut sa = 0_u32;
+        for px in slice.as_chunks::<4>().0 {
+            if px[3] > 0 {
+                sr += px[0] as u32;
+                sg += px[1] as u32;
+                sb += px[2] as u32;
+                sa += px[3] as u32;
+            }
+        }
+        [sr, sg, sb, sa]
+    }
+}
+
+#[inline]
 fn to_byte(value: f64) -> u8 {
     // Matches JS `Math.round(Math.max(0, Math.min(1, value)) * 255)` (half toward +inf).
     (clamp01(value) * 255.0 + 0.5).floor() as u8
@@ -1132,6 +1797,72 @@ mod tests {
         ridge.dab_x = 2.5;
         let ridge_avg = sample_region_rgba8(&ridge, &buf, &[], &paper);
         assert_eq!(ridge_avg[3], 1.0, "ridge pixel must sample alpha 1");
+    }
+
+    #[test]
+    fn batch_rasterization_matches_sequential_single_dabs() {
+        let mut seq_buf = vec![0u8; 64 * 64 * 4];
+        let mut batch_buf = vec![0u8; 64 * 64 * 4];
+        let dabs = [
+            WasmDabParams {
+                dab_x: 18.25,
+                dab_y: 22.5,
+                radius: 14.0,
+                origin_x: 3,
+                origin_y: 7,
+                width: 31,
+                height: 31,
+                coverage_alpha: 0.72,
+                dab_r: 0.9,
+                dab_g: 0.2,
+                dab_b: 0.3,
+                ..base_params(31, 31)
+            },
+            WasmDabParams {
+                dab_x: 26.75,
+                dab_y: 28.0,
+                radius: 12.0,
+                origin_x: 13,
+                origin_y: 15,
+                width: 27,
+                height: 27,
+                coverage_alpha: 0.55,
+                dab_r: 0.1,
+                dab_g: 0.6,
+                dab_b: 0.95,
+                ..base_params(27, 27)
+            },
+            WasmDabParams {
+                dab_x: 24.0,
+                dab_y: 24.0,
+                radius: 8.0,
+                origin_x: 15,
+                origin_y: 15,
+                width: 19,
+                height: 19,
+                mode_flags: MODE_ERASE,
+                coverage_alpha: 0.4,
+                ..base_params(19, 19)
+            },
+        ];
+
+        for dab in &dabs {
+            rasterize_dab_rgba8_strided(dab, &mut seq_buf, 0, 0, 64, 64, &[], &[]);
+        }
+        unsafe {
+            saier_wasm_rasterize_dab_batch_rgba8(
+                dabs.as_ptr(),
+                dabs.len() as u32,
+                batch_buf.as_mut_ptr(),
+                0,
+                0,
+                64,
+                64,
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+        }
+        assert_eq!(batch_buf, seq_buf);
     }
 
     #[test]

@@ -28,14 +28,31 @@ export interface TiledSurfaceOptions {
 export type TileVisitor = (tile: Tile | undefined, coord: TileCoord) => void
 
 const DEFAULT_TILE_SIZE = 256
+const TILE_COORD_BIAS = 0x400000
+const TILE_COORD_STRIDE = 0x800000
+
+/** Pack signed tile coordinates into an exact safe-integer Map/Set key without string allocation. */
+export function packTileKey(tileX: number, tileY: number): number {
+  return (tileY + TILE_COORD_BIAS) * TILE_COORD_STRIDE + (tileX + TILE_COORD_BIAS)
+}
+
+/** Unpack a numeric key produced by {@link packTileKey}. */
+export function unpackTileKey(key: number): TileCoord {
+  const xBiased = key % TILE_COORD_STRIDE
+  const yBiased = (key - xBiased) / TILE_COORD_STRIDE
+  return {
+    tileX: xBiased - TILE_COORD_BIAS,
+    tileY: yBiased - TILE_COORD_BIAS,
+  }
+}
 
 export class TiledSurface {
   readonly width: number
   readonly height: number
   readonly tileSize: number
 
-  private readonly tiles = new Map<string, Tile>()
-  private readonly dirtyTiles = new Set<string>()
+  private readonly tiles = new Map<number, Tile>()
+  private readonly dirtyTiles = new Set<number>()
   private dirtyRect: DirtyRect = empty()
 
   constructor(options: TiledSurfaceOptions) {
@@ -80,36 +97,53 @@ export class TiledSurface {
     if (isEmpty(normalized))
       return []
 
-    const min = this.docToTile(normalized.x, normalized.y)
-    const max = this.docToTile(
-      normalized.x + normalized.width - 1,
-      normalized.y + normalized.height - 1,
-    )
+    const minX = Math.floor(normalized.x / this.tileSize)
+    const minY = Math.floor(normalized.y / this.tileSize)
+    const maxX = Math.floor((normalized.x + normalized.width - 1) / this.tileSize)
+    const maxY = Math.floor((normalized.y + normalized.height - 1) / this.tileSize)
     const coords: TileCoord[] = []
 
-    for (let tileY = min.tileY; tileY <= max.tileY; tileY++) {
-      for (let tileX = min.tileX; tileX <= max.tileX; tileX++)
+    for (let tileY = minY; tileY <= maxY; tileY++) {
+      for (let tileX = minX; tileX <= maxX; tileX++)
         coords.push({ tileX, tileY })
     }
 
     return coords
   }
 
+  /** Zero-allocation tile coordinate iterator for a document-space rectangle. */
+  forEachTileCoordInRect(rect: DirtyRect, cb: (tileX: number, tileY: number) => void): void {
+    const normalized = this.normalizeRect(rect)
+    if (isEmpty(normalized))
+      return
+
+    const minX = Math.floor(normalized.x / this.tileSize)
+    const minY = Math.floor(normalized.y / this.tileSize)
+    const maxX = Math.floor((normalized.x + normalized.width - 1) / this.tileSize)
+    const maxY = Math.floor((normalized.y + normalized.height - 1) / this.tileSize)
+
+    for (let tileY = minY; tileY <= maxY; tileY++) {
+      for (let tileX = minX; tileX <= maxX; tileX++)
+        cb(tileX, tileY)
+    }
+  }
+
   forEachTileInRect(rect: DirtyRect, cb: TileVisitor): void {
-    for (const coord of this.tilesForRect(rect))
-      cb(this.getTile(coord.tileX, coord.tileY), coord)
+    this.forEachTileCoordInRect(rect, (tileX, tileY) => {
+      cb(this.getTile(tileX, tileY), { tileX, tileY })
+    })
   }
 
   getTile(tileX: number, tileY: number): Tile | undefined {
-    return this.tiles.get(tileKey(tileX, tileY))
+    return this.tiles.get(packTileKey(tileX, tileY))
   }
 
   hasTile(tileX: number, tileY: number): boolean {
-    return this.tiles.has(tileKey(tileX, tileY))
+    return this.tiles.has(packTileKey(tileX, tileY))
   }
 
   ensureTile(tileX: number, tileY: number): Tile {
-    const key = tileKey(tileX, tileY)
+    const key = packTileKey(tileX, tileY)
     let tile = this.tiles.get(key)
     if (!tile) {
       tile = new Tile({ tileX, tileY, tileSize: this.tileSize })
@@ -120,7 +154,7 @@ export class TiledSurface {
   }
 
   deleteTile(tileX: number, tileY: number): void {
-    this.tiles.delete(tileKey(tileX, tileY))
+    this.tiles.delete(packTileKey(tileX, tileY))
   }
 
   cloneTileData(tileX: number, tileY: number): Uint8ClampedArray {
@@ -128,7 +162,7 @@ export class TiledSurface {
     return tile ? tile.cloneData() : new Uint8ClampedArray(this.tileByteLength)
   }
 
-  writeTileData(tileX: number, tileY: number, data: Uint8ClampedArray): void {
+  writeTileData(tileX: number, tileY: number, data: Uint8ClampedArray | Uint8Array): void {
     if (data.length !== this.tileByteLength) {
       throw new Error(
         `Tile data length ${data.length} does not match tileSize ${this.tileSize}`,
@@ -141,6 +175,7 @@ export class TiledSurface {
     else {
       const tile = this.ensureTile(tileX, tileY)
       tile.ensureData().set(data)
+      tile.markNonEmpty()
     }
 
     this.markDirty(this.tileRect(tileX, tileY))
@@ -188,8 +223,8 @@ export class TiledSurface {
       )
     }
 
-    this.copyRegion(normalized, (_tile, source, target, coord) => {
-      const tile = this.ensureTile(coord.tileX, coord.tileY)
+    this.copyRegion(normalized, (_tile, source, target, tileX, tileY) => {
+      const tile = this.ensureTile(tileX, tileY)
       const tileData = tile.ensureData()
       for (let row = 0; row < source.height; row++) {
         const srcOffset = regionOffset(target.x, target.y + row, normalized.width)
@@ -197,6 +232,7 @@ export class TiledSurface {
         const widthBytes = source.width * 4
         tileData.set(data.subarray(srcOffset, srcOffset + widthBytes), dstOffset)
       }
+      tile.invalidateVisibility()
     })
 
     this.markDirty(normalized)
@@ -207,15 +243,16 @@ export class TiledSurface {
     if (isEmpty(normalized))
       return
 
-    for (const coord of this.tilesForRect(normalized))
-      this.dirtyTiles.add(tileKey(coord.tileX, coord.tileY))
+    this.forEachTileCoordInRect(normalized, (tileX, tileY) => {
+      this.dirtyTiles.add(packTileKey(tileX, tileY))
+    })
     this.dirtyRect = union(this.dirtyRect, normalized)
   }
 
   flushDirty(): TiledSurfaceDirtySnapshot {
     const snapshot = {
       rect: { ...this.dirtyRect },
-      tiles: [...this.dirtyTiles].map(parseTileKey).sort(compareTileCoords),
+      tiles: [...this.dirtyTiles].map(unpackTileKey).sort(compareTileCoords),
     }
 
     this.dirtyTiles.clear()
@@ -288,35 +325,33 @@ export class TiledSurface {
       tile: Tile | undefined,
       source: DirtyRect,
       target: DirtyRect,
-      coord: TileCoord,
+      tileX: number,
+      tileY: number,
     ) => void,
   ): void {
-    for (const coord of this.tilesForRect(rect)) {
-      const origin = this.tileToDoc(coord.tileX, coord.tileY)
-      const left = Math.max(rect.x, origin.x)
-      const top = Math.max(rect.y, origin.y)
-      const right = Math.min(rect.x + rect.width, origin.x + this.tileSize)
-      const bottom = Math.min(rect.y + rect.height, origin.y + this.tileSize)
+    this.forEachTileCoordInRect(rect, (tileX, tileY) => {
+      const originX = tileX * this.tileSize
+      const originY = tileY * this.tileSize
+      const left = Math.max(rect.x, originX)
+      const top = Math.max(rect.y, originY)
+      const right = Math.min(rect.x + rect.width, originX + this.tileSize)
+      const bottom = Math.min(rect.y + rect.height, originY + this.tileSize)
       const width = right - left
       const height = bottom - top
 
       cb(
-        this.getTile(coord.tileX, coord.tileY),
-        { x: left - origin.x, y: top - origin.y, width, height },
+        this.getTile(tileX, tileY),
+        { x: left - originX, y: top - originY, width, height },
         { x: left - rect.x, y: top - rect.y, width, height },
-        coord,
+        tileX,
+        tileY,
       )
-    }
+    })
   }
 }
 
 export function tileKey(tileX: number, tileY: number): string {
   return `${tileX},${tileY}`
-}
-
-function parseTileKey(key: string): TileCoord {
-  const [tileX, tileY] = key.split(',').map(Number)
-  return { tileX: tileX ?? 0, tileY: tileY ?? 0 }
 }
 
 function compareTileCoords(a: TileCoord, b: TileCoord): number {
@@ -348,7 +383,16 @@ function regionOffset(x: number, y: number, regionWidth: number): number {
   return (y * regionWidth + x) * 4
 }
 
-function isTransparent(data: Uint8ClampedArray): boolean {
+function isTransparent(data: Uint8ClampedArray | Uint8Array): boolean {
+  if ((data.byteOffset & 3) === 0 && (data.byteLength & 3) === 0) {
+    const u32 = new Uint32Array(data.buffer, data.byteOffset, data.byteLength >>> 2)
+    for (let i = 0; i < u32.length; i++) {
+      if ((u32[i]! & 0xFF000000) !== 0)
+        return false
+    }
+    return true
+  }
+
   for (let i = 3; i < data.length; i += 4) {
     if (data[i] !== 0)
       return false

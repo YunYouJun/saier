@@ -41,8 +41,7 @@ const docRectStyle = computed(() => {
   const width = vp.documentWidth * vp.scale
   const height = vp.documentHeight * vp.scale
   return {
-    left: `${left}px`,
-    top: `${top}px`,
+    transform: `translate3d(${left}px, ${top}px, 0)`,
     width: `${width}px`,
     height: `${height}px`,
   }
@@ -197,8 +196,11 @@ const isZh = computed(() => props.locale === 'zh')
 <style scoped>
 .site-print-checker {
   position: absolute;
+  top: 0;
+  left: 0;
   z-index: 0;
   pointer-events: none;
+  will-change: transform;
   background-color: var(--saier-color-checker-dark, #d4d4d8);
   background-image:
     linear-gradient(45deg, var(--saier-color-checker-light, #f4f4f5) 25%, transparent 25%),
@@ -215,9 +217,12 @@ const isZh = computed(() => props.locale === 'zh')
 
 .site-print-overlay {
   position: absolute;
+  top: 0;
+  left: 0;
   z-index: 4;
   overflow: visible;
   pointer-events: none;
+  will-change: transform;
 }
 
 .site-print-pill {
@@ -309,7 +314,7 @@ const isZh = computed(() => props.locale === 'zh')
 
 :global(.dark) .site-print-pill__seg.is-active,
 :global([data-saier-theme='dark']) .site-print-pill__seg.is-active {
-  background: #42444a;
+  background: var(--saier-color-surface-strong);
 }
 
 .site-print-pill__cta {

@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import type { SiteWorkspaceTab } from '~/types/activity-plugin'
 import PainterIconButton from '@saier/vue/components/PainterIconButton.vue'
+import { useScrollEdgeFade } from '@saier/vue/composables/useScrollEdgeFade'
+import { useTemplateRef } from 'vue'
 
 interface SiteWorkspaceTabsLabels {
   newCanvas: string
@@ -20,6 +22,9 @@ const emit = defineEmits<{
   switch: [tab: SiteWorkspaceTab]
 }>()
 
+const tabsRef = useTemplateRef<HTMLDivElement>('tabs')
+const canScrollRight = useScrollEdgeFade(tabsRef)
+
 function tabLabel(tab: SiteWorkspaceTab, unsavedChangesTitle: string): string {
   const base = `${tab.title}, ${tab.subtitle}`
   return tab.dirty ? `${base}, ${unsavedChangesTitle}` : base
@@ -27,7 +32,13 @@ function tabLabel(tab: SiteWorkspaceTab, unsavedChangesTitle: string): string {
 </script>
 
 <template>
-  <div class="site-workspace-tabs" :aria-label="labels.tabs" role="tablist">
+  <div
+    ref="tabs"
+    class="site-workspace-tabs"
+    :class="{ 'can-scroll-right': canScrollRight }"
+    :aria-label="labels.tabs"
+    role="tablist"
+  >
     <div
       v-for="tab in tabs"
       :key="tab.id"
@@ -97,6 +108,10 @@ function tabLabel(tab: SiteWorkspaceTab, unsavedChangesTitle: string): string {
 
 .site-workspace-tabs::-webkit-scrollbar {
   display: none;
+}
+
+.site-workspace-tabs.can-scroll-right {
+  mask-image: linear-gradient(to right, #000 calc(100% - 32px), transparent);
 }
 
 .site-workspace-tab {

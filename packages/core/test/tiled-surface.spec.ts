@@ -114,4 +114,21 @@ describe('tiledSurface', () => {
       }),
     ])
   })
+
+  it('tracks cached tile visibility across direct writes, clears, and erases', () => {
+    const surface = new TiledSurface({ width: 8, height: 8, tileSize: 4 })
+    const tile = surface.ensureTile(0, 0)
+    expect(tile.hasVisiblePixels()).toBe(false)
+
+    const buf = tile.ensureData()
+    buf[3] = 255
+    expect(tile.hasVisiblePixels()).toBe(true)
+
+    const bufAgain = tile.ensureData()
+    bufAgain[3] = 0
+    expect(tile.hasVisiblePixels()).toBe(false)
+
+    tile.clear()
+    expect(tile.hasVisiblePixels()).toBe(false)
+  })
 })

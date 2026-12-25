@@ -26,6 +26,7 @@ import {
   fromCircle,
   hashTiledSurfaceRegion,
   isEmpty,
+  isIdentityTransform,
   isSmudgeBrushEngine,
   isTickableBrushEngine,
   LEGACY_BRUSH_ENGINE_VERSION,
@@ -479,10 +480,20 @@ export class PainterStrokeRecording {
 
   private paintDabs(commit: SaierStrokeCommit, engine: BrushEngine, dabs: BrushDab[]) {
     let dirty = empty()
+    if (dabs.length === 0)
+      return dirty
     const transform = this.painter.document.getLayer(commit.layerId)?.transform
+    const hasTransform = Boolean(transform && !isIdentityTransform(transform))
     const compositeMode = commit.tool === 'eraser' ? 'erase' : commit.compositeMode
+    if (!(compositeMode === 'normal' && isSmudgeBrushEngine(engine)) && dabs.length > 1 && this.painter.surface.paintDabBatch) {
+      const localDabs = hasTransform ? dabs.map(dab => toLayerLocalDab(dab, transform)) : dabs
+      this.painter.surface.paintDabBatch(commit.layerId, localDabs, compositeMode)
+      for (const localDab of localDabs)
+        dirty = union(dirty, fromCircle(localDab.x, localDab.y, localDab.radius))
+      return dirty
+    }
     for (const dab of dabs) {
-      const localDab = toLayerLocalDab(dab, transform)
+      const localDab = hasTransform ? toLayerLocalDab(dab, transform) : dab
 
       if (compositeMode === 'normal' && isSmudgeBrushEngine(engine)) {
         const sampleRegion = this.painter.surface.sampleRegion

@@ -9,6 +9,7 @@
   --saier-space-4: 16px;
   --saier-radius-control: var(--ylf-editor-radius);
   --saier-radius-panel: var(--ylf-editor-panel-radius);
+  --saier-radius-dialog: 10px;
   --saier-font-size-caption: var(--ylf-editor-caption);
   --saier-font-size-control: var(--ylf-editor-text);
   --saier-font-weight-label: 500;
@@ -22,9 +23,17 @@
   --saier-toolbar-height: 32px;
   --saier-chrome-row-height: var(--ylf-editor-row);
   --saier-panel-max-height: min(720px, calc(100vh - 3 * var(--saier-chrome-row-height) - 2 * var(--saier-space-3)));
+  --saier-dialog-max-height: min(680px, calc(100dvh - 28px));
   --saier-slider-track-height: 3px;
   --saier-slider-thumb-size: 10px;
   --saier-focus-width: 2px;
+  --saier-z-canvas-overlay: 10;
+  --saier-z-panels: 20;
+  --saier-z-replay: 30;
+  --saier-z-sheet: 50;
+  --saier-z-dialog: 70;
+  --saier-z-popover: 80;
+  --saier-z-notice: 90;
 }
 
 @media (pointer: coarse) {

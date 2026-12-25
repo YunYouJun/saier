@@ -67,6 +67,83 @@ export class TiledStrokeAccumulator {
     })
   }
 
+  paintDabBatch(dabs: readonly BrushDab[], mode: CompositeMode, lockAlpha = false): DirtyRect {
+    if (dabs.length === 0)
+      return empty()
+    if (dabs.length === 1)
+      return this.paintDab(dabs[0]!, mode, lockAlpha)
+
+    let totalDirty = empty()
+    let runStart = 0
+    while (runStart < dabs.length) {
+      const first = dabs[runStart]!
+      const firstRect = dabDirtyBounds(first, this.surface.width, this.surface.height)
+      if (isEmpty(firstRect) || effectiveCoverageAlpha(first) <= 0) {
+        runStart += 1
+        continue
+      }
+
+      const firstEffectiveLock = lockAlpha || Boolean(first.keepOpacity)
+      const isMaxAlpha = mode === 'normal' && first.blendMode === 'max-alpha'
+      let runEnd = runStart + 1
+      while (runEnd < dabs.length) {
+        const next = dabs[runEnd]!
+        const nextRect = dabDirtyBounds(next, this.surface.width, this.surface.height)
+        if (isEmpty(nextRect) || effectiveCoverageAlpha(next) <= 0)
+          break
+        const nextEffectiveLock = lockAlpha || Boolean(next.keepOpacity)
+        const nextIsMaxAlpha = mode === 'normal' && next.blendMode === 'max-alpha'
+        if (nextIsMaxAlpha !== isMaxAlpha || nextEffectiveLock !== firstEffectiveLock)
+          break
+        runEnd += 1
+      }
+
+      const run = runStart === 0 && runEnd === dabs.length ? dabs : dabs.slice(runStart, runEnd)
+      if (!isMaxAlpha) {
+        this.flush()
+        const dirty = this.rasterizeRun(this.surface, run, mode, { lockAlpha: firstEffectiveLock })
+        totalDirty = union(totalDirty, dirty)
+      }
+      else {
+        if (this.maxAlphaSurface && this.maxAlphaLockAlpha !== firstEffectiveLock)
+          this.flush()
+        if (!this.maxAlphaSurface) {
+          this.maxAlphaLockAlpha = firstEffectiveLock
+          this.maxAlphaSurface = new TiledSurface({
+            width: this.surface.width,
+            height: this.surface.height,
+            tileSize: this.surface.tileSize,
+          })
+        }
+        const dirty = this.rasterizeRun(this.maxAlphaSurface, run, 'normal', {
+          lockAlpha: false,
+          ignoreDabKeepOpacity: true,
+        })
+        totalDirty = union(totalDirty, dirty)
+      }
+
+      runStart = runEnd
+    }
+
+    return totalDirty
+  }
+
+  private rasterizeRun(
+    surface: TiledSurface,
+    run: readonly BrushDab[],
+    mode: CompositeMode,
+    options: { lockAlpha: boolean, ignoreDabKeepOpacity?: boolean },
+  ): DirtyRect {
+    if (run.length === 1)
+      return this.kernel.rasterizeDab(surface, run[0]!, mode, options)
+    if (this.kernel.rasterizeDabBatch)
+      return this.kernel.rasterizeDabBatch(surface, run, mode, options)
+    let dirty = empty()
+    for (const dab of run)
+      dirty = union(dirty, this.kernel.rasterizeDab(surface, dab, mode, options))
+    return dirty
+  }
+
   flush(): void {
     if (!this.maxAlphaSurface)
       return

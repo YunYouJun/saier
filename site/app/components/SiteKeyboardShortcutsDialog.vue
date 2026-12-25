@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import type { SiteKeyboardShortcutRow } from '~/types/painter-app'
+import PainterButton from '@saier/vue/components/PainterButton.vue'
+import PainterDialog from '@saier/vue/components/PainterDialog.vue'
 import { computed, shallowRef, watch } from 'vue'
 
 interface SiteKeyboardShortcutsDialogLabels {
@@ -49,128 +51,64 @@ watch(
 </script>
 
 <template>
-  <div
-    v-if="open"
-    class="site-shortcuts"
-    role="dialog"
-    aria-modal="true"
-    :aria-label="labels.title"
-    @keydown.esc.stop="emit('close')"
+  <PainterDialog
+    :open="open"
+    :title="labels.title"
+    :close-label="labels.close"
+    size="lg"
+    :close-on-backdrop="false"
+    body-class="site-shortcuts__body"
+    @close="emit('close')"
   >
-    <section class="site-shortcuts__panel">
-      <header class="site-shortcuts__header">
-        <h2 class="site-shortcuts__title">
-          {{ labels.title }}
-        </h2>
-        <button type="button" class="site-shortcuts__icon" :title="labels.close" @click="emit('close')">
-          <span class="i-ph-x" />
-        </button>
-      </header>
+    <div class="site-shortcuts__toolbar">
+      <label class="site-shortcuts__search">
+        <span class="site-shortcuts__search-label">{{ labels.search }}</span>
+        <span class="site-shortcuts__search-box">
+          <span class="i-ph-magnifying-glass" />
+          <input
+            v-model="query"
+            class="site-shortcuts__input"
+            type="search"
+            :placeholder="labels.searchPlaceholder"
+            autocomplete="off"
+          >
+        </span>
+      </label>
+      <PainterButton icon="i-ph-arrow-counter-clockwise" @click="emit('resetDefaults')">
+        {{ labels.resetDefaults }}
+      </PainterButton>
+    </div>
 
-      <div class="site-shortcuts__toolbar">
-        <label class="site-shortcuts__search">
-          <span class="site-shortcuts__search-label">{{ labels.search }}</span>
-          <span class="site-shortcuts__search-box">
-            <span class="i-ph-magnifying-glass" />
-            <input
-              v-model="query"
-              class="site-shortcuts__input"
-              type="search"
-              :placeholder="labels.searchPlaceholder"
-              autocomplete="off"
-            >
-          </span>
-        </label>
-        <button type="button" class="site-shortcuts__button" @click="emit('resetDefaults')">
-          <span class="i-ph-arrow-counter-clockwise" />
-          <span>{{ labels.resetDefaults }}</span>
-        </button>
+    <div class="site-shortcuts__table" role="table">
+      <div class="site-shortcuts__row site-shortcuts__row--head" role="row">
+        <span role="columnheader">{{ labels.category }}</span>
+        <span role="columnheader">{{ labels.command }}</span>
+        <span role="columnheader">{{ labels.shortcut }}</span>
       </div>
-
-      <div class="site-shortcuts__table" role="table">
-        <div class="site-shortcuts__row site-shortcuts__row--head" role="row">
-          <span role="columnheader">{{ labels.category }}</span>
-          <span role="columnheader">{{ labels.command }}</span>
-          <span role="columnheader">{{ labels.shortcut }}</span>
-        </div>
-        <div v-if="visibleRows.length === 0" class="site-shortcuts__empty">
-          {{ labels.noResults }}
-        </div>
-        <div
-          v-for="row in visibleRows"
-          :key="row.id"
-          class="site-shortcuts__row"
-          role="row"
-        >
-          <span class="site-shortcuts__category" role="cell">{{ row.categoryLabel }}</span>
-          <span class="site-shortcuts__command" role="cell">{{ row.label }}</span>
-          <kbd class="site-shortcuts__key" role="cell">{{ row.shortcutLabel }}</kbd>
-        </div>
+      <div v-if="visibleRows.length === 0" class="site-shortcuts__empty">
+        {{ labels.noResults }}
       </div>
-    </section>
-  </div>
+      <div
+        v-for="row in visibleRows"
+        :key="row.id"
+        class="site-shortcuts__row"
+        role="row"
+      >
+        <span class="site-shortcuts__category" role="cell">{{ row.categoryLabel }}</span>
+        <span class="site-shortcuts__command" role="cell">{{ row.label }}</span>
+        <kbd class="site-shortcuts__key" role="cell">{{ row.shortcutLabel }}</kbd>
+      </div>
+    </div>
+  </PainterDialog>
 </template>
 
 <style scoped>
-.site-shortcuts {
-  box-sizing: border-box;
-  position: absolute;
-  z-index: 45;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  overflow: auto;
-  padding: 14px;
-  background: var(--saier-color-scrim);
-}
-
-.site-shortcuts__panel {
-  box-sizing: border-box;
+:deep(.site-shortcuts__body) {
   display: flex;
   flex-direction: column;
-  width: min(720px, calc(100vw - 28px));
-  max-height: min(720px, calc(100vh - 28px));
   min-height: 0;
   overflow: hidden;
-  border: 1px solid var(--saier-color-border);
-  border-radius: 8px;
-  background: var(--saier-color-panel-raised);
-  box-shadow: var(--saier-shadow-dialog);
-  color: var(--saier-color-text);
   padding: 12px;
-}
-
-.site-shortcuts__header,
-.site-shortcuts__toolbar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.site-shortcuts__header {
-  justify-content: space-between;
-  margin-bottom: 12px;
-}
-
-.site-shortcuts__title {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 700;
-}
-
-.site-shortcuts__icon,
-.site-shortcuts__button {
-  border: 1px solid var(--saier-color-border);
-  border-radius: 6px;
-  background: var(--saier-color-surface);
-  color: var(--saier-color-text);
-}
-
-.site-shortcuts__icon {
-  display: grid;
-  width: 28px;
-  height: 28px;
-  place-items: center;
 }
 
 .site-shortcuts__toolbar {

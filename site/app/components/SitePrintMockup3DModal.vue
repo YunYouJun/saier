@@ -669,7 +669,7 @@ onBeforeUnmount(() => {
 .site-mockup-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 90;
+  z-index: var(--saier-z-dialog, 70);
   display: grid;
   place-items: center;
   padding: 20px;

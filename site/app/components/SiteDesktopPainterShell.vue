@@ -1,22 +1,19 @@
 <script setup lang="ts">
 import type { SiteDesktopPainterPanelGroup } from '~/composables/useDesktopPainterPanels'
-import type { SiteLocale } from '~/composables/useSiteI18n'
 import type { SitePainterPanelId } from '~/types/painter-app'
-import type { SitePainterPanelItem, SitePainterShellEmits, SitePainterShellProps } from '~/types/painter-shell'
+import type { SitePainterShellEmits, SitePainterShellProps } from '~/types/painter-shell'
 import PainterIconButton from '@saier/vue/components/PainterIconButton.vue'
 import PainterPanelHeader from '@saier/vue/components/PainterPanelHeader.vue'
+import { computed } from 'vue'
 import { useDesktopPainterPanels } from '~/composables/useDesktopPainterPanels'
+import { CORE_PAINTER_PANEL_ITEMS } from '~/constants/painterShell'
+import SiteExportPreviewCard from './SiteExportPreviewCard.vue'
+import SiteLocaleMenu from './SiteLocaleMenu.vue'
 
 const props = defineProps<SitePainterShellProps>()
 const emit = defineEmits<SitePainterShellEmits>()
 
-const PANEL_ITEMS: SitePainterPanelItem[] = [
-  { id: 'options', icon: 'i-ph-sliders-horizontal' },
-  { id: 'controls', icon: 'i-ph-palette' },
-  { id: 'layers', icon: 'i-ph-stack' },
-  { id: 'navigator', icon: 'i-ph-map-trifold' },
-  { id: 'diagnostics', icon: 'i-ph-activity' },
-]
+const allPanels = computed(() => [...CORE_PAINTER_PANEL_ITEMS, ...(props.extensionPanels ?? [])])
 
 const {
   activatePanel,
@@ -34,7 +31,7 @@ const {
   workspaceRef,
 } = useDesktopPainterPanels({
   availablePanels: () => props.availablePanels,
-  panelItems: () => [...PANEL_ITEMS, ...(props.extensionPanels ?? [])],
+  panelItems: () => allPanels.value,
   panelVisibility: () => props.panelVisibility,
   setPanelVisible: (panelId, visible) => emit('setPanelVisible', panelId, visible),
 })
@@ -49,12 +46,6 @@ function panelPaneId(groupId: string, panelId: SitePainterPanelId): string {
 
 function panelTabId(groupId: string, panelId: SitePainterPanelId): string {
   return `site-painter-panel-tab-${groupId}-${panelId}`
-}
-
-function selectLocale(event: MouseEvent, locale: SiteLocale): void {
-  emit('setLocale', locale)
-  const details = (event.currentTarget as HTMLElement).closest('details')
-  details?.removeAttribute('open')
 }
 </script>
 
@@ -88,28 +79,13 @@ function selectLocale(event: MouseEvent, locale: SiteLocale): void {
           <div class="site-painter__theme">
             <slot name="theme" />
           </div>
-          <details class="site-painter__locale-menu">
-            <summary class="site-painter__locale" :aria-label="languageLabel">
-              <span class="site-painter__locale-label">{{ languageLabel }}</span>
-              <strong>{{ currentLocaleLabel }}</strong>
-              <span class="i-ph-caret-down" aria-hidden="true" />
-            </summary>
-            <div class="site-painter__locale-options" role="menu">
-              <button
-                v-for="option in localeOptions"
-                :key="option.code"
-                type="button"
-                class="site-painter__locale-option"
-                :class="{ 'is-active': option.code === locale }"
-                :aria-checked="option.code === locale"
-                role="menuitemradio"
-                @click="selectLocale($event, option.code)"
-              >
-                <span class="site-painter__locale-check i-ph-check" aria-hidden="true" />
-                <span>{{ option.label }}</span>
-              </button>
-            </div>
-          </details>
+          <SiteLocaleMenu
+            :current-locale-label="currentLocaleLabel"
+            :language-label="languageLabel"
+            :locale="locale"
+            :locale-options="localeOptions"
+            @set-locale="emit('setLocale', $event)"
+          />
         </div>
       </div>
 
@@ -196,68 +172,18 @@ function selectLocale(event: MouseEvent, locale: SiteLocale): void {
           </PainterPanelHeader>
 
           <div v-show="!group.collapsed" class="site-painter-panel__body">
-            <template v-for="panel in extensionPanels" :key="panel.id">
+            <template v-for="panel in allPanels" :key="panel.id">
               <div
-                v-if="isPanelInGroup(group, panel.id)" v-show="group.activePanelId === panel.id"
-                :id="panelPaneId(group.id, panel.id)" class="site-painter-panel__pane" role="tabpanel" :aria-labelledby="panelTabId(group.id, panel.id)"
+                v-if="isPanelInGroup(group, panel.id)"
+                v-show="group.activePanelId === panel.id"
+                :id="panelPaneId(group.id, panel.id)"
+                class="site-painter-panel__pane"
+                role="tabpanel"
+                :aria-labelledby="panelTabId(group.id, panel.id)"
               >
                 <slot :name="panel.id" />
               </div>
             </template>
-            <div
-              v-if="isPanelInGroup(group, 'options')"
-              v-show="group.activePanelId === 'options'"
-              :id="panelPaneId(group.id, 'options')"
-              class="site-painter-panel__pane"
-              role="tabpanel"
-              :aria-labelledby="panelTabId(group.id, 'options')"
-            >
-              <slot name="options" />
-            </div>
-
-            <div
-              v-if="isPanelInGroup(group, 'controls')"
-              v-show="group.activePanelId === 'controls'"
-              :id="panelPaneId(group.id, 'controls')"
-              class="site-painter-panel__pane"
-              role="tabpanel"
-              :aria-labelledby="panelTabId(group.id, 'controls')"
-            >
-              <slot name="controls" />
-            </div>
-
-            <div
-              v-if="isPanelInGroup(group, 'layers')"
-              v-show="group.activePanelId === 'layers'"
-              :id="panelPaneId(group.id, 'layers')"
-              class="site-painter-panel__pane"
-              role="tabpanel"
-              :aria-labelledby="panelTabId(group.id, 'layers')"
-            >
-              <slot name="layers" />
-            </div>
-
-            <div
-              v-if="isPanelInGroup(group, 'navigator')"
-              v-show="group.activePanelId === 'navigator'"
-              :id="panelPaneId(group.id, 'navigator')"
-              class="site-painter-panel__pane"
-              role="tabpanel"
-              :aria-labelledby="panelTabId(group.id, 'navigator')"
-            >
-              <slot name="navigator" />
-            </div>
-
-            <div
-              v-if="isPanelInGroup(group, 'diagnostics')"
-              v-show="group.activePanelId === 'diagnostics'"
-              :id="panelPaneId(group.id, 'diagnostics')"
-              class="site-painter-panel__pane"
-              role="tabpanel"
-              :aria-labelledby="panelTabId(group.id, 'diagnostics')"
-            >
-              <slot name="diagnostics" />
-            </div>
           </div>
         </section>
       </div>
@@ -266,14 +192,13 @@ function selectLocale(event: MouseEvent, locale: SiteLocale): void {
         {{ loadingLabel }}
       </div>
 
-      <aside v-if="exportPreview" class="site-painter__preview">
-        <PainterPanelHeader :title="exportPreviewLabel">
-          <template #actions>
-            <PainterIconButton size="sm" :title="closePreviewLabel" icon="i-ph-x" @click="emit('closePreview')" />
-          </template>
-        </PainterPanelHeader>
-        <img class="site-painter__preview-image" :src="exportPreview" :alt="exportPreviewLabel">
-      </aside>
+      <SiteExportPreviewCard
+        v-if="exportPreview"
+        :close-label="closePreviewLabel"
+        :label="exportPreviewLabel"
+        :src="exportPreview"
+        @close="emit('closePreview')"
+      />
     </main>
   </div>
 </template>
@@ -421,89 +346,6 @@ function selectLocale(event: MouseEvent, locale: SiteLocale): void {
   white-space: nowrap;
 }
 
-.site-painter__locale-menu {
-  position: relative;
-  flex: 0 0 auto;
-}
-
-.site-painter__locale {
-  display: inline-flex;
-  height: var(--saier-control-size);
-  align-items: center;
-  gap: 8px;
-  border: 1px solid var(--saier-color-border);
-  border-radius: var(--saier-radius-control);
-  background: transparent;
-  color: var(--saier-color-text);
-  cursor: pointer;
-  font-size: 12px;
-  list-style: none;
-  padding-inline: 12px;
-}
-
-.site-painter__locale::-webkit-details-marker {
-  display: none;
-}
-
-.site-painter__locale-menu[open] .site-painter__locale {
-  border-color: var(--saier-color-accent-border);
-  background: var(--saier-color-surface-hover);
-}
-
-.site-painter__locale:focus-visible,
-.site-painter__locale-option:focus-visible {
-  outline: 2px solid var(--saier-color-focus);
-  outline-offset: 1px;
-}
-
-.site-painter__locale strong {
-  font-weight: 650;
-}
-
-.site-painter__locale-options {
-  position: absolute;
-  z-index: 80;
-  top: calc(100% + 6px);
-  right: 0;
-  display: grid;
-  min-width: 136px;
-  gap: 2px;
-  border: 1px solid var(--saier-color-border);
-  border-radius: var(--saier-radius-panel);
-  background: var(--saier-color-panel-raised);
-  box-shadow: var(--saier-shadow-panel);
-  padding: 4px;
-}
-
-.site-painter__locale-option {
-  display: grid;
-  height: 30px;
-  grid-template-columns: 18px minmax(0, 1fr);
-  align-items: center;
-  gap: 6px;
-  border: 0;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--saier-color-text-muted);
-  font-size: 12px;
-  padding: 0 8px;
-  text-align: left;
-}
-
-.site-painter__locale-option:hover,
-.site-painter__locale-option.is-active {
-  background: var(--saier-color-surface-hover);
-  color: var(--saier-color-text);
-}
-
-.site-painter__locale-check {
-  visibility: hidden;
-}
-
-.site-painter__locale-option.is-active .site-painter__locale-check {
-  visibility: visible;
-}
-
 .site-painter__workspace {
   position: relative;
   min-width: 0;
@@ -524,13 +366,13 @@ function selectLocale(event: MouseEvent, locale: SiteLocale): void {
 
 .site-painter__canvas-host :slotted(.site-stroke-replay-canvas) {
   position: absolute;
-  z-index: 30;
+  z-index: var(--saier-z-replay, 30);
   inset: 0;
 }
 
 .site-painter__panel-stage {
   position: absolute;
-  z-index: 20;
+  z-index: var(--saier-z-panels, 20);
   inset: 0;
   pointer-events: none;
 }
@@ -661,17 +503,9 @@ function selectLocale(event: MouseEvent, locale: SiteLocale): void {
   box-shadow: none;
 }
 
-.site-painter__preview,
 .site-painter__loading {
   position: absolute;
-  z-index: 10;
-}
-
-.site-painter__loading:empty {
-  display: none;
-}
-
-.site-painter__loading {
+  z-index: var(--saier-z-canvas-overlay, 10);
   top: 50%;
   left: 50%;
   color: var(--saier-color-text-muted);
@@ -679,21 +513,8 @@ function selectLocale(event: MouseEvent, locale: SiteLocale): void {
   transform: translate(-50%, -50%);
 }
 
-.site-painter__preview {
-  right: 12px;
-  bottom: 12px;
-  width: min(280px, calc(100vw - 24px));
-  overflow: hidden;
-  border: 1px solid var(--saier-color-border);
-  border-radius: var(--saier-radius-panel);
-  background: var(--saier-color-panel);
-}
-
-.site-painter__preview-image {
-  display: block;
-  width: 100%;
-  max-height: 220px;
-  object-fit: contain;
+.site-painter__loading:empty {
+  display: none;
 }
 
 @media (max-width: 1080px) {
@@ -717,8 +538,7 @@ function selectLocale(event: MouseEvent, locale: SiteLocale): void {
     grid-template-rows: repeat(3, var(--saier-chrome-row-height));
   }
 
-  .site-painter__brand-copy,
-  .site-painter__locale-label {
+  .site-painter__brand-copy {
     display: none;
   }
 

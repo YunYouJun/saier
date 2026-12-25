@@ -72,6 +72,10 @@ export class PainterPointerInput {
   private usedRawUpdate = false
   private lastRawTimeStamp = -Infinity
   private lastStrokePoint: { x: number, y: number } | null = null
+  private cachedCanvasRect: DOMRect | null = null
+  private readonly invalidateCanvasRect = (): void => {
+    this.cachedCanvasRect = null
+  }
 
   constructor(options: {
     painter: Painter
@@ -109,6 +113,8 @@ export class PainterPointerInput {
     this.canvas.addEventListener('pointermove', this.handlePointerMove)
     this.canvas.addEventListener('pointerup', this.handlePointerUp)
     this.canvas.addEventListener('pointercancel', this.handlePointerCancel)
+    window.addEventListener('resize', this.invalidateCanvasRect, { passive: true })
+    window.addEventListener('scroll', this.invalidateCanvasRect, { capture: true, passive: true })
     this.listening = true
   }
 
@@ -117,12 +123,15 @@ export class PainterPointerInput {
       return
 
     this.cancelActiveStroke()
+    this.cachedCanvasRect = null
     this.canvas.style.touchAction = this.previousTouchAction
     this.canvas.removeEventListener('pointerdown', this.handlePointerDown)
     this.canvas.removeEventListener('pointerrawupdate' as keyof HTMLElementEventMap, this.handlePointerRawUpdate as EventListener)
     this.canvas.removeEventListener('pointermove', this.handlePointerMove)
     this.canvas.removeEventListener('pointerup', this.handlePointerUp)
     this.canvas.removeEventListener('pointercancel', this.handlePointerCancel)
+    window.removeEventListener('resize', this.invalidateCanvasRect)
+    window.removeEventListener('scroll', this.invalidateCanvasRect, true)
     this.listening = false
   }
 
@@ -140,6 +149,7 @@ export class PainterPointerInput {
       return
     if (this.painter.board.canPan() || this.painter.board.isPanning())
       return
+    this.cachedCanvasRect = this.canvas.getBoundingClientRect()
     this.capturePointer(event)
     this.routePointerEvent(event, 'pointerDown')
   }
@@ -178,12 +188,14 @@ export class PainterPointerInput {
     event.preventDefault()
     this.routePointerEvent(event, 'pointerUp')
     this.releasePointer(event)
+    this.cachedCanvasRect = null
   }
 
   private readonly handlePointerCancel = (event: PointerEvent): void => {
     event.preventDefault()
     this.routePointerEvent(event, 'pointerCancel')
     this.releasePointer(event)
+    this.cachedCanvasRect = null
   }
 
   private routePointerEvent(
@@ -363,7 +375,7 @@ export class PainterPointerInput {
   }
 
   private toCanvasPoint(clientX: number, clientY: number): { x: number, y: number } {
-    const rect = this.canvas.getBoundingClientRect()
+    const rect = this.cachedCanvasRect ?? this.canvas.getBoundingClientRect()
     const scaleX = rect.width > 0 ? this.painter.app.screen.width / rect.width : 1
     const scaleY = rect.height > 0 ? this.painter.app.screen.height / rect.height : 1
     return {
@@ -445,7 +457,7 @@ function toPointerEventLike(
   coalesced: PointerEvent[],
   predicted: PointerEvent[] = [],
 ): PointerEventLike {
-  return {
+  const base: PointerEventLike = {
     type: event.type,
     clientX: event.clientX,
     clientY: event.clientY,
@@ -455,13 +467,12 @@ function toPointerEventLike(
     tiltY: event.tiltY,
     twist: event.twist,
     timeStamp: event.timeStamp,
-    getCoalescedEvents: coalesced.length > 0
-      ? () => coalesced.map(item => toPointerEventLike(item, []))
-      : undefined,
-    getPredictedEvents: predicted.length > 0
-      ? () => predicted.map(item => toPointerEventLike(item, []))
-      : undefined,
   }
+  if (coalesced.length > 0)
+    base.getCoalescedEvents = () => coalesced.map(item => toPointerEventLike(item, []))
+  if (predicted.length > 0)
+    base.getPredictedEvents = () => predicted.map(item => toPointerEventLike(item, []))
+  return base
 }
 
 function clampPressure(pressure: number): number {

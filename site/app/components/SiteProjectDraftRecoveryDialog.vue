@@ -1,4 +1,8 @@
 <script setup lang="ts">
+import PainterButton from '@saier/vue/components/PainterButton.vue'
+import PainterDialog from '@saier/vue/components/PainterDialog.vue'
+import PainterIconButton from '@saier/vue/components/PainterIconButton.vue'
+
 interface SiteProjectDraftRecoveryLabels {
   close: string
   discard: string
@@ -29,14 +33,18 @@ const emit = defineEmits<{
 </script>
 
 <template>
-  <div
-    v-if="open && meta"
-    class="site-draft-recovery"
-    role="dialog"
-    aria-modal="true"
+  <PainterDialog
+    :open="Boolean(open && meta)"
     :aria-label="labels.title"
+    :close-label="labels.close"
+    :show-header="false"
+    :close-on-backdrop="false"
+    size="md"
+    panel-class="site-draft-recovery__panel"
+    body-class="site-draft-recovery__body"
+    @close="emit('discard')"
   >
-    <section class="site-draft-recovery__panel">
+    <template v-if="meta">
       <header class="site-draft-recovery__header">
         <span class="site-draft-recovery__mark" aria-hidden="true">
           <span class="i-ph-clock-counter-clockwise" />
@@ -45,9 +53,7 @@ const emit = defineEmits<{
           <h2>{{ labels.title }}</h2>
           <p>{{ labels.message }}</p>
         </div>
-        <button type="button" class="site-draft-recovery__icon" :title="labels.close" @click="emit('discard')">
-          <span class="i-ph-x" />
-        </button>
+        <PainterIconButton size="sm" :title="labels.close" icon="i-ph-x" @click="emit('discard')" />
       </header>
 
       <dl class="site-draft-recovery__meta">
@@ -64,43 +70,28 @@ const emit = defineEmits<{
           <dd>{{ meta.updatedAt }}</dd>
         </div>
       </dl>
+    </template>
 
-      <footer class="site-draft-recovery__footer">
-        <button type="button" class="site-draft-recovery__button" @click="emit('discard')">
-          {{ labels.discard }}
-        </button>
-        <button type="button" class="site-draft-recovery__button site-draft-recovery__button--primary" @click="emit('restore')">
-          {{ labels.restore }}
-        </button>
-      </footer>
-    </section>
-  </div>
+    <template #footer>
+      <PainterButton @click="emit('discard')">
+        {{ labels.discard }}
+      </PainterButton>
+      <PainterButton variant="primary" @click="emit('restore')">
+        {{ labels.restore }}
+      </PainterButton>
+    </template>
+  </PainterDialog>
 </template>
 
 <style scoped>
-.site-draft-recovery {
-  box-sizing: border-box;
-  position: absolute;
-  z-index: 58;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  overflow: auto;
-  padding: 14px;
-  background: var(--saier-color-scrim);
+:deep(.site-draft-recovery__panel) {
+  width: min(440px, calc(100vw - 28px));
+  border-color: var(--saier-color-accent-border);
 }
 
-.site-draft-recovery__panel {
-  box-sizing: border-box;
+:deep(.site-draft-recovery__body) {
   display: grid;
-  width: min(440px, calc(100vw - 28px));
   gap: 14px;
-  border: 1px solid var(--saier-color-accent-border);
-  border-radius: 8px;
-  background: var(--saier-color-panel-raised);
-  box-shadow: var(--saier-shadow-dialog);
-  color: var(--saier-color-text);
-  padding: 14px;
 }
 
 .site-draft-recovery__header {
@@ -148,21 +139,6 @@ const emit = defineEmits<{
   line-height: 1.5;
 }
 
-.site-draft-recovery__icon,
-.site-draft-recovery__button {
-  border: 1px solid var(--saier-color-border);
-  border-radius: 6px;
-  background: var(--saier-color-surface);
-  color: var(--saier-color-text);
-}
-
-.site-draft-recovery__icon {
-  display: grid;
-  width: 28px;
-  height: 28px;
-  place-items: center;
-}
-
 .site-draft-recovery__meta {
   display: grid;
   gap: 8px;
@@ -190,38 +166,5 @@ const emit = defineEmits<{
   font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.site-draft-recovery__footer {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 10px;
-}
-
-.site-draft-recovery__button {
-  min-height: 32px;
-  padding: 0 12px;
-  font-size: 12px;
-}
-
-.site-draft-recovery__button--primary {
-  border-color: var(--saier-color-accent-border);
-  background: var(--saier-color-accent-soft);
-}
-
-.site-draft-recovery__icon:hover,
-.site-draft-recovery__button:hover {
-  background: var(--saier-color-surface-hover);
-}
-
-.site-draft-recovery__button--primary:hover {
-  background: var(--saier-color-accent-strong);
-}
-
-.site-draft-recovery__icon:focus-visible,
-.site-draft-recovery__button:focus-visible {
-  outline: 2px solid var(--saier-color-focus);
-  outline-offset: 1px;
 }
 </style>

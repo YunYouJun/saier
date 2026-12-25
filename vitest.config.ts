@@ -38,6 +38,7 @@ export default defineConfig({
           include: [
             'test/**/*.test.ts',
             'packages/**/test/**/*.spec.ts',
+            'site/app/utils/**/*.spec.ts',
           ],
           exclude: [
             '**/*.browser.spec.ts',

@@ -260,6 +260,8 @@
 
       function instrumentDabs(surface) {
         const originalPaintDab = surface.paintDab.bind(surface)
+        const originalPaintDabBatch =
+          typeof surface.paintDabBatch === 'function' ? surface.paintDabBatch.bind(surface) : null
         let dabCount = 0
         let rasterDurationMs = 0
 
@@ -271,6 +273,16 @@
           return result
         }
 
+        if (originalPaintDabBatch) {
+          surface.paintDabBatch = (layerId, dabs, mode) => {
+            dabCount += dabs.length
+            const t0 = performance.now()
+            const result = originalPaintDabBatch(layerId, dabs, mode)
+            rasterDurationMs += performance.now() - t0
+            return result
+          }
+        }
+
         return {
           get count() {
             return dabCount
@@ -280,6 +292,7 @@
           },
           restore() {
             surface.paintDab = originalPaintDab
+            if (originalPaintDabBatch) surface.paintDabBatch = originalPaintDabBatch
           },
         }
       }

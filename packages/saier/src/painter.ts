@@ -63,11 +63,13 @@ import { statement } from './statement'
 
 import { PainterStrokeRecording } from './stroke-recording'
 import { painterColorToRGBA } from './utils/color'
+import { renderTiledDocumentThumbnail, renderTiledLayerThumbnail } from './utils/thumbnail'
 import 'pixi.js/math-extras'
 
 const MEMORY_WATCH_BYTES = 256 * 1024 * 1024
 const MEMORY_HIGH_BYTES = 768 * 1024 * 1024
 const DEVICE_MEMORY_HIGH_RATIO = 0.25
+const IDLE_RENDER_DELAY_MS = 350
 
 export const PAINTER_TOOLS = [
   'brush',
@@ -334,6 +336,8 @@ export class Painter {
   private selectedTransformLayerId: string | null = null
   private activeTransformSession: ActiveTransformSession | null = null
   private documentPreview: { source: HTMLCanvasElement, sprite: Sprite } | undefined
+  private idleRenderTimer: ReturnType<typeof setTimeout> | undefined
+  private destroyed = false
 
   constructor(options: PainterOptions) {
     assertStrokeEventScope(options.strokeEventScope)
@@ -423,10 +427,12 @@ export class Painter {
     stage.on('pointerenter', () => {
       this.isPointerInStage = true
       this.syncToolInteractionState()
+      this.requestRender()
     })
     const onPointerLeave = () => {
       this.isPointerInStage = false
       this.syncToolInteractionState()
+      this.requestRender()
     }
     stage.on('pointerleave', onPointerLeave)
     stage.on('pointerupoutside', onPointerLeave)
@@ -443,6 +449,34 @@ export class Painter {
       removePointerInput()
     }
     this.useTool('brush')
+    this.requestRender()
+  }
+
+  /**
+   * Wake the Pixi ticker for active interaction/mutation and automatically
+   * pause rendering after a short idle window to avoid burning GPU when static.
+   */
+  requestRender(): void {
+    if (this.destroyed)
+      return
+    const ticker = this.app?.ticker
+    if (!ticker)
+      return
+    if (!ticker.started)
+      ticker.start()
+    if (this.idleRenderTimer !== undefined)
+      clearTimeout(this.idleRenderTimer)
+    this.idleRenderTimer = setTimeout(() => {
+      this.idleRenderTimer = undefined
+      if (this.destroyed)
+        return
+      if (this.brush?.dragging || this.eraser?.dragging || this.board?.isPanning()) {
+        this.requestRender()
+        return
+      }
+      if (this.app?.ticker?.started)
+        this.app.ticker.stop()
+    }, IDLE_RENDER_DELAY_MS)
   }
 
   onResize() {
@@ -454,6 +488,7 @@ export class Painter {
       const { width, height } = box
       this.app.renderer.resize(width, height)
       this.emitViewportChange()
+      this.requestRender()
     }
   }
 
@@ -621,6 +656,31 @@ export class Painter {
     const session = this.requireActiveSession()
     const width = Math.max(1, Math.round(session.width))
     const height = Math.max(1, Math.round(session.height))
+    const maybeTiled = session.surface as Partial<TiledSurfaceAccessBackend>
+    if (typeof maybeTiled.getSurface === 'function' && !this.documentPreview) {
+      const effective = session.document.effectiveLayers
+      const canFastPath = effective.every(layer =>
+        !layer.visible
+        || (
+          layer.blendMode === 'normal'
+          && (!layer.transform || isIdentityTransform(layer.transform))
+          && !layer.clip
+          && !layer.mask?.enabled
+        ),
+      )
+      if (canFastPath) {
+        const layers = effective
+          .filter(layer => layer.visible && layer.opacity > 0)
+          .map(layer => ({
+            surface: maybeTiled.getSurface!(layer.id),
+            opacity: layer.opacity,
+          }))
+        const result = renderTiledDocumentThumbnail(layers, width, height, maxSize)
+        if (result)
+          return result
+      }
+    }
+
     const scale = Math.min(maxSize / width, maxSize / height, 1)
     const thumbWidth = Math.max(1, Math.round(width * scale))
     const thumbHeight = Math.max(1, Math.round(height * scale))
@@ -686,6 +746,7 @@ export class Painter {
       width,
       height,
       rasterizerKernel: this.options.rasterizerKernel,
+      onFlush: () => this.requestRender(),
     })
   }
 
@@ -817,6 +878,7 @@ export class Painter {
 
   flushSurfaceUploads() {
     this.surface.flushUploads?.()
+    this.requestRender()
   }
 
   getMemorySnapshot(): PainterMemorySnapshot {
@@ -925,6 +987,25 @@ export class Painter {
   }
 
   async extractLayerThumbnail(layerId: string, size = 48): Promise<string> {
+    const session = this.requireActiveSession()
+    const maybeTiled = session.surface as Partial<TiledSurfaceAccessBackend>
+    if (typeof maybeTiled.getSurface === 'function') {
+      const layer = session.document.getLayer(layerId)
+      const isPlainLayer = !layer || (
+        (!layer.transform || isIdentityTransform(layer.transform))
+        && !layer.clip
+        && !layer.mask?.enabled
+      )
+      if (isPlainLayer) {
+        const tiledSurface = tryGetSurface(maybeTiled as TiledSurfaceAccessBackend, layerId)
+        if (tiledSurface) {
+          const result = renderTiledLayerThumbnail(tiledSurface, size)
+          if (result)
+            return result
+        }
+      }
+    }
+
     const handle = this.surface.getDisplayHandle(layerId)
     if (!(handle instanceof Sprite || handle instanceof Container))
       throw new TypeError('Unsupported layer display handle')
@@ -992,6 +1073,7 @@ export class Painter {
       this.documentPreview.sprite.height = this.document.height
       this.documentPreview.sprite.texture.source.update()
     }
+    this.requestRender()
   }
 
   /**
@@ -1425,6 +1507,7 @@ export class Painter {
 
   private emitTransformChange(): void {
     this.emitter.emit('transform:change', this.getTransformSelection())
+    this.requestRender()
   }
 
   showBoundingBox() {
@@ -1514,6 +1597,7 @@ export class Painter {
         && this.isPointerInStage
         && !panOverride
     }
+    this.requestRender()
   }
 
   useDrag() {
@@ -1572,6 +1656,8 @@ export class Painter {
     const { restore, target } = this.prepareExtractCanvas(options)
 
     try {
+      if (!app.ticker.started)
+        app.render()
       if (type === 'image')
         return await app.renderer.extract.image(target)
       else if (type === 'base64')
@@ -1694,6 +1780,11 @@ export class Painter {
   }
 
   destroy() {
+    this.destroyed = true
+    if (this.idleRenderTimer !== undefined) {
+      clearTimeout(this.idleRenderTimer)
+      this.idleRenderTimer = undefined
+    }
     this.setDocumentPreview(null)
     this.removeEventListeners()
     this.keyboard.destroy()
@@ -1835,6 +1926,7 @@ export class Painter {
     session.layersContainer.visible = true
     session.boundingBoxes.visible = true
     this.restoreViewport(session)
+    this.requestRender()
   }
 
   private destroySession(session: PainterDocumentSession): void {
@@ -2009,6 +2101,7 @@ export class Painter {
     catch {
       // The viewport can be touched during init before a document is active.
     }
+    this.requestRender()
   }
 
   private cancelActiveStroke(): void {
@@ -2060,6 +2153,7 @@ export class Painter {
 
     session.surface.reorderLayers?.(layers.map(layer => layer.id))
     this.syncDisplayMasks(layers, session)
+    this.requestRender()
   }
 
   /**

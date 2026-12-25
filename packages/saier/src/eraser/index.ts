@@ -1,7 +1,7 @@
 import type { BrushDab, BrushInputPoint } from '@saier/core'
 import type * as PIXI from 'pixi.js'
 import type { Painter } from '../painter'
-import { isEmpty, SimpleBrushEngine, Stabilizer } from '@saier/core'
+import { isEmpty, isIdentityTransform, SimpleBrushEngine, Stabilizer } from '@saier/core'
 import { Point } from 'pixi.js'
 import { toLayerLocalDab } from '../utils/transform'
 
@@ -353,9 +353,17 @@ export class PainterEraser {
   }
 
   private paintDabs(layerId: string, dabs: BrushDab[]): void {
+    if (dabs.length === 0)
+      return
     const transform = this.painter.document.getLayer(layerId)?.transform
+    const hasTransform = Boolean(transform && !isIdentityTransform(transform))
+    if (dabs.length > 1 && this.painter.surface.paintDabBatch) {
+      const localDabs = hasTransform ? dabs.map(dab => toLayerLocalDab(dab, transform)) : dabs
+      this.painter.surface.paintDabBatch(layerId, localDabs, 'erase')
+      return
+    }
     for (const dab of dabs)
-      this.painter.surface.paintDab(layerId, toLayerLocalDab(dab, transform), 'erase')
+      this.painter.surface.paintDab(layerId, hasTransform ? toLayerLocalDab(dab, transform) : dab, 'erase')
   }
 
   private normalizeDocumentPoint(point: BrushInputPoint): BrushInputPoint {

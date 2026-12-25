@@ -32,6 +32,7 @@ export {
 export { TiledStrokeAccumulator } from './TiledStrokeAccumulator'
 
 export {
+  packTileKey,
   type TileCoord,
   type TileDocOrigin,
   TiledSurface,
@@ -39,6 +40,7 @@ export {
   type TiledSurfaceOptions,
   tileKey,
   type TileVisitor,
+  unpackTileKey,
 } from './TiledSurface'
 
 export {

@@ -38,6 +38,7 @@ import {
 } from '@saier/core'
 import type { BrushMarketplaceLabels } from '../types/brush'
 import { computed, ref, shallowRef, watch } from 'vue'
+import PainterDialog from './PainterDialog.vue'
 import '../styles/tokens.css'
 
 export type { BrushMarketplaceLabels }
@@ -683,17 +684,17 @@ function entryDescription(entry: BrushMarketplaceEntry): string {
 </script>
 
 <template>
-  <div
-    v-if="open"
-    class="brush-market-backdrop"
-    role="dialog"
-    aria-modal="true"
+  <PainterDialog
+    :open="open"
     :aria-label="text.title"
-    @click.self="emit('close')"
-    @keydown.esc.stop.prevent="emit('close')"
+    :close-label="text.close"
+    :show-header="false"
+    size="xl"
+    panel-class="brush-market"
+    body-class="brush-market__dialog-body"
+    @close="emit('close')"
   >
-    <section class="brush-market">
-      <header class="brush-market__header">
+    <header class="brush-market__header">
         <div class="brush-market__title-wrap">
           <span class="i-ph-storefront" aria-hidden="true" />
           <h2 class="brush-market__title">
@@ -1013,35 +1014,23 @@ function entryDescription(entry: BrushMarketplaceEntry): string {
           </div>
         </div>
       </div>
-    </section>
-  </div>
+  </PainterDialog>
 </template>
 
 <style scoped>
-.brush-market-backdrop {
-  position: fixed;
-  z-index: 120;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  background: rgb(0 0 0 / 56%);
-  backdrop-filter: blur(4px);
-  padding: 16px;
+:deep(.brush-market) {
+  width: min(920px, calc(100vw - 28px));
+  max-height: min(720px, calc(100dvh - 28px));
+  background: var(--saier-color-panel, #18181b);
+  font-family: var(--saier-font-ui);
+  font-size: 12px;
 }
 
-.brush-market {
+:deep(.brush-market__dialog-body) {
   display: grid;
-  width: min(920px, 100%);
-  max-height: min(720px, calc(100vh - 32px));
   grid-template-rows: auto auto minmax(0, 1fr);
   overflow: hidden;
-  border: 1px solid var(--saier-color-border-strong, rgb(255 255 255 / 16%));
-  border-radius: var(--saier-radius-panel, 10px);
-  background: var(--saier-color-panel, #18181b);
-  color: var(--saier-color-text, #f4f4f5);
-  box-shadow: 0 24px 64px rgb(0 0 0 / 48%);
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-  font-size: 12px;
+  padding: 0;
 }
 
 .brush-market__header {

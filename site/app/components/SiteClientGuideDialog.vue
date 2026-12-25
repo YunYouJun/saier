@@ -1,5 +1,8 @@
 <script setup lang="ts">
-import { computed, nextTick, shallowRef, watch } from 'vue'
+import PainterButton from '@saier/vue/components/PainterButton.vue'
+import PainterDialog from '@saier/vue/components/PainterDialog.vue'
+import PainterIconButton from '@saier/vue/components/PainterIconButton.vue'
+import { computed, nextTick, shallowRef, useTemplateRef, watch } from 'vue'
 import { useAppRelease } from '~/composables/useAppRelease'
 import {
   formatAssetSize,
@@ -64,7 +67,7 @@ const emit = defineEmits<{
   close: []
 }>()
 
-const closeButton = shallowRef<HTMLButtonElement>()
+const closeButton = useTemplateRef<InstanceType<typeof PainterIconButton>>('closeButton')
 let returnFocus: HTMLElement | null = null
 
 const {
@@ -168,7 +171,7 @@ watch(
         ? document.activeElement
         : null
       await nextTick()
-      closeButton.value?.focus()
+      ;(closeButton.value?.$el as HTMLElement | undefined)?.focus()
       return
     }
 
@@ -180,37 +183,36 @@ watch(
 </script>
 
 <template>
-  <div
-    v-if="open"
-    class="site-client-guide"
-    role="dialog"
-    aria-modal="true"
+  <PainterDialog
+    :open="open"
     :aria-label="labels.title"
-    @click.self="emit('close')"
-    @keydown.esc.stop.prevent="emit('close')"
+    :close-label="labels.close"
+    :auto-focus-close="false"
+    :show-header="false"
+    overlay-class="site-client-guide"
+    panel-class="site-client-guide__panel"
+    body-class="site-client-guide__dialog-body"
+    @close="emit('close')"
   >
-    <section class="site-client-guide__panel">
-      <header class="site-client-guide__header">
-        <Logos class="site-client-guide__logo" :size="44" />
-        <div class="site-client-guide__heading">
-          <span class="site-client-guide__eyebrow">{{ labels.eyebrow }}</span>
-          <h2 class="site-client-guide__title">
-            {{ labels.title }}
-          </h2>
-        </div>
-        <button
-          ref="closeButton"
-          type="button"
-          class="site-client-guide__icon-button"
-          :aria-label="labels.close"
-          :title="labels.close"
-          @click="emit('close')"
-        >
-          <span class="i-ph-x" aria-hidden="true" />
-        </button>
-      </header>
+    <header class="site-client-guide__header">
+      <Logos class="site-client-guide__logo" :size="44" />
+      <div class="site-client-guide__heading">
+        <span class="site-client-guide__eyebrow">{{ labels.eyebrow }}</span>
+        <h2 class="site-client-guide__title">
+          {{ labels.title }}
+        </h2>
+      </div>
+      <PainterIconButton
+        ref="closeButton"
+        size="sm"
+        class="site-client-guide__icon-button"
+        :title="labels.close"
+        icon="i-ph-x"
+        @click="emit('close')"
+      />
+    </header>
 
-      <div class="site-client-guide__body">
+    <div class="site-client-guide__body">
         <p class="site-client-guide__summary">
           {{ labels.summary }}
         </p>
@@ -373,13 +375,12 @@ watch(
           </a>
         </div>
         <div class="site-client-guide__actions">
-          <button
-            type="button"
+          <PainterButton
             class="site-client-guide__secondary"
             @click="emit('close')"
           >
             {{ labels.continueWeb }}
-          </button>
+          </PainterButton>
           <a
             class="site-client-guide__primary"
             :href="primaryCtaHref"
@@ -391,22 +392,12 @@ watch(
           </a>
         </div>
       </footer>
-    </section>
-  </div>
+  </PainterDialog>
 </template>
 
 <style scoped>
 .site-client-guide {
-  --saier-guide-surface: #fffdf9;
-  box-sizing: border-box;
-  position: absolute;
-  z-index: 48;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  overflow: auto;
-  padding: var(--saier-space-4);
-  background: var(--saier-color-scrim);
+  --saier-guide-surface: var(--saier-color-field);
 }
 
 :global(.dark .site-client-guide),
@@ -414,9 +405,23 @@ watch(
   --saier-guide-surface: var(--saier-color-panel);
 }
 
-.site-client-guide__panel {
+:deep(.site-client-guide__panel) {
   box-sizing: border-box;
   position: relative;
+  display: grid;
+  width: min(720px, calc(100vw - 28px));
+  max-height: var(--saier-dialog-max-height, min(680px, calc(100dvh - 28px)));
+  background: var(--saier-guide-surface);
+}
+
+:deep(.site-client-guide__dialog-body) {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  overflow: hidden;
+  padding: 0;
+}
+
+.site-client-guide__panel {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
   width: min(680px, 100%);

@@ -65,4 +65,28 @@ describe('tile undo recorder', () => {
 
     expect(tilePatches(patch.before).map(p => [p.tileX, p.tileY])).toEqual([[0, 0]])
   })
+
+  it('round-trips paintDabBatch across multiple tiles through undo and redo', () => {
+    const surface = new TiledSurface({ width: 32, height: 32, tileSize: 8 })
+    const recorder = new TilePatchRecorder({ layerId: 'ink', surface })
+    const before = surface.readRegion({ x: 0, y: 0, width: 32, height: 32 })
+
+    recorder.beginStroke()
+    recorder.paintDabBatch([
+      dab({ x: 8, y: 8, radius: 3 }),
+      dab({ x: 10, y: 8, radius: 3, color: { r: 0, g: 0, b: 1, a: 1 } }),
+      dab({ x: 20, y: 20, radius: 2, color: { r: 0, g: 1, b: 0, a: 1 } }),
+    ], 'normal')
+    const patch = recorder.endStroke()
+    const after = surface.readRegion({ x: 0, y: 0, width: 32, height: 32 })
+
+    expect(after).not.toEqual(before)
+    expect(tilePatches(patch.before).length).toBeGreaterThanOrEqual(4)
+
+    recorder.applyPatch(patch, 'undo')
+    expect(surface.readRegion({ x: 0, y: 0, width: 32, height: 32 })).toEqual(before)
+
+    recorder.applyPatch(patch, 'redo')
+    expect(surface.readRegion({ x: 0, y: 0, width: 32, height: 32 })).toEqual(after)
+  })
 })

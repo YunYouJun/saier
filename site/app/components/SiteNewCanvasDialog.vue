@@ -14,6 +14,8 @@ import {
   resolvePrintTemplateCanvasSize,
   sanitizePrintTemplateSpec,
 } from '@saier/core'
+import PainterButton from '@saier/vue/components/PainterButton.vue'
+import PainterDialog from '@saier/vue/components/PainterDialog.vue'
 import { computed, shallowRef, watch } from 'vue'
 
 interface SiteNewCanvasDialogLabels {
@@ -291,17 +293,16 @@ function greatestCommonDivisor(a: number, b: number): number {
 </script>
 
 <template>
-  <div v-if="open" class="site-new-canvas" role="dialog" aria-modal="true" :aria-label="labels.title">
-    <form class="site-new-canvas__panel" @submit.prevent="submit">
-      <header class="site-new-canvas__header">
-        <h2 class="site-new-canvas__title">
-          {{ labels.title }}
-        </h2>
-        <button type="button" class="site-new-canvas__icon" :title="labels.cancel" @click="emit('close')">
-          <span class="i-ph-x" />
-        </button>
-      </header>
-
+  <PainterDialog
+    :open="open"
+    :title="labels.title"
+    :close-label="labels.cancel"
+    size="md"
+    :close-on-backdrop="false"
+    body-class="site-new-canvas__body"
+    @close="emit('close')"
+  >
+    <form id="site-new-canvas-form" class="site-new-canvas__panel" @submit.prevent="submit">
       <nav class="site-new-canvas__tabs" :aria-label="isZh ? '画布分类' : 'Canvas categories'">
         <button
           v-for="tab in categoryTabs"
@@ -467,56 +468,34 @@ function greatestCommonDivisor(a: number, b: number): number {
       <p v-if="!isValidSize" class="site-new-canvas__error">
         {{ labels.invalidSize }}
       </p>
-
-      <footer class="site-new-canvas__footer">
-        <button type="button" class="site-new-canvas__button" @click="emit('close')">
-          {{ labels.cancel }}
-        </button>
-        <button type="submit" class="site-new-canvas__button site-new-canvas__button--primary" :disabled="!isValidSize">
-          {{ labels.create }}
-        </button>
-      </footer>
     </form>
-  </div>
+
+    <template #footer>
+      <PainterButton @click="emit('close')">
+        {{ labels.cancel }}
+      </PainterButton>
+      <PainterButton type="submit" form="site-new-canvas-form" variant="primary" :disabled="!isValidSize">
+        {{ labels.create }}
+      </PainterButton>
+    </template>
+  </PainterDialog>
 </template>
 
 <style scoped>
-.site-new-canvas {
-  box-sizing: border-box;
-  position: absolute;
-  z-index: 40;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  overflow: auto;
-  padding: 14px;
-  background: var(--saier-color-scrim);
+:deep(.site-new-canvas__body) {
+  padding: 12px;
 }
 
 .site-new-canvas__panel {
   box-sizing: border-box;
-  width: min(460px, calc(100vw - 28px));
-  max-height: calc(100vh - 28px);
-  overflow: auto;
-  border: 1px solid var(--saier-color-border);
-  border-radius: 8px;
-  background: var(--saier-color-panel-raised);
-  box-shadow: var(--saier-shadow-dialog);
+  width: 100%;
   color: var(--saier-color-text);
-  padding: 12px;
 }
 
-.site-new-canvas__header,
-.site-new-canvas__footer,
 .site-new-canvas__size {
   display: flex;
   align-items: center;
   gap: 10px;
-}
-
-.site-new-canvas__header {
-  justify-content: space-between;
-  margin-bottom: 10px;
 }
 
 .site-new-canvas__title {

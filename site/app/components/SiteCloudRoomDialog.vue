@@ -5,6 +5,8 @@ import type {
   YunlefunCloudRoomSession,
   YunlefunCloudRoomStatus,
 } from '~/composables/useYunlefunCloudRooms'
+import PainterDialog from '@saier/vue/components/PainterDialog.vue'
+import PainterIconButton from '@saier/vue/components/PainterIconButton.vue'
 import { computed, shallowRef, watch } from 'vue'
 import SiteCloudRoomOwnerPanel from './SiteCloudRoomOwnerPanel.vue'
 
@@ -134,21 +136,28 @@ function roleLabel(role: YunlefunCloudRoomSession['role']): string {
 </script>
 
 <template>
-  <div v-if="open" class="site-cloud-room" role="dialog" aria-modal="true" :aria-label="labels.title">
-    <section class="site-cloud-room__panel">
-      <header class="site-cloud-room__header">
-        <div>
-          <h2 class="site-cloud-room__title">
-            {{ labels.title }}
-          </h2>
-          <p class="site-cloud-room__hint">
-            {{ labels.backendGated }}
-          </p>
-        </div>
-        <button type="button" class="site-cloud-room__icon" :title="labels.close" @click="emit('close')">
-          <span class="i-ph-x" />
-        </button>
-      </header>
+  <PainterDialog
+    :open="open"
+    :aria-label="labels.title"
+    :close-label="labels.close"
+    :show-header="false"
+    :close-on-backdrop="false"
+    size="lg"
+    panel-class="site-cloud-room__panel"
+    body-class="site-cloud-room__body"
+    @close="emit('close')"
+  >
+    <header class="site-cloud-room__header">
+      <div>
+        <h2 class="site-cloud-room__title">
+          {{ labels.title }}
+        </h2>
+        <p class="site-cloud-room__hint">
+          {{ labels.backendGated }}
+        </p>
+      </div>
+      <PainterIconButton size="sm" :title="labels.close" icon="i-ph-x" @click="emit('close')" />
+    </header>
 
       <p v-if="!isAuthenticated" class="site-cloud-room__notice">
         <span>{{ labels.notAuthenticated }}</span>
@@ -231,34 +240,18 @@ function roleLabel(role: YunlefunCloudRoomSession['role']): string {
           </button>
         </form>
       </div>
-    </section>
-  </div>
+  </PainterDialog>
 </template>
 
 <style scoped>
-.site-cloud-room {
-  position: fixed;
-  z-index: 120;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  background: var(--saier-color-scrim);
-  padding: 20px;
+:deep(.site-cloud-room__panel) {
+  width: min(680px, calc(100vw - 28px));
 }
 
-.site-cloud-room__panel {
+:deep(.site-cloud-room__body) {
   display: grid;
-  width: min(680px, 100%);
-  max-height: min(760px, calc(100dvh - 40px));
-  grid-template-rows: auto;
-  overflow: auto;
-  border: 1px solid var(--saier-color-border);
-  border-radius: 8px;
-  background: var(--saier-color-panel-raised);
-  box-shadow: var(--saier-shadow-dialog);
-  color: var(--saier-color-text);
-  padding: 16px;
   gap: 12px;
+  padding: 16px;
 }
 
 .site-cloud-room__header,

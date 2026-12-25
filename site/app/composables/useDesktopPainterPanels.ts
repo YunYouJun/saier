@@ -40,6 +40,9 @@ interface DragState {
   startY: number
   lastClientX: number
   lastClientY: number
+  bounds: WorkspaceBounds
+  panelWidth: number
+  panelHeight: number
 }
 
 export interface UseDesktopPainterPanelsOptions {
@@ -265,6 +268,8 @@ export function useDesktopPainterPanels(options: UseDesktopPainterPanelsOptions)
     event.preventDefault()
     bringGroupToFront(groupId)
 
+    const bounds = workspaceBounds(workspaceRef)
+    const size = panelGroupSize(groupId)
     dragging.value = {
       groupId,
       startClientX: event.clientX,
@@ -273,6 +278,9 @@ export function useDesktopPainterPanels(options: UseDesktopPainterPanelsOptions)
       startY: group.y,
       lastClientX: event.clientX,
       lastClientY: event.clientY,
+      bounds,
+      panelWidth: size.width,
+      panelHeight: size.height,
     }
 
     window.addEventListener('pointermove', handlePanelDrag)
@@ -290,7 +298,10 @@ export function useDesktopPainterPanels(options: UseDesktopPainterPanelsOptions)
 
     const nextX = state.startX + event.clientX - state.startClientX
     const nextY = state.startY + event.clientY - state.startClientY
-    movePanelGroup(state.groupId, nextX, nextY)
+    movePanelGroup(state.groupId, nextX, nextY, state.bounds, {
+      width: state.panelWidth,
+      height: state.panelHeight,
+    })
   }
 
   function finishPanelDrag(): void {
@@ -351,20 +362,41 @@ export function useDesktopPainterPanels(options: UseDesktopPainterPanelsOptions)
     void nextTick(() => clampAndRefreshPanelGroups(targetGroupId))
   }
 
-  function movePanelGroup(groupId: string, x: number, y: number): void {
-    const bounds = workspaceBounds(workspaceRef)
+  function movePanelGroup(
+    groupId: string,
+    x: number,
+    y: number,
+    cachedBounds?: WorkspaceBounds,
+    cachedSize?: { width: number, height: number },
+  ): void {
+    const bounds = cachedBounds ?? workspaceBounds(workspaceRef)
+    const size = cachedSize ?? panelGroupSize(groupId)
+    const clampedX = clamp(x, PANEL_MARGIN, Math.max(PANEL_MARGIN, bounds.width - size.width - PANEL_MARGIN))
+    const clampedY = clamp(y, PANEL_MARGIN, Math.max(PANEL_MARGIN, bounds.height - size.height - PANEL_MARGIN))
 
-    panelGroups.value = panelGroups.value.map((group) => {
+    let changed = false
+    const nextGroups = panelGroups.value.map((group) => {
       if (group.id !== groupId)
         return group
-
-      const next = clampPanelGroupPosition(groupId, x, y, bounds)
+      if (group.x === clampedX && group.y === clampedY)
+        return group
+      changed = true
+      const rightOffset = bounds.width - clampedX - size.width
+      const bottomOffset = bounds.height - clampedY - size.height
+      const anchorX: PanelAnchorX = clampedX <= rightOffset ? 'left' : 'right'
+      const anchorY: PanelAnchorY = clampedY <= bottomOffset ? 'top' : 'bottom'
       return {
         ...group,
-        ...panelAnchorStateForPosition(groupId, next.x, next.y, bounds),
-        ...next,
+        anchorX,
+        anchorY,
+        anchorOffsetX: Math.max(PANEL_MARGIN, anchorX === 'left' ? clampedX : rightOffset),
+        anchorOffsetY: Math.max(PANEL_MARGIN, anchorY === 'top' ? clampedY : bottomOffset),
+        x: clampedX,
+        y: clampedY,
       }
     })
+    if (changed)
+      panelGroups.value = nextGroups
   }
 
   function bringGroupToFront(groupId: string): void {
@@ -419,13 +451,20 @@ export function useDesktopPainterPanels(options: UseDesktopPainterPanelsOptions)
   }
 
   function clampAllPanelGroups(): void {
-    panelGroups.value = panelGroups.value.map((group) => {
-      const next = clampPanelGroupPosition(group.id, group.x, group.y)
+    const bounds = workspaceBounds(workspaceRef)
+    let changed = false
+    const nextGroups = panelGroups.value.map((group) => {
+      const next = clampPanelGroupPosition(group.id, group.x, group.y, bounds)
+      if (next.x === group.x && next.y === group.y)
+        return group
+      changed = true
       return {
         ...group,
         ...next,
       }
     })
+    if (changed)
+      panelGroups.value = nextGroups
   }
 
   function clampAndRefreshPanelGroups(groupId?: string): void {

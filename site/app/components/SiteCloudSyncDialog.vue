@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { YunlefunBrushLibraryStatus } from '~/composables/useYunlefunBrushLibrary'
 import type { YunlefunCloudFile, YunlefunCloudFileStatus, YunlefunCloudStorageQuota } from '~/composables/useYunlefunCloudFiles'
+import PainterDialog from '@saier/vue/components/PainterDialog.vue'
 import { computed, shallowRef, watch } from 'vue'
 
 interface SiteCloudSyncDialogLabels {
@@ -225,23 +226,25 @@ function formatBytes(bytes: number): string {
 </script>
 
 <template>
-  <div
-    v-if="open"
-    class="site-cloud-sync"
-    role="dialog"
-    aria-modal="true"
+  <PainterDialog
+    :open="open"
     :aria-label="labels.title"
-    @keydown.esc.stop="emit('close')"
+    :close-label="labels.close"
+    :show-header="false"
+    :close-on-backdrop="false"
+    size="lg"
+    panel-class="site-cloud-sync__panel"
+    body-class="site-cloud-sync__body"
+    @close="emit('close')"
   >
-    <section class="site-cloud-sync__panel">
-      <header class="site-cloud-sync__header">
-        <h2 class="site-cloud-sync__title">
-          {{ labels.title }}
-        </h2>
-        <button type="button" class="site-cloud-sync__icon" :title="labels.close" @click="emit('close')">
-          <span class="i-ph-x" />
-        </button>
-      </header>
+    <header class="site-cloud-sync__header">
+      <h2 class="site-cloud-sync__title">
+        {{ labels.title }}
+      </h2>
+      <button type="button" class="site-cloud-sync__icon" :title="labels.close" @click="emit('close')">
+        <span class="i-ph-x" />
+      </button>
+    </header>
 
       <div v-if="fileAccount" class="site-cloud-sync__toolbar">
         <span>{{ fileAccount }}</span>
@@ -389,36 +392,20 @@ function formatBytes(bytes: number): string {
           </span>
         </div>
       </div>
-    </section>
-  </div>
+  </PainterDialog>
 </template>
 
 <style scoped>
-.site-cloud-sync {
-  box-sizing: border-box;
-  position: absolute;
-  z-index: 45;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  overflow: auto;
-  padding: 14px;
-  background: var(--saier-color-scrim);
+:deep(.site-cloud-sync__panel) {
+  width: min(760px, calc(100vw - 28px));
+  max-height: var(--saier-dialog-max-height, min(680px, calc(100dvh - 28px)));
 }
 
-.site-cloud-sync__panel {
-  box-sizing: border-box;
+:deep(.site-cloud-sync__body) {
   display: flex;
   flex-direction: column;
-  width: min(760px, calc(100vw - 28px));
-  max-height: min(680px, calc(100vh - 28px));
   min-height: 0;
   overflow: hidden;
-  border: 1px solid var(--saier-color-border);
-  border-radius: 8px;
-  background: var(--saier-color-panel-raised);
-  box-shadow: var(--saier-shadow-dialog);
-  color: var(--saier-color-text);
   padding: 12px;
 }
 

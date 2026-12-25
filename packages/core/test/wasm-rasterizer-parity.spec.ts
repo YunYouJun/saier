@@ -326,4 +326,42 @@ describe('wasmRasterizerKernel cross-language parity with JS_RASTERIZER_KERNEL',
     expect(wasmRidge.a).toBe(1)
     expect(Math.abs(wasmRidge.b - jsRidge.b)).toBeLessThan(1e-6)
   })
+
+  it('matches rasterizeDabBatch across overlapping tile boundaries, modes, and bitmap tips', () => {
+    const roundDabs: BrushDab[] = [
+      { x: 28.5, y: 31.25, radius: 14, opacity: 0.72, hardness: 0.25, color: { r: 0.9, g: 0.2, b: 0.15, a: 1 } },
+      { x: 34.75, y: 33.5, radius: 12, opacity: 0.6, hardness: 0.4, color: { r: 0.1, g: 0.5, b: 0.95, a: 0.9 } },
+      { x: 31.5, y: 29.0, radius: 9, opacity: 0.85, hardness: 0, color: { r: 0.2, g: 0.8, b: 0.3, a: 1 } },
+    ]
+    const jsRound = new TiledSurface({ width: 64, height: 64, tileSize: 32 })
+    const wasmRound = new TiledSurface({ width: 64, height: 64, tileSize: 32 })
+    JS_RASTERIZER_KERNEL.rasterizeDabBatch!(jsRound, roundDabs, 'normal')
+    wasmKernel.rasterizeDabBatch!(wasmRound, roundDabs, 'normal')
+    expectSurfaceParity(jsRound, wasmRound, 'batch-round-normal')
+
+    JS_RASTERIZER_KERNEL.rasterizeDabBatch!(jsRound, roundDabs.slice(0, 2), 'normal', { lockAlpha: true })
+    wasmKernel.rasterizeDabBatch!(wasmRound, roundDabs.slice(0, 2), 'normal', { lockAlpha: true })
+    expectSurfaceParity(jsRound, wasmRound, 'batch-round-lockAlpha')
+
+    const maxDabs = roundDabs.map(dab => ({ ...dab, blendMode: 'max-alpha' as const }))
+    JS_RASTERIZER_KERNEL.rasterizeDabBatch!(jsRound, maxDabs, 'normal')
+    wasmKernel.rasterizeDabBatch!(wasmRound, maxDabs, 'normal')
+    expectSurfaceParity(jsRound, wasmRound, 'batch-round-maxAlpha')
+
+    const eraseDabs = roundDabs.map(dab => ({ ...dab, radius: 7, opacity: 0.45 }))
+    JS_RASTERIZER_KERNEL.rasterizeDabBatch!(jsRound, eraseDabs, 'erase')
+    wasmKernel.rasterizeDabBatch!(wasmRound, eraseDabs, 'erase')
+    expectSurfaceParity(jsRound, wasmRound, 'batch-round-erase')
+
+    const mixedTipDabs: BrushDab[] = [
+      { ...roundDabs[0]!, tipId: 'wasm-test-tip', paperTextureId: 'wasm-test-paper', paperTextureStrength: 0.5 },
+      { ...roundDabs[1]!, tipId: 'pencil-grain', paperTextureId: 'cold-press', paperTextureStrength: 0.4 },
+      { ...roundDabs[2]!, tipId: 'wasm-test-tip', paperTextureId: 'wasm-test-paper', paperTextureStrength: 0.5 },
+    ]
+    const jsMixed = new TiledSurface({ width: 64, height: 64, tileSize: 32 })
+    const wasmMixed = new TiledSurface({ width: 64, height: 64, tileSize: 32 })
+    JS_RASTERIZER_KERNEL.rasterizeDabBatch!(jsMixed, mixedTipDabs, 'normal')
+    wasmKernel.rasterizeDabBatch!(wasmMixed, mixedTipDabs, 'normal')
+    expectSurfaceParity(jsMixed, wasmMixed, 'batch-mixed-bitmap-tips')
+  })
 })

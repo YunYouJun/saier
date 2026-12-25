@@ -1,5 +1,8 @@
 <script setup lang="ts">
-import { nextTick, shallowRef, watch } from 'vue'
+import PainterButton from '@saier/vue/components/PainterButton.vue'
+import PainterDialog from '@saier/vue/components/PainterDialog.vue'
+import PainterIconButton from '@saier/vue/components/PainterIconButton.vue'
+import { nextTick, useTemplateRef, watch } from 'vue'
 
 interface SiteAboutDialogLabels {
   close: string
@@ -24,7 +27,7 @@ const emit = defineEmits<{
   openClientGuide: []
 }>()
 
-const closeButton = shallowRef<HTMLButtonElement>()
+const closeButton = useTemplateRef<InstanceType<typeof PainterIconButton>>('closeButton')
 let returnFocus: HTMLElement | null = null
 
 watch(
@@ -35,7 +38,7 @@ watch(
         ? document.activeElement
         : null
       await nextTick()
-      closeButton.value?.focus()
+      ;(closeButton.value?.$el as HTMLElement | undefined)?.focus()
       return
     }
 
@@ -47,95 +50,84 @@ watch(
 </script>
 
 <template>
-  <div
-    v-if="open"
-    class="site-about"
-    role="dialog"
-    aria-modal="true"
+  <PainterDialog
+    :open="open"
     :aria-label="labels.title"
-    @click.self="emit('close')"
-    @keydown.esc.stop.prevent="emit('close')"
+    :close-label="labels.close"
+    :auto-focus-close="false"
+    :show-header="false"
+    overlay-class="site-about"
+    panel-class="site-about__panel"
+    body-class="site-about__body"
+    @close="emit('close')"
   >
-    <section class="site-about__panel">
-      <button
-        ref="closeButton"
-        type="button"
-        class="site-about__icon-button"
-        :aria-label="labels.close"
-        :title="labels.close"
-        @click="emit('close')"
-      >
-        <span class="i-ph-x" aria-hidden="true" />
-      </button>
+    <PainterIconButton
+      ref="closeButton"
+      size="sm"
+      class="site-about__icon-button"
+      :title="labels.close"
+      icon="i-ph-x"
+      @click="emit('close')"
+    />
 
-      <div class="site-about__brand" aria-hidden="true">
-        <Logos class="site-about__logo" :size="80" />
+    <div class="site-about__brand" aria-hidden="true">
+      <Logos class="site-about__logo" :size="80" />
+    </div>
+
+    <div class="site-about__copy">
+      <p class="site-about__eyebrow">
+        {{ labels.title }}
+      </p>
+      <h2 class="site-about__title">
+        Saier <span v-if="appName !== 'Saier'">{{ appName }}</span>
+      </h2>
+      <p class="site-about__description">
+        {{ labels.description }}
+      </p>
+    </div>
+
+    <dl class="site-about__meta">
+      <div>
+        <dt>{{ labels.version }}</dt>
+        <dd>v{{ version }}</dd>
       </div>
-
-      <div class="site-about__copy">
-        <p class="site-about__eyebrow">
-          {{ labels.title }}
-        </p>
-        <h2 class="site-about__title">
-          Saier <span v-if="appName !== 'Saier'">{{ appName }}</span>
-        </h2>
-        <p class="site-about__description">
-          {{ labels.description }}
-        </p>
+      <div>
+        <dt>MPL-2.0</dt>
+        <dd>{{ labels.license }}</dd>
       </div>
+    </dl>
 
-      <dl class="site-about__meta">
-        <div>
-          <dt>{{ labels.version }}</dt>
-          <dd>v{{ version }}</dd>
-        </div>
-        <div>
-          <dt>MPL-2.0</dt>
-          <dd>{{ labels.license }}</dd>
-        </div>
-      </dl>
-
-      <footer class="site-about__footer">
-        <div class="site-about__legal">
-          <span>{{ labels.copyright }}</span>
-          <a
-            href="https://github.com/YunYouJun/saier"
-            rel="noopener noreferrer"
-            target="_blank"
-          >
-            <span class="i-ph-github-logo" aria-hidden="true" />
-            {{ labels.sourceCode }}
-          </a>
-          <button
-            v-if="clientGuideLabel"
-            type="button"
-            class="site-about__guide-link"
-            @click="emit('openClientGuide')"
-          >
-            <span class="i-ph-desktop" aria-hidden="true" />
-            {{ clientGuideLabel }}
-          </button>
-        </div>
-        <button type="button" class="site-about__close" @click="emit('close')">
-          {{ labels.close }}
+    <footer class="site-about__footer">
+      <div class="site-about__legal">
+        <span>{{ labels.copyright }}</span>
+        <a
+          href="https://github.com/YunYouJun/saier"
+          rel="noopener noreferrer"
+          target="_blank"
+        >
+          <span class="i-ph-github-logo" aria-hidden="true" />
+          {{ labels.sourceCode }}
+        </a>
+        <button
+          v-if="clientGuideLabel"
+          type="button"
+          class="site-about__guide-link"
+          @click="emit('openClientGuide')"
+        >
+          <span class="i-ph-desktop" aria-hidden="true" />
+          {{ clientGuideLabel }}
         </button>
-      </footer>
-    </section>
-  </div>
+      </div>
+      <PainterButton variant="primary" class="site-about__close" @click="emit('close')">
+        {{ labels.close }}
+      </PainterButton>
+    </footer>
+  </PainterDialog>
 </template>
 
 <style scoped>
 .site-about {
-  --saier-about-surface: #fffdf9;
-  box-sizing: border-box;
-  position: absolute;
-  z-index: 46;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  overflow: auto;
-  padding: var(--saier-space-4);
-  background: var(--saier-color-scrim);
+  --saier-about-surface: var(--saier-color-field);
 }
 
 :global(.dark .site-about),
@@ -143,17 +135,14 @@ watch(
   --saier-about-surface: var(--saier-color-panel);
 }
 
-.site-about__panel {
-  box-sizing: border-box;
+:deep(.site-about__panel) {
+  width: min(420px, 100%);
+  background: var(--saier-about-surface);
+}
+
+:deep(.site-about__body) {
   position: relative;
   display: grid;
-  width: min(420px, 100%);
-  overflow: hidden;
-  border: 1px solid var(--saier-color-border);
-  border-radius: 10px;
-  background: var(--saier-about-surface);
-  box-shadow: var(--saier-shadow-dialog);
-  color: var(--saier-color-text);
   padding: 32px 28px 24px;
 }
 
@@ -162,20 +151,6 @@ watch(
   z-index: 1;
   top: 8px;
   right: 8px;
-  display: grid;
-  width: 32px;
-  height: 32px;
-  place-items: center;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--saier-color-text-muted);
-}
-
-.site-about__icon-button:hover {
-  border-color: var(--saier-color-border);
-  background: var(--saier-color-surface-hover);
-  color: var(--saier-color-text);
 }
 
 .site-about__brand {
@@ -295,40 +270,23 @@ watch(
   cursor: pointer;
 }
 
-.site-about__guide-link:hover {
-  text-decoration: underline;
-}
-
+.site-about__guide-link:hover,
 .site-about__legal a:hover {
   text-decoration: underline;
 }
 
 .site-about__close {
   min-width: 72px;
-  height: 32px;
-  flex: 0 0 auto;
-  border: 1px solid var(--saier-color-accent-border);
-  border-radius: var(--saier-radius-control);
-  background: var(--saier-color-accent);
-  color: var(--saier-color-on-accent);
-  font-size: 13px;
-  font-weight: 550;
   padding-inline: var(--saier-space-4);
 }
 
-.site-about__close:hover {
-  background: var(--saier-color-accent-hover);
-}
-
-.site-about__icon-button:focus-visible,
-.site-about__close:focus-visible,
 .site-about__legal a:focus-visible {
   outline: 2px solid var(--saier-color-focus);
   outline-offset: 2px;
 }
 
 @media (max-width: 480px) {
-  .site-about__panel {
+  :deep(.site-about__body) {
     padding: 32px 20px 20px;
   }
 
@@ -339,17 +297,6 @@ watch(
 
   .site-about__close {
     width: 100%;
-  }
-}
-
-@media (pointer: coarse) {
-  .site-about__icon-button {
-    width: var(--saier-control-size);
-    height: var(--saier-control-size);
-  }
-
-  .site-about__close {
-    min-height: var(--saier-control-size);
   }
 }
 

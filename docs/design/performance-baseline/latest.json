@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-22T07:44:04.034Z",
+  "generatedAt": "2026-12-25T02:18:23.390Z",
   "environment": {
     "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/161.0.8219.4 Safari/537.36",
     "devicePixelRatio": 1
@@ -18,12 +18,12 @@
       "strokeCount": 32,
       "inputPointCount": 3136,
       "dabCount": 13168,
-      "drawDurationMs": 368.9000000357628,
-      "rasterDurationMs": 317.8000002503395,
-      "uploadDurationMs": 2.1000000834465027,
-      "strokeP50Ms": 10.800000011920929,
-      "strokeP95Ms": 13.5,
-      "dabThroughput": 35695.31037875694,
+      "drawDurationMs": 169.19999998807907,
+      "rasterDurationMs": 126.50000017881393,
+      "uploadDurationMs": 1.800000011920929,
+      "strokeP50Ms": 4.899999976158142,
+      "strokeP95Ms": 6.899999976158142,
+      "dabThroughput": 77825.05910713797,
       "uploadCount": 128,
       "textureCreations": 4,
       "tileSize": 256,
@@ -35,13 +35,13 @@
         "totalEstimatedBytes": 54525952,
         "surfaceEstimatedBytes": 2097152,
         "undoEstimatedBytes": 52428800,
-        "browserBytes": 91700000
+        "browserBytes": 86400000
       },
       "longSession": {
         "samples": [
           {
             "strokeCount": 4,
-            "elapsedMs": 56.30000001192093,
+            "elapsedMs": 28.19999998807907,
             "totalEstimatedBytes": 10485760,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 8388608,
@@ -52,7 +52,7 @@
           },
           {
             "strokeCount": 8,
-            "elapsedMs": 99.89999997615814,
+            "elapsedMs": 48.60000002384186,
             "totalEstimatedBytes": 18874368,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 16777216,
@@ -63,7 +63,7 @@
           },
           {
             "strokeCount": 12,
-            "elapsedMs": 146.30000001192093,
+            "elapsedMs": 69.10000002384186,
             "totalEstimatedBytes": 27262976,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 25165824,
@@ -74,7 +74,7 @@
           },
           {
             "strokeCount": 16,
-            "elapsedMs": 193.20000004768372,
+            "elapsedMs": 89.90000003576279,
             "totalEstimatedBytes": 35651584,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 33554432,
@@ -85,7 +85,7 @@
           },
           {
             "strokeCount": 20,
-            "elapsedMs": 234.80000007152557,
+            "elapsedMs": 109.30000001192093,
             "totalEstimatedBytes": 44040192,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 41943040,
@@ -96,7 +96,7 @@
           },
           {
             "strokeCount": 24,
-            "elapsedMs": 276.6000000834465,
+            "elapsedMs": 128.10000002384186,
             "totalEstimatedBytes": 52428800,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 50331648,
@@ -107,7 +107,7 @@
           },
           {
             "strokeCount": 28,
-            "elapsedMs": 325.2000000476837,
+            "elapsedMs": 148.60000002384186,
             "totalEstimatedBytes": 54525952,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 52428800,
@@ -118,7 +118,7 @@
           },
           {
             "strokeCount": 32,
-            "elapsedMs": 368.9000000357628,
+            "elapsedMs": 169.19999998807907,
             "totalEstimatedBytes": 54525952,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 52428800,
@@ -149,12 +149,12 @@
       "strokeCount": 32,
       "inputPointCount": 3136,
       "dabCount": 13168,
-      "drawDurationMs": 349.49999994039536,
-      "rasterDurationMs": 308.9000001549721,
-      "uploadDurationMs": 1.2999999523162842,
-      "strokeP50Ms": 10.399999976158142,
-      "strokeP95Ms": 12.900000035762787,
-      "dabThroughput": 37676.68097924379,
+      "drawDurationMs": 158.4000000357628,
+      "rasterDurationMs": 129.29999995231628,
+      "uploadDurationMs": 0.9000000357627869,
+      "strokeP50Ms": 4.899999976158142,
+      "strokeP95Ms": 5.800000011920929,
+      "dabThroughput": 83131.31311254414,
       "uploadCount": 128,
       "textureCreations": 4,
       "tileSize": 256,
@@ -166,13 +166,13 @@
         "totalEstimatedBytes": 54525952,
         "surfaceEstimatedBytes": 2097152,
         "undoEstimatedBytes": 52428800,
-        "browserBytes": 91700000
+        "browserBytes": 86400000
       },
       "longSession": {
         "samples": [
           {
             "strokeCount": 4,
-            "elapsedMs": 44,
+            "elapsedMs": 20.100000023841858,
             "totalEstimatedBytes": 10485760,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 8388608,
@@ -183,7 +183,7 @@
           },
           {
             "strokeCount": 8,
-            "elapsedMs": 85.09999996423721,
+            "elapsedMs": 39.90000003576279,
             "totalEstimatedBytes": 18874368,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 16777216,
@@ -194,7 +194,7 @@
           },
           {
             "strokeCount": 12,
-            "elapsedMs": 131.30000001192093,
+            "elapsedMs": 61.80000001192093,
             "totalEstimatedBytes": 27262976,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 25165824,
@@ -205,7 +205,7 @@
           },
           {
             "strokeCount": 16,
-            "elapsedMs": 177.89999997615814,
+            "elapsedMs": 82.60000002384186,
             "totalEstimatedBytes": 35651584,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 33554432,
@@ -216,7 +216,7 @@
           },
           {
             "strokeCount": 20,
-            "elapsedMs": 219.5999999642372,
+            "elapsedMs": 100.70000004768372,
             "totalEstimatedBytes": 44040192,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 41943040,
@@ -227,7 +227,7 @@
           },
           {
             "strokeCount": 24,
-            "elapsedMs": 261.49999994039536,
+            "elapsedMs": 118.70000004768372,
             "totalEstimatedBytes": 52428800,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 50331648,
@@ -238,7 +238,7 @@
           },
           {
             "strokeCount": 28,
-            "elapsedMs": 309.0999999642372,
+            "elapsedMs": 139.4000000357628,
             "totalEstimatedBytes": 54525952,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 52428800,
@@ -249,7 +249,7 @@
           },
           {
             "strokeCount": 32,
-            "elapsedMs": 349.49999994039536,
+            "elapsedMs": 158.4000000357628,
             "totalEstimatedBytes": 54525952,
             "surfaceEstimatedBytes": 2097152,
             "undoEstimatedBytes": 52428800,
@@ -280,69 +280,69 @@
       "strokeCount": 16,
       "inputPointCount": 800,
       "dabCount": 1453,
-      "drawDurationMs": 452.39999997615814,
-      "rasterDurationMs": 419.2999999523163,
-      "uploadDurationMs": 2.2000001072883606,
-      "strokeP50Ms": 27.899999976158142,
-      "strokeP95Ms": 32.10000002384186,
-      "dabThroughput": 3211.7595050322157,
-      "uploadCount": 162,
-      "textureCreations": 21,
+      "drawDurationMs": 172.0999999642372,
+      "rasterDurationMs": 148.5999999642372,
+      "uploadDurationMs": 0.5999999046325684,
+      "strokeP50Ms": 10.699999988079071,
+      "strokeP95Ms": 12,
+      "dabThroughput": 8442.765835571974,
+      "uploadCount": 164,
+      "textureCreations": 22,
       "tileSize": 256,
       "allocatedTileCount": 22,
-      "displayTileCount": 21,
+      "displayTileCount": 22,
       "derivedTileCount": 0,
       "memory": {
         "riskLevel": "normal",
-        "totalEstimatedBytes": 97255424,
-        "surfaceEstimatedBytes": 11272192,
+        "totalEstimatedBytes": 97517568,
+        "surfaceEstimatedBytes": 11534336,
         "undoEstimatedBytes": 85983232,
-        "browserBytes": 91700000
+        "browserBytes": 86400000
       },
       "longSession": {
         "samples": [
           {
             "strokeCount": 4,
-            "elapsedMs": 113.89999997615814,
-            "totalEstimatedBytes": 29097984,
-            "surfaceEstimatedBytes": 7077888,
+            "elapsedMs": 42.19999998807907,
+            "totalEstimatedBytes": 29360128,
+            "surfaceEstimatedBytes": 7340032,
             "undoEstimatedBytes": 22020096,
             "undoCount": 4,
             "allocatedTileCount": 14,
-            "displayTileCount": 13,
+            "displayTileCount": 14,
             "derivedTileCount": 0
           },
           {
             "strokeCount": 8,
-            "elapsedMs": 226.89999997615814,
-            "totalEstimatedBytes": 51118080,
-            "surfaceEstimatedBytes": 8126464,
+            "elapsedMs": 85.39999997615814,
+            "totalEstimatedBytes": 51380224,
+            "surfaceEstimatedBytes": 8388608,
             "undoEstimatedBytes": 42991616,
             "undoCount": 8,
             "allocatedTileCount": 16,
-            "displayTileCount": 15,
+            "displayTileCount": 16,
             "derivedTileCount": 0
           },
           {
             "strokeCount": 12,
-            "elapsedMs": 339.19999998807907,
-            "totalEstimatedBytes": 73662464,
-            "surfaceEstimatedBytes": 9699328,
+            "elapsedMs": 128.79999995231628,
+            "totalEstimatedBytes": 73924608,
+            "surfaceEstimatedBytes": 9961472,
             "undoEstimatedBytes": 63963136,
             "undoCount": 12,
             "allocatedTileCount": 19,
-            "displayTileCount": 18,
+            "displayTileCount": 19,
             "derivedTileCount": 0
           },
           {
             "strokeCount": 16,
-            "elapsedMs": 452.39999997615814,
-            "totalEstimatedBytes": 97255424,
-            "surfaceEstimatedBytes": 11272192,
+            "elapsedMs": 172.0999999642372,
+            "totalEstimatedBytes": 97517568,
+            "surfaceEstimatedBytes": 11534336,
             "undoEstimatedBytes": 85983232,
             "undoCount": 16,
             "allocatedTileCount": 22,
-            "displayTileCount": 21,
+            "displayTileCount": 22,
             "derivedTileCount": 0
           }
         ],
@@ -350,7 +350,7 @@
           "undoCapacity": 25,
           "stableFromStrokeCount": 4,
           "memoryDriftAfterUndoCapacityBytes": 68157440,
-          "maxTotalEstimatedBytes": 97255424,
+          "maxTotalEstimatedBytes": 97517568,
           "stableWithinFourTiles": false
         }
       }
@@ -367,12 +367,12 @@
       "strokeCount": 16,
       "inputPointCount": 800,
       "dabCount": 2300,
-      "drawDurationMs": 443.39999997615814,
-      "rasterDurationMs": 230.00000023841858,
-      "uploadDurationMs": 1.9999998211860657,
-      "strokeP50Ms": 27.19999998807907,
-      "strokeP95Ms": 33.59999996423721,
-      "dabThroughput": 5187.18989653512,
+      "drawDurationMs": 193.69999998807907,
+      "rasterDurationMs": 110.60000085830688,
+      "uploadDurationMs": 0.8999998569488525,
+      "strokeP50Ms": 11.600000023841858,
+      "strokeP95Ms": 17.80000001192093,
+      "dabThroughput": 11874.032008990962,
       "uploadCount": 113,
       "textureCreations": 14,
       "tileSize": 256,
@@ -384,13 +384,13 @@
         "totalEstimatedBytes": 66584576,
         "surfaceEstimatedBytes": 7340032,
         "undoEstimatedBytes": 59244544,
-        "browserBytes": 91700000
+        "browserBytes": 86400000
       },
       "longSession": {
         "samples": [
           {
             "strokeCount": 4,
-            "elapsedMs": 119.19999998807907,
+            "elapsedMs": 53.09999996423721,
             "totalEstimatedBytes": 22020096,
             "surfaceEstimatedBytes": 3670016,
             "undoEstimatedBytes": 18350080,
@@ -401,7 +401,7 @@
           },
           {
             "strokeCount": 8,
-            "elapsedMs": 227.89999997615814,
+            "elapsedMs": 102.09999996423721,
             "totalEstimatedBytes": 38273024,
             "surfaceEstimatedBytes": 5767168,
             "undoEstimatedBytes": 32505856,
@@ -412,7 +412,7 @@
           },
           {
             "strokeCount": 12,
-            "elapsedMs": 336.7999999523163,
+            "elapsedMs": 149.69999998807907,
             "totalEstimatedBytes": 53477376,
             "surfaceEstimatedBytes": 6291456,
             "undoEstimatedBytes": 47185920,
@@ -423,7 +423,7 @@
           },
           {
             "strokeCount": 16,
-            "elapsedMs": 443.39999997615814,
+            "elapsedMs": 193.69999998807907,
             "totalEstimatedBytes": 66584576,
             "surfaceEstimatedBytes": 7340032,
             "undoEstimatedBytes": 59244544,
@@ -454,69 +454,69 @@
       "strokeCount": 16,
       "inputPointCount": 800,
       "dabCount": 1453,
-      "drawDurationMs": 261.2999999523163,
-      "rasterDurationMs": 230.99999970197678,
-      "uploadDurationMs": 2.9999998807907104,
-      "strokeP50Ms": 15.699999988079071,
-      "strokeP95Ms": 20.599999964237213,
-      "dabThroughput": 5560.658248240156,
-      "uploadCount": 162,
-      "textureCreations": 21,
+      "drawDurationMs": 96.29999995231628,
+      "rasterDurationMs": 72.19999974966049,
+      "uploadDurationMs": 1.0000000596046448,
+      "strokeP50Ms": 5.699999988079071,
+      "strokeP95Ms": 10.699999988079071,
+      "dabThroughput": 15088.265843400464,
+      "uploadCount": 165,
+      "textureCreations": 22,
       "tileSize": 256,
       "allocatedTileCount": 22,
-      "displayTileCount": 21,
+      "displayTileCount": 22,
       "derivedTileCount": 0,
       "memory": {
         "riskLevel": "normal",
-        "totalEstimatedBytes": 97255424,
-        "surfaceEstimatedBytes": 11272192,
+        "totalEstimatedBytes": 97517568,
+        "surfaceEstimatedBytes": 11534336,
         "undoEstimatedBytes": 85983232,
-        "browserBytes": 91700000
+        "browserBytes": 86400000
       },
       "longSession": {
         "samples": [
           {
             "strokeCount": 4,
-            "elapsedMs": 69.79999995231628,
-            "totalEstimatedBytes": 29097984,
-            "surfaceEstimatedBytes": 7077888,
+            "elapsedMs": 27.399999976158142,
+            "totalEstimatedBytes": 29360128,
+            "surfaceEstimatedBytes": 7340032,
             "undoEstimatedBytes": 22020096,
             "undoCount": 4,
             "allocatedTileCount": 14,
-            "displayTileCount": 13,
+            "displayTileCount": 14,
             "derivedTileCount": 0
           },
           {
             "strokeCount": 8,
-            "elapsedMs": 133.39999997615814,
-            "totalEstimatedBytes": 51118080,
-            "surfaceEstimatedBytes": 8126464,
+            "elapsedMs": 50.5,
+            "totalEstimatedBytes": 51380224,
+            "surfaceEstimatedBytes": 8388608,
             "undoEstimatedBytes": 42991616,
             "undoCount": 8,
             "allocatedTileCount": 16,
-            "displayTileCount": 15,
+            "displayTileCount": 16,
             "derivedTileCount": 0
           },
           {
             "strokeCount": 12,
-            "elapsedMs": 196.19999992847443,
-            "totalEstimatedBytes": 73662464,
-            "surfaceEstimatedBytes": 9699328,
+            "elapsedMs": 72.5,
+            "totalEstimatedBytes": 73924608,
+            "surfaceEstimatedBytes": 9961472,
             "undoEstimatedBytes": 63963136,
             "undoCount": 12,
             "allocatedTileCount": 19,
-            "displayTileCount": 18,
+            "displayTileCount": 19,
             "derivedTileCount": 0
           },
           {
             "strokeCount": 16,
-            "elapsedMs": 261.2999999523163,
-            "totalEstimatedBytes": 97255424,
-            "surfaceEstimatedBytes": 11272192,
+            "elapsedMs": 96.29999995231628,
+            "totalEstimatedBytes": 97517568,
+            "surfaceEstimatedBytes": 11534336,
             "undoEstimatedBytes": 85983232,
             "undoCount": 16,
             "allocatedTileCount": 22,
-            "displayTileCount": 21,
+            "displayTileCount": 22,
             "derivedTileCount": 0
           }
         ],
@@ -524,7 +524,7 @@
           "undoCapacity": 25,
           "stableFromStrokeCount": 4,
           "memoryDriftAfterUndoCapacityBytes": 68157440,
-          "maxTotalEstimatedBytes": 97255424,
+          "maxTotalEstimatedBytes": 97517568,
           "stableWithinFourTiles": false
         }
       }
@@ -541,12 +541,12 @@
       "strokeCount": 16,
       "inputPointCount": 800,
       "dabCount": 2300,
-      "drawDurationMs": 215.39999997615814,
-      "rasterDurationMs": 151.1999997496605,
-      "uploadDurationMs": 1.4000000357627869,
-      "strokeP50Ms": 13.5,
-      "strokeP95Ms": 16,
-      "dabThroughput": 10677.808729129893,
+      "drawDurationMs": 191.69999998807907,
+      "rasterDurationMs": 136.29999995231628,
+      "uploadDurationMs": 0.5000000596046448,
+      "strokeP50Ms": 11.800000011920929,
+      "strokeP95Ms": 14,
+      "dabThroughput": 11997.913407110205,
       "uploadCount": 113,
       "textureCreations": 14,
       "tileSize": 256,
@@ -558,13 +558,13 @@
         "totalEstimatedBytes": 66584576,
         "surfaceEstimatedBytes": 7340032,
         "undoEstimatedBytes": 59244544,
-        "browserBytes": 91700000
+        "browserBytes": 86400000
       },
       "longSession": {
         "samples": [
           {
             "strokeCount": 4,
-            "elapsedMs": 55.39999997615814,
+            "elapsedMs": 50,
             "totalEstimatedBytes": 22020096,
             "surfaceEstimatedBytes": 3670016,
             "undoEstimatedBytes": 18350080,
@@ -575,7 +575,7 @@
           },
           {
             "strokeCount": 8,
-            "elapsedMs": 108.79999995231628,
+            "elapsedMs": 98.69999998807907,
             "totalEstimatedBytes": 38273024,
             "surfaceEstimatedBytes": 5767168,
             "undoEstimatedBytes": 32505856,
@@ -586,7 +586,7 @@
           },
           {
             "strokeCount": 12,
-            "elapsedMs": 163.0999999642372,
+            "elapsedMs": 146.9000000357628,
             "totalEstimatedBytes": 53477376,
             "surfaceEstimatedBytes": 6291456,
             "undoEstimatedBytes": 47185920,
@@ -597,7 +597,7 @@
           },
           {
             "strokeCount": 16,
-            "elapsedMs": 215.39999997615814,
+            "elapsedMs": 191.69999998807907,
             "totalEstimatedBytes": 66584576,
             "surfaceEstimatedBytes": 7340032,
             "undoEstimatedBytes": 59244544,

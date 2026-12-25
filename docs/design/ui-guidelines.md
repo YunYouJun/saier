@@ -74,10 +74,14 @@ UI 与绘画引擎的职责边界见 [D7 · UI 分层](./decisions#d7)。本页�
 `pointer: coarse` 下按钮、标题栏和滑块命中区域自动增大。修改整体密度时调整 token，业务组件只保留必要的布局规则，不再重复按钮的 hover / selected / disabled / focus 样式。
 
 - **`PainterIconButton`**：原生按钮，提供可访问名称、三种尺寸和状态样式。默认保持原有 40px，工具栏显式用 `md`，面板操作用 `sm`。
+- **`PainterButton`**：统一文本按钮原语，支持 `default` / `primary` / `danger` / `ghost` 语义变体、`sm` / `md` 尺寸、`icon` 与 `loading` 状态，全部基于 `--saier-*` 语义 token。
+- **`PainterDialog`**：统一模态对话框原语，内置 `role="dialog"` / `aria-modal`、`Escape` 关闭、遮罩点击、焦点进入与关闭恢复、固定头部与底部、可滚动主体（上限 `--saier-dialog-max-height`）及 `sm` / `md` / `lg` / `xl` 宽度档位；默认 `teleport=false` 兼容独立挂载与单元测试。
 - **`PainterToolbar` + `PainterToolbarButton`**：组合 Reka Toolbar 的方向键导航及禁用项跳过；通过 `as-child` 复用图标按钮，不嵌套原生按钮。分隔线统一使用 `painter-toolbar__separator`。
 - **`PainterPanelHeader`**：标题与 `actions` 插槽。桌面壳的 `panel-actions` 插槽承载图层 / 导航操作，内部面板用 `showHeader=false` 避免重复标题；独立组件与移动布局保留自身标题。
 - **`PainterSlider`**：`panel` 为上下两行，`compact` 用于工具栏，`row` 用于面板内的「标签 / 滑块 / 数值」对齐布局。
 - **`PainterDisclosure`**：原生 `details/summary`，折叠时保留内容与参数状态。画笔动态默认折叠；混色笔刷的颜色混合设置按需展示。
+
+统一层级（z-index）同样维护在 `packages/vue/styles/tokens.css`：`--saier-z-canvas-overlay (10)` → `--saier-z-panels (20)` → `--saier-z-replay (30)` → `--saier-z-sheet (50)` → `--saier-z-dialog (70)` → `--saier-z-popover (80)` → `--saier-z-notice (90)`。
 
 工作台默认显示画笔、颜色、图层、导航；诊断和 RGB 数值滑块通过窗口菜单按需开启。选中项使用少量强调色，常规面板标题、动作按钮不添加常驻彩色底或多层边框。
 
@@ -130,10 +134,10 @@ const canScrollRight = element.scrollWidth - element.clientWidth - element.scrol
 
 当前参考实现：
 
-- `site/app/composables/useToolbarScrollFade.ts`：提供右侧是否仍可滚动的只读状态，监听容器及已挂载工具组的尺寸变化，并清理监听。
+- `packages/vue/composables/useScrollEdgeFade.ts`：共享的只读右侧可滚动状态 composable，监听容器及直接子元素的尺寸变化与 passive 滚动事件，并自动清理监听。
+- `site/app/composables/useToolbarScrollFade.ts`：直接复用并重导出 `useScrollEdgeFade` 保持向后兼容。
 - `site/app/components/SitePainterApplication.vue`：共享工具栏容器 `.site-painter-toolbar-stack` 绑定状态并应用遮罩，供桌面端与移动端复用。
-
-后续同类区域应遵循上述规则并优先复用已有逻辑。当前已接入范围为共享工作台工具栏；其他区域尚未统一迁移，例如 `BrushPresetPicker.vue` 的分组栏仍采用常驻双侧渐变，后续调整时应按实际滚动状态对齐本规范。
+- `site/app/components/SiteWorkspaceTabs.vue` 与 `packages/vue/components/BrushPresetPicker.vue`：均已迁移至 `useScrollEdgeFade`，统一使用右侧动态 32px 边缘渐变。
 
 ### 验收标准
 

@@ -36,6 +36,8 @@ export interface PixiTileTextureBackendOptions {
   autoFlush?: boolean
   /** Optional synchronous dab rasterizer kernel (pure JS by default, or WASM). */
   rasterizerKernel?: RasterizerKernel
+  /** Optional callback invoked when deferred GPU uploads are flushed (wakes idle render loops). */
+  onFlush?: () => void
 }
 
 interface TileDisplay {
@@ -74,6 +76,7 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
   private readonly stage: Container
   private readonly autoFlush: boolean
   private readonly rasterizerKernel?: RasterizerKernel
+  private readonly onFlush?: () => void
   private readonly layers = new Map<string, TileLayerRecord>()
   private activeLayerId: string | undefined
   private strokeMode: CompositeMode | undefined
@@ -86,6 +89,7 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
     this.tileSize = options.tileSize ?? 256
     this.autoFlush = options.autoFlush ?? true
     this.rasterizerKernel = options.rasterizerKernel
+    this.onFlush = options.onFlush
   }
 
   createLayer(id: string): void {
@@ -262,6 +266,22 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
     return dirty
   }
 
+  paintDabBatch(layerId: string, dabs: readonly BrushDab[], mode: CompositeMode): DirtyRect {
+    if (dabs.length === 0)
+      return empty()
+    if (this.activeLayerId !== layerId)
+      this.beginStroke(layerId)
+    if (this.strokeMode && this.strokeMode !== mode)
+      throw new Error('Cannot mix composite modes within one stroke')
+    this.strokeMode = mode
+
+    const layer = this.getLayer(layerId)
+    const dirty = layer.recorder.paintDabBatch(dabs, mode, layer.lockAlpha)
+    if (!isEmpty(dirty))
+      this.scheduleFlush()
+    return dirty
+  }
+
   sampleRegion(layerId: string, rect: DirtyRect, options?: SurfaceSampleRegionOptions): RGBA {
     const surface = this.getLayer(layerId).surface
     if (this.rasterizerKernel?.sampleRegion)
@@ -416,6 +436,8 @@ export class PixiTileTextureBackend implements SurfaceBackend, DisplayMaskCapabl
     }
 
     this.uploadCount += this.__uploadsThisFrame
+    if (this.__uploadsThisFrame > 0)
+      this.onFlush?.()
   }
 
   destroy(): void {

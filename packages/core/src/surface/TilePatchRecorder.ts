@@ -4,7 +4,18 @@ import type { TiledSurface, TiledSurfaceDirtySnapshot } from './TiledSurface'
 import { empty, isEmpty, union } from '../math'
 import { dabDirtyBounds, effectiveCoverageAlpha } from './rasterizer'
 import { TiledStrokeAccumulator } from './TiledStrokeAccumulator'
-import { tileKey } from './TiledSurface'
+import { packTileKey, unpackTileKey } from './TiledSurface'
+
+const emptyTileBytesCache = new Map<number, Uint8Array>()
+
+function getEmptyTileBytes(byteLength: number): Uint8Array {
+  let cached = emptyTileBytesCache.get(byteLength)
+  if (!cached) {
+    cached = new Uint8Array(byteLength)
+    emptyTileBytesCache.set(byteLength, cached)
+  }
+  return cached
+}
 
 export interface TilePatchRecorderOptions {
   layerId: string
@@ -24,7 +35,7 @@ export class TilePatchRecorder {
   readonly layerId: string
   readonly surface: TiledSurface
 
-  private readonly before = new Map<string, Uint8Array>()
+  private readonly before = new Map<number, Uint8Array>()
   private readonly accumulator: TiledStrokeAccumulator
   private dirty: DirtyRect = empty()
 
@@ -51,6 +62,32 @@ export class TilePatchRecorder {
     return dirty
   }
 
+  paintDabBatch(dabs: readonly BrushDab[], mode: CompositeMode, lockAlpha = false): DirtyRect {
+    if (dabs.length === 0)
+      return empty()
+    if (dabs.length === 1)
+      return this.paintDab(dabs[0]!, mode, lockAlpha)
+
+    const validDabs: BrushDab[] = []
+    for (let i = 0; i < dabs.length; i++) {
+      const dab = dabs[i]!
+      if (effectiveCoverageAlpha(dab) <= 0)
+        continue
+      const rect = dabDirtyBounds(dab, this.surface.width, this.surface.height)
+      if (isEmpty(rect))
+        continue
+      this.captureBefore(rect)
+      validDabs.push(dab)
+    }
+
+    if (validDabs.length === 0)
+      return empty()
+
+    const dirty = this.accumulator.paintDabBatch(validDabs, mode, lockAlpha)
+    this.dirty = union(this.dirty, dirty)
+    return dirty
+  }
+
   endStroke(): StrokePatch {
     this.accumulator.flush()
 
@@ -64,16 +101,19 @@ export class TilePatchRecorder {
       }
     }
 
-    const patches = [...this.before].map(([key, before]) => {
-      const [tileX, tileY] = parseTileKey(key)
-      return {
+    const byteLength = this.surface.tileSize * this.surface.tileSize * 4
+    const patches: TilePatch[] = []
+    for (const [key, before] of this.before) {
+      const { tileX, tileY } = unpackTileKey(key)
+      const tile = this.surface.getTile(tileX, tileY)
+      patches.push({
         layerId: this.layerId,
         tileX,
         tileY,
         before,
-        after: toUint8Array(this.surface.cloneTileData(tileX, tileY)),
-      } satisfies TilePatch
-    })
+        after: tile ? tile.cloneBytes() : getEmptyTileBytes(byteLength),
+      })
+    }
 
     const rect = this.dirty
     this.beginStroke()
@@ -95,7 +135,7 @@ export class TilePatchRecorder {
       this.surface.writeTileData(
         tilePatch.tileX,
         tilePatch.tileY,
-        new Uint8ClampedArray(data),
+        data,
       )
     }
   }
@@ -133,15 +173,17 @@ export class TilePatchRecorder {
   }
 
   private captureBefore(rect: DirtyRect): void {
-    for (const coord of this.surface.tilesForRect(rect)) {
-      const key = tileKey(coord.tileX, coord.tileY)
+    const byteLength = this.surface.tileSize * this.surface.tileSize * 4
+    this.surface.forEachTileCoordInRect(rect, (tileX, tileY) => {
+      const key = packTileKey(tileX, tileY)
       if (this.before.has(key))
-        continue
+        return
+      const tile = this.surface.getTile(tileX, tileY)
       this.before.set(
         key,
-        toUint8Array(this.surface.cloneTileData(coord.tileX, coord.tileY)),
+        tile ? tile.cloneBytes() : getEmptyTileBytes(byteLength),
       )
-    }
+    })
   }
 }
 
@@ -149,13 +191,4 @@ export function assertTilePatches(patch: StrokePatch): TilePatch[] {
   if (Array.isArray(patch.before))
     return patch.before
   throw new TypeError('Expected StrokePatch.before to contain TilePatch[]')
-}
-
-function toUint8Array(data: Uint8ClampedArray): Uint8Array {
-  return new Uint8Array(data)
-}
-
-function parseTileKey(key: string): [number, number] {
-  const [tileX, tileY] = key.split(',').map(Number)
-  return [tileX ?? 0, tileY ?? 0]
 }

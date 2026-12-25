@@ -20,6 +20,7 @@ import {
   dabSampleRect,
   DEFAULT_BRUSH_PRESET_ID,
   isEmpty,
+  isIdentityTransform,
   isSmudgeBrushEngine,
   isTickableBrushEngine,
   MAX_PREDICT_STABILIZER_LEVEL,
@@ -151,6 +152,7 @@ export class PainterBrush {
     stage.addEventListener('pointermove', (e) => {
       const localPos = stage.toLocal(e.global)
       this.circle.position.set(localPos.x, localPos.y)
+      this.painter.requestRender()
     })
     stage.addChild(this.circle)
   }
@@ -685,9 +687,17 @@ export class PainterBrush {
   }
 
   private paintDabs(layerId: string, dabs: BrushDab[]): void {
+    if (dabs.length === 0)
+      return
     const transform = this.painter.document.getLayer(layerId)?.transform
+    const hasTransform = Boolean(transform && !isIdentityTransform(transform))
+    if (!isSmudgeBrushEngine(this.engine) && dabs.length > 1 && this.painter.surface.paintDabBatch) {
+      const localDabs = hasTransform ? dabs.map(dab => toLayerLocalDab(dab, transform)) : dabs
+      this.painter.surface.paintDabBatch(layerId, localDabs, 'normal')
+      return
+    }
     for (const dab of dabs) {
-      const localDab = toLayerLocalDab(dab, transform)
+      const localDab = hasTransform ? toLayerLocalDab(dab, transform) : dab
 
       if (isSmudgeBrushEngine(this.engine)) {
         const sampleRegion = this.painter.surface.sampleRegion

@@ -81,7 +81,7 @@ export interface UsePainterReturn {
     updatePrintTemplateDisplay: (patch: Partial<Pick<PrintTemplateSpec, 'visible' | 'show_trim_mask' | 'mask_opacity'>>, id?: string) => void
     setTransparentBackground: (transparent: boolean, id?: string) => void
   }
-  refreshLayerThumbnails: () => Promise<void>
+  refreshLayerThumbnails: (layerIds?: readonly string[]) => Promise<void>
   refreshNavigatorThumbnail: () => Promise<void>
   refreshMemory: () => Promise<void>
   navigatorActions: {
@@ -115,10 +115,16 @@ export function usePainter(options: UsePainterOptions = {}): UsePainterReturn {
   let removePainterListeners: (() => void) | undefined
   let resizeObserver: ResizeObserver | undefined
   let thumbnailRun = 0
+  let pendingThumbnailIds: Set<string> | 'all' | null = null
+  let thumbnailRafId: number | undefined
   let navigatorThumbnailRun = 0
   let navigatorThumbnailTimer: ReturnType<typeof setTimeout> | undefined
   let memoryRun = 0
-  let memoryRefreshQueued = false
+  let memoryRefreshTimer: ReturnType<typeof setTimeout> | undefined
+  let viewportRafId: number | undefined
+  let pendingViewportSnapshot: PainterViewportSnapshot | undefined
+  let inputRafId: number | undefined
+  let pendingInputSnapshot: PainterInputSnapshot | undefined
   let unmounted = false
   let ownedRasterizerKernel: RasterizerKernel | undefined
 
@@ -135,7 +141,7 @@ export function usePainter(options: UsePainterOptions = {}): UsePainterReturn {
     viewport.value = snapshot ?? p.getViewportSnapshot()
   }
 
-  async function refreshLayerThumbnails(): Promise<void> {
+  async function refreshLayerThumbnails(layerIds?: readonly string[]): Promise<void> {
     const p = painter.value
     const currentLayers = state.value?.layers ?? []
     if (!p || currentLayers.length === 0) {
@@ -144,32 +150,134 @@ export function usePainter(options: UsePainterOptions = {}): UsePainterReturn {
       return
     }
 
+    const filterIds = layerIds ? new Set(layerIds) : null
     const run = ++thumbnailRun
     const next: Record<string, string> = {}
     const nextMasks: Record<string, string> = {}
-    await Promise.all(currentLayers.map(async (layer) => {
-      try {
-        next[layer.id] = await p.extractLayerThumbnail(layer.id, 40)
+    const existingThumbs = layerThumbnails.value
+    const existingMasks = layerMaskThumbnails.value
+    const tasks: Promise<void>[] = []
+
+    for (const layer of currentLayers) {
+      const shouldUpdateLayer = !filterIds
+        || filterIds.has(layer.id)
+        || !(layer.id in existingThumbs)
+      if (shouldUpdateLayer) {
+        tasks.push((async () => {
+          try {
+            next[layer.id] = await p.extractLayerThumbnail(layer.id, 40)
+          }
+          catch {
+            next[layer.id] = existingThumbs[layer.id] ?? ''
+          }
+        })())
       }
-      catch {
-        next[layer.id] = layerThumbnails.value[layer.id] ?? ''
+      else {
+        next[layer.id] = existingThumbs[layer.id] ?? ''
       }
 
       if (!layer.mask)
-        return
+        continue
 
-      try {
-        nextMasks[layer.mask.id] = await p.extractLayerThumbnail(layer.mask.id, 40)
+      const maskId = layer.mask.id
+      const shouldUpdateMask = !filterIds
+        || filterIds.has(maskId)
+        || !(maskId in existingMasks)
+      if (shouldUpdateMask) {
+        tasks.push((async () => {
+          try {
+            nextMasks[maskId] = await p.extractLayerThumbnail(maskId, 40)
+          }
+          catch {
+            nextMasks[maskId] = existingMasks[maskId] ?? ''
+          }
+        })())
       }
-      catch {
-        nextMasks[layer.mask.id] = layerMaskThumbnails.value[layer.mask.id] ?? ''
+      else {
+        nextMasks[maskId] = existingMasks[maskId] ?? ''
       }
-    }))
-
-    if (run === thumbnailRun) {
-      layerThumbnails.value = next
-      layerMaskThumbnails.value = nextMasks
     }
+
+    await Promise.all(tasks)
+
+    if (run === thumbnailRun || filterIds) {
+      if (run === thumbnailRun) {
+        layerThumbnails.value = next
+        layerMaskThumbnails.value = nextMasks
+      }
+      else {
+        const mergedThumbs = { ...layerThumbnails.value }
+        const mergedMasks = { ...layerMaskThumbnails.value }
+        for (const id of filterIds!) {
+          if (id in next)
+            mergedThumbs[id] = next[id]!
+          if (id in nextMasks)
+            mergedMasks[id] = nextMasks[id]!
+        }
+        layerThumbnails.value = mergedThumbs
+        layerMaskThumbnails.value = mergedMasks
+      }
+    }
+  }
+
+  function scheduleLayerThumbnails(layerIds: readonly string[] | 'all'): void {
+    if (layerIds === 'all') {
+      pendingThumbnailIds = 'all'
+    }
+    else if (pendingThumbnailIds !== 'all') {
+      pendingThumbnailIds ??= new Set()
+      for (const id of layerIds)
+        pendingThumbnailIds.add(id)
+    }
+
+    if (thumbnailRafId !== undefined)
+      return
+
+    if (typeof requestAnimationFrame === 'undefined') {
+      const target = pendingThumbnailIds
+      pendingThumbnailIds = null
+      if (target)
+        void refreshLayerThumbnails(target === 'all' ? undefined : [...target])
+      return
+    }
+
+    thumbnailRafId = requestAnimationFrame(() => {
+      thumbnailRafId = undefined
+      const target = pendingThumbnailIds
+      pendingThumbnailIds = null
+      if (target)
+        void refreshLayerThumbnails(target === 'all' ? undefined : [...target])
+    })
+  }
+
+  function pruneStaleThumbnails(): void {
+    const currentLayers = state.value?.layers ?? []
+    const validLayerIds = new Set(currentLayers.map(layer => layer.id))
+    const validMaskIds = new Set(
+      currentLayers.filter(layer => layer.mask).map(layer => layer.mask!.id),
+    )
+
+    let changedThumbs = false
+    const nextThumbs: Record<string, string> = {}
+    for (const [id, value] of Object.entries(layerThumbnails.value)) {
+      if (validLayerIds.has(id))
+        nextThumbs[id] = value
+      else
+        changedThumbs = true
+    }
+    if (changedThumbs)
+      layerThumbnails.value = nextThumbs
+
+    let changedMasks = false
+    const nextMasks: Record<string, string> = {}
+    for (const [id, value] of Object.entries(layerMaskThumbnails.value)) {
+      if (validMaskIds.has(id))
+        nextMasks[id] = value
+      else
+        changedMasks = true
+    }
+    if (changedMasks)
+      layerMaskThumbnails.value = nextMasks
   }
 
   async function refreshNavigatorThumbnail(): Promise<void> {
@@ -204,15 +312,19 @@ export function usePainter(options: UsePainterOptions = {}): UsePainterReturn {
       memory.value = next
   }
 
-  function scheduleMemoryRefresh(): void {
-    if (memoryRefreshQueued)
-      return
+  function scheduleMemoryRefresh(delay = 400): void {
+    if (memoryRefreshTimer !== undefined)
+      clearTimeout(memoryRefreshTimer)
 
-    memoryRefreshQueued = true
-    Promise.resolve().then(() => {
-      memoryRefreshQueued = false
-      void refreshMemory()
-    })
+    memoryRefreshTimer = setTimeout(() => {
+      memoryRefreshTimer = undefined
+      const p = painter.value
+      if (!p) {
+        memory.value = undefined
+        return
+      }
+      memory.value = p.getMemorySnapshot()
+    }, delay)
   }
 
   function scheduleNavigatorThumbnailRefresh(delay = 160): void {
@@ -231,6 +343,13 @@ export function usePainter(options: UsePainterOptions = {}): UsePainterReturn {
     }
     const updateHistory = () => {
       update()
+      const activeId = state.value?.activeLayerId
+      if (activeId) {
+        const layer = state.value?.layers.find(item => item.id === activeId)
+        const ids = layer?.mask?.enabled ? [activeId, layer.mask.id] : [activeId]
+        scheduleLayerThumbnails(ids)
+      }
+      scheduleNavigatorThumbnailRefresh()
       scheduleMemoryRefresh()
     }
 
@@ -249,22 +368,72 @@ export function usePainter(options: UsePainterOptions = {}): UsePainterReturn {
   }
 
   function bindPainter(p: Painter): void {
-    const updateLayers = () => {
+    const updateAfterStroke = () => {
       syncState(p)
       syncDocuments(p)
       scheduleMemoryRefresh()
-      void refreshLayerThumbnails()
+      const activeId = state.value?.activeLayerId
+      if (activeId)
+        scheduleLayerThumbnails([p.resolvePaintLayerId(activeId)])
+      scheduleNavigatorThumbnailRefresh()
+    }
+    const updateLayers = () => {
+      syncState(p)
+      syncDocuments(p)
+      pruneStaleThumbnails()
+      const missingIds: string[] = []
+      for (const layer of state.value?.layers ?? []) {
+        if (!(layer.id in layerThumbnails.value))
+          missingIds.push(layer.id)
+        if (layer.mask && !(layer.mask.id in layerMaskThumbnails.value))
+          missingIds.push(layer.mask.id)
+      }
+      if (missingIds.length > 0)
+        scheduleLayerThumbnails(missingIds)
+      scheduleMemoryRefresh()
       scheduleNavigatorThumbnailRefresh()
     }
     const handleCanvasClear = () => {
       bindController(p, updateLayers)
-      updateLayers()
+      syncState(p)
+      syncDocuments(p)
+      layerThumbnails.value = {}
+      layerMaskThumbnails.value = {}
+      scheduleLayerThumbnails('all')
+      scheduleMemoryRefresh()
+      scheduleNavigatorThumbnailRefresh(0)
     }
     const updateInput = (snapshot: PainterInputSnapshot) => {
-      input.value = snapshot
+      if (typeof requestAnimationFrame === 'undefined') {
+        input.value = snapshot
+        return
+      }
+      pendingInputSnapshot = snapshot
+      if (inputRafId !== undefined)
+        return
+      inputRafId = requestAnimationFrame(() => {
+        inputRafId = undefined
+        if (pendingInputSnapshot) {
+          input.value = pendingInputSnapshot
+          pendingInputSnapshot = undefined
+        }
+      })
     }
     const updateViewport = (snapshot: PainterViewportSnapshot) => {
-      syncViewport(p, snapshot)
+      if (typeof requestAnimationFrame === 'undefined') {
+        syncViewport(p, snapshot)
+        return
+      }
+      pendingViewportSnapshot = snapshot
+      if (viewportRafId !== undefined)
+        return
+      viewportRafId = requestAnimationFrame(() => {
+        viewportRafId = undefined
+        if (pendingViewportSnapshot) {
+          syncViewport(p, pendingViewportSnapshot)
+          pendingViewportSnapshot = undefined
+        }
+      })
     }
     const updateDocuments = () => {
       syncDocuments(p)
@@ -274,13 +443,13 @@ export function usePainter(options: UsePainterOptions = {}): UsePainterReturn {
       layerMaskThumbnails.value = {}
       navigatorThumbnail.value = ''
       scheduleMemoryRefresh()
-      void refreshLayerThumbnails()
+      scheduleLayerThumbnails('all')
       scheduleNavigatorThumbnailRefresh(0)
     }
 
     bindController(p, updateLayers)
-    p.emitter.on('brush:up', updateLayers)
-    p.emitter.on('eraser:up', updateLayers)
+    p.emitter.on('brush:up', updateAfterStroke)
+    p.emitter.on('eraser:up', updateAfterStroke)
     p.emitter.on('canvas:clear', handleCanvasClear)
     p.emitter.on('input:pointer', updateInput)
     p.emitter.on('viewport:change', updateViewport)
@@ -288,8 +457,8 @@ export function usePainter(options: UsePainterOptions = {}): UsePainterReturn {
     p.emitter.on('active-document:change', updateDocuments)
 
     removePainterListeners = () => {
-      p.emitter.off('brush:up', updateLayers)
-      p.emitter.off('eraser:up', updateLayers)
+      p.emitter.off('brush:up', updateAfterStroke)
+      p.emitter.off('eraser:up', updateAfterStroke)
       p.emitter.off('canvas:clear', handleCanvasClear)
       p.emitter.off('input:pointer', updateInput)
       p.emitter.off('viewport:change', updateViewport)
@@ -396,7 +565,8 @@ export function usePainter(options: UsePainterOptions = {}): UsePainterReturn {
       p.setPaintTarget('mask')
       paintTarget.value = 'mask'
       syncState(p)
-      void refreshLayerThumbnails()
+      const maskId = layers.value.find(item => item.id === id)?.mask?.id
+      scheduleLayerThumbnails(maskId ? [id, maskId] : [id])
     },
     removeMask: (id: string) => {
       const p = requirePainter()
@@ -406,7 +576,8 @@ export function usePainter(options: UsePainterOptions = {}): UsePainterReturn {
         setPaintTarget('content')
       p.controller.layer.removeMask(id)
       syncState(p)
-      void refreshLayerThumbnails()
+      pruneStaleThumbnails()
+      scheduleLayerThumbnails([id])
     },
     setMaskEnabled: (id: string, enabled: boolean) => {
       const p = requirePainter()
@@ -416,7 +587,7 @@ export function usePainter(options: UsePainterOptions = {}): UsePainterReturn {
         setPaintTarget('content')
       p.controller.layer.setMaskEnabled(id, enabled)
       syncState(p)
-      void refreshLayerThumbnails()
+      scheduleLayerThumbnails([id])
     },
     setPaintTarget,
     setGroupCollapsed: (id: string, collapsed: boolean) => {
@@ -519,6 +690,22 @@ export function usePainter(options: UsePainterOptions = {}): UsePainterReturn {
     if (navigatorThumbnailTimer !== undefined) {
       clearTimeout(navigatorThumbnailTimer)
       navigatorThumbnailTimer = undefined
+    }
+    if (memoryRefreshTimer !== undefined) {
+      clearTimeout(memoryRefreshTimer)
+      memoryRefreshTimer = undefined
+    }
+    if (thumbnailRafId !== undefined && typeof cancelAnimationFrame !== 'undefined') {
+      cancelAnimationFrame(thumbnailRafId)
+      thumbnailRafId = undefined
+    }
+    if (viewportRafId !== undefined && typeof cancelAnimationFrame !== 'undefined') {
+      cancelAnimationFrame(viewportRafId)
+      viewportRafId = undefined
+    }
+    if (inputRafId !== undefined && typeof cancelAnimationFrame !== 'undefined') {
+      cancelAnimationFrame(inputRafId)
+      inputRafId = undefined
     }
     painter.value?.destroy()
     painter.value = undefined

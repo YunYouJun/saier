@@ -251,6 +251,112 @@ export function sampleTiledSurfaceRegion(
   if (!hasAnyAllocatedTile)
     return transparent()
 
+  // Specialized fast path for non-binary round tips (zero per-pixel helper calls or sqrt inside interior).
+  if (state.hasDab && state.tip?.shape === 'round' && !state.binaryMode) {
+    const invRadius = 1 / state.radius
+    const invRoundness = 1 / state.roundness
+    const outer = 1 + state.edgeSize
+    const outerSq = outer * outer
+    const inner = state.hardness === 0
+      ? Math.max(0, 1 - state.edgeSize)
+      : Math.max(0, 1 - state.hardness)
+    const innerSq = inner * inner
+    const invSpan = 1 / Math.max(0.000001, outer - inner)
+    const scaledCos = state.cos * invRadius
+    const scaledSin = state.sin * invRadius
+    const inv255 = 1 / 255
+    const dabX = state.dabX
+    const dabY = state.dabY
+
+    for (let y = startY; y < endY; y++) {
+      const dy = y + 0.5 - dabY
+      const negDySin = -dy * scaledSin
+      const dyCos = dy * scaledCos
+      const inDocY = y >= 0 && y < docH
+      const ty = inDocY ? Math.floor(y / tileSize) : 0
+      const tileRowBase = inDocY ? (y - ty * tileSize) * tileSize : 0
+
+      if (!inDocY) {
+        for (let x = startX; x < endX; x++) {
+          const dx = x + 0.5 - dabX
+          const nx = dx * scaledCos + negDySin
+          const ny = (dx * scaledSin + dyCos) * invRoundness
+          const distSq = nx * nx + ny * ny
+          if (distSq >= outerSq)
+            continue
+          weightSum += distSq <= innerSq ? 1 : clamp01((outer - Math.sqrt(distSq)) * invSpan)
+        }
+        continue
+      }
+
+      let x = startX
+      while (x < endX) {
+        if (x < 0 || x >= docW) {
+          const dx = x + 0.5 - dabX
+          const nx = dx * scaledCos + negDySin
+          const ny = (dx * scaledSin + dyCos) * invRoundness
+          const distSq = nx * nx + ny * ny
+          if (distSq < outerSq)
+            weightSum += distSq <= innerSq ? 1 : clamp01((outer - Math.sqrt(distSq)) * invSpan)
+          x += 1
+          continue
+        }
+
+        const tx = Math.floor(x / tileSize)
+        const tileOriginX = tx * tileSize
+        const spanEnd = Math.min(endX, docW, tileOriginX + tileSize)
+        const tileData = surface.getTile(tx, ty)?.data
+
+        if (!tileData) {
+          for (let sx = x; sx < spanEnd; sx++) {
+            const dx = sx + 0.5 - dabX
+            const nx = dx * scaledCos + negDySin
+            const ny = (dx * scaledSin + dyCos) * invRoundness
+            const distSq = nx * nx + ny * ny
+            if (distSq < outerSq)
+              weightSum += distSq <= innerSq ? 1 : clamp01((outer - Math.sqrt(distSq)) * invSpan)
+          }
+          x = spanEnd
+          continue
+        }
+
+        for (let sx = x; sx < spanEnd; sx++) {
+          const dx = sx + 0.5 - dabX
+          const nx = dx * scaledCos + negDySin
+          const ny = (dx * scaledSin + dyCos) * invRoundness
+          const distSq = nx * nx + ny * ny
+          if (distSq >= outerSq)
+            continue
+          const weight = distSq <= innerSq ? 1 : clamp01((outer - Math.sqrt(distSq)) * invSpan)
+          if (weight <= 0)
+            continue
+
+          const offset = (tileRowBase + (sx - tileOriginX)) * 4
+          const alpha = tileData[offset + 3]! * inv255
+          weightSum += weight
+          alphaSum += alpha * weight
+          if (alpha <= 0)
+            continue
+
+          rSum += tileData[offset]! * inv255 * weight
+          gSum += tileData[offset + 1]! * inv255 * weight
+          bSum += tileData[offset + 2]! * inv255 * weight
+        }
+        x = spanEnd
+      }
+    }
+
+    if (weightSum <= 0 || alphaSum <= 0)
+      return transparent()
+
+    return {
+      r: clamp01(rSum / alphaSum),
+      g: clamp01(gSum / alphaSum),
+      b: clamp01(bSum / alphaSum),
+      a: clamp01(alphaSum / weightSum),
+    }
+  }
+
   for (let y = startY; y < endY; y++) {
     if (y < 0 || y >= docH) {
       if (!state.hasDab) {

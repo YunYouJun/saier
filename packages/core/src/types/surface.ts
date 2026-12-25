@@ -98,6 +98,8 @@ export interface SurfaceBackend {
   beginStroke: (layerId: string) => void
   /** stamp one dab; returns the dab's dirty region */
   paintDab: (layerId: string, dab: BrushDab, mode: CompositeMode) => DirtyRect
+  /** optional batched dab stamp for contiguous non-smudge runs; returns union dirty region */
+  paintDabBatch?: (layerId: string, dabs: readonly BrushDab[], mode: CompositeMode) => DirtyRect
   /** optional readback path used by CPU-tile color mixing / smudge */
   sampleRegion?: SurfaceSampler['sampleRegion']
   /** commit the stroke, returning a before/after patch for undo */

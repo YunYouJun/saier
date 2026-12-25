@@ -33,6 +33,7 @@ import {
 import type { BrushStudioLabels } from '../types/brush'
 import { computed, reactive, ref, shallowRef, watch } from 'vue'
 import PainterCheckbox from './PainterCheckbox.vue'
+import PainterDialog from './PainterDialog.vue'
 import PainterSlider from './PainterSlider.vue'
 import '../styles/tokens.css'
 
@@ -516,17 +517,17 @@ const formatFlow = (v: number) => `${Math.round(v)}/s`
 </script>
 
 <template>
-  <div
-    v-if="open"
-    class="brush-studio-backdrop"
-    role="dialog"
-    aria-modal="true"
+  <PainterDialog
+    :open="open"
     :aria-label="text.title"
-    @click.self="emit('close')"
-    @keydown.esc.stop.prevent="emit('close')"
+    :close-label="text.close"
+    :show-header="false"
+    size="xl"
+    panel-class="brush-studio"
+    body-class="brush-studio__dialog-body"
+    @close="emit('close')"
   >
-    <section class="brush-studio">
-      <header class="brush-studio__header">
+    <header class="brush-studio__header">
         <div class="brush-studio__title-wrap">
           <span class="i-ph-sliders-horizontal" aria-hidden="true" />
           <h2 class="brush-studio__title">
@@ -821,35 +822,22 @@ const formatFlow = (v: number) => `${Math.round(v)}/s`
           </button>
         </div>
       </footer>
-    </section>
-  </div>
+  </PainterDialog>
 </template>
 
 <style scoped>
-.brush-studio-backdrop {
-  position: fixed;
-  z-index: 120;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  background: rgb(0 0 0 / 56%);
-  backdrop-filter: blur(4px);
-  padding: 16px;
+:deep(.brush-studio) {
+  width: min(860px, calc(100vw - 28px));
+  background: var(--saier-color-panel, #18181b);
+  font-family: var(--saier-font-ui);
+  font-size: 12px;
 }
 
-.brush-studio {
+:deep(.brush-studio__dialog-body) {
   display: grid;
-  width: min(860px, 100%);
-  max-height: min(680px, calc(100vh - 32px));
   grid-template-rows: auto minmax(0, 1fr) auto;
   overflow: hidden;
-  border: 1px solid var(--saier-color-border-strong, rgb(255 255 255 / 16%));
-  border-radius: var(--saier-radius-panel, 10px);
-  background: var(--saier-color-panel, #18181b);
-  color: var(--saier-color-text, #f4f4f5);
-  box-shadow: 0 24px 64px rgb(0 0 0 / 48%);
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
-  font-size: 12px;
+  padding: 0;
 }
 
 .brush-studio__header,

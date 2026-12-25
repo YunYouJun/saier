@@ -80,17 +80,83 @@ export function rasterizeDab(
   const dabX = dab.x
   const dabY = dab.y
   const tileSize = surface.tileSize
+  const isRoundFast = !binarySinglePixel
+    && !binaryMode
+    && radius > 0
+    && tip?.shape === 'round'
+    && wetEdge <= 0
+    && !paper
 
-  for (const coord of surface.tilesForRect(dirty)) {
-    const tile = surface.ensureTile(coord.tileX, coord.tileY)
+  if (isRoundFast) {
+    const invRadius = 1 / radius
+    const invRoundness = 1 / roundness
+    const outer = 1 + edgeSize
+    const outerSq = outer * outer
+    const inner = hardness === 0
+      ? Math.max(0, 1 - edgeSize)
+      : Math.max(0, 1 - hardness)
+    const innerSq = inner * inner
+    const invSpan = 1 / Math.max(0.000001, outer - inner)
+    const scaledCos = cos * invRadius
+    const scaledSin = sin * invRadius
+    const modeKind: 0 | 1 | 2 | 3 = isErase ? 1 : lockAlpha ? 2 : isMaxAlpha ? 3 : 0
+    surface.forEachTileCoordInRect(dirty, (tileX, tileY) => {
+      const tile = surface.ensureTile(tileX, tileY)
+      const tileData = tile.ensureData()
+      const tileOriginX = tileX * tileSize
+      const tileOriginY = tileY * tileSize
+      const left = Math.max(dirty.x, tileOriginX)
+      const top = Math.max(dirty.y, tileOriginY)
+      const right = Math.min(dirty.x + dirty.width, Math.min(tileOriginX + tileSize, surface.width))
+      const bottom = Math.min(dirty.y + dirty.height, Math.min(tileOriginY + tileSize, surface.height))
+
+      rasterizeRoundFastJS(
+        tileData,
+        tileSize,
+        tileOriginX,
+        tileOriginY,
+        left,
+        top,
+        right,
+        bottom,
+        dabX,
+        dabY,
+        radius,
+        invRadius,
+        invRoundness,
+        outer,
+        outerSq,
+        innerSq,
+        invSpan,
+        scaledCos,
+        scaledSin,
+        coverageAlpha,
+        dabR,
+        dabG,
+        dabB,
+        modeKind,
+      )
+
+      if (modeKind === 0 || modeKind === 3)
+        tile.markNonEmpty()
+      else
+        tile.invalidateVisibility()
+    })
+
+    surface.markDirty(dirty)
+    return dirty
+  }
+
+  surface.forEachTileCoordInRect(dirty, (tileX, tileY) => {
+    const tile = surface.ensureTile(tileX, tileY)
     const tileData = tile.ensureData()
-    const tileRect = surface.tileRect(coord.tileX, coord.tileY)
-    const left = Math.max(dirty.x, tileRect.x)
-    const top = Math.max(dirty.y, tileRect.y)
-    const right = Math.min(dirty.x + dirty.width, tileRect.x + tileRect.width)
-    const bottom = Math.min(dirty.y + dirty.height, tileRect.y + tileRect.height)
-    const tileOriginX = coord.tileX * tileSize
-    const tileOriginY = coord.tileY * tileSize
+    const tileOriginX = tileX * tileSize
+    const tileOriginY = tileY * tileSize
+    const left = Math.max(dirty.x, tileOriginX)
+    const top = Math.max(dirty.y, tileOriginY)
+    const right = Math.min(dirty.x + dirty.width, Math.min(tileOriginX + tileSize, surface.width))
+    const bottom = Math.min(dirty.y + dirty.height, Math.min(tileOriginY + tileSize, surface.height))
+    let wroteVisible = false
 
     for (let y = top; y < bottom; y++) {
       const py = y + 0.5
@@ -131,10 +197,10 @@ export function rasterizeDab(
 
         if (isErase) {
           const inv = 1 - srcAlpha
-          tileData[offset] = toByte((tileData[offset]! / 255) * inv)
-          tileData[offset + 1] = toByte((tileData[offset + 1]! / 255) * inv)
-          tileData[offset + 2] = toByte((tileData[offset + 2]! / 255) * inv)
-          tileData[offset + 3] = toByte((tileData[offset + 3]! / 255) * inv)
+          tileData[offset] = fastRoundByte((tileData[offset]! / 255) * inv)
+          tileData[offset + 1] = fastRoundByte((tileData[offset + 1]! / 255) * inv)
+          tileData[offset + 2] = fastRoundByte((tileData[offset + 2]! / 255) * inv)
+          tileData[offset + 3] = fastRoundByte((tileData[offset + 3]! / 255) * inv)
         }
         else if (lockAlpha) {
           const dstAlpha = tileData[offset + 3]!
@@ -142,32 +208,197 @@ export function rasterizeDab(
             continue
           const inv = 1 - srcAlpha
           const keep = srcAlpha * dstAlpha
-          tileData[offset] = toByte((tileData[offset]! * inv + dabR * keep) / 255)
-          tileData[offset + 1] = toByte((tileData[offset + 1]! * inv + dabG * keep) / 255)
-          tileData[offset + 2] = toByte((tileData[offset + 2]! * inv + dabB * keep) / 255)
+          tileData[offset] = fastRoundByte((tileData[offset]! * inv + dabR * keep) / 255)
+          tileData[offset + 1] = fastRoundByte((tileData[offset + 1]! * inv + dabG * keep) / 255)
+          tileData[offset + 2] = fastRoundByte((tileData[offset + 2]! * inv + dabB * keep) / 255)
         }
         else if (isMaxAlpha) {
           const dstAlpha = tileData[offset + 3]! / 255
           if (srcAlpha <= dstAlpha)
             continue
-          tileData[offset] = toByte(dabR * srcAlpha)
-          tileData[offset + 1] = toByte(dabG * srcAlpha)
-          tileData[offset + 2] = toByte(dabB * srcAlpha)
-          tileData[offset + 3] = toByte(srcAlpha)
+          tileData[offset] = fastRoundByte(dabR * srcAlpha)
+          tileData[offset + 1] = fastRoundByte(dabG * srcAlpha)
+          tileData[offset + 2] = fastRoundByte(dabB * srcAlpha)
+          tileData[offset + 3] = fastRoundByte(srcAlpha)
+          wroteVisible = true
         }
         else {
           const inv = 1 - srcAlpha
-          tileData[offset] = toByte(dabR * srcAlpha + (tileData[offset]! / 255) * inv)
-          tileData[offset + 1] = toByte(dabG * srcAlpha + (tileData[offset + 1]! / 255) * inv)
-          tileData[offset + 2] = toByte(dabB * srcAlpha + (tileData[offset + 2]! / 255) * inv)
-          tileData[offset + 3] = toByte(srcAlpha + (tileData[offset + 3]! / 255) * inv)
+          tileData[offset] = fastRoundByte(dabR * srcAlpha + (tileData[offset]! / 255) * inv)
+          tileData[offset + 1] = fastRoundByte(dabG * srcAlpha + (tileData[offset + 1]! / 255) * inv)
+          tileData[offset + 2] = fastRoundByte(dabB * srcAlpha + (tileData[offset + 2]! / 255) * inv)
+          tileData[offset + 3] = fastRoundByte(srcAlpha + (tileData[offset + 3]! / 255) * inv)
+          wroteVisible = true
         }
       }
     }
-  }
+
+    if (wroteVisible)
+      tile.markNonEmpty()
+    else
+      tile.invalidateVisibility()
+  })
 
   surface.markDirty(dirty)
   return dirty
+}
+
+function rasterizeRoundFastJS(
+  tileData: Uint8ClampedArray,
+  tileSize: number,
+  tileOriginX: number,
+  tileOriginY: number,
+  left: number,
+  top: number,
+  right: number,
+  bottom: number,
+  dabX: number,
+  dabY: number,
+  radius: number,
+  _invRadius: number,
+  invRoundness: number,
+  outer: number,
+  outerSq: number,
+  innerSq: number,
+  invSpan: number,
+  scaledCos: number,
+  scaledSin: number,
+  coverageAlpha: number,
+  dabR: number,
+  dabG: number,
+  dabB: number,
+  modeKind: 0 | 1 | 2 | 3,
+): void {
+  const inv255 = 1 / 255
+  const solidInv = 1 - coverageAlpha
+  const solidSrcR255 = dabR * coverageAlpha * 255
+  const solidSrcG255 = dabG * coverageAlpha * 255
+  const solidSrcB255 = dabB * coverageAlpha * 255
+  const solidSrcA255 = coverageAlpha * 255
+  const solidA = clamp255(solidSrcA255)
+  const solidR = clamp255(solidSrcR255)
+  const solidG = clamp255(solidSrcG255)
+  const solidB = clamp255(solidSrcB255)
+  const isUnrotated = scaledSin === 0
+
+  for (let y = top; y < bottom; y++) {
+    const dy = y + 0.5 - dabY
+    const negDySin = -dy * scaledSin
+    const dyCos = dy * scaledCos
+    const rowOffset = (y - tileOriginY) * tileSize - tileOriginX
+    let rowLeft = left
+    let rowRight = right
+
+    if (isUnrotated) {
+      const ny = dyCos * invRoundness
+      const rem = outerSq - ny * ny
+      if (rem <= 0)
+        continue
+      const maxDx = Math.sqrt(rem) * radius
+      const cLeft = Math.floor(dabX - maxDx)
+      const cRight = Math.ceil(dabX + maxDx)
+      if (cLeft > rowLeft)
+        rowLeft = cLeft
+      if (cRight < rowRight)
+        rowRight = cRight
+    }
+
+    for (let x = rowLeft; x < rowRight; x++) {
+      const dx = x + 0.5 - dabX
+      const nx = dx * scaledCos + negDySin
+      const ny = (dx * scaledSin + dyCos) * invRoundness
+      const distSq = nx * nx + ny * ny
+      if (distSq >= outerSq)
+        continue
+
+      const offset = (rowOffset + x) * 4
+      if (distSq <= innerSq) {
+        if (modeKind === 0) {
+          tileData[offset] = clamp255(solidSrcR255 + tileData[offset]! * solidInv)
+          tileData[offset + 1] = clamp255(solidSrcG255 + tileData[offset + 1]! * solidInv)
+          tileData[offset + 2] = clamp255(solidSrcB255 + tileData[offset + 2]! * solidInv)
+          tileData[offset + 3] = clamp255(solidSrcA255 + tileData[offset + 3]! * solidInv)
+        }
+        else if (modeKind === 1) {
+          tileData[offset] = clamp255(tileData[offset]! * solidInv)
+          tileData[offset + 1] = clamp255(tileData[offset + 1]! * solidInv)
+          tileData[offset + 2] = clamp255(tileData[offset + 2]! * solidInv)
+          tileData[offset + 3] = clamp255(tileData[offset + 3]! * solidInv)
+        }
+        else if (modeKind === 2) {
+          const dstAlpha = tileData[offset + 3]!
+          if (dstAlpha <= 0)
+            continue
+          const keep = coverageAlpha * dstAlpha
+          tileData[offset] = clamp255(tileData[offset]! * solidInv + dabR * keep)
+          tileData[offset + 1] = clamp255(tileData[offset + 1]! * solidInv + dabG * keep)
+          tileData[offset + 2] = clamp255(tileData[offset + 2]! * solidInv + dabB * keep)
+        }
+        else {
+          if (coverageAlpha <= tileData[offset + 3]! * inv255)
+            continue
+          tileData[offset] = solidR
+          tileData[offset + 1] = solidG
+          tileData[offset + 2] = solidB
+          tileData[offset + 3] = solidA
+        }
+        continue
+      }
+
+      const cov = (outer - Math.sqrt(distSq)) * invSpan
+      const srcAlpha = (cov <= 0 ? 0 : cov >= 1 ? 1 : cov) * coverageAlpha
+      if (modeKind === 0) {
+        const inv = 1 - srcAlpha
+        const a255 = srcAlpha * 255
+        tileData[offset] = clamp255(dabR * a255 + tileData[offset]! * inv)
+        tileData[offset + 1] = clamp255(dabG * a255 + tileData[offset + 1]! * inv)
+        tileData[offset + 2] = clamp255(dabB * a255 + tileData[offset + 2]! * inv)
+        tileData[offset + 3] = clamp255(a255 + tileData[offset + 3]! * inv)
+      }
+      else if (modeKind === 1) {
+        const inv = 1 - srcAlpha
+        tileData[offset] = clamp255(tileData[offset]! * inv)
+        tileData[offset + 1] = clamp255(tileData[offset + 1]! * inv)
+        tileData[offset + 2] = clamp255(tileData[offset + 2]! * inv)
+        tileData[offset + 3] = clamp255(tileData[offset + 3]! * inv)
+      }
+      else if (modeKind === 2) {
+        const dstAlpha = tileData[offset + 3]!
+        if (dstAlpha <= 0)
+          continue
+        const inv = 1 - srcAlpha
+        const keep = srcAlpha * dstAlpha
+        tileData[offset] = clamp255(tileData[offset]! * inv + dabR * keep)
+        tileData[offset + 1] = clamp255(tileData[offset + 1]! * inv + dabG * keep)
+        tileData[offset + 2] = clamp255(tileData[offset + 2]! * inv + dabB * keep)
+      }
+      else {
+        if (srcAlpha <= tileData[offset + 3]! * inv255)
+          continue
+        const a255 = srcAlpha * 255
+        tileData[offset] = clamp255(dabR * a255)
+        tileData[offset + 1] = clamp255(dabG * a255)
+        tileData[offset + 2] = clamp255(dabB * a255)
+        tileData[offset + 3] = clamp255(a255)
+      }
+    }
+  }
+}
+
+function fastRoundByte(value: number): number {
+  if (value <= 0)
+    return 0
+  if (value >= 1)
+    return 255
+  return (value * 255 + 0.5) | 0
+}
+
+function clamp255(value: number): number {
+  if (value <= 0)
+    return 0
+  if (value >= 255)
+    return 255
+  return (value + 0.5) | 0
 }
 
 function dabCoverage(x: number, y: number, dab: NonNullable<SurfaceSampleRegionOptions['dab']>): number {
@@ -245,10 +476,6 @@ export function compositeSourceOverRegion(dst: Uint8Array, stroke: Uint8Array): 
     out[o + 3] = clampByte(stroke[o + 3]! + dst[o + 3]! * inv)
   }
   return out
-}
-
-function toByte(value: number): number {
-  return Math.round(Math.max(0, Math.min(1, value)) * 255)
 }
 
 function clampRange(value: number, min: number, max: number): number {

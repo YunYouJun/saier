@@ -47,7 +47,7 @@
     "@saier/core": "workspace:*",
     "@saier/pixi": "workspace:*",
     "consola": "catalog:",
-    "hotkeys-js": "^4.1.4",
+    "hotkeys-js": "^4.1.5",
     "mitt": "catalog:",
     "pixi.js": "catalog:"
   },

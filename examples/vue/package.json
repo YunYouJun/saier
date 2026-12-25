@@ -19,7 +19,7 @@
     "@advjs/gui": "^0.1.6",
     "@unocss/reset": "catalog:",
     "@vitejs/plugin-vue": "catalog:",
-    "sass": "^2.2.0",
+    "sass": "^2.3.0",
     "typescript": "catalog:",
     "unocss": "catalog:",
     "unplugin-auto-import": "^21.1.0",

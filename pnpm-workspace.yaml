@@ -1,4 +1,9 @@
 minimumReleaseAgeExcludePrune: true
+minimumReleaseAgeExclude:
+  - ag-psd@34.2.9
+  - vite@8.4.6
+  - vue-router@5.7.7
+
 trustPolicy: no-downgrade
 shellEmulator: true
 
@@ -11,7 +16,7 @@ packages:
 
 overrides:
   # UnoCSS and Vite DevTools share the optional DevFrame agent.
-  '@unocss/inspector@66.14.0>devframe': 1.4.0
+  '@unocss/inspector@66.15.0>devframe': 1.4.0
   '@vue/compiler-core': 3.5.48
   '@vue/compiler-dom': 3.5.48
   '@vue/compiler-sfc': 3.5.48
@@ -23,6 +28,8 @@ overrides:
   '@vue/shared': 3.5.48
   # Keep build tools on patched dependency lines until their upstream ranges catch up.
   css-what@7: ^8.1.0
+  # Patch domutils advisories (GHSA-42h4/67qx/qx47/f3vc/5pwf/pvqx) pulled in via svgo > css-select.
+  domutils@3: ^4.1.2
   micromark-extension-math@3>katex: ^0.19.1
   oxfmt@0.35.0>tinypool: ^2.1.2
   # Patch GHSA-rwwr-mcmf-whxp (Dependabot #487) in Capacitor CLI binary plist parsing.
@@ -54,19 +61,19 @@ allowBuilds:
   simple-git-hooks: false
 
 catalog:
-  '@capacitor/core': ^9.2.0
+  '@capacitor/core': ^9.2.1
   '@capacitor/filesystem': ^9.0.0
-  '@capacitor/share': ^9.0.2
-  '@capacitor/status-bar': ^9.0.2
+  '@capacitor/share': ^9.0.3
+  '@capacitor/status-bar': ^9.0.3
   '@iconify-json/ph': ^1.2.2
   '@iconify-json/ri': ^1.2.10
-  '@shikijs/vitepress-twoslash': ^4.7.0
-  '@unocss/reset': ^66.14.0
+  '@shikijs/vitepress-twoslash': ^4.8.2
+  '@unocss/reset': ^66.15.0
   '@vitejs/plugin-vue': ^6.1.2
   '@vueuse/core': ^15.1.0
   '@yunyoujun/docs': ^0.1.14
-  ag-psd: ^34.2.8
-  axios: ^1.22.0
+  ag-psd: ^34.2.9
+  axios: ^1.23.0
   consola: ^3.4.2
   eslint: ^10.17.0
   mitt: ^3.0.1
@@ -76,9 +83,9 @@ catalog:
   # The JS compiler API supports ESLint and Vue. typescript-native supplies tsc 7.
   typescript: npm:@typescript/typescript6@^6.0.2
   unbuild: ^3.6.1
-  unocss: ^66.14.0
+  unocss: ^66.15.0
   unplugin-vue-components: ^32.1.0
-  vite: ^8.4.4
+  vite: ^8.4.6
   vite-plugin-vue-devtools: ^8.2.1
   vitepress: ^2.0.0-alpha.21
   vitepress-plugin-group-icons: ^1.8.2

@@ -422,7 +422,9 @@ pub fn rasterize_dab_rgba8_strided(
                 MODE_LOCK_ALPHA => {
                     blend_lock_alpha(buf, off, src_alpha, dab_r, dab_g, dab_b, inv_255)
                 }
-                MODE_MAX_ALPHA => blend_max_alpha(buf, off, src_alpha, dab_r, dab_g, dab_b, inv_255),
+                MODE_MAX_ALPHA => {
+                    blend_max_alpha(buf, off, src_alpha, dab_r, dab_g, dab_b, inv_255)
+                }
                 _ => blend_source_over(buf, off, src_alpha, dab_r, dab_g, dab_b, inv_255),
             }
         }
@@ -613,7 +615,9 @@ fn rasterize_round_fast_strided(
                 MODE_LOCK_ALPHA => {
                     blend_lock_alpha(buf, off, src_alpha, dab_r, dab_g, dab_b, inv_255)
                 }
-                MODE_MAX_ALPHA => blend_max_alpha(buf, off, src_alpha, dab_r, dab_g, dab_b, inv_255),
+                MODE_MAX_ALPHA => {
+                    blend_max_alpha(buf, off, src_alpha, dab_r, dab_g, dab_b, inv_255)
+                }
                 _ => blend_source_over(buf, off, src_alpha, dab_r, dab_g, dab_b, inv_255),
             }
         }
@@ -813,10 +817,14 @@ fn blend_solid_span_simd128(
                     let p1 = f32x4_convert_u32x4(u32x4_extend_high_u16x8(lo16));
                     let p2 = f32x4_convert_u32x4(u32x4_extend_low_u16x8(hi16));
                     let p3 = f32x4_convert_u32x4(u32x4_extend_high_u16x8(hi16));
-                    let o0 = u32x4_trunc_sat_f32x4(f32x4_floor(f32x4_add(f32x4_mul(p0, inv_v), half)));
-                    let o1 = u32x4_trunc_sat_f32x4(f32x4_floor(f32x4_add(f32x4_mul(p1, inv_v), half)));
-                    let o2 = u32x4_trunc_sat_f32x4(f32x4_floor(f32x4_add(f32x4_mul(p2, inv_v), half)));
-                    let o3 = u32x4_trunc_sat_f32x4(f32x4_floor(f32x4_add(f32x4_mul(p3, inv_v), half)));
+                    let o0 =
+                        u32x4_trunc_sat_f32x4(f32x4_floor(f32x4_add(f32x4_mul(p0, inv_v), half)));
+                    let o1 =
+                        u32x4_trunc_sat_f32x4(f32x4_floor(f32x4_add(f32x4_mul(p1, inv_v), half)));
+                    let o2 =
+                        u32x4_trunc_sat_f32x4(f32x4_floor(f32x4_add(f32x4_mul(p2, inv_v), half)));
+                    let o3 =
+                        u32x4_trunc_sat_f32x4(f32x4_floor(f32x4_add(f32x4_mul(p3, inv_v), half)));
                     let n_lo = u16x8_narrow_i32x4(o0, o1);
                     let n_hi = u16x8_narrow_i32x4(o2, o3);
                     v128_store(ptr, u8x16_narrow_i16x8(n_lo, n_hi));
@@ -827,10 +835,9 @@ fn blend_solid_span_simd128(
         }
         MODE_MAX_ALPHA => {
             let solid_px = u8x16(
-                solid_r_u8, solid_g_u8, solid_b_u8, solid_a_u8,
-                solid_r_u8, solid_g_u8, solid_b_u8, solid_a_u8,
-                solid_r_u8, solid_g_u8, solid_b_u8, solid_a_u8,
-                solid_r_u8, solid_g_u8, solid_b_u8, solid_a_u8,
+                solid_r_u8, solid_g_u8, solid_b_u8, solid_a_u8, solid_r_u8, solid_g_u8, solid_b_u8,
+                solid_a_u8, solid_r_u8, solid_g_u8, solid_b_u8, solid_a_u8, solid_r_u8, solid_g_u8,
+                solid_b_u8, solid_a_u8,
             );
             let solid_a_v = u8x16_splat(solid_a_u8);
             let mut i = 0;
@@ -838,7 +845,10 @@ fn blend_solid_span_simd128(
                 unsafe {
                     let ptr = slice.as_mut_ptr().add(i) as *mut v128;
                     let dst = v128_load(ptr);
-                    let dst_a = u8x16_shuffle::<3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15>(dst, dst);
+                    let dst_a =
+                        u8x16_shuffle::<3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15>(
+                            dst, dst,
+                        );
                     let mask = u8x16_gt(solid_a_v, dst_a);
                     v128_store(ptr, v128_bitselect(solid_px, dst, mask));
                 }
@@ -1084,9 +1094,8 @@ pub fn sample_region_rgba8(
                     continue;
                 }
                 let max_dx = rem_outer.sqrt() * radius;
-                let start_col = (0_i32)
-                    .max((params.dab_x - max_dx).floor() as i32 - params.origin_x)
-                    as usize;
+                let start_col =
+                    (0_i32).max((params.dab_x - max_dx).floor() as i32 - params.origin_x) as usize;
                 let end_col = (width as i32)
                     .min((params.dab_x + max_dx).ceil() as i32 - params.origin_x)
                     as usize;
@@ -1100,9 +1109,9 @@ pub fn sample_region_rgba8(
                     let lo = (start_col as i32)
                         .max((params.dab_x - 0.5 - max_dx_in).ceil() as i32 - params.origin_x)
                         as usize;
-                    let hi = (end_col as i32).min(
-                        (params.dab_x - 0.5 + max_dx_in).floor() as i32 + 1 - params.origin_x,
-                    ) as usize;
+                    let hi = (end_col as i32)
+                        .min((params.dab_x - 0.5 + max_dx_in).floor() as i32 + 1 - params.origin_x)
+                        as usize;
                     if hi > lo {
                         (lo, hi)
                     } else {
@@ -1590,7 +1599,9 @@ fn sum_rgba_interior(slice: &[u8]) -> [u32; 4] {
         while i < vec_len {
             unsafe {
                 let v_raw = v128_load(slice.as_ptr().add(i) as *const v128);
-                let a_splat = u8x16_shuffle::<3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15>(v_raw, v_raw);
+                let a_splat = u8x16_shuffle::<3, 3, 3, 3, 7, 7, 7, 7, 11, 11, 11, 11, 15, 15, 15, 15>(
+                    v_raw, v_raw,
+                );
                 let v = v128_and(v_raw, u8x16_gt(a_splat, zero));
                 let lo = u16x8_extend_low_u8x16(v);
                 let hi = u16x8_extend_high_u8x16(v);

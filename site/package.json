@@ -33,18 +33,18 @@
   "devDependencies": {
     "@iconify-json/ph": "catalog:",
     "@iconify-json/ri": "catalog:",
-    "@nuxt/devtools": "^4.3.0",
+    "@nuxt/devtools": "^4.4.0",
     "@nuxtjs/color-mode": "^4.2.0",
     "@pinia/nuxt": "^1.0.4",
-    "@unocss/eslint-config": "^66.14.0",
-    "@unocss/nuxt": "^66.14.0",
+    "@unocss/eslint-config": "^66.15.0",
+    "@unocss/nuxt": "^66.15.0",
     "@vite-pwa/nuxt": "^2.0.5",
     "@vueuse/nuxt": "^15.1.0",
     "consola": "catalog:",
     "nuxt": "^4.7.1",
     "pinia": "catalog:",
     "vue": "catalog:",
-    "vue-router": "^5.7.6",
+    "vue-router": "^5.7.7",
     "vue-tsc": "catalog:"
   }
 }

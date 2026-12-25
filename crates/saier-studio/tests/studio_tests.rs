@@ -397,7 +397,13 @@ fn macos_bundle_detection_and_launch_mode_resolution() {
         "self-check"
     );
 
-    for explicit in ["mcp-stdio", "self-check", "bridge-serve", "export-icon"] {
+    for explicit in [
+        "mcp-stdio",
+        "self-check",
+        "bridge-serve",
+        "serve",
+        "export-icon",
+    ] {
         assert_eq!(resolve_launch_mode(&[explicit.to_owned()]), explicit);
         assert_eq!(
             resolve_launch_mode(&["-psn_0_99".to_owned(), explicit.to_owned()]),

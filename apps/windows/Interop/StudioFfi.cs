@@ -74,6 +74,24 @@ internal static partial class StudioFfi
         }
     }
 
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial nint saier_studio_export_cloud_snapshot_json(nint handle, string requestJson);
+
+    internal static string ExportCloudSnapshotJson(nint handle, string requestJson)
+    {
+        if (handle == 0) return "";
+        nint ptr = saier_studio_export_cloud_snapshot_json(handle, requestJson);
+        if (ptr == 0) return "";
+        try
+        {
+            return Marshal.PtrToStringUTF8(ptr) ?? "";
+        }
+        finally
+        {
+            saier_studio_free_string(ptr);
+        }
+    }
+
     [LibraryImport(LibName)]
     internal static partial nint saier_studio_create();
 

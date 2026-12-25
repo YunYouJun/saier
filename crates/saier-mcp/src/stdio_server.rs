@@ -39,6 +39,41 @@ pub fn serve_stdio<R: BufRead, W: Write>(
     serve_stdio_with_version(router, env!("CARGO_PKG_VERSION"), reader, writer)
 }
 
+/// Processes a single newline-delimited JSON-RPC 2.0 request line.
+///
+/// Returns `None` for blank lines or JSON-RPC notifications (requests without an `id`).
+pub fn handle_json_rpc_line(
+    router: &mut McpToolRouter,
+    server_version: &str,
+    line: &str,
+) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
+        Ok(r) => r,
+        Err(err) => {
+            let resp = JsonRpcResponse {
+                jsonrpc: "2.0",
+                id: serde_json::Value::Null,
+                result: None,
+                error: Some(JsonRpcError {
+                    code: -32700,
+                    message: format!("Parse error: {err}"),
+                }),
+            };
+            return serde_json::to_string(&resp).ok();
+        }
+    };
+
+    // Notifications do not have an id and expect no reply.
+    let id = req.id?;
+    let resp = handle_request(router, server_version, id, &req.method, req.params);
+    serde_json::to_string(&resp).ok()
+}
+
 /// Runs the stdio server using the embedding application's version in the initialize response.
 pub fn serve_stdio_with_version<R: BufRead, W: Write>(
     router: &mut McpToolRouter,
@@ -48,35 +83,11 @@ pub fn serve_stdio_with_version<R: BufRead, W: Write>(
 ) -> std::io::Result<()> {
     for line_res in reader.lines() {
         let line = line_res?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+        if let Some(reply) = handle_json_rpc_line(router, server_version, &line) {
+            writer.write_all(reply.as_bytes())?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
         }
-
-        let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
-            Ok(r) => r,
-            Err(err) => {
-                let resp = JsonRpcResponse {
-                    jsonrpc: "2.0",
-                    id: serde_json::Value::Null,
-                    result: None,
-                    error: Some(JsonRpcError {
-                        code: -32700,
-                        message: format!("Parse error: {err}"),
-                    }),
-                };
-                write_response(&mut writer, &resp)?;
-                continue;
-            }
-        };
-
-        // Notifications do not have an id and expect no reply.
-        let Some(id) = req.id else {
-            continue;
-        };
-
-        let resp = handle_request(router, server_version, id, &req.method, req.params);
-        write_response(&mut writer, &resp)?;
     }
     Ok(())
 }
@@ -208,10 +219,4 @@ fn handle_request(
             }),
         },
     }
-}
-
-fn write_response<W: Write>(writer: &mut W, resp: &JsonRpcResponse) -> std::io::Result<()> {
-    serde_json::to_writer(&mut *writer, resp)?;
-    writer.write_all(b"\n")?;
-    writer.flush()
 }

@@ -837,6 +837,8 @@ private struct AiAssistSettingsTab: View {
                     )
                 }
             }
+
+            RemoteHeadlessSettingsSection(model: model)
         }
         .formStyle(.grouped)
         .onAppear {
@@ -865,6 +867,122 @@ private struct AiAssistSettingsTab: View {
             .padding(.horizontal, 7)
             .padding(.vertical, 2)
             .background(color.opacity(0.14), in: Capsule())
+    }
+}
+
+private struct RemoteHeadlessSettingsSection: View {
+    var model: StudioModel
+    @Bindable private var client = RemoteHeadlessClient.shared
+
+    var body: some View {
+        let isZh = model.isZh
+
+        Section(L10n.pick(isZh, "Linux 无头远端节点（saier-studio serve）", "Linux Headless Node (saier-studio serve)")) {
+            TextField(L10n.pick(isZh, "节点地址", "Endpoint URL"), text: $client.endpointURL)
+                .textFieldStyle(.roundedBorder)
+                .font(MacTypography.monoCode)
+
+            SecureField(L10n.pick(isZh, "Bearer 令牌（留空则无鉴权）", "Bearer Token (optional on loopback)"), text: $client.bearerToken)
+                .textFieldStyle(.roundedBorder)
+
+            Text(
+                L10n.pick(
+                    isZh,
+                    "推荐经 SSH 隧道连接：ssh -L 47393:127.0.0.1:47393 user@linux-host（绘画保持本地 Metal 零延迟）",
+                    "Recommended via SSH tunnel: ssh -L 47393:127.0.0.1:47393 user@linux-host (local Metal painting stays zero-latency)"
+                )
+            )
+            .font(MacTypography.caption)
+            .foregroundStyle(.secondary)
+
+            HStack(spacing: MacSpacing.xs) {
+                Button(
+                    client.connected
+                        ? L10n.pick(isZh, "刷新", "Refresh")
+                        : L10n.pick(isZh, "连接", "Connect")
+                ) {
+                    Task { await client.connectAndRefresh(isZh: isZh, forcePreview: true) }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(client.isBusy)
+
+                if client.connected {
+                    Button(L10n.pick(isZh, "断开", "Disconnect")) {
+                        client.disconnect()
+                    }
+                    .controlSize(.small)
+                }
+
+                Toggle(L10n.pick(isZh, "自动监听", "Auto-watch"), isOn: $client.autoWatch)
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+
+                if client.isBusy {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+            }
+
+            if let error = client.errorMessage, !error.isEmpty {
+                Text(error)
+                    .font(MacTypography.caption)
+                    .foregroundStyle(.red)
+            } else if !client.statusMessage.isEmpty {
+                Text(client.statusMessage)
+                    .font(MacTypography.caption)
+                    .foregroundStyle(client.connected ? MacSurfaceRole.statusPositive : .secondary)
+            }
+
+            if let st = client.status {
+                Text(
+                    "\(st.os)/\(st.arch) · \(st.gpuBackend) (\(st.gpuAdapter)) · \(st.canvasWidth)×\(st.canvasHeight) · \(st.layerCount)L · rev \(st.revision) · \(st.trajectoryStrokeCount) strokes"
+                )
+                .font(MacTypography.monoCode)
+                .foregroundStyle(.secondary)
+
+                if let preview = client.previewImage {
+                    Image(nsImage: preview)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(maxHeight: 140)
+                        .clipShape(RoundedRectangle(cornerRadius: MacRadius.xs))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: MacRadius.xs)
+                                .strokeBorder(.quaternary, lineWidth: 1)
+                        )
+                }
+
+                HStack(spacing: MacSpacing.xs) {
+                    Button(L10n.pick(isZh, "推送当前画布到远端", "Push Canvas")) {
+                        Task { await client.pushActiveCanvas(model: model) }
+                    }
+                    .controlSize(.small)
+                    .disabled(client.isBusy)
+
+                    Button(L10n.pick(isZh, "拉取远端到新标签页", "Pull to New Tab")) {
+                        Task { await client.pullRemoteCanvasToNewTab(model: model) }
+                    }
+                    .controlSize(.small)
+                    .disabled(client.isBusy)
+
+                    if st.hasActiveProposal {
+                        Button(L10n.pick(isZh, "采纳 Proposal", "Accept Proposal")) {
+                            Task { await client.acceptProposal(isZh: isZh) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(client.isBusy)
+
+                        Button(L10n.pick(isZh, "丢弃", "Discard")) {
+                            Task { await client.discardProposal(isZh: isZh) }
+                        }
+                        .controlSize(.small)
+                        .disabled(client.isBusy)
+                    }
+                }
+            }
+        }
     }
 }
 

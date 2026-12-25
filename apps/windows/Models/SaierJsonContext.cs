@@ -7,6 +7,9 @@ namespace SaierWin.Models;
 [JsonSerializable(typeof(StudioSnapshot))]
 [JsonSerializable(typeof(SelectionOverlayDto))]
 [JsonSerializable(typeof(WinUiPreferences))]
+[JsonSerializable(typeof(CloudSnapshotExportDto))]
+[JsonSerializable(typeof(RemoteHeadlessStatusDto))]
+[JsonSerializable(typeof(RemoteHeadlessErrorDto))]
 internal sealed partial class SaierJsonContext : JsonSerializerContext;
 
 [JsonSourceGenerationOptions(WriteIndented = true)]

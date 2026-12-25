@@ -844,6 +844,37 @@ internal sealed partial class StudioSession : IDisposable
         }
     }
 
+    public CloudSnapshotExportDto? ExportCloudSnapshot(bool includeTimelapse = false)
+    {
+        if (_handle == 0) return null;
+        var buffer = new ArrayBufferWriter<byte>(64);
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+            writer.WriteBoolean("include_timelapse", includeTimelapse);
+            writer.WriteEndObject();
+        }
+        string reqJson = Encoding.UTF8.GetString(buffer.WrittenSpan);
+        string respJson = StudioFfi.ExportCloudSnapshotJson(_handle, reqJson);
+        if (string.IsNullOrEmpty(respJson)) return null;
+        try
+        {
+            return JsonSerializer.Deserialize(respJson, SaierJsonContext.Default.CloudSnapshotExportDto);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public bool OpenProjectSnapshotInNewTab(string path, string title) =>
+        SendCommand("open_cloud_project_snapshot", w =>
+        {
+            w.WriteString("path", path);
+            w.WriteString("title", title);
+            w.WriteBoolean("open_in_new_tab", true);
+        });
+
     private bool SendCommand(string type, Action<Utf8JsonWriter>? writeFields = null)
     {
         if (_handle == 0) return false;

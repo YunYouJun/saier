@@ -51,6 +51,7 @@
     "wasm:build": "RUSTFLAGS=\"-C target-feature=+simd128\" cargo build -p saier-wasm --target wasm32-unknown-unknown --release && mkdir -p packages/core/wasm && cp target/wasm32-unknown-unknown/release/saier_wasm.wasm packages/core/wasm/saier_wasm.wasm",
     "blender:package": "bash scripts/package-blender-addon.sh",
     "studio:mcp": "cargo run -p saier-studio -- mcp-stdio",
+    "studio:serve": "cargo run -p saier-studio -- serve",
     "studio:macos:bundle": "bash scripts/bundle-macos-native.sh",
     "studio:macos:app": "bash scripts/bundle-macos-native.sh --open",
     "studio:macos:release": "bash scripts/bundle-macos-native.sh --release --zip --dmg --canonical-name",

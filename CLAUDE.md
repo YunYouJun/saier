@@ -51,6 +51,7 @@ pnpm test           # vitest
 pnpm docs:build     # build docs
 pnpm rust:check         # cargo fmt + clippy + test --workspace
 pnpm studio:mcp                # run headless native MCP stdio server
+pnpm studio:serve              # run headless Linux/remote HTTP worker node (saier.remote-headless.v1)
 pnpm studio:macos:bundle       # build native SwiftUI + Metal macOS .app bundle (云绘 / Saier)
 pnpm studio:macos:app          # bundle and launch native SwiftUI + Metal macOS .app
 pnpm studio:macos:native       # build FFI & run native macOS SwiftUI app

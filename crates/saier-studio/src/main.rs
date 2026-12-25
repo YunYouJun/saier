@@ -44,6 +44,7 @@ fn main() {
         "self-check" => run_self_check(),
         "mcp-stdio" => run_mcp_stdio(&raw_args),
         "bridge-serve" => run_bridge_serve(),
+        "serve" => run_serve(&raw_args),
         "export-icon" => {
             let out_path = raw_args
                 .iter()
@@ -54,7 +55,7 @@ fn main() {
         }
         other => {
             eprintln!(
-                "Unknown mode '{other}'. Usage: saier-studio [self-check | mcp-stdio | bridge-serve | export-icon <path>]"
+                "Unknown mode '{other}'. Usage: saier-studio [self-check | mcp-stdio | bridge-serve | serve | export-icon <path>]"
             );
             std::process::exit(2);
         }
@@ -79,6 +80,35 @@ fn run_bridge_serve() {
             eprintln!("Failed to start Blender bridge server: {err}");
             std::process::exit(1);
         }
+    }
+}
+
+fn run_serve(raw_args: &[String]) {
+    use std::io::Write;
+    let opts = match saier_studio::remote_server::RemoteServeOptions::parse(raw_args) {
+        Ok(o) => o,
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(2);
+        }
+    };
+    let server = match saier_studio::remote_server::RemoteHeadlessServer::start(opts) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Failed to start headless remote server: {err}");
+            std::process::exit(1);
+        }
+    };
+    let ready = serde_json::json!({
+        "ready": true,
+        "protocol": saier_studio::remote_server::REMOTE_PROTOCOL_VERSION,
+        "bind": server.bound_addr().to_string(),
+        "auth_required": server.auth_required(),
+    });
+    println!("{ready}");
+    let _ = std::io::stdout().flush();
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
     }
 }
 

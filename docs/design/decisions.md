@@ -367,3 +367,21 @@ export function usePainter(painter: Painter) {
 
 - **不公开进程内稳定 C-ABI 动态库（`.dylib`/`.dll`）给第三方**（macOS 默认 Library Validation 要求同 Team ID 签名，且长期 ABI/内存所有权成本过高）。
 - **暂不引入内嵌脚本引擎（方案 D：Lua/Luau/QuickJS/Python）与第三方自定义 WGSL/WASM 运行时**：先以「固定命令宏 + `saier-mcp`」覆盖画师自动化与极客脚本需求；仅当社区出现大量需要条件循环与即时画布弹窗交互的真实用例，且 8K 画布峰值内存/帧时间 P95/P99 指标达标后，再评估在 D20 同一套 Rust 接口上薄挂轻脚本或 WASM。
+
+## D21 — Linux 纯无头引擎与远端工作节点协议（`saier-studio serve`） {#d21}
+
+> ✅ **已定（2026-12-25）**。协议与使用手册见 [Remote Headless Node](./remote-headless)。
+
+**背景**：正式桌面版已收敛为 macOS（SwiftUI + Metal）与 Windows（WinUI 3 + DX12），Web / Mobile 提供浏览器与跨平台交互入口。继续在 `crates/saier-studio` 中维护 `SDL3 + egui` 第三套桌面壳会背负约 3.7 万行旧代码、迫使 CI 额外下载 SDL3，并因 `egui-wgpu` 锁死 `wgpu 30` 而阻碍核心引擎升级 `wgpu 31`。同时，拥有大 GPU / 大内存的 Linux 主机仍是非常有价值的无头工作节点（运行 AI/MCP Agent、批处理、Blender 3D 渲染与 `.saier` 存储）。
+
+**决策**：
+
+1. **下线 `SDL3 + egui` 桌面壳**：彻底移除 `desktop` feature、`egui` / `egui-wgpu` / `sdl3` 依赖与旧桌面源码，`saier-studio` 专注无头 CLI（`self-check`、`mcp-stdio`、`bridge-serve`、`serve`、`export-icon`），并升级至 `wgpu 31`。Linux 图形界面交互直接使用 Web 端。
+2. **模式 A（远端工作节点，画图保持本地）**：新增 `saier-studio serve` HTTP/1.1 守护进程（协议 `saier.remote-headless.v1`，默认监听 `127.0.0.1:47393`），零新增第三方依赖：
+   - 数位板压感与实时绘制始终留在 macOS Metal / Windows DX12 本地完成，避免网络延迟破坏跟手体验。
+   - Linux 无头节点承载 MCP 工具调用（`POST /v1/mcp`）、实时低开销 PNG 预览（`GET /v1/preview`）、Proposal 审阅（`POST /v1/proposal/{accept,discard}`）、`.saier` 工程推拉（`GET/POST /v1/project`）与轨迹导出（`GET /v1/trajectory`）。
+3. **默认安全边界**：默认仅绑定回环地址 `127.0.0.1`（推荐经 SSH 隧道连接）；绑定非回环地址时强制要求 `--token` / `SAIER_REMOTE_TOKEN`（常量时间校验）或显式 `--allow-insecure-no-auth`。macOS / Windows 原生客户端仅持久化地址，不将 Bearer Token 明文落盘。
+
+**非目标**：
+
+- 不做“远端光栅 + 每笔画面回传”的瘦客户端模式；后续如需工程常驻 Linux、多端实时编辑，将在 `saier.remote-headless.v1` 之上按增量脏瓦片（zstd）与单写锁/协作协议演进。

@@ -64,6 +64,7 @@ const DESIGN_EN: DefaultTheme.NavItemWithLink[] = [
   { text: 'Cloud Rooms', link: '/design/cloud-rooms' },
   { text: 'Native Engine (Rust + MCP)', link: '/design/native-engine' },
   { text: 'Windows Native Studio (WinUI 3)', link: '/design/windows-native' },
+  { text: 'Remote Headless Node (Linux)', link: '/design/remote-headless' },
   { text: 'Studio Pro Roadmap (M5–M8)', link: '/design/studio-pro-roadmap' },
   { text: '3D Reference & Blender Bridge', link: '/design/3d-reference-and-blender' },
   { text: 'Brush Studio & Marketplace', link: '/design/brush-ecosystem' },

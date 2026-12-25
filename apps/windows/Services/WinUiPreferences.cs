@@ -20,6 +20,9 @@ internal sealed class WinUiPreferences
     [JsonPropertyName("docked_panel_heights")]
     public Dictionary<string, double> DockedPanelHeights { get; set; } = [];
 
+    [JsonPropertyName("remote_headless_url")]
+    public string RemoteHeadlessUrl { get; set; } = "http://127.0.0.1:47393";
+
     public static string ResolveFilePath()
     {
         string? overrideDir = Environment.GetEnvironmentVariable("SAIER_APP_DATA_DIR");

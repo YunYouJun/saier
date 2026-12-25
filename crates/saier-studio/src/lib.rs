@@ -31,6 +31,7 @@ pub mod platform_ux;
 pub mod plugin;
 pub mod pointer_filter;
 pub mod prefs;
+pub mod remote_server;
 pub mod rulers;
 pub use rulers::RulerHandleKind;
 pub mod scratchpad;
@@ -81,7 +82,13 @@ pub fn is_macos_app_bundle_exe(exe_path: &std::path::Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
 }
 
-const KNOWN_SUBCOMMANDS: [&str; 4] = ["self-check", "mcp-stdio", "bridge-serve", "export-icon"];
+const KNOWN_SUBCOMMANDS: [&str; 5] = [
+    "self-check",
+    "mcp-stdio",
+    "bridge-serve",
+    "serve",
+    "export-icon",
+];
 
 fn is_supported_initial_open_file(arg: &str) -> bool {
     let p = std::path::Path::new(arg);

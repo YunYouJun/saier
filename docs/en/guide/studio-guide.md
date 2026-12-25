@@ -8,11 +8,11 @@ title: Saier Studio Desktop Guide
 
 ## Desktop Targets
 
-| Target                                       | Distribution                                                        | Architecture                                                                                    |
-| -------------------------------------------- | ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| **macOS Flagship (`Saier.app`)**             | Prebuilt macOS (`arm64`) packages on GitHub Releases (`apps/macos`) | SwiftUI + AppKit native menu, floating `NSPanel` utility windows & `CAMetalLayer` / `wgpu`      |
-| **Windows Flagship (`SaierWin.exe`)**        | Self-contained Windows (`x86_64`) packages (`apps/windows`)         | WinUI 3 + Fluent 2 + DX12 `SwapChainPanel`, 240Hz+ ink thread & Wintab fallback                 |
-| **Linux / Headless Engine (`saier-studio`)** | Headless CLI / MCP / Blender bridge (`crates/saier-studio`)         | Rust headless engine + `wgpu` (Vulkan / GLES); use the Web edition for interactive GUI on Linux |
+| Target                                       | Distribution                                                        | Architecture                                                                               |
+| -------------------------------------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| **macOS Flagship (`Saier.app`)**             | Prebuilt macOS (`arm64`) packages on GitHub Releases (`apps/macos`) | SwiftUI + AppKit native menu, floating `NSPanel` utility windows & `CAMetalLayer` / `wgpu` |
+| **Windows Flagship (`SaierWin.exe`)**        | Self-contained Windows (`x86_64`) packages (`apps/windows`)         | WinUI 3 + Fluent 2 + DX12 `SwapChainPanel`, 240Hz+ ink thread & Wintab fallback            |
+| **Linux / Headless Engine (`saier-studio`)** | Headless CLI / MCP / `serve` remote node (`crates/saier-studio`)    | Rust headless engine + `wgpu` (Vulkan / GLES); connects to macOS/Windows, Web for GUI      |
 
 ---
 

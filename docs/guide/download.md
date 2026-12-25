@@ -55,9 +55,7 @@ Get-FileHash .\Saier-Studio-windows-x86_64.zip -Algorithm SHA256
 ## 从源码构建与运行
 
 ```bash
-# 1. 运行跨平台源码壳（Rust + SDL3 + wgpu + egui）
-pnpm studio:desktop
-# Windows 原生 WinUI 3 源码运行或打包自包含便携 .zip + NSIS setup.exe：
+# 1. Windows 原生 WinUI 3 源码运行或打包自包含便携 .zip + NSIS setup.exe：
 pnpm studio:win:desktop
 pnpm studio:win:bundle
 
@@ -67,7 +65,7 @@ pnpm studio:macos:native
 # 3. 打包本地原生 macOS SwiftUI + Metal App（SaierNative.app）
 pnpm studio:macos:bundle        # 或使用别名 pnpm studio:macos:native:bundle
 
-# 4. 启动无头 MCP Server
+# 4. 启动无头 MCP Server（Linux / macOS / Windows 通用）
 pnpm studio:mcp
 ```
 

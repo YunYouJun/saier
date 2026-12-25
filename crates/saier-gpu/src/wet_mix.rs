@@ -377,6 +377,7 @@ impl WetMixPipelines {
             format: wgpu::TextureFormat::R8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let dummy_tex_view = dummy_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -415,6 +416,7 @@ pub(crate) fn create_r8_texture(
         format: wgpu::TextureFormat::R8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
     (tex, view)
@@ -1976,7 +1978,7 @@ impl GpuWetMixSession {
             .collect();
         self.device
             .poll(wgpu::PollType::Wait {
-                submission_index: Some(submission),
+                submission_index: submission,
                 timeout: None,
             })
             .map_err(|e| GpuError::BufferMap(e.to_string()))?;

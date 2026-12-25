@@ -381,7 +381,7 @@ impl GpuEngine {
             .formats
             .iter()
             .copied()
-            .find(|f| !f.is_srgb())
+            .find(|f| !f.has_srgb_suffix())
             .or_else(|| caps.formats.first().copied())
             .ok_or(GpuError::SurfaceConfig)?;
 
@@ -473,6 +473,7 @@ impl GpuEngine {
             label: Some("saier-gpu-device"),
             required_features: wgpu::Features::empty(),
             required_limits,
+            default_queue: wgpu::QueueDescriptor::default(),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
@@ -1502,6 +1503,7 @@ impl MipmappedLayerTexture {
             format: base_format,
             usage,
             view_formats,
+            texture_binding_view_dimension: None,
         });
         let (read_usage, write_usage) = if is_srgb_layer {
             (
@@ -1697,6 +1699,7 @@ impl PhysicalAtlasGpu {
                 | wgpu::TextureUsages::COPY_DST
                 | wgpu::TextureUsages::STORAGE_BINDING,
             view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
+            texture_binding_view_dimension: None,
         });
         let array_view = texture.create_view(&wgpu::TextureViewDescriptor {
             label: Some("saier-physical-tile-atlas-view"),
@@ -1776,6 +1779,7 @@ impl PhysicalAtlasGpu {
                 base_array_layer: slot,
                 array_layer_count: Some(1),
                 aspect: wgpu::TextureAspect::All,
+                swizzle: wgpu::TextureComponentSwizzle::default(),
             }));
             write_views.push(self.texture.create_view(&wgpu::TextureViewDescriptor {
                 label: Some(&format!("saier-atlas-s{slot}-mip-write-{level}")),
@@ -1787,6 +1791,7 @@ impl PhysicalAtlasGpu {
                 base_array_layer: slot,
                 array_layer_count: Some(1),
                 aspect: wgpu::TextureAspect::All,
+                swizzle: wgpu::TextureComponentSwizzle::default(),
             }));
         }
         let mut bgs = Vec::with_capacity((self.mip_count - 1) as usize);
@@ -1998,7 +2003,7 @@ impl PresentRenderer {
         } else {
             (w, h)
         };
-        let surface_is_srgb = surface_format.is_srgb();
+        let surface_is_srgb = surface_format.has_srgb_suffix();
 
         // Layer textures store premultiplied sRGB bytes under Rgba8Unorm + Rgba8UnormSrgb view
         // so hardware textureLoad/sampling decodes to linear while compute writes via Rgba8Unorm storage view.
@@ -4152,6 +4157,7 @@ impl PresentRenderer {
             format: self.surface_format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
 

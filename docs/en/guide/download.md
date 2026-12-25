@@ -55,9 +55,7 @@ Get-FileHash .\Saier-Studio-windows-x86_64.zip -Algorithm SHA256
 ## Build & Run from Source
 
 ```bash
-# 1. Run cross-platform source shell (Rust + SDL3 + wgpu + egui)
-pnpm studio:desktop
-# On Windows, launch native WinUI 3 or build self-contained portable .zip + NSIS setup.exe:
+# 1. On Windows, launch native WinUI 3 or build self-contained portable .zip + NSIS setup.exe:
 pnpm studio:win:desktop
 pnpm studio:win:bundle
 
@@ -67,7 +65,7 @@ pnpm studio:macos:native
 # 3. Bundle native macOS SwiftUI + Metal app (SaierNative.app) locally
 pnpm studio:macos:bundle        # alias: pnpm studio:macos:native:bundle
 
-# 4. Run headless MCP stdio server
+# 4. Run headless MCP stdio server (Linux / macOS / Windows)
 pnpm studio:mcp
 ```
 

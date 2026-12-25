@@ -45,7 +45,7 @@ painter.history.redo()
 ### 环境要求
 
 - **Web / SDK**：Node.js >= 24.11 与 pnpm（仓库固定 `pnpm@12`）
-- **原生桌面端（可选）**：Rust 工具链（`rust-version = "1.95"`）、`sdl3` + `pkg-config`（跨平台桌面端）；macOS 原生壳还需 Xcode / Swift 工具链
+- **原生引擎与客户端（可选）**：Rust 工具链（`rust-version = "1.95"`）；macOS 原生壳还需 Xcode / Swift 工具链，Windows 原生壳需 .NET 10 / Windows App SDK（Linux 桌面交互请直接使用 Web 版，无头引擎通过 CLI / MCP 运行）
 
 ### 安装依赖与启动
 
@@ -66,13 +66,10 @@ pnpm dev:vue
 # 启动 VitePress 文档站
 pnpm docs:dev
 
-# 运行跨平台原生桌面端（Rust + SDL3 + wgpu + egui）
-pnpm studio:desktop
-
 # 运行 macOS 原生 SwiftUI + Metal 桌面端（仅 macOS）
 pnpm studio:macos:native
 
-# 启动无头 MCP stdio 服务
+# 启动无头 MCP stdio 服务（Linux / macOS / Windows 通用）
 pnpm studio:mcp
 ```
 

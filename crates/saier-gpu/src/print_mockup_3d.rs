@@ -1931,6 +1931,7 @@ fn texture_desc(
         format,
         usage,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     }
 }
 
@@ -2444,7 +2445,7 @@ impl PrintMockup3dRenderer {
             let _ = tx.send(res);
         });
         if let Err(e) = device.poll(wgpu::PollType::Wait {
-            submission_index: Some(submission),
+            submission_index: submission,
             timeout: None,
         }) {
             t.readback.unmap();

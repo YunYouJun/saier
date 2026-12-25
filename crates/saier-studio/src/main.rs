@@ -1,31 +1,3 @@
-#![cfg_attr(
-    all(target_os = "windows", feature = "desktop", not(debug_assertions)),
-    windows_subsystem = "windows"
-)]
-
-#[cfg(feature = "desktop")]
-mod desktop;
-#[cfg(feature = "desktop")]
-mod desktop_chrome;
-#[cfg(feature = "desktop")]
-mod desktop_cursor;
-#[cfg(feature = "desktop")]
-mod macos_menu;
-#[cfg(feature = "desktop")]
-mod ui_color_wheel;
-#[cfg(feature = "desktop")]
-mod ui_egui;
-#[cfg(feature = "desktop")]
-mod ui_icons;
-#[cfg(feature = "desktop")]
-mod ui_kit;
-#[cfg(feature = "desktop")]
-mod ui_menu;
-#[cfg(feature = "desktop")]
-mod ui_welcome;
-#[cfg(all(target_os = "windows", feature = "desktop"))]
-mod windows_tablet;
-
 use std::collections::HashMap;
 use std::io::{BufReader, BufWriter};
 use std::sync::Arc;
@@ -63,43 +35,16 @@ struct SelfCheckReport {
     status: &'static str,
 }
 
-#[cfg(all(target_os = "windows", feature = "desktop", not(debug_assertions)))]
-#[link(name = "kernel32")]
-extern "system" {
-    fn AttachConsole(dw_process_id: u32) -> i32;
-}
-
-fn attach_parent_console_if_needed() {
-    #[cfg(all(target_os = "windows", feature = "desktop", not(debug_assertions)))]
-    unsafe {
-        let _ = AttachConsole(u32::MAX);
-    }
-}
-
 fn main() {
     saier_studio::diagnostics::install_panic_hook();
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let in_macos_bundle = std::env::current_exe()
-        .ok()
-        .is_some_and(|p| saier_studio::is_macos_app_bundle_exe(&p));
-    let default_to_desktop = in_macos_bundle || cfg!(target_os = "windows");
-    let mode =
-        saier_studio::resolve_launch_mode(&raw_args, default_to_desktop, cfg!(feature = "desktop"));
-    let initial_file = saier_studio::extract_initial_open_file(&raw_args);
+    let mode = saier_studio::resolve_launch_mode(&raw_args);
 
     match mode.as_str() {
-        "self-check" => {
-            attach_parent_console_if_needed();
-            run_self_check();
-        }
+        "self-check" => run_self_check(),
         "mcp-stdio" => run_mcp_stdio(&raw_args),
-        "bridge-serve" => {
-            attach_parent_console_if_needed();
-            run_bridge_serve();
-        }
-        "desktop" => run_desktop(initial_file),
+        "bridge-serve" => run_bridge_serve(),
         "export-icon" => {
-            attach_parent_console_if_needed();
             let out_path = raw_args
                 .iter()
                 .filter(|a| !a.starts_with("-psn_"))
@@ -108,9 +53,8 @@ fn main() {
             run_export_icon(std::path::Path::new(out_path));
         }
         other => {
-            attach_parent_console_if_needed();
             eprintln!(
-                "Unknown mode '{other}'. Usage: saier-studio [self-check | mcp-stdio | bridge-serve | desktop | export-icon <path>]"
+                "Unknown mode '{other}'. Usage: saier-studio [self-check | mcp-stdio | bridge-serve | export-icon <path>]"
             );
             std::process::exit(2);
         }
@@ -264,32 +208,11 @@ fn init_fresh_mcp_router(opts: &saier_studio::McpStdioOptions) -> McpToolRouter 
     }
 }
 
-#[cfg(feature = "desktop")]
-fn run_desktop(initial_file: Option<std::path::PathBuf>) {
-    if let Err(err) = desktop::run(initial_file) {
-        eprintln!("Saier Studio desktop exited with error: {err}");
-        std::process::exit(1);
-    }
-}
-
-#[cfg(not(feature = "desktop"))]
-fn run_desktop(_initial_file: Option<std::path::PathBuf>) {
-    eprintln!("Desktop UI requires the 'desktop' feature. Run:\n  pnpm studio:desktop");
-    std::process::exit(1);
-}
-
-#[cfg(feature = "desktop")]
 fn run_export_icon(path: &std::path::Path) {
-    if let Err(err) = ui_icons::write_yunhui_bundle_icon_png(path) {
+    if let Err(err) = saier_studio::app_icon::write_yunhui_bundle_icon_png(path) {
         eprintln!("Failed to export icon to {}: {err}", path.display());
         std::process::exit(1);
     }
-}
-
-#[cfg(not(feature = "desktop"))]
-fn run_export_icon(_path: &std::path::Path) {
-    eprintln!("Exporting the desktop icon requires the 'desktop' feature.");
-    std::process::exit(1);
 }
 
 fn run_self_check() {

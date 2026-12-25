@@ -391,46 +391,29 @@ fn macos_bundle_detection_and_launch_mode_resolution() {
         "/repo/target/debug/saier-studio"
     )));
 
-    assert_eq!(resolve_launch_mode(&[], true, true), "desktop");
+    assert_eq!(resolve_launch_mode(&[]), "self-check");
     assert_eq!(
-        resolve_launch_mode(&["-psn_0_12345".to_owned()], true, true),
-        "desktop"
+        resolve_launch_mode(&["-psn_0_12345".to_owned()]),
+        "self-check"
     );
-    assert_eq!(resolve_launch_mode(&[], false, true), "self-check");
-    assert_eq!(resolve_launch_mode(&[], true, false), "self-check");
 
-    for explicit in ["mcp-stdio", "self-check", "export-icon"] {
+    for explicit in ["mcp-stdio", "self-check", "bridge-serve", "export-icon"] {
+        assert_eq!(resolve_launch_mode(&[explicit.to_owned()]), explicit);
         assert_eq!(
-            resolve_launch_mode(&[explicit.to_owned()], true, true),
-            explicit
-        );
-        assert_eq!(
-            resolve_launch_mode(&["-psn_0_99".to_owned(), explicit.to_owned()], true, true),
+            resolve_launch_mode(&["-psn_0_99".to_owned(), explicit.to_owned()]),
             explicit
         );
     }
 
     assert_eq!(
-        resolve_launch_mode(&["C:\\art\\demo.saier".to_owned()], false, true),
-        "desktop"
+        resolve_launch_mode(&["unknown-flag".to_owned()]),
+        "unknown-flag"
     );
-    assert_eq!(
-        resolve_launch_mode(&["/tmp/sketch.PNG".to_owned()], false, true),
-        "desktop"
-    );
-    assert_eq!(
-        resolve_launch_mode(&["/tmp/pack.saierext".to_owned()], false, true),
-        "desktop"
-    );
+
     assert_eq!(
         extract_initial_open_file(&["/tmp/pack.saierext".to_owned()]),
         Some(std::path::PathBuf::from("/tmp/pack.saierext"))
     );
-    assert_eq!(
-        resolve_launch_mode(&["unknown-flag".to_owned()], true, true),
-        "unknown-flag"
-    );
-
     assert_eq!(
         extract_initial_open_file(&["C:\\art\\demo.saier".to_owned()]),
         Some(Path::new("C:\\art\\demo.saier").to_path_buf())
@@ -451,7 +434,7 @@ fn macos_bundle_detection_and_launch_mode_resolution() {
         extract_initial_open_file(&["-psn_0_42".to_owned(), "sketch.png".to_owned()]),
         Some(Path::new("sketch.png").to_path_buf())
     );
-    assert_eq!(extract_initial_open_file(&["desktop".to_owned()]), None);
+    assert_eq!(extract_initial_open_file(&["mcp-stdio".to_owned()]), None);
     assert_eq!(extract_initial_open_file(&["self-check".to_owned()]), None);
     assert_eq!(extract_initial_open_file(&["-psn_0_42".to_owned()]), None);
 }

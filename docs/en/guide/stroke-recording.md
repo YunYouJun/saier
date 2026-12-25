@@ -16,14 +16,14 @@ Saier project files persist final pixels, whereas a unified drawing trajectory (
 
 ## Export & Import (Unified `.saier.trajectory.json`)
 
-Across Web, native desktop apps (macOS / Windows / egui), and MCP, Saier uses the unified **`saier.trajectory.v1`** JSON format (**`.saier.trajectory.json`**):
+Across Web, native desktop apps (macOS / Windows), and MCP, Saier uses the unified **`saier.trajectory.v1`** JSON format (**`.saier.trajectory.json`**):
 
 - **Export trajectory JSON** writes canvas size, paper background, layer metadata, deduplicated brush/bitmap assets, and the ordered operation stream (strokes, hover travel, fills, layer clear/delete/dry, impasto lighting).
 - **Dual import modes**:
   - **Load for replay (`replay_only`)**: loads into the recording buffer and starts isolated playback without mutating the live canvas or undo history.
   - **Redraw to canvas (`redraw_to_canvas`)**: renders the trajectory into canvas layers as a single undoable commit (and can resize a blank canvas to match `canvas.width × canvas.height`).
 - **MCP tools**: `recording_export(kind = "trajectory_json")` emits `saier.trajectory.v1`; `recording_import(path | trajectory, mode = "replay_only" | "redraw_to_canvas", append, resize_canvas)` imports or redraws headlessly.
-- **Desktop shortcuts**: macOS / Windows / egui menus and recording popovers expose all three actions; dragging or opening a `.saier.trajectory.json` file defaults safely to **Load for replay** without modifying the active canvas.
+- **Desktop shortcuts**: macOS / Windows menus and recording popovers expose all three actions; dragging or opening a `.saier.trajectory.json` file defaults safely to **Load for replay** without modifying the active canvas.
 - **Web cross-platform notice**: When importing a trajectory that includes native-only operations (such as `hover`, `fill`, or `layer:dry`), the Web studio replays standard strokes and clearly reports how many native-only ops were skipped. Dragging a `.saier.trajectory.json` file onto the main workspace opens and plays the isolated preview automatically.
 - **Standalone Replay Viewer (`/replay`)**: Open **File → Trajectory replay viewer…** to inspect any `.saier.trajectory.json` (drag-and-drop, `?url=`, or built-in demo) with pure-CPU multi-layer compositing, clipping masks, flood fills, hover cursor/trail overlay, keyboard shortcuts (`Space` / `ArrowLeft` / `ArrowRight`), and PNG frame export.
 

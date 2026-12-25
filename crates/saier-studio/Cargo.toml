@@ -5,16 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Saier Studio native painting desktop application, MCP stdio host, and self-check binary."
-
-[features]
-default = []
-desktop = ["dep:sdl3", "dep:egui", "dep:egui-wgpu"]
+description = "Saier Studio headless engine controller, CLI, MCP stdio host, Blender bridge, and self-check binary."
 
 [dependencies]
 base64.workspace = true
-egui = { workspace = true, optional = true }
-egui-wgpu = { workspace = true, optional = true }
 flate2.workspace = true
 png.workspace = true
 pollster.workspace = true
@@ -25,7 +19,6 @@ saier-mcp.workspace = true
 saier-scene.workspace = true
 saier-storage.workspace = true
 saier-timelapse.workspace = true
-sdl3 = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 skrifa.workspace = true

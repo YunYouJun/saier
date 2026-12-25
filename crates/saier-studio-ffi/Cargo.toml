@@ -14,7 +14,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 saier-brush.workspace = true
 saier-gpu.workspace = true
 saier-scene.workspace = true
-saier-studio = { path = "../saier-studio", default-features = false }
+saier-studio = { path = "../saier-studio" }
 serde.workspace = true
 serde_json.workspace = true
 wgpu.workspace = true

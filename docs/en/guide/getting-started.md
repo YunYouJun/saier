@@ -45,7 +45,7 @@ See the [`examples/`](https://github.com/YunYouJun/saier/tree/main/examples) dir
 ### Prerequisites
 
 - **Web / SDK**: Node.js >= 24.11 and pnpm (this repo pins `pnpm@12`)
-- **Native Studio (optional)**: Rust toolchain (`rust-version = "1.95"`), `sdl3` + `pkg-config` (cross-platform desktop), plus Xcode / Swift toolchain on macOS for `apps/macos`
+- **Native Studio (optional)**: Rust toolchain (`rust-version = "1.95"`), plus Xcode / Swift toolchain on macOS for `apps/macos` or .NET 10 / Windows App SDK on Windows for `apps/windows` (on Linux, use the Web edition for interactive painting and headless CLI / MCP for engine workflows)
 
 ### Install & Run
 
@@ -66,13 +66,10 @@ pnpm dev:vue
 # run this VitePress docs site
 pnpm docs:dev
 
-# run the cross-platform desktop studio (Rust + SDL3 + wgpu + egui)
-pnpm studio:desktop
-
 # run the native macOS SwiftUI + Metal app (macOS only)
 pnpm studio:macos:native
 
-# run the headless native MCP stdio server
+# run the headless native MCP stdio server (Linux / macOS / Windows)
 pnpm studio:mcp
 ```
 

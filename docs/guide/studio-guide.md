@@ -8,11 +8,11 @@ title: Saier Studio 桌面端使用指南
 
 ## 桌面端形态
 
-| 形态                                      | 适用平台与分发方式                                                 | 技术栈与特点                                                                |
-| ----------------------------------------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------- |
-| **macOS 旗舰 (`Saier.app`)**              | GitHub Releases 预构建 macOS (`arm64`) 安装包（`apps/macos`）      | SwiftUI + AppKit 原生菜单、悬浮 `NSPanel` 工具窗与 `CAMetalLayer` / `wgpu`  |
-| **Windows 旗舰 (`SaierWin.exe`)**         | GitHub Releases 自包含 Windows (`x86_64`) 安装包（`apps/windows`） | WinUI 3 + Fluent 2 + DX12 `SwapChainPanel`、240Hz+ 输入线程与 Wintab 回退   |
-| **Linux / 跨平台源码壳 (`saier-studio`)** | 源码构建及无头 CLI / MCP 发布（`crates/saier-studio`）             | Rust + `SDL3` 原生数位板采集 + `wgpu`（Metal / Vulkan / DX12）+ `egui` 界面 |
+| 形态                                  | 适用平台与分发方式                                                 | 技术栈与特点                                                               |
+| ------------------------------------- | ------------------------------------------------------------------ | -------------------------------------------------------------------------- |
+| **macOS 旗舰 (`Saier.app`)**          | GitHub Releases 预构建 macOS (`arm64`) 安装包（`apps/macos`）      | SwiftUI + AppKit 原生菜单、悬浮 `NSPanel` 工具窗与 `CAMetalLayer` / `wgpu` |
+| **Windows 旗舰 (`SaierWin.exe`)**     | GitHub Releases 自包含 Windows (`x86_64`) 安装包（`apps/windows`） | WinUI 3 + Fluent 2 + DX12 `SwapChainPanel`、240Hz+ 输入线程与 Wintab 回退  |
+| **Linux / 无头引擎 (`saier-studio`)** | 无头 CLI / MCP / Blender 桥接服务（`crates/saier-studio`）         | Rust 无头引擎 + `wgpu`（Vulkan / GLES）；Linux 图形界面请使用 Web 版       |
 
 ---
 

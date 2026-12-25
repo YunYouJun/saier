@@ -51,7 +51,6 @@ pnpm test           # vitest
 pnpm docs:build     # build docs
 pnpm rust:check         # cargo fmt + clippy + test --workspace
 pnpm studio:mcp                # run headless native MCP stdio server
-pnpm studio:desktop            # run native SDL3 + wgpu + egui desktop studio
 pnpm studio:macos:bundle       # build native SwiftUI + Metal macOS .app bundle (云绘 / Saier)
 pnpm studio:macos:app          # bundle and launch native SwiftUI + Metal macOS .app
 pnpm studio:macos:native       # build FFI & run native macOS SwiftUI app
@@ -96,7 +95,7 @@ Target packages introduced by the rewrite (see `docs/design/`): **`core`** (Pixi
 - All brush math in **document space**, independent of zoom / DPR (decision D2).
 - Avoid `Date.now()` / `Math.random()` in brush / stabilizer logic — use injectable seeds (determinism; see `docs/design/testing.md`).
 - Standalone JSON trajectory files across Web, Rust, Desktop, and MCP MUST follow `schemas/trajectory.v1.json` (`schema: "saier.trajectory.v1"`, extension `.saier.trajectory.json`): document-space float coordinates, brush diameter `size` (`2 * radius`), straight sRGB `color`, camelCase `blendMode`, deduplicated `assets.{brushes,bitmaps}`, and dual import modes (`replay_only` vs atomic undoable `redraw_to_canvas`). Keep `.saier` SQLite `trajectory.zstd_blob` (`Vec<RecordedStroke>`) untouched for internal storage and `SaierStrokeCommit` (`saier.stroke.v1`) for live Web runtime events / cloud rooms.
-- Native desktop (`crates/saier-studio` / `crates/saier-gpu`): always acquire a `wgpu::SurfaceTexture` and bind it via `PresentRenderer::begin_frame()` before any `queue.write_*` upload, handle every `wgpu::CurrentSurfaceTexture` variant exhaustively (never call `surface.configure()` on `Occluded` or `Timeout`), and pace occluded/minimized/idle loops through `DesktopFramePacer` + `wait_event_timeout` to avoid unsubmitted Metal staging buffer leaks and idle CPU spin.
+- Native engine (`crates/saier-studio` headless CLI/MCP/bridge + `crates/saier-studio-ffi` for macOS SwiftUI/Metal and Windows WinUI 3/DX12, plus `crates/saier-gpu`): always acquire a `wgpu::SurfaceTexture` and bind it via `PresentRenderer::begin_frame()` before any `queue.write_*` upload, handle every `wgpu::CurrentSurfaceTexture` variant exhaustively (never call `surface.configure()` on `Occluded` or `Timeout`), and pace occluded/minimized/idle loops through `DesktopFramePacer` + `wait_event_timeout` to avoid unsubmitted Metal staging buffer leaks and idle CPU spin.
 
 ## Code Style
 

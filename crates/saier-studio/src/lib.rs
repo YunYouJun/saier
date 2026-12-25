@@ -81,13 +81,7 @@ pub fn is_macos_app_bundle_exe(exe_path: &std::path::Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
 }
 
-const KNOWN_SUBCOMMANDS: [&str; 5] = [
-    "self-check",
-    "mcp-stdio",
-    "bridge-serve",
-    "desktop",
-    "export-icon",
-];
+const KNOWN_SUBCOMMANDS: [&str; 4] = ["self-check", "mcp-stdio", "bridge-serve", "export-icon"];
 
 fn is_supported_initial_open_file(arg: &str) -> bool {
     let p = std::path::Path::new(arg);
@@ -114,27 +108,13 @@ fn is_supported_initial_open_file(arg: &str) -> bool {
     })
 }
 
-/// Resolves the `saier-studio` execution mode from CLI arguments and bundle/OS context.
+/// Resolves the `saier-studio` execution mode from CLI arguments.
 #[must_use]
-pub fn resolve_launch_mode(
-    args: &[String],
-    default_to_desktop: bool,
-    desktop_enabled: bool,
-) -> String {
-    if let Some(arg) = args.iter().find(|a| !a.starts_with("-psn_")) {
-        if desktop_enabled
-            && !KNOWN_SUBCOMMANDS.contains(&arg.as_str())
-            && is_supported_initial_open_file(arg)
-        {
-            return "desktop".to_owned();
-        }
-        return arg.clone();
-    }
-    if default_to_desktop && desktop_enabled {
-        "desktop".to_owned()
-    } else {
-        "self-check".to_owned()
-    }
+pub fn resolve_launch_mode(args: &[String]) -> String {
+    args.iter()
+        .find(|a| !a.starts_with("-psn_"))
+        .cloned()
+        .unwrap_or_else(|| "self-check".to_owned())
 }
 
 /// Extracts an initial project/image file path passed via OS file association or CLI args.

@@ -20,7 +20,7 @@ title: Design Overview
 > - 想知道 **Windows 原生极简壳（WinUI 3 + DX12 SwapChainPanel）怎么搭** → 看 [Windows Native Studio](./windows-native)。
 > - 想知道 **Linux 无头远端节点（`saier-studio serve`）与 Mac/Win 接入怎么做** → 看 [Remote Headless Node](./remote-headless)。
 > - 想知道 **Blender 3D 联动与 3D 烫金印刷样机怎么做** → 看 [3D Reference & Blender Bridge](./3d-reference-and-blender)。
-> - 想知道 **Saier Studio M5–M8 专业深度打磨待办（SAI2 级手感/性能/生态）** → 看 [Studio Pro Roadmap (M5–M8)](./studio-pro-roadmap)。
+> - 想知道 **Saier Studio M5–M13 专业深度打磨待办（SAI2 级手感/性能/生态）** → 看 [Studio Pro Roadmap (M5–M13)](./studio-pro-roadmap)。
 > - 想知道**云乐坊统一登录、跨端 SDK 和会员权益如何接入** → 看 [云乐坊统一账号与客户端登录](./yunlefun-account)。
 > - 想知道**YunLeFun 测试账号怎么建、怎么标记、怎么清理** → 看 [YunLeFun Test Accounts](./test-accounts)。
 
@@ -114,4 +114,4 @@ packages/
 - **画布内 overlay**（笔刷光标、选区、变换手柄）→ **pixi**（Pixi，随缩放变换、逐帧重绘）。
 - **落笔输入热路径**（`pointermove → dab`）+ **状态事实来源** → **core**（headless controller）。Vue 只做薄皮镜像，不持有事实来源。
 
-下一步 → [Roadmap (P0–P15)](./roadmap)
+下一步 → [Roadmap (P0–P16)](./roadmap)

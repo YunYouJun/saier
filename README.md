@@ -125,7 +125,7 @@ examples/         # Vue / React integration examples
 - **MCP AI Collaboration Guide**: [`docs/en/guide/mcp-agent.md`](./docs/en/guide/mcp-agent.md) — wiring `saier-studio mcp-stdio` into Claude Desktop / Cursor / Codex CLI and MVCC shadow-branch review.
 - **Blender 5.2 Live Bridge Guide**: [`docs/en/guide/blender-bridge.md`](./docs/en/guide/blender-bridge.md) — extension setup, live viewport/Freestyle passes, and perspective sync.
 - **Features & Showcase**: [`docs/en/guide/features.md`](./docs/en/guide/features.md) — dual-track Web + Studio capabilities overview.
-- **Architecture roadmap**: [`docs/design/`](./docs/design/index.md) — Web rewrite phases (`P0–P15`), [`docs/design/native-engine.md`](./docs/design/native-engine.md), and [`docs/design/release-engineering.md`](./docs/design/release-engineering.md). See also [`AGENTS.md`](./AGENTS.md).
+- **Architecture roadmap**: [`docs/design/`](./docs/design/index.md) — Web rewrite phases (`P0–P16`), [`docs/design/native-engine.md`](./docs/design/native-engine.md), and [`docs/design/release-engineering.md`](./docs/design/release-engineering.md). See also [`AGENTS.md`](./AGENTS.md).
 - **Custom brushes**: [`docs/en/guide/custom-brushes.md`](./docs/en/guide/custom-brushes.md) — runtime presets, external engines, `.saierbrush` packages, and `.myb` / `.abr` import.
 
 ## Development

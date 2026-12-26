@@ -35,7 +35,7 @@ saier/
 │   ├── saier-mcp/              # M1/M3: 无头 & JSON-RPC stdio MCP Server、PNG/包围盒截图与原生协同原语
 │   ├── saier-storage/          # M4: SQLite WAL + zstd 内容寻址增量 `.saier` 工程持久化
 │   ├── saier-timelapse/        # M4: CommitObserver 驱动的 Procreate 风格后台原生录制
-│   ├── saier-studio/           # M2/M4: 跨平台核心控制器 + 桌面壳层（SDL3 压感笔 + wgpu + egui）与自检入口
+│   ├── saier-studio/           # M2/M4: 核心控制器、无头 CLI、MCP、远端节点与自检入口
 │   ├── saier-studio-ffi/       # C-ABI 桥接层：向原生平台壳暴露 StudioController 与 CAMetalLayer/wgpu 渲染
 │   └── saier-wasm/             # 远期: 给 Web 版 @saier/core 复用的 WASM 桥
 ├── schemas/                    # TS 与 Rust 共享的 JSON Schema（MCP 工具契约 / BrushPreset / Project）
@@ -94,7 +94,7 @@ saier-gpu ───────────┴───────────�
 
 **低延迟管线硬要求（修正坑 2）**：
 
-- 独立高优数位板采集线程（`SDL3` `SDL_EVENT_PEN_*` / 原生压感事件）+ 低队列深度 Swapchain（`Mailbox` / `CAMetalLayer` / `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`）+ 瞬态层 1 帧预测轨迹（下一帧真实采样到达时自动覆写）。
+- 独立高优数位板采集线程（原生压感事件）+ 低队列深度 Swapchain（`Mailbox` / `CAMetalLayer` / `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`）+ 瞬态层 1 帧预测轨迹（下一帧真实采样到达时自动覆写）。
 
 ### 3. MVCC 并发控制与 3-Way 瓦片合并
 
@@ -137,10 +137,10 @@ saier-gpu ───────────┴───────────�
   - MVCC 3-Way Tile Merge（不重叠自动合并、重叠冲突检测与 `ForkConflictingLayerToAiDraft`、丢弃分支后 `gc_unreachable_tiles` 回收）；
   - 无头 `McpToolRouter` 端到端全链路测试（`proposal_begin → outline → layer_mutate → vector_draw_strokes → query_point → capture_view → proposal_commit → undo`）。
 
-### M2 — 热路径手绘引擎（`SDL3` + `wgpu 30` + WGSL Compute）✅ 已完成
+### M2 — 热路径手绘引擎（wgpu + WGSL Compute）✅ 已完成
 
-- **范围**：`saier-gpu` 实现 WGSL Compute 戳印笔刷（与 CPU 光栅化逐像素校验对齐）、`PresentRenderer`（Committed + Active Overlay + Proposal 叠加/分屏对比）、`TileAtlasManager` LRU 与 `FrameTelemetry`；`saier-brush` 实现无锁 `SpscRingBuffer` 与 1 帧 `StrokePredictor`；`saier-studio --features desktop` 接入 `SDL3`（`SDL_EVENT_PEN_*` 压感事件）+ `wgpu` + `egui` 桌面壳层。
-- **验收标准**：WGSL Compute 笔刷与 CPU 像素对齐测试通过，桌面壳层 `clippy --features desktop` 零警告通过。
+- `saier-gpu` 提供 WGSL Compute 戳印笔刷、`PresentRenderer`、`TileAtlasManager` 与 `FrameTelemetry`。`saier-brush` 提供无锁 `SpscRingBuffer` 与 1 帧 `StrokePredictor`。
+- 保留 GPU 笔刷与 CPU 像素对齐测试。早期 SDL3 原型与 `desktop` feature 已按 [D21](./decisions#d21) 退役。当前使用 `pnpm rust:check` 检查 Rust 工作区。
 
 ### M3 — 活体 MCP Server 与全套原生协同原语 ✅ 已完成
 
@@ -152,8 +152,9 @@ saier-gpu ───────────┴───────────�
 - **范围**：桌面端 AI 提案半透明/分屏对比与一键 Accept / Fork / Reject 栏、参考图层封闭填色（`smart_flood_fill`）、CSP 风格矢量线稿交点擦除（`erase_vector_strokes_at`）、CPU 顺序混色涂抹（`apply_smudge_dab`）、SQLite WAL + `zstd` 内容寻址增量 `.saier` 工程持久化（`saier-storage`）、Commit 驱动 Procreate 风格后台原生绘制录制（`saier-timelapse` 接入 `CommitObserver`），以及中英文 UI 多语言支持与 macOS `.app` 本地化打包（`LSHasLocalizedDisplayName`、`云绘` / `Saier` 双语显示名与原生 Liquid Glass `AppIcon.icon` -> `Assets.car` + `AppIcon.icns`）。
 - **后续演进**：M4 已覆盖核心引擎与原型桌面验证；引擎架构确立为 **Rust 核心内核（`saier-{scene,brush,command,gpu,mcp,storage,timelapse}` + `StudioController`）+ 多桌面薄壳并存**：
   - **macOS 原生旗舰壳（`crates/saier-studio-ffi` + `apps/macos`）**：SwiftUI + AppKit 原生壳（Unified Toolbar、`NSMenu`、`.inspector()`、CoreText、SF Symbols），画布 `NSView` 直接将 `CAMetalLayer` 绑定给 Rust `wgpu` 与 `CADisplayLink` 按需渲染，兼顾 240Hz 数位笔热路径与完整 Apple Pro Apps 体验（含 AI 提案对比栏、参考图浮窗、3D 人偶与 Blender 桥接浮窗、延时录制与回放、对称/尺规、图层蒙版与滤镜调色，通过 `pnpm studio:macos:native:app` / `studio:macos:native:release` 构建分发）。
-  - **跨平台通用壳（`crates/saier-studio`：`SDL3 + wgpu + egui`）**：继续服务 Windows / Linux 及无 Xcode 环境的跨平台桌面交付；后续引擎侧继续推进系统硬件视频编码（VideoToolbox / MediaFoundation）、GPU 常驻瓦片直绘与数位板压感深度增强。
+  - **Windows 原生壳**由 `apps/windows` 通过 `saier-studio-ffi` 连接 WinUI 3 与 DX12 SwapChainPanel，详见 [Windows 原生架构](./windows-native)。
+  - **Linux 无头节点**通过 `pnpm studio:serve` 提供工程快照、MCP、预览与提案审阅，详见 [远端工作节点](./remote-headless)。
 
-### M5–M8 后续专业深度打磨
+### M5–M13 后续里程碑
 
-M1–M4 完成之后，针对 SAI2 级专业绘画体验的剩余核心门槛（画布缩放 Mipmap 抗锯齿、透视尺画布手柄、Tilt 动力学、GPU Tile Atlas + 200px+ 湿画混色 GPU 化、Windows 原生 `wintab32.dll`、画布直编文字、ICC/Display P3 色彩管理及 `.sai2` 工程导入）已拆解为可依次推进的 4 个里程碑，详见 [Studio Pro Roadmap (M5–M8)](./studio-pro-roadmap)。
+[Studio Pro Roadmap (M5–M13)](./studio-pro-roadmap) 记录了视图质量、GPU 管线、压感与色彩、工程迁移、AI 协同、原生发版和稳定性验收进度。

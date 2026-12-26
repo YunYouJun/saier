@@ -19,12 +19,13 @@
 The architecture rewrite is planned in **`docs/design/`** (a VitePress section). **Read it before making any structural change.**
 
 - `docs/design/index.md` — overview: current-state diagnosis, target architecture, package layout
-- `docs/design/roadmap.md` — the ordered execution plan (phases P0–P15, milestones M1–M5)
+- `docs/design/roadmap.md` — the ordered execution plan (phases P0–P16, milestones M1–M12)
 - `docs/design/interfaces.md` — core TS contracts (`BrushEngine` / `SurfaceBackend` / `Document`)
-- `docs/design/decisions.md` — key architectural decisions (ADR, D1–D19)
+- `docs/design/decisions.md` — key architectural decisions (ADR, D1–D21)
 - `docs/design/testing.md` — testing & determinism strategy
 - `docs/design/ui-guidelines.md` — shared UI / interaction rules; read before changing DOM interfaces, including scroll edge fades
 - `docs/design/native-engine.md` — Rust + wgpu + MCP native engine architecture & M1–M4 roadmap (ADR D17)
+- `docs/design/remote-headless.md` — headless server, snapshot persistence and proposal review
 - `docs/design/windows-native.md` — Native Windows WinUI 3 + DX12 SwapChainPanel studio architecture
 - `docs/design/release-engineering.md` — cross-platform release tags, `studio-latest.json` manifest & auto-updater
 

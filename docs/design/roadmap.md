@@ -1,8 +1,8 @@
 ---
-title: Roadmap (P0–P15)
+title: Roadmap (P0–P16)
 ---
 
-# Roadmap：P0–P15 执行计划
+# Roadmap：P0–P16 执行计划
 
 > 按阶段推进，逐阶段提交。每阶段给出：目标 / 范围 / 产出文件 / 验收标准（尽量可自动化）/ 明确不做的事。
 > 阅读前请先读 [Overview](./) 与 [Decisions](./decisions)；接口契约见 [Interfaces](./interfaces)；验收方法见 [Testing](./testing)。
@@ -13,12 +13,8 @@ title: Roadmap (P0–P15)
 
 > 📋 细化任务卡：[`tasks/`](./tasks/)，codex 按卡逐个执行、逐个验收。
 
-::: warning 现实校正（已用源码 + 实编译验证）
-依赖已是 v8.19，`pnpm build:lib` **能通过**。v8 **保留**了 `beginFill / drawCircle / lineStyle / endFill`、`app.view` 等 **deprecated 垫片**——它们能 build、能跑（仅 console 警告）。
-
-**唯一阻断运行的是 `Application` async-init**：v8 的 `new Application(options)` 只打印 deprecation、**不创建 renderer**，而当前构造函数同步读 `app.renderer.resolution`（`painter.ts`、`board/index.ts`）→ 运行时 throw。
-
-所以 P0 硬核只有两件：**修 Application 引导** + **建测试地基**。Graphics 的 v7 写法**不必在 P0 迁**——P1 会用 raster 引擎删掉 brush/eraser 的 Graphics，迁了白迁。
+::: info 已完成
+PixiJS v8 启动顺序和像素测试已落地。`createPainter()` 等待 `app.init()` 后再访问 renderer，后续阶段已将笔刷和橡皮迁到栅格管线。下面保留原始任务范围，当前验证入口见 [测试与确定性策略](./testing)。
 :::
 
 - **目标**：让 `createPainter()` 在 v8 真正跑起来（修 Application init）+ 建可自动化验收的测试地基。**只修阻断点，不重构行为。**
@@ -164,7 +160,7 @@ title: Roadmap (P0–P15)
 
 ## P15 — 快速水印工作台与 PSD 互通 {#p15}
 
-> 状态：P15-01 原尺寸图片工作流已实现；P15-04a 实验入口已支持整包预设、Codex 与统一 Runtime 源码接入及浏览器多素材合成；云端部署与真实计费联调、正式编辑器及桌面现有聊天集成尚未完成。P15-02～06 仍按任务验收。详细记录见 [快速水印工作台与 PSD 互通](./watermark-workbench)。
+> P15-01 已完成。主画板已接入水印插件、本地自定义素材、可移植工作文件、草稿恢复和分层 PSD 导出。云端分析与 AI 点结算有生产验收记录。通用 `saier.project` v3、整套预设同步、已有桌面聊天集成及 Photoshop 互通仍待验收。分项进度见[水印工作台](./watermark-workbench)。
 
 - **目标**：在现有 Saier 文档上完成「拖入画作 → 套用个人水印 → 编辑 → 下载」，提供熟悉的图层、变换与快捷键体验。
 - **范围与顺序**：P15-01 原尺寸图片工作流 → P15-02 可编辑来源与工程契约 → P15-03 图片水印与预设 → P15-03a 私有素材／预设云同步 → P15-04 文字与快捷操作 → P15-04a 智能保护区域与水印布局 → P15-05 PSD 合成图入口 → P15-06 基础分层互通。逐任务验收。
@@ -203,7 +199,7 @@ M12 = P15-05..06   // 受限 PSD 互通 —— “能与其它绘画工具交换
 
 每个 M 结束：demo 可用 + 验收标准全过 + 一次提交 / 发版。
 
-> 注：以上 `P0–P16` 为 Web / 在线运行时与协作生态路线；原生桌面引擎线（Rust + wgpu + MCP）的 `M1–M4` 见 [Native Engine](./native-engine)，后续专业深度打磨 `M5–M8` 见 [Studio Pro Roadmap (M5–M8)](./studio-pro-roadmap)。
+> 注：以上 `P0–P16` 为 Web / 在线运行时与协作生态路线；原生桌面引擎线（Rust + wgpu + MCP）的 `M1–M4` 见 [Native Engine](./native-engine)，后续专业深度打磨 `M5–M13` 见 [Studio Pro Roadmap (M5–M13)](./studio-pro-roadmap)。
 
 ## Risks & 排序回顾 {#risks}
 

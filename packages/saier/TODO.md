@@ -2,16 +2,22 @@
 
 ## Current Follow-Ups
 
-- [ ] drag image from desktop to canvas
-- [ ] layer effects / layer styles
-- [ ] layer selection
-- [ ] elliptical dab rasterization for anisotropic transformed layers
-- [ ] realtime cloud-room preview via presence / realtime transport
-- [ ] real `MyPaintBrushEngineWasm`
-- [ ] `.myb` pixel-level parity
-- [ ] PSD compatibility beyond current import/export baseline
+- [ ] Layer effects / layer styles
+- [ ] Multi-layer selection and joint transforms
+- [ ] Elliptical dabs under non-uniform layer transforms. The current rasterizer approximates the radius with the average scale.
+- [ ] In-progress stroke previews in cloud rooms. Presence and committed patches already sync.
+- [ ] A real `MyPaintBrushEngineWasm` and pixel-level `.myb` compatibility. The current importer maps supported settings to Saier presets.
+- [ ] PSD compatibility beyond the current raster and watermark workflows, including round-trip checks in Photoshop
 
-## Implemented In The Rewrite
+## Implemented in the Web editor
+
+- [x] Open images from the picker, desktop drop or clipboard and place them as layers
+- [x] Export PNG / JPEG using the document name and original dimensions
+- [x] Select the active layer
+- [x] Preview 3D print mockups and export a PNG in WebGL2
+- [x] Add local PNG / JPEG / WebP watermarks without signing in and save them in a portable workfile
+
+## Implemented in the rewrite
 
 - [x] undo / redo
 - [x] canvas raster layers

@@ -52,7 +52,7 @@ const DEVELOPERS_EN: DefaultTheme.NavItemWithLink[] = [
 // Engineering / planning docs — the source of truth executing agents follow.
 const DESIGN_EN: DefaultTheme.NavItemWithLink[] = [
   { text: 'Overview', link: '/design/' },
-  { text: 'Roadmap (P0–P15)', link: '/design/roadmap' },
+  { text: 'Roadmap (P0–P16)', link: '/design/roadmap' },
   { text: 'Core Interfaces', link: '/design/interfaces' },
   { text: 'Decisions (ADR D1–D20)', link: '/design/decisions' },
   { text: 'UI Design Guidelines', link: '/design/ui-guidelines' },
@@ -65,7 +65,7 @@ const DESIGN_EN: DefaultTheme.NavItemWithLink[] = [
   { text: 'Native Engine (Rust + MCP)', link: '/design/native-engine' },
   { text: 'Windows Native Studio (WinUI 3)', link: '/design/windows-native' },
   { text: 'Remote Headless Node (Linux)', link: '/design/remote-headless' },
-  { text: 'Studio Pro Roadmap (M5–M8)', link: '/design/studio-pro-roadmap' },
+  { text: 'Studio Pro Roadmap (M5–M13)', link: '/design/studio-pro-roadmap' },
   { text: '3D Reference & Blender Bridge', link: '/design/3d-reference-and-blender' },
   { text: 'Brush Studio & Marketplace', link: '/design/brush-ecosystem' },
   { text: 'Release Engineering', link: '/design/release-engineering' },
@@ -79,7 +79,7 @@ const DESIGN_ZH: DefaultTheme.NavItemWithLink[] = DESIGN_EN.map((item) => {
   if (item.link === '/design/brand')
     return { ...item, text: '品牌与色彩' }
   if (item.link === '/design/studio-pro-roadmap')
-    return { ...item, text: 'Studio 专业路线图 (M5–M8)' }
+    return { ...item, text: 'Studio 专业路线图 (M5–M13)' }
   if (item.link === '/design/yunlefun-account')
     return { ...item, text: '云乐坊统一账号与客户端登录' }
   return item

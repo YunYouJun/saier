@@ -1,11 +1,11 @@
 ---
-title: Studio Pro Roadmap (M5–M10)
+title: Studio Pro Roadmap (M5–M13)
 ---
 
-# Saier Studio 专业路线图（M5–M10）
+# Saier Studio 专业路线图（M5–M13）
 
-> 本文档承接 [Native Engine (M1–M4)](./native-engine)，把 **SAI2 级专业护城河与核心工程门槛**拆解为可逐项交付、可自动化验收的 `M5–M10` 执行待办。
-> 决策背景见 [Decisions](./decisions)；Web 线（`P0–P16`）演进见 [Roadmap (P0–P15)](./roadmap)。
+> 本文档承接 [Native Engine (M1–M4)](./native-engine)，把 **SAI2 级专业护城河与核心工程门槛**拆解为可逐项交付、可自动化验收的 `M5–M13` 执行待办。
+> 决策背景见 [Decisions](./decisions)；Web 线（`P0–P16`）演进见 [Roadmap (P0–P16)](./roadmap)。
 
 ## 一、定位与执行约定
 
@@ -55,7 +55,7 @@ title: Studio Pro Roadmap (M5–M10)
 
 ---
 
-## 四、详细里程碑拆解（M5–M10）
+## 四、详细里程碑拆解（M5–M13）
 
 ### M5 · 视图质量与画布直接交互（最快见效、画师体感最直观）
 
@@ -341,7 +341,7 @@ title: Studio Pro Roadmap (M5–M10)
 
 | 编号     | 优先级 | 待办事项                                                                                           | 触发/验收重点                                                                                                                                                                                                                                                                                                                                                         | 状态                                                      |
 | :------- | :----- | :------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------- |
-| `M11-01` | **P0** | macOS 原生旗舰壳（`SaierNative.app`）正式接入发版 CI、`studio-latest.json`、自动更新与签名公证链路 | `macos-native` CI 作业（`fun.yunle.saier`，已退役 macOS SDL3 兼容壳）、`macosNativeArm64Dmg/Zip` 清单、SwiftUI 更新闭环、Apple Developer ID/Hardened Runtime/Notarization + `webcredentials:saier.yunle.fun` 描述文件 + Google Drive OAuth plist 注入与 R2 `studio-prerelease.json` 校验（Windows Authenticode 待证书接入）                                           | `studio-v0.5.2-rc.2` 签名公证预发布已验签，待真机实测转正 |
+| `M11-01` | **P0** | macOS 原生旗舰壳（`SaierNative.app`）正式接入发版 CI、`studio-latest.json`、自动更新与签名公证链路 | `macos-native` CI 作业（`fun.yunle.saier`，已退役 macOS SDL3 兼容壳）、`macosNativeArm64Dmg/Zip` 清单、SwiftUI 更新闭环、Apple Developer ID/Hardened Runtime/Notarization + `webcredentials:saier.yunle.fun` 描述文件 + Google Drive OAuth plist 注入与 R2 `studio-prerelease.json` 校验（Windows Authenticode 待证书接入）                                           | `studio-v0.5.2-rc.2` 已验签，真机账号与同步验收见下方清单 |
 | `M11-02` | **P1** | 双壳标准滤镜/插件动作对齐与安全修复（`PluginHost` 图层锁校验 + SwiftUI 线稿提取/内置扩展接线）     | 锁定图层拒绝像素修改、macOS 滤镜菜单与设置页完整可用（物理数位板/SAI2 实机样本保留为手工清单）                                                                                                                                                                                                                                                                        | ✅ 已完成                                                 |
 | `M11-03` | **P2** | 统一第一方按需组件管理器（方案 E：`ComponentManager` + 签名目录 + 原子激活/回滚 + MVCC 异步调度）  | 已落地 `schemas/component-catalog.v1.json`、`crates/saier-studio/src/components.rs` 与 `saier_timelapse::set_managed_ffmpeg_bin_dir`，支持目录解析/安全校验、SHA-256 校验、`current/` ↔ `previous/` 原子切换与回滚、FFmpeg/Blender 统一状态面板、WinUI 3 下载进度条与离线回退（三壳 SwiftUI / WinUI 3 / egui + FFI 已接线）                                           | ✅ 已完成                                                 |
 | `M11-04` | **P3** | 声明式扩展包（`.saierext`：笔刷/纸纹/主题/内置算子预设/固定命令宏）与可观测性能门禁                | 已落地 `schemas/extension-package.v1.json`、纯 Rust 有界 ZIP/JSON/目录加载器、路径越界/符号链接/内置 ID 冲突防护、参数化原生表单（SwiftUI / WinUI 3 `PluginActionDialog` / egui）、17 种滤镜管线、单步可撤销原子命令宏、`saier_workflow_macros` 内置示例、示例模板导出以及 macOS/Windows `.saierext` 文件关联与外部打开/拖放安装（8K 性能门禁与远期脚本评估保留观察） | ✅ 已完成                                                 |
@@ -378,7 +378,7 @@ title: Studio Pro Roadmap (M5–M10)
 ### M13 · 专业绘画稳定性与性能 {#m13}
 
 - [x] M13-01 大画布控制器基准。运行 `pnpm studio:bench`（PowerShell 7、Rust Release），默认每档独立启动三次。用 `pnpm studio:bench -Runs 1` 快速检查，原始 JSON 保存在 `target/studio-bench/`。
-- [ ] M13-02 长会话内存趋势、呈现帧耗时与自动保存卡顿定位。
+- [ ] M13-02 补齐长会话内存趋势与呈现帧耗时实测。自动保存卡顿的定位及复测见下方记录。
 - [x] M13-03 异常退出、多标签恢复与写入失败回归。
 - [x] M13-04 合成 PSD 像素核对与 SAI2 自动化回归。
 - [ ] M13-05 Windows 数位板、输入法与跨屏实测，沿用 M12-08 清单。
@@ -413,7 +413,7 @@ title: Studio Pro Roadmap (M5–M10)
 - [x] 按[账号接入方案](./yunlefun-account)复用云乐坊 Apple SDK，上线 `saier-macos` 登记、AASA 与 `/auth/macos/callback`，接入原生平台登录、会话恢复、切换和本机退出。
 - [x] 对齐长期架构：单 `saier-macos` 多资源增量授权（不再维护两套 `client_id` 与双回调）、`YunleStorageClient` 可复用公共存储层、完全遵循服务端通用云乐坊会员 `quota.singleFileLimitBytes`（取消 macOS/Web 200 MiB 客户端硬截断），以及 `CloudArtworkProviderBackend` 抽象云盘层（云乐坊 COS 默认可用 + 会员专属 Google Drive）与 Rust 非侵入 `.saier` 快照导出/打开全量测试（`schemas/studio-cloud-sync.v1.json`）。
 - [x] 已在 `YunLeFun/api` 生产环境为 `saier-macos` / `saier-web` 启用 `storage.yunle.fun` 多受众许可与 `studio-project` 策略（清理旧 `saier-storage-web`），完成 Apple Explicit App ID `fun.yunle.saier`（Associated Domains）与 Developer ID 描述文件（`SAIER_MACOS_PROFILE_BASE64`）、Google Drive iOS PKCE OAuth 客户端及 `studio-v0.5.2-rc.2` 签名公证预发布验签。
-- [ ] 用已公证签名包（`studio-v0.5.2-rc.2`）在 macOS 15+ 真机完成真实账号首次同意、取消、重启恢复、切号、退出、COS 云画稿同步与会员 Google Drive 同步全链路验收，通过后转正发布 `studio-v0.5.2`。
+- [ ] 在 macOS 15+ 真机上使用当前签名公证包，记录包版本，验证真实账号首次同意、取消、重启恢复、切号、退出、COS 云画稿同步与会员 Google Drive 同步。早期候选包的验签记录仅覆盖签名和公证。
 - [ ] 按需扩展至 Windows / Linux 跨平台桌面端统一账号与云画稿同步（并将 `YunleStorageClient` 迁入 `YunLeFun/ylf`）。
 
 ## 七、未排期待办

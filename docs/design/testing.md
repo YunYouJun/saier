@@ -46,6 +46,9 @@ title: Testing & Determinism
 - dirty tile 上传次数 / 帧
 - 长会话内存曲线（不应随笔数单调上升）
 
-## 测试地基现状
+## 回归测试入口
 
-仓库刚删掉 `test/basic.test.ts`，需在 [P0](./roadmap#p0-pixi-v8-迁移-测试地基前置必做) 重建 `test/`，作为后续所有阶段的验收载体。
+- `pnpm test --run` 运行 Vitest 的逻辑测试与浏览器测试。用 `pnpm typecheck` 和 `pnpm lint` 检查类型与代码风格。
+- `pnpm test:e2e --workers=1` 由 Playwright 启动 Vue 示例和 Nuxt 站点。站点测试使用 `127.0.0.1:8090`，可用 `SAIER_SITE_E2E_URL` 指定其他站点。图片导出、3D 样机和本地水印分别见 `e2e/site-image-files.pw.ts`、`e2e/site-print-mockup.pw.ts` 和 `e2e/watermark-editor.pw.ts`。
+- `cargo test -p saier-studio --test remote_server_tests` 用临时工程和回环端口验证上传、重启、保存冲突及过期提案。完整原生检查使用 `pnpm rust:check`。
+- 在 macOS 上先运行 `cargo build -p saier-studio-ffi`，再运行 `swift test --package-path apps/macos`。Windows 的 Trimmed 和 NativeAOT 发布流程会运行 `--smoke-test`，检查预览位图复用及提案请求的序列化。

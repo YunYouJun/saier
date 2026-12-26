@@ -538,6 +538,7 @@ describe('app release manifest standard v1', () => {
   })
 
   it('enforces totalTimeoutMs budget across fallback attempts', async () => {
+    vi.useFakeTimers()
     const fetchMock = vi.fn<typeof fetch>((_url, init) => {
       return new Promise((_resolve, reject) => {
         const timer = setTimeout(() => {
@@ -551,21 +552,22 @@ describe('app release manifest standard v1', () => {
     })
 
     const startedAt = Date.now()
-    const result = await fetchAppReleaseManifest({
+    const pending = fetchAppReleaseManifest({
       baseUrl: SAIER_RELEASE_BASE_URL,
       repo: SAIER_RELEASE_REPO,
       fetchImpl: fetchMock,
       timeoutMs: 500,
       totalTimeoutMs: 40,
     })
-    const elapsedMs = Date.now() - startedAt
+    await vi.runAllTimersAsync()
 
-    expect(result).toBeNull()
+    expect(await pending).toBeNull()
     expect(fetchMock).toHaveBeenCalledTimes(3)
-    expect(elapsedMs).toBeLessThan(250)
+    expect(Date.now() - startedAt).toBe(40)
   })
 
   it('splits totalTimeoutMs fairly so raw.githubusercontent.com still succeeds when the first two sources hang', async () => {
+    vi.useFakeTimers()
     const validManifest = makeManifestFixture({ tag: 'studio-v0.2.0', version: '0.2.0' })
     const attemptedUrls: string[] = []
     const fetchMock = vi.fn<typeof fetch>((input, init) => {
@@ -586,19 +588,20 @@ describe('app release manifest standard v1', () => {
     })
 
     const startedAt = Date.now()
-    const result = await fetchAppReleaseManifest({
+    const pending = fetchAppReleaseManifest({
       baseUrl: SAIER_RELEASE_BASE_URL,
       repo: SAIER_RELEASE_REPO,
       fetchImpl: fetchMock,
       timeoutMs: 6000,
       totalTimeoutMs: 120,
     })
-    const elapsedMs = Date.now() - startedAt
+    await vi.runAllTimersAsync()
+    const result = await pending
 
     expect(result?.tag).toBe('studio-v0.2.0')
     expect(fetchMock).toHaveBeenCalledTimes(3)
     expect(attemptedUrls[2]).toContain('raw.githubusercontent.com')
-    expect(elapsedMs).toBeLessThan(350)
+    expect(Date.now() - startedAt).toBe(80)
   })
 
   it('prefers Windows installer over portable zip and organizes CLI/Blender extras', () => {

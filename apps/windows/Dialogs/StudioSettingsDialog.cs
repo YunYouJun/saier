@@ -71,6 +71,7 @@ internal static class StudioSettingsDialog
         XamlRoot xamlRoot,
         StudioSnapshot snap,
         StudioSession session,
+        WinUiPreferences remotePrefs,
         Func<bool>? isSystemLight = null,
         string initialSection = "input_layout",
         bool fluentColoredIcons = false,
@@ -476,7 +477,6 @@ internal static class StudioSettingsDialog
         blenderPanel.Children.Add(bLayerBtns);
 
         // Linux Headless remote worker node card (saier-studio serve)
-        var remotePrefs = WinUiPreferences.Load();
         var remoteCard = CreateCardBorder();
         var remoteStack = new StackPanel { Spacing = 8 };
         remoteStack.Children.Add(new TextBlock
@@ -520,57 +520,89 @@ internal static class StudioSettingsDialog
         var remoteConnectBtn = new Button { Content = "连接 / 刷新" };
         var remotePushBtn = new Button { Content = "推送当前画布" };
         var remotePullBtn = new Button { Content = "拉取到新标签页" };
-        var remoteAcceptBtn = new Button { Content = "采纳 Proposal", Visibility = Visibility.Collapsed };
-        var remoteDiscardBtn = new Button { Content = "丢弃 Proposal", Visibility = Visibility.Collapsed };
+        var remoteAcceptBtn = new Button { Content = "采纳 Proposal" };
+        var remoteDiscardBtn = new Button { Content = "丢弃 Proposal" };
         remoteBtns.Children.Add(remoteConnectBtn);
         remoteBtns.Children.Add(remotePushBtn);
         remoteBtns.Children.Add(remotePullBtn);
-        remoteBtns.Children.Add(remoteAcceptBtn);
-        remoteBtns.Children.Add(remoteDiscardBtn);
+        var reviewBtns = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Visibility = Visibility.Collapsed };
+        reviewBtns.Children.Add(remoteAcceptBtn);
+        reviewBtns.Children.Add(remoteDiscardBtn);
+        RemoteProposalReview? displayedProposal = null;
+        Control[] remoteControls = [remoteUrlBox, remoteTokenBox, remoteConnectBtn, remotePushBtn, remotePullBtn, remoteAcceptBtn, remoteDiscardBtn];
 
-        async Task RefreshRemoteAsync()
+        void ClearRemotePreview()
         {
+            displayedProposal = null;
+            reviewBtns.Visibility = Visibility.Collapsed;
+            remotePreviewImage.Source = null;
+            remotePreviewImage.Visibility = Visibility.Collapsed;
+            remoteStatusText.Text = "未连接";
+        }
+
+        remoteUrlBox.TextChanged += (_, _) => ClearRemotePreview();
+        remoteTokenBox.PasswordChanged += (_, _) => ClearRemotePreview();
+
+        async Task RunRemoteAsync(string label, Func<string, string, Task> operation)
+        {
+            if (isClosed || !remoteConnectBtn.IsEnabled) return;
             string url = remoteUrlBox.Text.Trim();
-            string token = remoteTokenBox.Password;
-            remotePrefs.RemoteHeadlessUrl = string.IsNullOrWhiteSpace(url) ? "http://127.0.0.1:47393" : url;
-            remotePrefs.Save();
-            remoteStatusText.Text = "正在连接…";
+            if (url.Length == 0) url = "http://127.0.0.1:47393";
+            foreach (var control in remoteControls) control.IsEnabled = false;
+            remoteStatusText.Text = $"正在{label}…";
             try
             {
-                var st = await RemoteHeadlessClient.GetStatusAsync(remotePrefs.RemoteHeadlessUrl, token);
-                if (isClosed) return;
-                remoteStatusText.Text = $"已连接 {st.Os}/{st.Arch} · {st.GpuBackend} ({st.GpuAdapter}) · {st.CanvasWidth}×{st.CanvasHeight} · {st.LayerCount}L · rev {st.Revision} · {st.TrajectoryStrokeCount} strokes";
-                remoteAcceptBtn.Visibility = st.HasActiveProposal ? Visibility.Visible : Visibility.Collapsed;
-                remoteDiscardBtn.Visibility = st.HasActiveProposal ? Visibility.Visible : Visibility.Collapsed;
-                string branch = st.HasActiveProposal ? "proposal" : "main";
-                byte[] png = await RemoteHeadlessClient.GetPreviewPngAsync(remotePrefs.RemoteHeadlessUrl, token, branch, 512);
-                if (isClosed || png.Length == 0) return;
-                using var stream = new InMemoryRandomAccessStream();
-                using (var writer = new DataWriter(stream))
-                {
-                    writer.WriteBytes(png);
-                    await writer.StoreAsync();
-                    writer.DetachStream();
-                }
-                stream.Seek(0);
-                var bmp = new BitmapImage();
-                await bmp.SetSourceAsync(stream);
-                remotePreviewImage.Source = bmp;
-                remotePreviewImage.Visibility = Visibility.Visible;
+                await operation(url, remoteTokenBox.Password);
             }
             catch (Exception ex)
             {
-                if (isClosed) return;
-                remoteStatusText.Text = $"连接失败：{ex.Message}";
-                remoteAcceptBtn.Visibility = Visibility.Collapsed;
-                remoteDiscardBtn.Visibility = Visibility.Collapsed;
+                if (!isClosed) remoteStatusText.Text = $"{label}失败：{ex.Message}";
+            }
+            finally
+            {
+                if (!isClosed)
+                {
+                    foreach (var control in remoteControls) control.IsEnabled = true;
+                }
             }
         }
 
-        remoteConnectBtn.Click += async (_, _) => await RefreshRemoteAsync();
-        remotePushBtn.Click += async (_, _) =>
+        async Task RefreshRemoteAsync(string url, string token)
         {
-            remoteStatusText.Text = "正在导出并推送当前画布…";
+            if (isClosed) return;
+            ClearRemotePreview();
+            remoteStatusText.Text = "正在刷新预览…";
+            remotePrefs.RemoteHeadlessUrl = url;
+            remotePrefs.Save();
+            var st = await RemoteHeadlessClient.GetStatusAsync(url, token);
+            if (isClosed) return;
+            var (png, review) = await RemoteHeadlessClient.GetPreviewPngAsync(url, token, st);
+            if (isClosed) return;
+            using var stream = new InMemoryRandomAccessStream();
+            using (var writer = new DataWriter(stream))
+            {
+                writer.WriteBytes(png);
+                await writer.StoreAsync();
+                writer.DetachStream();
+            }
+            stream.Seek(0);
+            var bmp = new BitmapImage();
+            await bmp.SetSourceAsync(stream);
+            if (isClosed) return;
+            remotePreviewImage.Source = bmp;
+            remotePreviewImage.Visibility = Visibility.Visible;
+            remoteStatusText.Text = $"已连接 {st.Os}/{st.Arch} · {st.GpuBackend} ({st.GpuAdapter}) · {st.CanvasWidth}×{st.CanvasHeight} · {st.LayerCount}L · rev {st.Revision} · {st.TrajectoryStrokeCount} strokes";
+            if (review is not null)
+            {
+                displayedProposal = review;
+                remoteStatusText.Text += $" · {review.ProposalId}";
+                reviewBtns.Visibility = Visibility.Visible;
+            }
+        }
+
+        remoteConnectBtn.Click += async (_, _) => await RunRemoteAsync("连接", RefreshRemoteAsync);
+        remotePushBtn.Click += async (_, _) => await RunRemoteAsync("推送", async (url, token) =>
+        {
             string? stagingDir = null;
             try
             {
@@ -582,12 +614,11 @@ internal static class StudioSettingsDialog
                 }
                 stagingDir = exported.StagingDir;
                 byte[] bytes = await File.ReadAllBytesAsync(exported.StagingPath);
-                await RemoteHeadlessClient.UploadProjectAsync(remoteUrlBox.Text, remoteTokenBox.Password, bytes);
-                await RefreshRemoteAsync();
-            }
-            catch (Exception ex)
-            {
-                if (!isClosed) remoteStatusText.Text = $"推送失败：{ex.Message}";
+                if (isClosed) return;
+                ClearRemotePreview();
+                remoteStatusText.Text = "正在推送当前画布…";
+                await RemoteHeadlessClient.UploadProjectAsync(url, token, bytes);
+                await RefreshRemoteAsync(url, token);
             }
             finally
             {
@@ -596,61 +627,44 @@ internal static class StudioSettingsDialog
                     try { Directory.Delete(stagingDir, recursive: true); } catch { }
                 }
             }
-        };
-        remotePullBtn.Click += async (_, _) =>
+        });
+        remotePullBtn.Click += async (_, _) => await RunRemoteAsync("拉取", async (url, token) =>
         {
-            remoteStatusText.Text = "正在拉取远端工程…";
-            string? tempFile = null;
+            byte[] bytes = await RemoteHeadlessClient.DownloadProjectAsync(url, token);
+            if (isClosed) return;
+            string tempFile = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"saier-remote-{Guid.NewGuid():N}.saier");
             try
             {
-                byte[] bytes = await RemoteHeadlessClient.DownloadProjectAsync(remoteUrlBox.Text, remoteTokenBox.Password);
-                tempFile = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"saier-remote-{Guid.NewGuid():N}.saier");
                 await File.WriteAllBytesAsync(tempFile, bytes);
+                if (isClosed) return;
                 bool ok = session.OpenProjectSnapshotInNewTab(tempFile, "远端无头工程.saier");
-                if (!isClosed) remoteStatusText.Text = ok ? "已拉取远端工程到新标签页" : "打开远端工程失败";
-            }
-            catch (Exception ex)
-            {
-                if (!isClosed) remoteStatusText.Text = $"拉取失败：{ex.Message}";
+                remoteStatusText.Text = ok ? "已拉取远端工程到新标签页" : "打开远端工程失败";
             }
             finally
             {
-                if (!string.IsNullOrEmpty(tempFile))
-                {
-                    try { File.Delete(tempFile); } catch { }
-                }
+                try { File.Delete(tempFile); } catch { }
             }
-        };
-        remoteAcceptBtn.Click += async (_, _) =>
+        });
+
+        async Task ReviewProposalAsync(bool accept)
         {
-            try
+            if (displayedProposal is not { } review) return;
+            ClearRemotePreview();
+            await RunRemoteAsync(accept ? "采纳 Proposal" : "丢弃 Proposal", async (url, token) =>
             {
-                await RemoteHeadlessClient.AcceptProposalAsync(remoteUrlBox.Text, remoteTokenBox.Password);
-                await RefreshRemoteAsync();
-            }
-            catch (Exception ex)
-            {
-                if (!isClosed) remoteStatusText.Text = $"采纳 Proposal 失败：{ex.Message}";
-            }
-        };
-        remoteDiscardBtn.Click += async (_, _) =>
-        {
-            try
-            {
-                await RemoteHeadlessClient.DiscardProposalAsync(remoteUrlBox.Text, remoteTokenBox.Password);
-                await RefreshRemoteAsync();
-            }
-            catch (Exception ex)
-            {
-                if (!isClosed) remoteStatusText.Text = $"丢弃 Proposal 失败：{ex.Message}";
-            }
-        };
+                await RemoteHeadlessClient.ReviewProposalAsync(url, token, review, accept);
+                await RefreshRemoteAsync(url, token);
+            });
+        }
+        remoteAcceptBtn.Click += async (_, _) => await ReviewProposalAsync(accept: true);
+        remoteDiscardBtn.Click += async (_, _) => await ReviewProposalAsync(accept: false);
 
         remoteStack.Children.Add(remoteUrlBox);
         remoteStack.Children.Add(remoteTokenBox);
         remoteStack.Children.Add(remoteBtns);
         remoteStack.Children.Add(remoteStatusText);
         remoteStack.Children.Add(remotePreviewImage);
+        remoteStack.Children.Add(reviewBtns);
         remoteCard.Child = remoteStack;
         blenderPanel.Children.Add(remoteCard);
 

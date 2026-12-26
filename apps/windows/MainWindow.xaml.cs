@@ -6283,6 +6283,7 @@ public sealed partial class MainWindow : Window
             RootGrid.XamlRoot,
             _snapshot,
             _session,
+            _winUiPrefs,
             IsSystemLightTheme,
             initialSection: initialSection,
             fluentColoredIcons: _fluentColoredIcons,

@@ -38,6 +38,18 @@ struct RemoteNodeStatus: Decodable, Equatable, Sendable {
     }
 }
 
+/// Identity of a proposal whose preview was decoded at the advertised revision.
+struct RemoteProposalReview: Encodable, Equatable, Sendable {
+    let proposalId: String
+    let expectedRevision: UInt64
+    let connectionGeneration: Int
+
+    enum CodingKeys: String, CodingKey {
+        case proposalId = "proposal_id"
+        case expectedRevision = "expected_revision"
+    }
+}
+
 private struct RemoteNodeErrorPayload: Decodable {
     let error: String?
 }
@@ -51,11 +63,17 @@ final class RemoteHeadlessClient {
 
     var endpointURL: String {
         didSet {
-            UserDefaults.standard.set(endpointURL, forKey: Self.endpointDefaultsKey)
+            guard endpointURL != oldValue else { return }
+            disconnect()
+            defaults.set(endpointURL, forKey: Self.endpointDefaultsKey)
         }
     }
 
-    var bearerToken: String
+    var bearerToken: String {
+        didSet {
+            if bearerToken != oldValue { disconnect() }
+        }
+    }
     var connected: Bool = false
     var isBusy: Bool = false
     var autoWatch: Bool = false {
@@ -67,16 +85,27 @@ final class RemoteHeadlessClient {
             }
         }
     }
-    var status: RemoteNodeStatus?
-    var previewImage: NSImage?
-    var lastPreviewRevision: UInt64 = 0
+    private(set) var status: RemoteNodeStatus?
+    private(set) var previewImage: NSImage?
+    private(set) var reviewedProposal: RemoteProposalReview?
     var statusMessage: String = ""
     var errorMessage: String?
 
     private var watchTask: Task<Void, Never>?
 
-    private init() {
-        let saved = UserDefaults.standard.string(forKey: Self.endpointDefaultsKey)?
+    private let defaults: UserDefaults
+    private let send: @MainActor (URLRequest) async throws -> (Data, URLResponse)
+    private var connectionGeneration = 0
+
+    init(
+        defaults: UserDefaults = .standard,
+        send: @escaping @MainActor (URLRequest) async throws -> (Data, URLResponse) = {
+            try await URLSession.shared.data(for: $0)
+        }
+    ) {
+        self.defaults = defaults
+        self.send = send
+        let saved = defaults.string(forKey: Self.endpointDefaultsKey)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         self.endpointURL = (saved?.isEmpty == false ? saved! : "http://127.0.0.1:47393")
         self.bearerToken = ProcessInfo.processInfo.environment["SAIER_REMOTE_TOKEN"] ?? ""
@@ -102,7 +131,7 @@ final class RemoteHeadlessClient {
         else {
             return nil
         }
-        var request = URLRequest(url: url, timeoutInterval: 20)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
         request.httpMethod = method
         let token = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
         if !token.isEmpty {
@@ -123,38 +152,48 @@ final class RemoteHeadlessClient {
         return "HTTP \(response.statusCode)"
     }
 
+    private func clearPreview() {
+        previewImage = nil
+        reviewedProposal = nil
+    }
+
     func disconnect() {
+        connectionGeneration += 1
         autoWatch = false
-        stopAutoWatch()
         connected = false
         status = nil
-        previewImage = nil
-        lastPreviewRevision = 0
+        clearPreview()
         errorMessage = nil
         statusMessage = ""
     }
 
     func connectAndRefresh(isZh: Bool, forcePreview: Bool = false) async {
+        guard !isBusy else { return }
+        isBusy = true
+        defer { isBusy = false }
+        await refresh(isZh: isZh, forcePreview: forcePreview)
+    }
+
+    private func refresh(isZh: Bool, forcePreview: Bool) async {
         guard let req = makeRequest(path: "/v1/status") else {
             errorMessage = L10n.pick(isZh, "无效的节点地址（需 http:// 或 https://）", "Invalid node URL (use http:// or https://)")
             return
         }
-        isBusy = true
-        defer { isBusy = false }
+        let generation = connectionGeneration
         errorMessage = nil
-
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
-            guard let http = resp as? HTTPURLResponse else {
-                errorMessage = L10n.pick(isZh, "无效的服务响应", "Invalid server response")
-                return
-            }
+            let (data, resp) = try await send(req)
+            guard generation == connectionGeneration else { return }
+            guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
             guard (200...299).contains(http.statusCode) else {
                 connected = false
+                clearPreview()
                 errorMessage = extractErrorMessage(data: data, response: http)
                 return
             }
             let decoded = try JSONDecoder().decode(RemoteNodeStatus.self, from: data)
+            let needsPreview = forcePreview || previewImage == nil || status?.revision != decoded.revision
+                || status?.activeProposalId != decoded.activeProposalId || status?.hasActiveProposal != decoded.hasActiveProposal
             status = decoded
             connected = true
             statusMessage = L10n.pick(
@@ -162,33 +201,33 @@ final class RemoteHeadlessClient {
                 "已连接 \(decoded.os)/\(decoded.arch) · \(decoded.gpuBackend)",
                 "Connected \(decoded.os)/\(decoded.arch) · \(decoded.gpuBackend)"
             )
-            if forcePreview || previewImage == nil || decoded.revision != lastPreviewRevision {
-                await fetchPreview(expectedRevision: decoded.revision, branch: decoded.hasActiveProposal ? "proposal" : "main")
-            }
-        } catch {
-            connected = false
-            errorMessage = error.localizedDescription
-        }
-    }
+            guard needsPreview else { return }
 
-    private func fetchPreview(expectedRevision: UInt64, branch: String) async {
-        guard let req = makeRequest(path: "/v1/preview?max_dim=512&branch=\(branch)") else { return }
-        do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
-            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
-                  let image = NSImage(data: data)
+            clearPreview()
+            let branch = decoded.hasActiveProposal ? "proposal" : "main"
+            guard let previewRequest = makeRequest(path: "/v1/preview?max_dim=512&branch=\(branch)") else { return }
+            let (png, response) = try await send(previewRequest)
+            guard generation == connectionGeneration else { return }
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let header = http.value(forHTTPHeaderField: "X-Saier-Revision"),
+                  UInt64(header) == decoded.revision,
+                  let image = NSImage(data: png), image.isValid
             else {
+                errorMessage = L10n.pick(isZh, "远端预览已变化或不可用，请刷新后重试。", "Remote preview changed or is unavailable. Refresh and try again.")
                 return
             }
             previewImage = image
-            if let revHeader = http.value(forHTTPHeaderField: "X-Saier-Revision"),
-               let parsed = UInt64(revHeader) {
-                lastPreviewRevision = parsed
-            } else {
-                lastPreviewRevision = expectedRevision
+            if decoded.hasActiveProposal, let id = decoded.activeProposalId,
+               !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                reviewedProposal = RemoteProposalReview(
+                    proposalId: id, expectedRevision: decoded.revision, connectionGeneration: generation
+                )
             }
         } catch {
-            // Keep previous preview image on transient poll errors.
+            guard generation == connectionGeneration else { return }
+            connected = false
+            clearPreview()
+            errorMessage = error.localizedDescription
         }
     }
 
@@ -210,6 +249,8 @@ final class RemoteHeadlessClient {
     }
 
     func pushActiveCanvas(model: StudioModel) async {
+        guard !isBusy else { return }
+        let generation = connectionGeneration
         let isZh = model.isZh
         guard let reqBase = makeRequest(path: "/v1/project", method: "POST", contentType: "application/octet-stream") else {
             errorMessage = L10n.pick(isZh, "无效的节点地址", "Invalid node URL")
@@ -231,9 +272,11 @@ final class RemoteHeadlessClient {
 
         do {
             let bytes = try Data(contentsOf: stagingFile)
+            clearPreview()
             var req = reqBase
             req.httpBody = bytes
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await send(req)
+            guard generation == connectionGeneration else { return }
             guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 if let http = resp as? HTTPURLResponse {
                     errorMessage = extractErrorMessage(data: data, response: http)
@@ -243,13 +286,16 @@ final class RemoteHeadlessClient {
                 return
             }
             statusMessage = L10n.pick(isZh, "已推送当前画布到远端节点", "Pushed active canvas to remote node")
-            await connectAndRefresh(isZh: isZh, forcePreview: true)
+            await refresh(isZh: isZh, forcePreview: true)
         } catch {
+            guard generation == connectionGeneration else { return }
             errorMessage = error.localizedDescription
         }
     }
 
     func pullRemoteCanvasToNewTab(model: StudioModel) async {
+        guard !isBusy else { return }
+        let generation = connectionGeneration
         let isZh = model.isZh
         guard let req = makeRequest(path: "/v1/project", method: "GET") else {
             errorMessage = L10n.pick(isZh, "无效的节点地址", "Invalid node URL")
@@ -260,7 +306,8 @@ final class RemoteHeadlessClient {
         errorMessage = nil
 
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await send(req)
+            guard generation == connectionGeneration else { return }
             guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 if let http = resp as? HTTPURLResponse {
                     errorMessage = extractErrorMessage(data: data, response: http)
@@ -286,28 +333,33 @@ final class RemoteHeadlessClient {
                 errorMessage = L10n.pick(isZh, "无法在新标签页打开远端工程", "Failed to open remote project in new tab")
             }
         } catch {
+            guard generation == connectionGeneration else { return }
             errorMessage = error.localizedDescription
         }
     }
 
-    func acceptProposal(isZh: Bool) async {
-        await sendProposalAction(path: "/v1/proposal/accept", isZh: isZh, okZh: "已采纳远端 Proposal", okEn: "Accepted remote proposal")
+    func acceptProposal(_ review: RemoteProposalReview, isZh: Bool) async {
+        await sendProposalAction(review, path: "/v1/proposal/accept", isZh: isZh, okZh: "已采纳远端 Proposal", okEn: "Accepted remote proposal")
     }
 
-    func discardProposal(isZh: Bool) async {
-        await sendProposalAction(path: "/v1/proposal/discard", isZh: isZh, okZh: "已丢弃远端 Proposal", okEn: "Discarded remote proposal")
+    func discardProposal(_ review: RemoteProposalReview, isZh: Bool) async {
+        await sendProposalAction(review, path: "/v1/proposal/discard", isZh: isZh, okZh: "已丢弃远端 Proposal", okEn: "Discarded remote proposal")
     }
 
-    private func sendProposalAction(path: String, isZh: Bool, okZh: String, okEn: String) async {
-        guard let req = makeRequest(path: path, method: "POST", contentType: "application/json", body: Data("{}".utf8)) else {
-            return
-        }
+    private func sendProposalAction(_ review: RemoteProposalReview, path: String, isZh: Bool, okZh: String, okEn: String) async {
+        guard !isBusy, reviewedProposal == review,
+              let body = try? JSONEncoder().encode(review),
+              let req = makeRequest(path: path, method: "POST", contentType: "application/json", body: body)
+        else { return }
+        let generation = connectionGeneration
+        clearPreview()
         isBusy = true
         defer { isBusy = false }
         errorMessage = nil
 
         do {
-            let (data, resp) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await send(req)
+            guard generation == connectionGeneration else { return }
             guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 if let http = resp as? HTTPURLResponse {
                     errorMessage = extractErrorMessage(data: data, response: http)
@@ -315,8 +367,9 @@ final class RemoteHeadlessClient {
                 return
             }
             statusMessage = L10n.pick(isZh, okZh, okEn)
-            await connectAndRefresh(isZh: isZh, forcePreview: true)
+            await refresh(isZh: isZh, forcePreview: true)
         } catch {
+            guard generation == connectionGeneration else { return }
             errorMessage = error.localizedDescription
         }
     }

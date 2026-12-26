@@ -322,7 +322,7 @@ fn remote_headless_proposal_accept_and_discard() {
         "/v1/proposal/accept",
         Some(TOKEN),
         Some("application/json"),
-        b"{}",
+        br#"{"proposal_id":"proposal/alpha"}"#,
     );
     assert_eq!(accept.status, 200);
     let st_after_accept: serde_json::Value = serde_json::from_slice(
@@ -363,7 +363,7 @@ fn remote_headless_proposal_accept_and_discard() {
         "/v1/proposal/discard",
         Some(TOKEN),
         Some("application/json"),
-        b"{}",
+        br#"{"proposal_id":"proposal/beta"}"#,
     );
     assert_eq!(discard.status, 200);
     let st_after_discard: serde_json::Value = serde_json::from_slice(
@@ -594,4 +594,82 @@ fn autosave_errors_are_reported_and_the_live_document_can_still_be_downloaded() 
     assert!(String::from_utf8_lossy(&response.body).contains("autosave failed"));
     assert_eq!(status(addr)["has_active_proposal"], false);
     assert_eq!(std::fs::read(&path).unwrap(), external);
+}
+
+#[test]
+fn proposal_review_cannot_be_reused_after_node_restart() {
+    let server = project_server(96, None);
+    let addr = server.bound_addr();
+    begin_proposal(addr, "alpha");
+    let reviewed = status(addr);
+    drop(server);
+
+    // A different document can have the same proposal name and number of edits.
+    let restarted = project_server(144, None);
+    let addr = restarted.bound_addr();
+    begin_proposal(addr, "alpha");
+    let fresh = status(addr);
+    assert!(fresh["revision"].as_u64().unwrap() < (1_u64 << 53));
+    let stale = serde_json::json!({
+        "proposal_id": reviewed["active_proposal_id"], "expected_revision": reviewed["revision"]
+    });
+    assert_eq!(post_json(addr, "/v1/proposal/accept", stale).status, 409);
+    assert_eq!(status(addr), fresh);
+}
+
+#[test]
+fn proposal_review_requires_an_id_and_never_applies_a_stale_preview() {
+    for action in ["accept", "discard"] {
+        let server = project_server(96, None);
+        let addr = server.bound_addr();
+        begin_proposal(addr, "alpha");
+        let reviewed = status(addr);
+        let preview = get(addr, "/v1/preview?branch=proposal");
+        assert_eq!(
+            preview.headers["x-saier-revision"],
+            reviewed["revision"].to_string()
+        );
+        let route = format!("/v1/proposal/{action}");
+        let request = serde_json::json!({
+            "proposal_id": reviewed["active_proposal_id"], "expected_revision": reviewed["revision"]
+        });
+        for missing in [
+            serde_json::json!({}),
+            serde_json::json!({"proposal_id":" "}),
+        ] {
+            assert_eq!(post_json(addr, &route, missing).status, 400);
+        }
+        assert_eq!(status(addr), reviewed);
+
+        // A second reviewer changes the contents of the same proposal.
+        draw_stroke(addr, "proposal/alpha");
+        let edited = status(addr);
+        assert_eq!(post_json(addr, &route, request.clone()).status, 409);
+        assert_eq!(status(addr), edited);
+
+        // They discard it and replace it with a different proposal.
+        call_tool(
+            addr,
+            "proposal_discard",
+            serde_json::json!({"proposal_id":"alpha"}),
+        );
+        begin_proposal(addr, "beta");
+        let replaced = status(addr);
+        assert_eq!(post_json(addr, &route, request.clone()).status, 409);
+        assert_eq!(
+            post_json(addr, &route, serde_json::json!({"proposal_id":"alpha"})).status,
+            409
+        );
+        assert_eq!(status(addr), replaced);
+
+        // Even a new proposal with the original name must be reviewed again.
+        begin_proposal(addr, "alpha");
+        let fresh = status(addr);
+        assert_eq!(fresh["active_proposal_id"], "proposal/alpha");
+        assert_eq!(post_json(addr, &route, request).status, 409);
+        assert_eq!(status(addr), fresh);
+        let current = serde_json::json!({"proposal_id": fresh["active_proposal_id"], "expected_revision": fresh["revision"]});
+        assert_eq!(post_json(addr, &route, current).status, 200);
+        assert_eq!(status(addr)["active_proposal_id"], "proposal/beta");
+    }
 }

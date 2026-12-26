@@ -5,7 +5,8 @@
 //! inspect/accept/discard proposals, push/pull `.saier` project snapshots, and offload
 //! headless workloads to a Linux host while keeping interactive painting local.
 
-use std::collections::HashMap;
+use std::collections::{hash_map::RandomState, HashMap};
+use std::hash::BuildHasher;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -251,10 +252,10 @@ struct NodeStatusPayload {
     trajectory_stroke_count: usize,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 struct ProposalActionBody {
-    #[serde(default)]
-    proposal_id: Option<String>,
+    proposal_id: String,
+    expected_revision: Option<u64>,
 }
 
 struct SharedRemoteState {
@@ -296,9 +297,12 @@ impl RemoteHeadlessServer {
         };
 
         let auth_required = opts.token.is_some();
+        // Start each node in a fresh revision range so a preview from an earlier
+        // process cannot match the same edit count. Leave headroom below JS's 2^53.
+        let initial_revision = (RandomState::new().hash_one(()) >> 12) + 1;
         let state = Arc::new(SharedRemoteState {
             router: Mutex::new(router),
-            revision: AtomicU64::new(1),
+            revision: AtomicU64::new(initial_revision),
             token: opts.token,
             gpu_backend,
             gpu_adapter,
@@ -788,31 +792,45 @@ fn handle_proposal_action(
     body: &[u8],
     accept: bool,
 ) {
-    let parsed: ProposalActionBody = if body.iter().all(|b| b.is_ascii_whitespace()) {
-        ProposalActionBody::default()
-    } else {
-        match serde_json::from_slice(body) {
-            Ok(p) => p,
-            Err(err) => {
-                write_json_error(stream, "400 Bad Request", &format!("invalid JSON: {err}"));
-                return;
-            }
+    let parsed: ProposalActionBody = match serde_json::from_slice(body) {
+        Ok(p) => p,
+        Err(err) => {
+            write_json_error(
+                stream,
+                "400 Bad Request",
+                &format!("invalid proposal action: {err}"),
+            );
+            return;
         }
+    };
+    let proposal_id = parsed.proposal_id;
+    if proposal_id.trim().is_empty() {
+        write_json_error(stream, "400 Bad Request", "proposal_id is required");
+        return;
+    }
+    let branch = if proposal_id.starts_with("proposal/") {
+        proposal_id.clone()
+    } else {
+        format!("proposal/{proposal_id}")
     };
 
     let Ok(mut router) = state.router.lock() else {
         write_json_error(stream, "500 Internal Server Error", "router poisoned");
         return;
     };
-
-    let proposal_id = parsed
-        .proposal_id
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| first_active_proposal(&router));
-    let Some(proposal_id) = proposal_id else {
-        write_json_error(stream, "404 Not Found", "no active proposal");
+    // Check and act under the same lock. Never fall back to another reviewer's proposal.
+    if parsed
+        .expected_revision
+        .is_some_and(|rev| rev != state.revision.load(Ordering::Relaxed))
+        || router.store().head_commit_id(&branch).is_err()
+    {
+        write_json_error(
+            stream,
+            "409 Conflict",
+            "Proposal changed. Refresh the preview and review it again.",
+        );
         return;
-    };
+    }
 
     // Use the same change tracking as MCP tools, including the bound autosave target.
     let tool = if accept {
@@ -854,7 +872,12 @@ fn state_fingerprint(router: &McpToolRouter) -> (Vec<(String, u64)>, u64) {
 }
 
 fn first_active_proposal(router: &McpToolRouter) -> Option<String> {
-    router.store().branches().into_iter().find(|b| b != "main")
+    router
+        .store()
+        .branches()
+        .into_iter()
+        .filter(|b| b.starts_with("proposal/"))
+        .min()
 }
 
 fn resolve_preview_branch(router: &McpToolRouter, requested: &str) -> String {
@@ -1099,7 +1122,7 @@ fn write_http_response(
     body: &[u8],
 ) -> std::io::Result<()> {
     let mut header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n",
         body.len()
     );
     for (k, v) in extra_headers {

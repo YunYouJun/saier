@@ -26,7 +26,7 @@ title: Remote Headless Node (saier-studio serve)
 # 推荐：仅绑定回环地址，并通过 SSH 端口转发给 Mac / Windows
 saier-studio serve --width 2048 --height 2048
 # 或使用仓库脚本：
-pnpm studio:serve -- --width 2048 --height 2048 --project ./work.saier --autosave
+pnpm studio:serve --width 2048 --height 2048 --project ./work.saier --autosave
 
 # 在 Mac / Windows 上建立 SSH 隧道
 ssh -L 47393:127.0.0.1:47393 user@linux-host
@@ -48,7 +48,7 @@ SAIER_REMOTE_TOKEN=your-secret saier-studio serve --bind 0.0.0.0:47393
 | `--allow-insecure-no-auth` | `false`           | 显式允许非回环地址无鉴权监听（不推荐）        |
 | `--width` / `--height`     | `2048` / `2048`   | 新建画布尺寸（16..=65536）                    |
 | `--project <path.saier>`   | 无                | 启动时打开或新建 `.saier` 工程                |
-| `--autosave`               | `false`           | 每次变更后自动增量保存到 `--project`          |
+| `--autosave`               | `false`           | 配合 `--project`，将变更原子写回绑定的工程    |
 | `--timelapse-max-dim <px>` | `1024`            | 延时缩略图最大边长（`--no-timelapse` 可关闭） |
 | `--no-trajectory`          | `false`           | 关闭轨迹记录（`--no-hover` 仅关闭悬停轨迹）   |
 
@@ -65,8 +65,28 @@ SAIER_REMOTE_TOKEN=your-secret saier-studio serve --bind 0.0.0.0:47393
 | `POST /v1/project`          |  是  | 上传 `.saier`（上限 128 MiB）替换当前远端会话并递增 `revision`                                  |
 | `GET /v1/trajectory`        |  是  | 导出 `saier.trajectory.v1` JSON                                                                 |
 | `POST /v1/mcp`              |  是  | 执行单条 MCP JSON-RPC 2.0 请求（与 `mcp-stdio` 共用 `handle_json_rpc_line`）                    |
-| `POST /v1/proposal/accept`  |  是  | 采纳活跃 Proposal（或请求体指定 `proposal_id`）并合并到 `main`                                  |
-| `POST /v1/proposal/discard` |  是  | 丢弃活跃 Proposal（或请求体指定 `proposal_id`）                                                 |
+| `POST /v1/proposal/accept`  |  是  | 将指定的 `proposal_id` 合并到 `main`，支持 `expected_revision` 校验                             |
+| `POST /v1/proposal/discard` |  是  | 丢弃指定的 `proposal_id`，支持 `expected_revision` 校验                                         |
+
+### 工程替换与自动保存
+
+使用 `--project ./work.saier --autosave` 时，节点先完整读取并校验上传的工程，再检查目标文件是否被外部修改。成功写盘后才替换内存中的会话并递增版本。此后，绘制、采纳和丢弃提案都会写回同一文件。未启用自动保存时，上传只替换内存会话。
+
+- 上传无效工程返回 `400`，目标文件出现外部变更返回 `409`。上传失败时会话和版本保持原样。
+- 如果一次 MCP 编辑或提案操作已生效，但自动保存失败，响应会明确提示 `Change applied in memory but autosave failed`。外部修改冲突返回 `409`，其他保存错误返回 `500`。先通过 `GET /v1/project` 下载当前会话，再处理磁盘冲突，避免重复执行操作或重启丢失内存中的修改。
+- 下载快照不改变自动保存绑定。用 MCP 的 `project_io(load)` 打开另一份文件会暂停对原路径的自动保存，避免覆盖原工程。
+
+### 按预览审阅提案
+
+1. 从 `GET /v1/status` 读取 `active_proposal_id` 与 `revision`。节点每次启动都会重新选取初始版本号，随后按变更递增。请使用返回值，避免把版本号当作操作次数。存在多个提案时，状态与 `branch=proposal` 均按分支名排序选第一项。
+2. 获取 `GET /v1/preview?branch=proposal`。仅在图片解码成功且响应头 `X-Saier-Revision` 与状态版本一致时启用审阅操作。
+3. 向 `/v1/proposal/accept` 或 `/v1/proposal/discard` 提交与预览对应的 JSON。例如，审阅 `proposal/alpha` 的第 17 版时发送以下内容。
+
+```json
+{ "proposal_id": "proposal/alpha", "expected_revision": 17 }
+```
+
+`proposal_id` 必填，空请求、`{}` 或空白 ID 返回 `400`。只传 ID 的旧调用仍可用，但无法检测同名提案的内容变动。两个桌面客户端都传入 `expected_revision`。提案已移除或版本已改变时，节点返回 `409` 并保留现场。请刷新预览后重新审阅。切换节点或令牌也需要重新加载预览。
 
 ## 客户端接入
 

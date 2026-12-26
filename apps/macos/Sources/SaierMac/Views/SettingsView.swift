@@ -966,16 +966,16 @@ private struct RemoteHeadlessSettingsSection: View {
                     .controlSize(.small)
                     .disabled(client.isBusy)
 
-                    if st.hasActiveProposal {
+                    if let review = client.reviewedProposal {
                         Button(L10n.pick(isZh, "采纳 Proposal", "Accept Proposal")) {
-                            Task { await client.acceptProposal(isZh: isZh) }
+                            Task { await client.acceptProposal(review, isZh: isZh) }
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                         .disabled(client.isBusy)
 
                         Button(L10n.pick(isZh, "丢弃", "Discard")) {
-                            Task { await client.discardProposal(isZh: isZh) }
+                            Task { await client.discardProposal(review, isZh: isZh) }
                         }
                         .controlSize(.small)
                         .disabled(client.isBusy)

@@ -7,6 +7,7 @@ using System.Text.Json;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media.Imaging;
 using SaierWin.Interop;
+using SaierWin.Models;
 using Windows.Storage.Pickers;
 using Yunle.Support;
 
@@ -182,10 +183,41 @@ internal static partial class SmokeTestRunner
         }
     }
 
+    private static void CheckProposalReview()
+    {
+        var status = new RemoteHeadlessStatusDto { HasActiveProposal = true, ActiveProposalId = "proposal/alpha", Revision = 17 };
+        var review = RemoteProposalReview.FromPreview(status, "17")
+            ?? throw new InvalidOperationException("Matching proposal preview was not reviewable");
+        using var json = JsonSerializer.SerializeToDocument(review, SaierJsonContext.Default.RemoteProposalReview);
+        if (json.RootElement.GetProperty("proposal_id").GetString() != status.ActiveProposalId
+            || json.RootElement.GetProperty("expected_revision").GetUInt64() != status.Revision)
+        {
+            throw new InvalidOperationException("Proposal request did not identify the displayed revision");
+        }
+        foreach (string? header in new string?[] { null, "18", "invalid" })
+        {
+            try
+            {
+                RemoteProposalReview.FromPreview(status, header);
+            }
+            catch (InvalidOperationException)
+            {
+                continue;
+            }
+            throw new InvalidOperationException("An unverified proposal preview was reviewable");
+        }
+        status.HasActiveProposal = false;
+        if (RemoteProposalReview.FromPreview(status, "17") is not null)
+        {
+            throw new InvalidOperationException("Main branch preview was reviewable");
+        }
+    }
+
     public static async Task<SmokeFunctionalResults> RunFunctionalChecksAsync(string appVersion)
     {
         // Run WinUI bitmap checks on the window thread, before any background continuations.
         CheckPreviewFrames();
+        CheckProposalReview();
         var errors = new List<string>();
         bool prefsOk = false;
         bool pickerOk = false;

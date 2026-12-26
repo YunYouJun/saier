@@ -72,6 +72,25 @@ internal sealed class RemoteHeadlessStatusDto
     public int TrajectoryStrokeCount { get; set; }
 }
 
+internal sealed record RemoteProposalReview(
+    [property: JsonPropertyName("proposal_id")] string ProposalId,
+    [property: JsonPropertyName("expected_revision")] ulong ExpectedRevision)
+{
+    public static RemoteProposalReview? FromPreview(RemoteHeadlessStatusDto status, string? revisionHeader)
+    {
+        if (!ulong.TryParse(revisionHeader, out var revision) || revision != status.Revision)
+        {
+            throw new InvalidOperationException("远端预览版本已变化或不可用，请刷新后重试。");
+        }
+        if (!status.HasActiveProposal) return null;
+        if (string.IsNullOrWhiteSpace(status.ActiveProposalId))
+        {
+            throw new InvalidOperationException("远端未提供提案 ID，请刷新后重试。");
+        }
+        return new RemoteProposalReview(status.ActiveProposalId, revision);
+    }
+}
+
 internal sealed class RemoteHeadlessErrorDto
 {
     [JsonPropertyName("error")]
@@ -146,17 +165,19 @@ internal static class RemoteHeadlessClient
             ?? throw new InvalidOperationException("远端返回了空状态响应");
     }
 
-    public static async Task<byte[]> GetPreviewPngAsync(
+    public static async Task<(byte[] Png, RemoteProposalReview? Review)> GetPreviewPngAsync(
         string baseUrl,
         string? token,
-        string branch = "main",
-        int maxDim = 512,
+        RemoteHeadlessStatusDto status,
         CancellationToken ct = default)
     {
-        using var req = CreateRequest(HttpMethod.Get, baseUrl, $"/v1/preview?max_dim={maxDim}&branch={branch}", token);
+        string branch = status.HasActiveProposal ? "proposal" : "main";
+        using var req = CreateRequest(HttpMethod.Get, baseUrl, $"/v1/preview?max_dim=512&branch={branch}", token);
         using var resp = await SharedHttp.SendAsync(req, ct);
         await EnsureSuccessAsync(resp, ct);
-        return await resp.Content.ReadAsByteArrayAsync(ct);
+        string? revision = resp.Headers.TryGetValues("X-Saier-Revision", out var values) ? values.SingleOrDefault() : null;
+        var review = RemoteProposalReview.FromPreview(status, revision);
+        return (await resp.Content.ReadAsByteArrayAsync(ct), review);
     }
 
     public static async Task<byte[]> DownloadProjectAsync(
@@ -183,24 +204,17 @@ internal static class RemoteHeadlessClient
         await EnsureSuccessAsync(resp, ct);
     }
 
-    public static async Task AcceptProposalAsync(
+    public static async Task ReviewProposalAsync(
         string baseUrl,
         string? token,
+        RemoteProposalReview review,
+        bool accept,
         CancellationToken ct = default)
     {
-        using var req = CreateRequest(HttpMethod.Post, baseUrl, "/v1/proposal/accept", token);
-        req.Content = new StringContent("{}", Encoding.UTF8, "application/json");
-        using var resp = await SharedHttp.SendAsync(req, ct);
-        await EnsureSuccessAsync(resp, ct);
-    }
-
-    public static async Task DiscardProposalAsync(
-        string baseUrl,
-        string? token,
-        CancellationToken ct = default)
-    {
-        using var req = CreateRequest(HttpMethod.Post, baseUrl, "/v1/proposal/discard", token);
-        req.Content = new StringContent("{}", Encoding.UTF8, "application/json");
+        string path = accept ? "/v1/proposal/accept" : "/v1/proposal/discard";
+        using var req = CreateRequest(HttpMethod.Post, baseUrl, path, token);
+        string json = JsonSerializer.Serialize(review, SaierJsonContext.Default.RemoteProposalReview);
+        req.Content = new StringContent(json, Encoding.UTF8, "application/json");
         using var resp = await SharedHttp.SendAsync(req, ct);
         await EnsureSuccessAsync(resp, ct);
     }

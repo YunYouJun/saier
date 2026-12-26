@@ -42,9 +42,9 @@ test('site demo boots the Pixi v8 painter without throwing', async ({ page }) =>
       rendererBackgroundColor: app?.renderer?.background?.color?.toHex?.(),
     }
   })
-  expect(appearance.rendererBackgroundAlpha).toBe(1)
-  expect(appearance.rendererBackgroundColor).toBe('#d8dce2')
-  expect(appearance.canvasBackground).toBe('rgb(216, 220, 226)')
+  expect(appearance.rendererBackgroundAlpha).toBe(0)
+  expect(appearance.rendererBackgroundColor).toBe('#d7d7da')
+  expect(appearance.canvasBackground).toBe('rgba(0, 0, 0, 0)')
 
   const toolbarLayout = await page.evaluate(() => {
     const toolSwitcher = document.querySelector<HTMLElement>('.painter-tool-switcher')
@@ -105,9 +105,9 @@ test('site demo boots the Pixi v8 painter without throwing', async ({ page }) =>
       rendererBackgroundColor: app?.renderer?.background?.color?.toHex?.(),
     }
   })).toEqual({
-    canvasBackground: 'rgb(40, 42, 46)',
-    rendererBackgroundAlpha: 1,
-    rendererBackgroundColor: '#282a2e',
+    canvasBackground: 'rgba(0, 0, 0, 0)',
+    rendererBackgroundAlpha: 0,
+    rendererBackgroundColor: '#202123',
   })
 
   const bootThrows = pageErrors.filter(m =>

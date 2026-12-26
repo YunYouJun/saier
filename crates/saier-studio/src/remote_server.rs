@@ -12,16 +12,16 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use saier_command::{AuthorKind, DocumentStore, KernelCommand, NodeKind, TreeOp};
 use saier_gpu::{GpuConfig, GpuEngine};
 use saier_mcp::{
-    encode_rgba_to_png, handle_json_rpc_line, CanvasCaptureViewParams, McpToolRouter,
-    ProjectIoAction, ProjectIoParams, ProposalCommitParams, ProposalDiscardParams,
-    RecordingExportKind, RecordingExportParams, RecordingGetStatusParams,
+    encode_rgba_to_png, handle_json_rpc_line, CanvasCaptureViewParams, McpError, McpToolRouter,
+    ProjectIoAction, ProjectIoParams, RecordingExportKind, RecordingExportParams,
+    RecordingGetStatusParams,
 };
 use saier_scene::{ColorGamut, ColorProfile, NodeId, SemanticMeta, SemanticRole};
 use saier_timelapse::{TimelapseConfig, TimelapseRecorder};
@@ -34,8 +34,6 @@ const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_JSON_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PROJECT_BODY_BYTES: usize = 128 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Parsed CLI & environment configuration for `saier-studio serve`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -601,29 +599,19 @@ fn handle_connection(mut stream: TcpStream, state: &SharedRemoteState) {
             }
         }
         ("GET", "/v1/project") => {
-            let tmp_path = unique_temp_saier_path("download");
-            let result = {
-                let Ok(mut router) = state.router.lock() else {
+            let (bytes, revision) = {
+                let Ok(router) = state.router.lock() else {
                     write_json_error(&mut stream, "500 Internal Server Error", "router poisoned");
                     return;
                 };
-                router
-                    .project_io(ProjectIoParams {
-                        action: ProjectIoAction::Save,
-                        path: tmp_path.to_string_lossy().into_owned(),
-                    })
-                    .map_err(|e| e.to_string())
+                (
+                    router.export_project_snapshot(),
+                    state.revision.load(Ordering::Relaxed),
+                )
             };
-            if let Err(err) = result {
-                let _ = std::fs::remove_file(&tmp_path);
-                write_json_error(&mut stream, "500 Internal Server Error", &err);
-                return;
-            }
-            let bytes = std::fs::read(&tmp_path);
-            let _ = std::fs::remove_file(&tmp_path);
             match bytes {
                 Ok(data) => {
-                    let rev = state.revision.load(Ordering::Relaxed).to_string();
+                    let rev = revision.to_string();
                     let extra = [
                         ("X-Saier-Revision", rev.as_str()),
                         (
@@ -651,30 +639,14 @@ fn handle_connection(mut stream: TcpStream, state: &SharedRemoteState) {
                 write_json_error(&mut stream, "400 Bad Request", "empty .saier body");
                 return;
             }
-            let tmp_path = unique_temp_saier_path("upload");
-            if let Err(err) = std::fs::write(&tmp_path, &req.body) {
-                write_json_error(
-                    &mut stream,
-                    "500 Internal Server Error",
-                    &format!("failed to stage uploaded project: {err}"),
-                );
-                return;
-            }
             let response = {
                 let Ok(mut router) = state.router.lock() else {
-                    let _ = std::fs::remove_file(&tmp_path);
                     write_json_error(&mut stream, "500 Internal Server Error", "router poisoned");
                     return;
                 };
-                let load_res = router.project_io(ProjectIoParams {
-                    action: ProjectIoAction::Load,
-                    path: tmp_path.to_string_lossy().into_owned(),
-                });
-                let _ = std::fs::remove_file(&tmp_path);
-                match load_res {
-                    Ok(_) => {
+                match router.import_project_snapshot(&req.body) {
+                    Ok(()) => {
                         let rev = state.revision.fetch_add(1, Ordering::Relaxed) + 1;
-                        maybe_autosave(&mut router, state);
                         let (cw, ch, layers) = main_canvas_meta(&router);
                         Ok(serde_json::json!({
                             "ok": true,
@@ -685,7 +657,7 @@ fn handle_connection(mut stream: TcpStream, state: &SharedRemoteState) {
                         })
                         .to_string())
                     }
-                    Err(err) => Err(err.to_string()),
+                    Err(err) => Err(err),
                 }
             };
             match response {
@@ -698,7 +670,18 @@ fn handle_connection(mut stream: TcpStream, state: &SharedRemoteState) {
                         body.as_bytes(),
                     );
                 }
-                Err(err) => write_json_error(&mut stream, "400 Bad Request", &err),
+                Err(err) => {
+                    let status = match &err {
+                        McpError::Io(_) | McpError::Storage(saier_storage::StorageError::Io(_)) => {
+                            "500 Internal Server Error"
+                        }
+                        McpError::Storage(saier_storage::StorageError::ExternalConflict {
+                            ..
+                        }) => "409 Conflict",
+                        _ => "400 Bad Request",
+                    };
+                    write_json_error(&mut stream, status, &err.to_string());
+                }
             }
         }
         ("GET", "/v1/trajectory") => {
@@ -760,7 +743,10 @@ fn handle_connection(mut stream: TcpStream, state: &SharedRemoteState) {
                 let after_fp = state_fingerprint(&router);
                 if before_fp != after_fp {
                     state.revision.fetch_add(1, Ordering::Relaxed);
-                    maybe_autosave(&mut router, state);
+                    if let Err(err) = maybe_autosave(&mut router, state) {
+                        write_autosave_error(&mut stream, &err);
+                        return;
+                    }
                 }
                 out
             };
@@ -828,26 +814,19 @@ fn handle_proposal_action(
         return;
     };
 
-    let op_res = if accept {
-        router
-            .proposal_commit(ProposalCommitParams {
-                proposal_id: proposal_id.clone(),
-                target_branch: "main".to_owned(),
-                strategy: Default::default(),
-            })
-            .map(|_| ())
+    // Use the same change tracking as MCP tools, including the bound autosave target.
+    let tool = if accept {
+        "proposal_commit"
     } else {
-        router
-            .proposal_discard(ProposalDiscardParams {
-                proposal_id: proposal_id.clone(),
-            })
-            .map(|_| ())
+        "proposal_discard"
     };
-
-    match op_res {
-        Ok(()) => {
+    match router.dispatch(tool, serde_json::json!({ "proposal_id": proposal_id })) {
+        Ok(_) => {
             let rev = state.revision.fetch_add(1, Ordering::Relaxed) + 1;
-            maybe_autosave(&mut router, state);
+            if let Err(err) = maybe_autosave(&mut router, state) {
+                write_autosave_error(stream, &err);
+                return;
+            }
             let resp = serde_json::json!({
                 "ok": true,
                 "action": if accept { "accepted" } else { "discarded" },
@@ -931,24 +910,21 @@ fn build_status_payload(router: &McpToolRouter, state: &SharedRemoteState) -> No
     }
 }
 
-fn maybe_autosave(router: &mut McpToolRouter, state: &SharedRemoteState) {
+fn maybe_autosave(router: &mut McpToolRouter, state: &SharedRemoteState) -> Result<(), McpError> {
     if state.autosave {
         if let Some(ref project_path) = state.project_path {
-            let _ = router.autosave_project_if_changed(project_path, state.loaded_existing);
+            router.autosave_project_if_changed(project_path, state.loaded_existing)?;
         }
     }
+    Ok(())
 }
 
-fn unique_temp_saier_path(tag: &str) -> PathBuf {
-    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    std::env::temp_dir().join(format!(
-        "saier-remote-{tag}-{}-{nanos}-{seq}.saier",
-        std::process::id()
-    ))
+fn write_autosave_error(stream: &mut TcpStream, err: &McpError) {
+    let status = match err {
+        McpError::Storage(saier_storage::StorageError::ExternalConflict { .. }) => "409 Conflict",
+        _ => "500 Internal Server Error",
+    };
+    write_json_error(stream, status, &format!("Change applied in memory but autosave failed. Download /v1/project before restarting: {err}"));
 }
 
 fn is_authorized(headers: &HashMap<String, String>, expected_token: Option<&str>) -> bool {

@@ -3079,6 +3079,71 @@ impl McpToolRouter {
         })
     }
 
+    fn write_project_snapshot(&self, staging_path: &Path) -> Result<SavedProjectOutcome, McpError> {
+        let mut db = SaierProjectDb::open(staging_path)?;
+        let save_stats = db.save_store(&self.store)?;
+
+        let timelapse_frames = if let Some(tl) = &self.timelapse {
+            let frames = tl.flush_and_collect();
+            let stored: Vec<StoredTimelapseFrame> = frames
+                .iter()
+                .map(|f| StoredTimelapseFrame {
+                    seq: f.seq as i64,
+                    commit_id: f.commit_id,
+                    author: f.author_label.clone(),
+                    width: f.width,
+                    height: f.height,
+                    png_bytes: f.png_bytes.clone(),
+                })
+                .collect();
+            db.replace_timelapse_frames(&stored)?;
+            stored.len()
+        } else {
+            0
+        };
+
+        let traj_blob = self.trajectory.encode_zstd()?;
+        db.save_trajectory_blob(&traj_blob)?;
+        let trajectory_strokes = self.trajectory.stats().stroke_count;
+
+        let mut staged_entries = Vec::with_capacity(self.staged_trajectories.len());
+        for (branch, rec) in &self.staged_trajectories {
+            let blob = rec.encode_zstd()?;
+            staged_entries.push((branch.clone(), blob));
+        }
+        db.replace_staged_trajectories(&staged_entries)?;
+
+        let snap = self.store.snapshot("main")?;
+        let canvas_size = snap.canvas_size;
+        let (cw, ch) = canvas_size;
+        if cw > 0 && ch > 0 {
+            let full =
+                composite_roi_with_grid(&snap, self.store.pool(), RectU32::new(0, 0, cw, ch), None);
+            let (scaled, pw, ph) = downscale_rgba(&full, cw, ch, 512);
+            if pw > 0 && ph > 0 {
+                if let Ok(png_bytes) = saier_storage::encode_rgba8_to_compact_png(&scaled, pw, ph) {
+                    let _ = db.save_preview_png(pw, ph, &png_bytes);
+                }
+            }
+        }
+
+        db.checkpoint_and_close()?;
+        Ok(SavedProjectOutcome {
+            save_stats,
+            timelapse_frames,
+            trajectory_strokes,
+            canvas_size,
+        })
+    }
+
+    /// Exports a standalone SQLite snapshot without changing the open project or autosave state.
+    pub fn export_project_snapshot(&self) -> Result<Vec<u8>, McpError> {
+        let staging_dir = StagedProjectDir::create()?;
+        let path = staging_dir.db_path();
+        self.write_project_snapshot(&path)?;
+        Ok(std::fs::read(path)?)
+    }
+
     fn save_project_inner(
         &mut self,
         canonical_project_path: &Path,
@@ -3088,92 +3153,27 @@ impl McpToolRouter {
         let staging_dir = StagedProjectDir::create()?;
         let staging_path = staging_dir.db_path();
 
-        let save_outcome = (|| -> Result<SavedProjectOutcome, McpError> {
-            let mut db = SaierProjectDb::open(&staging_path)?;
-            let save_stats = db.save_store(&self.store)?;
+        let outcome = self.write_project_snapshot(&staging_path)?;
+        let fingerprint = SaierProjectDb::replace_project_file_atomically_checked(
+            &staging_path,
+            canonical_project_path,
+            expected_fingerprint,
+        )?;
+        self.record_project_state(canonical_project_path, Some(fingerprint));
+        Ok(outcome)
+    }
 
-            let timelapse_frames = if let Some(tl) = &self.timelapse {
-                let frames = tl.flush_and_collect();
-                let stored: Vec<StoredTimelapseFrame> = frames
-                    .iter()
-                    .map(|f| StoredTimelapseFrame {
-                        seq: f.seq as i64,
-                        commit_id: f.commit_id,
-                        author: f.author_label.clone(),
-                        width: f.width,
-                        height: f.height,
-                        png_bytes: f.png_bytes.clone(),
-                    })
-                    .collect();
-                db.replace_timelapse_frames(&stored)?;
-                stored.len()
-            } else {
-                0
-            };
-
-            let traj_blob = self.trajectory.encode_zstd()?;
-            db.save_trajectory_blob(&traj_blob)?;
-            let trajectory_strokes = self.trajectory.stats().stroke_count;
-
-            let mut staged_entries = Vec::with_capacity(self.staged_trajectories.len());
-            for (branch, rec) in &self.staged_trajectories {
-                let blob = rec.encode_zstd()?;
-                staged_entries.push((branch.clone(), blob));
+    fn record_project_state(&mut self, path: &Path, fingerprint: Option<(u64, u64)>) {
+        self.dirty_since_last_project_io = false;
+        self.loaded_project_state = Some((path.to_path_buf(), fingerprint));
+        self.known_project_fingerprints
+            .insert(path.to_path_buf(), fingerprint);
+        if let Some(binding) = &mut self.autosave_binding {
+            if binding.canonical_path == path {
+                binding.expected_fingerprint = fingerprint;
+                binding.dirty = false;
+                binding.detached = false;
             }
-            db.replace_staged_trajectories(&staged_entries)?;
-
-            let snap = self.store.snapshot("main")?;
-            let canvas_size = snap.canvas_size;
-            let (cw, ch) = canvas_size;
-            if cw > 0 && ch > 0 {
-                let full = composite_roi_with_grid(
-                    &snap,
-                    self.store.pool(),
-                    RectU32::new(0, 0, cw, ch),
-                    None,
-                );
-                let (scaled, pw, ph) = downscale_rgba(&full, cw, ch, 512);
-                if pw > 0 && ph > 0 {
-                    if let Ok(png_bytes) =
-                        saier_storage::encode_rgba8_to_compact_png(&scaled, pw, ph)
-                    {
-                        let _ = db.save_preview_png(pw, ph, &png_bytes);
-                    }
-                }
-            }
-
-            db.checkpoint_and_close()?;
-            let new_fp = saier_storage::SaierProjectDb::replace_project_file_atomically_checked(
-                &staging_path,
-                canonical_project_path,
-                expected_fingerprint,
-            )?;
-            Ok(SavedProjectOutcome {
-                save_stats,
-                timelapse_frames,
-                trajectory_strokes,
-                canvas_size,
-                fingerprint: new_fp,
-            })
-        })();
-
-        match save_outcome {
-            Ok(out) => {
-                self.dirty_since_last_project_io = false;
-                self.loaded_project_state =
-                    Some((canonical_project_path.to_path_buf(), Some(out.fingerprint)));
-                self.known_project_fingerprints
-                    .insert(canonical_project_path.to_path_buf(), Some(out.fingerprint));
-                if let Some(binding) = &mut self.autosave_binding {
-                    if binding.canonical_path == canonical_project_path {
-                        binding.expected_fingerprint = Some(out.fingerprint);
-                        binding.dirty = false;
-                        binding.detached = false;
-                    }
-                }
-                Ok(out)
-            }
-            Err(e) => Err(e),
         }
     }
 
@@ -3282,7 +3282,6 @@ impl McpToolRouter {
                     timelapse_frames,
                     trajectory_strokes,
                     canvas_size,
-                    fingerprint: _,
                 } = self.save_project_inner(&canonical_project_path, expected_fingerprint)?;
                 Ok(ProjectIoResult {
                     action: ProjectIoAction::Save,
@@ -3294,101 +3293,130 @@ impl McpToolRouter {
                     trajectory_strokes,
                 })
             }
-            ProjectIoAction::Load => {
-                if !project_path.is_file() {
-                    return Err(McpError::Validation(format!(
-                        "project file does not exist: {trimmed}"
-                    )));
-                }
-                let canonical_project_path = resolve_canonical_project_path(project_path)?;
-                let _read_lock = ProjectWriteLock::try_acquire_lock_only(&canonical_project_path)?;
-                let db = SaierProjectDb::open_readonly(&canonical_project_path)?;
-                let mut store = db.load_store()?;
-                let canvas_size = store.snapshot("main")?.canvas_size;
+            ProjectIoAction::Load => self.load_project_inner(project_path, ProjectSource::File),
+        }
+    }
 
-                let stored_frames = db.load_timelapse_frames()?;
-                let frames: Vec<TimelapseFrame> = stored_frames
-                    .into_iter()
-                    .map(|f| TimelapseFrame {
-                        seq: f.seq.max(0) as u64,
-                        commit_id: f.commit_id,
-                        author_label: f.author,
-                        width: f.width,
-                        height: f.height,
-                        png_bytes: f.png_bytes,
-                    })
-                    .collect();
+    /// Replaces the current session from a standalone .saier upload. A bound autosave
+    /// destination must accept the validated snapshot before any live state changes.
+    pub fn import_project_snapshot(&mut self, bytes: &[u8]) -> Result<(), McpError> {
+        let staging_dir = StagedProjectDir::create()?;
+        let path = staging_dir.db_path();
+        std::fs::write(&path, bytes)?;
+        self.load_project_inner(&path, ProjectSource::Upload)?;
+        Ok(())
+    }
 
-                let decoded_main_strokes = if let Some(blob) = db.load_trajectory_blob()? {
-                    Some(TrajectoryRecorder::decode_zstd(&blob)?)
-                } else {
-                    None
-                };
+    fn load_project_inner(
+        &mut self,
+        project_path: &Path,
+        source: ProjectSource,
+    ) -> Result<ProjectIoResult, McpError> {
+        if !project_path.is_file() {
+            return Err(McpError::Validation(format!(
+                "project file does not exist: {}",
+                project_path.display()
+            )));
+        }
+        let canonical_project_path = resolve_canonical_project_path(project_path)?;
+        let _read_lock = ProjectWriteLock::try_acquire_lock_only(&canonical_project_path)?;
+        let db = SaierProjectDb::open_readonly(&canonical_project_path)?;
+        let mut store = db.load_store()?;
+        let canvas_size = store.snapshot("main")?.canvas_size;
 
-                let mut decoded_staged: HashMap<String, TrajectoryRecorder> = HashMap::new();
-                for (branch, blob) in db.load_staged_trajectories()? {
-                    let strokes = TrajectoryRecorder::decode_zstd(&blob)?;
-                    let mut rec = TrajectoryRecorder::new();
-                    rec.replace_strokes(strokes);
-                    decoded_staged.insert(branch, rec);
-                }
-                let loaded_fp = db.source_fingerprint();
-                drop(db);
-                drop(_read_lock);
+        let stored_frames = db.load_timelapse_frames()?;
+        let frames: Vec<TimelapseFrame> = stored_frames
+            .into_iter()
+            .map(|f| TimelapseFrame {
+                seq: f.seq.max(0) as u64,
+                commit_id: f.commit_id,
+                author_label: f.author,
+                width: f.width,
+                height: f.height,
+                png_bytes: f.png_bytes,
+            })
+            .collect();
 
-                // All reads & decodes succeeded: commit atomically to live router state.
-                let timelapse_frames = frames.len();
-                if let Some(tl) = &self.timelapse {
-                    store.add_observer(tl.clone());
-                    tl.replace_frames(frames);
-                } else if !frames.is_empty() {
-                    let tl = Arc::new(TimelapseRecorder::start(TimelapseConfig::default()));
-                    tl.set_enabled(false);
-                    store.add_observer(tl.clone());
-                    tl.replace_frames(frames);
-                    self.timelapse = Some(tl);
-                }
+        let decoded_main_strokes = if let Some(blob) = db.load_trajectory_blob()? {
+            Some(TrajectoryRecorder::decode_zstd(&blob)?)
+        } else {
+            None
+        };
 
-                if let Some(strokes) = decoded_main_strokes {
-                    self.trajectory.replace_strokes(strokes);
-                } else {
-                    self.trajectory.clear();
-                }
+        let mut decoded_staged: HashMap<String, TrajectoryRecorder> = HashMap::new();
+        for (branch, blob) in db.load_staged_trajectories()? {
+            let strokes = TrajectoryRecorder::decode_zstd(&blob)?;
+            let mut rec = TrajectoryRecorder::new();
+            rec.replace_strokes(strokes);
+            decoded_staged.insert(branch, rec);
+        }
+        let loaded_fp = db.source_fingerprint();
+        drop(db);
+        drop(_read_lock);
 
-                self.store = store;
-                self.proposal_titles.clear();
-                self.staged_trajectories = decoded_staged;
-                self.undone_trajectories.clear();
-                refresh_recorder_layer_meta(&self.store, "main", &mut self.trajectory);
-                for (branch, rec) in &mut self.staged_trajectories {
-                    refresh_recorder_layer_meta(&self.store, branch, rec);
-                }
-                self.dirty_since_last_project_io = false;
-                self.loaded_project_state = Some((canonical_project_path.clone(), loaded_fp));
-                self.known_project_fingerprints
-                    .insert(canonical_project_path.clone(), loaded_fp);
+        match source {
+            ProjectSource::File => {
+                self.record_project_state(&canonical_project_path, loaded_fp);
                 if let Some(binding) = &mut self.autosave_binding {
-                    if binding.canonical_path == canonical_project_path {
-                        binding.expected_fingerprint = loaded_fp;
-                        binding.dirty = false;
-                        binding.detached = false;
-                    } else {
-                        binding.detached = true;
-                    }
+                    binding.detached = binding.canonical_path != canonical_project_path;
                 }
-
-                let total_commits = self.store.all_commits().count();
-                Ok(ProjectIoResult {
-                    action: ProjectIoAction::Load,
-                    path: trimmed.to_owned(),
-                    canvas_size,
-                    total_commits,
-                    written_tiles: 0,
-                    timelapse_frames,
-                    trajectory_strokes: self.trajectory.stats().stroke_count,
-                })
+            }
+            ProjectSource::Upload => {
+                // The staging path is temporary. Never use it as a project identity.
+                if let Some(binding) = &self.autosave_binding {
+                    let destination = binding.canonical_path.clone();
+                    ensure_parent_dir(&destination)?;
+                    let fingerprint = SaierProjectDb::replace_project_file_atomically_checked(
+                        &canonical_project_path,
+                        &destination,
+                        Some(binding.expected_fingerprint),
+                    )?;
+                    self.record_project_state(&destination, Some(fingerprint));
+                } else {
+                    self.loaded_project_state = None;
+                    self.dirty_since_last_project_io = false;
+                }
             }
         }
+
+        // All reads & decodes succeeded: commit atomically to live router state.
+        let timelapse_frames = frames.len();
+        if let Some(tl) = &self.timelapse {
+            store.add_observer(tl.clone());
+            tl.replace_frames(frames);
+        } else if !frames.is_empty() {
+            let tl = Arc::new(TimelapseRecorder::start(TimelapseConfig::default()));
+            tl.set_enabled(false);
+            store.add_observer(tl.clone());
+            tl.replace_frames(frames);
+            self.timelapse = Some(tl);
+        }
+
+        if let Some(strokes) = decoded_main_strokes {
+            self.trajectory.replace_strokes(strokes);
+        } else {
+            self.trajectory.clear();
+        }
+
+        self.store = store;
+        self.proposal_titles.clear();
+        self.staged_trajectories = decoded_staged;
+        self.undone_trajectories.clear();
+        refresh_recorder_layer_meta(&self.store, "main", &mut self.trajectory);
+        for (branch, rec) in &mut self.staged_trajectories {
+            refresh_recorder_layer_meta(&self.store, branch, rec);
+        }
+
+        let total_commits = self.store.all_commits().count();
+        Ok(ProjectIoResult {
+            action: ProjectIoAction::Load,
+            path: project_path.to_string_lossy().into_owned(),
+            canvas_size,
+            total_commits,
+            written_tiles: 0,
+            timelapse_frames,
+            trajectory_strokes: self.trajectory.stats().stroke_count,
+        })
     }
 
     pub fn history_undo(
@@ -3988,12 +4016,16 @@ fn proposal_branch_name(proposal_id: &str) -> String {
     }
 }
 
+enum ProjectSource {
+    File,
+    Upload,
+}
+
 struct SavedProjectOutcome {
     save_stats: saier_storage::SaveStats,
     timelapse_frames: usize,
     trajectory_strokes: usize,
     canvas_size: (u32, u32),
-    fingerprint: (u64, u64),
 }
 
 fn validate_stroke_inputs(

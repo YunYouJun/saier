@@ -374,3 +374,224 @@ fn remote_headless_proposal_accept_and_discard() {
 
     server.stop();
 }
+
+fn project_server(width: u32, path: Option<&std::path::Path>) -> RemoteHeadlessServer {
+    RemoteHeadlessServer::start(RemoteServeOptions {
+        bind: "127.0.0.1:0".into(),
+        token: None,
+        width,
+        height: 80,
+        timelapse_enabled: false,
+        hover_trajectory_enabled: false,
+        project_path: path.map(std::path::Path::to_owned),
+        autosave: path.is_some(),
+        ..Default::default()
+    })
+    .unwrap()
+}
+
+fn get(addr: SocketAddr, endpoint: &str) -> RawHttpResponse {
+    let response = http_request(addr, "GET", endpoint, None, None, &[]);
+    assert_eq!(response.status, 200, "GET {endpoint}");
+    response
+}
+
+fn status(addr: SocketAddr) -> serde_json::Value {
+    serde_json::from_slice(&get(addr, "/v1/status").body).unwrap()
+}
+
+fn post_json(addr: SocketAddr, path: &str, body: serde_json::Value) -> RawHttpResponse {
+    http_request(
+        addr,
+        "POST",
+        path,
+        None,
+        Some("application/json"),
+        body.to_string().as_bytes(),
+    )
+}
+
+fn call_tool(addr: SocketAddr, name: &str, arguments: serde_json::Value) -> serde_json::Value {
+    let response = post_json(
+        addr,
+        "/v1/mcp",
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        }),
+    );
+    assert_eq!(
+        response.status,
+        200,
+        "MCP {name}: {}",
+        String::from_utf8_lossy(&response.body)
+    );
+    let rpc: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(rpc["result"]["isError"], false, "{rpc}");
+    serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+fn begin_proposal(addr: SocketAddr, id: &str) {
+    call_tool(
+        addr,
+        "proposal_begin",
+        serde_json::json!({"proposal_id": id, "title": id}),
+    );
+}
+
+fn draw_stroke(addr: SocketAddr, branch: &str) {
+    let outline = call_tool(
+        addr,
+        "scene_get_outline",
+        serde_json::json!({"branch": branch}),
+    );
+    call_tool(
+        addr,
+        "raster_draw_strokes",
+        serde_json::json!({
+            "branch": branch, "layer_id": outline["root"]["children"][0]["id"],
+            "radius": 5.0, "color": [0.8, 0.2, 0.1, 1.0],
+            "points": [{"x": 15.0, "y": 15.0, "pressure": 1.0}, {"x": 65.0, "y": 40.0, "pressure": 1.0}]
+        }),
+    );
+}
+
+fn project_bytes(width: u32) -> Vec<u8> {
+    let server = project_server(width, None);
+    get(server.bound_addr(), "/v1/project").body
+}
+
+fn upload(addr: SocketAddr, bytes: &[u8]) -> RawHttpResponse {
+    http_request(
+        addr,
+        "POST",
+        "/v1/project",
+        None,
+        Some("application/octet-stream"),
+        bytes,
+    )
+}
+
+#[test]
+fn autosave_upload_and_later_edits_survive_restarts_for_new_and_existing_projects() {
+    let original = project_bytes(96);
+    let replacement = project_bytes(144);
+    for existing in [false, true] {
+        let dir = saier_storage::StagedProjectDir::create().unwrap();
+        let path = dir.db_path();
+        if existing {
+            std::fs::write(&path, &original).unwrap();
+        }
+        let server = project_server(96, Some(&path));
+        let addr = server.bound_addr();
+        assert_eq!(upload(addr, &replacement).status, 200);
+        assert_eq!(status(addr)["canvas_width"], 144);
+        assert!(path.is_file(), "upload must be durable before HTTP success");
+        let reopened = project_server(96, Some(&path));
+        assert_eq!(status(reopened.bound_addr())["canvas_width"], 144);
+        drop(reopened);
+        draw_stroke(addr, "main");
+        let painted = get(addr, "/v1/preview").body;
+        drop(server);
+
+        let restarted = project_server(96, Some(&path));
+        let addr = restarted.bound_addr();
+        assert_eq!(status(addr)["canvas_width"], 144);
+        assert_eq!(status(addr)["trajectory_stroke_count"], 1);
+        assert_eq!(get(addr, "/v1/preview").body, painted);
+    }
+}
+
+#[test]
+fn autosave_proposal_actions_survive_restart_of_existing_project() {
+    let original = project_bytes(96);
+    for action in ["accept", "discard"] {
+        let dir = saier_storage::StagedProjectDir::create().unwrap();
+        let path = dir.db_path();
+        std::fs::write(&path, &original).unwrap();
+        let server = project_server(96, Some(&path));
+        let addr = server.bound_addr();
+        begin_proposal(addr, "a");
+        draw_stroke(addr, "proposal/a");
+        let response = post_json(
+            addr,
+            &format!("/v1/proposal/{action}"),
+            serde_json::json!({"proposal_id":"proposal/a"}),
+        );
+        assert_eq!(response.status, 200);
+        let after = get(addr, "/v1/preview").body;
+        drop(server);
+
+        let restarted = project_server(96, Some(&path));
+        let addr = restarted.bound_addr();
+        let current = status(addr);
+        assert_eq!(current["has_active_proposal"], false, "{action}");
+        assert_eq!(
+            current["trajectory_stroke_count"],
+            u64::from(action == "accept")
+        );
+        assert_eq!(get(addr, "/v1/preview").body, after);
+    }
+}
+
+#[test]
+fn autosave_rejects_invalid_or_conflicting_upload_without_replacing_the_live_session() {
+    let dir = saier_storage::StagedProjectDir::create().unwrap();
+    let path = dir.db_path();
+    let original = project_bytes(96);
+    let external = project_bytes(112);
+    let upload_bytes = project_bytes(144);
+    std::fs::write(&path, &original).unwrap();
+    let server = project_server(96, Some(&path));
+    let addr = server.bound_addr();
+    let before = status(addr);
+    assert_eq!(upload(addr, b"not a project").status, 400);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    std::fs::write(&path, &external).unwrap();
+    assert_eq!(upload(addr, &upload_bytes).status, 409);
+    assert_eq!(status(addr), before);
+    assert_eq!(std::fs::read(&path).unwrap(), external);
+}
+
+#[test]
+fn autosave_errors_are_reported_and_the_live_document_can_still_be_downloaded() {
+    let dir = saier_storage::StagedProjectDir::create().unwrap();
+    let path = dir.db_path();
+    std::fs::write(&path, project_bytes(96)).unwrap();
+    let external = project_bytes(112);
+    let server = project_server(96, Some(&path));
+    let addr = server.bound_addr();
+    let original_revision = status(addr)["revision"].as_u64().unwrap();
+    std::fs::write(&path, &external).unwrap();
+
+    let response = post_json(
+        addr,
+        "/v1/mcp",
+        serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name":"proposal_begin","arguments":{"proposal_id":"a","title":"draft"}}
+        }),
+    );
+    assert_eq!(response.status, 409);
+    assert!(String::from_utf8_lossy(&response.body).contains("autosave failed"));
+    let current = status(addr);
+    assert_eq!(current["revision"], original_revision + 1);
+    assert_eq!(current["active_proposal_id"], "proposal/a");
+    let recovery = get(addr, "/v1/project");
+    let recovered = project_server(80, None);
+    assert_eq!(upload(recovered.bound_addr(), &recovery.body).status, 200);
+    assert_eq!(
+        status(recovered.bound_addr())["active_proposal_id"],
+        "proposal/a"
+    );
+
+    let response = post_json(
+        addr,
+        "/v1/proposal/discard",
+        serde_json::json!({"proposal_id":"proposal/a"}),
+    );
+    assert_eq!(response.status, 409);
+    assert!(String::from_utf8_lossy(&response.body).contains("autosave failed"));
+    assert_eq!(status(addr)["has_active_proposal"], false);
+    assert_eq!(std::fs::read(&path).unwrap(), external);
+}

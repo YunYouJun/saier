@@ -84,7 +84,7 @@ internal static class StudioIcons
             flipHorizontal);
     }
 
-    private static FrameworkElement CreateToolIconCore(
+    private static Grid CreateToolIconCore(
         string iconKey,
         double size,
         Brush duotoneBrush,
@@ -333,21 +333,21 @@ internal static class StudioIcons
         if (preset.BinaryMode) return ("binary_pen", "binary");
         string n = (preset.Name ?? "").ToLowerInvariant();
         if (n.Contains("水彩") || n.Contains("water")) return ("watercolor", "watercolor");
-        if (n.Contains("铅") || n.Contains("pencil") || n.Contains("sketch") || n.Contains("起稿")) return ("pencil", "pencil");
-        if (n.Contains("喷") || n.Contains("air")) return ("airbrush", "airbrush");
+        if (n.Contains('铅') || n.Contains("pencil") || n.Contains("sketch") || n.Contains("起稿")) return ("pencil", "pencil");
+        if (n.Contains('喷') || n.Contains("air")) return ("airbrush", "airbrush");
         if (n.Contains("刮刀") || n.Contains("knife")) return ("knife", "knife");
-        if (n.Contains("鬃") || n.Contains("bristle") || n.Contains("排刷")) return ("bristle", "oil");
+        if (n.Contains('鬃') || n.Contains("bristle") || n.Contains("排刷")) return ("bristle", "oil");
         if (n.Contains("水粉") || n.Contains("gouache")) return ("gouache", "oil");
-        if (n.Contains("油") || n.Contains("oil") || n.Contains("impasto") || n.Contains("厚涂")) return ("oil", "oil");
-        if (n.Contains("炭") || n.Contains("charcoal")) return ("charcoal", "charcoal");
-        if (n.Contains("蜡") || n.Contains("crayon")) return ("crayon", "crayon");
+        if (n.Contains('油') || n.Contains("oil") || n.Contains("impasto") || n.Contains("厚涂")) return ("oil", "oil");
+        if (n.Contains('炭') || n.Contains("charcoal")) return ("charcoal", "charcoal");
+        if (n.Contains('蜡') || n.Contains("crayon")) return ("crayon", "crayon");
         if (n.Contains("粉笔") || n.Contains("chalk")) return ("chalk", "effects");
         if (n.Contains("马克") || n.Contains("marker")) return ("marker", "marker");
         if (n.Contains("模糊") || n.Contains("blur")) return ("blur", "blur");
         if (n.Contains("涂抹") || n.Contains("smudge")) return ("smudge", "blur");
         if (n.Contains("橡皮") || n.Contains("eraser")) return ("eraser", "eraser");
-        if (n.Contains("叶") || n.Contains("leaf") || n.Contains("foliage") || n.Contains("草")) return ("foliage", "foliage");
-        if (n.Contains("枯") || n.Contains("墨") || n.Contains("ink")) return ("dry_ink", "ink");
+        if (n.Contains('叶') || n.Contains("leaf") || n.Contains("foliage") || n.Contains('草')) return ("foliage", "foliage");
+        if (n.Contains('枯') || n.Contains('墨') || n.Contains("ink")) return ("dry_ink", "ink");
         return ("pen", "pen");
     }
 

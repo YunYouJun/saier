@@ -13,6 +13,11 @@ namespace SaierWin.Dialogs;
 /// </summary>
 internal static class WelcomeHubDialog
 {
+    internal static bool MatchesRecentArtwork(RecentArtworkDto artwork, string query) =>
+        query.Length == 0
+        || artwork.Title.Contains(query, StringComparison.OrdinalIgnoreCase)
+        || artwork.Path.Contains(query, StringComparison.OrdinalIgnoreCase);
+
     public static async Task ShowAsync(Window owner, XamlRoot xamlRoot, StudioSnapshot snapshot, StudioSession session, Func<bool>? isSystemLight = null)
     {
         ContentDialog? dialog = null;
@@ -106,17 +111,11 @@ internal static class WelcomeHubDialog
         void PopulateList(string query)
         {
             listPanel.Children.Clear();
-            string q = query.Trim().ToLowerInvariant();
-            var items = snapshot.RecentArtworks
-                .Where(r => q.Length == 0 || r.Title.ToLowerInvariant().Contains(q) || r.Path.ToLowerInvariant().Contains(q))
-                .ToList();
-            if (items.Count == 0)
+            string term = query.Trim();
+            foreach (var r in snapshot.RecentArtworks)
             {
-                listPanel.Children.Add(new TextBlock { Text = "暂无匹配的画稿记录", Opacity = 0.6, Margin = new Thickness(4, 12, 4, 12) });
-                return;
-            }
-            foreach (var r in items)
-            {
+                if (!MatchesRecentArtwork(r, term)) continue;
+
                 var card = new Border
                 {
                     Padding = new Thickness(10, 8, 10, 8),
@@ -184,6 +183,10 @@ internal static class WelcomeHubDialog
                 grid.Children.Add(btns);
                 card.Child = grid;
                 listPanel.Children.Add(card);
+            }
+            if (listPanel.Children.Count == 0)
+            {
+                listPanel.Children.Add(new TextBlock { Text = "暂无匹配的画稿记录", Opacity = 0.6, Margin = new Thickness(4, 12, 4, 12) });
             }
         }
 

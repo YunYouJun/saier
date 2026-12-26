@@ -1391,7 +1391,7 @@ internal static class StudioSettingsDialog
     private static bool HasActiveUpdateBadge(string status) =>
         status is "available" or "ready_to_install" or "downloading" or "verifying";
 
-    private static FrameworkElement CreateCategoryBadge(CategorySpec cat, bool isDark, double badgeSize)
+    private static Border CreateCategoryBadge(CategorySpec cat, bool isDark, double badgeSize)
     {
         if (!string.IsNullOrEmpty(cat.VectorIconKey))
         {

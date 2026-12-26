@@ -6,6 +6,8 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media.Imaging;
+using SaierWin.Controls;
+using SaierWin.Dialogs;
 using SaierWin.Interop;
 using SaierWin.Models;
 using Windows.Storage.Pickers;
@@ -160,6 +162,25 @@ internal static partial class SmokeTestRunner
         }
     }
 
+    private static void CheckSearchAndPresetMatching()
+    {
+        var artwork = new RecentArtworkDto { Title = "春日 Sketch", Path = @"C:\Artwork\Drafts\01.saier" };
+        if (!WelcomeHubDialog.MatchesRecentArtwork(artwork, "")
+            || !WelcomeHubDialog.MatchesRecentArtwork(artwork, "春日 sKe")
+            || !WelcomeHubDialog.MatchesRecentArtwork(artwork, @"DRAFTS\01")
+            || WelcomeHubDialog.MatchesRecentArtwork(artwork, "missing"))
+        {
+            throw new InvalidOperationException("Recent artwork title or path search failed");
+        }
+
+        var preset = new CustomBrushPresetDto { Name = "草丛" };
+        if (StudioIcons.ResolveCustomPresetVisual(preset) != ("foliage", "foliage"))
+            throw new InvalidOperationException("Single-character brush keyword did not match");
+        preset.Name = "水彩铅笔";
+        if (StudioIcons.ResolveCustomPresetVisual(preset) != ("watercolor", "watercolor"))
+            throw new InvalidOperationException("Brush keyword priority changed");
+    }
+
     private static void CheckPreviewFrames()
     {
         var image = new Image();
@@ -234,6 +255,7 @@ internal static partial class SmokeTestRunner
     public static async Task<SmokeFunctionalResults> RunFunctionalChecksAsync(string appVersion, StudioSession studioSession)
     {
         // Exercise WinUI and the native session before any background continuations.
+        CheckSearchAndPresetMatching();
         CheckPreviewFrames();
         CheckProposalReview();
         CheckPrintTemplateRoundtrip(studioSession);

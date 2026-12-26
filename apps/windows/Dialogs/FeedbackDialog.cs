@@ -286,7 +286,7 @@ internal static class FeedbackDialog
             }
             catch (Exception ex)
             {
-                session.RecordLog("warn", "support.diagnostics", ex.Message);
+                StudioSession.RecordLog("warn", "support.diagnostics", ex.Message);
                 statusBar.Severity = InfoBarSeverity.Warning;
                 statusBar.Message = $"诊断日志仍未上传成功：{ex.Message}";
                 statusBar.IsOpen = true;
@@ -368,7 +368,7 @@ internal static class FeedbackDialog
                     }
                     catch (Exception diagEx)
                     {
-                        session.RecordLog("warn", "support.diagnostics", diagEx.Message);
+                        StudioSession.RecordLog("warn", "support.diagnostics", diagEx.Message);
                         retryDiagBtn.Visibility = Visibility.Visible;
                         statusBar.Severity = InfoBarSeverity.Warning;
                         statusBar.Message = "工单已创建，但诊断日志上传未完成，可点击「重试上传诊断日志」。";
@@ -384,21 +384,21 @@ internal static class FeedbackDialog
             }
             catch (System.Net.Http.HttpRequestException ex)
             {
-                session.RecordLog("warn", "support.submit", ex.Message);
+                StudioSession.RecordLog("warn", "support.submit", ex.Message);
                 statusBar.Severity = InfoBarSeverity.Error;
                 statusBar.Message = "无法连接云乐坊支持中心，请检查网络，或点击下方导出诊断包改用网页提交。";
                 statusBar.IsOpen = true;
             }
             catch (TaskCanceledException ex)
             {
-                session.RecordLog("warn", "support.submit", ex.Message);
+                StudioSession.RecordLog("warn", "support.submit", ex.Message);
                 statusBar.Severity = InfoBarSeverity.Error;
                 statusBar.Message = "请求超时，请保留当前内容后重试。";
                 statusBar.IsOpen = true;
             }
             catch (Exception ex)
             {
-                session.RecordLog("warn", "support.submit", ex.Message);
+                StudioSession.RecordLog("warn", "support.submit", ex.Message);
                 statusBar.Severity = InfoBarSeverity.Error;
                 statusBar.Message = $"{ex.Message}（可点击下方链接导出诊断包并改用网页提交）";
                 statusBar.IsOpen = true;

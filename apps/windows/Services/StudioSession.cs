@@ -807,7 +807,7 @@ internal sealed partial class StudioSession : IDisposable
     public void SkipUpdateVersion(string version) =>
         SendCommand("skip_update_version", w => { w.WriteString("version", version); w.WriteBoolean("persist", true); });
 
-    public void RecordLog(string level, string source, string message)
+    public static void RecordLog(string level, string source, string message)
     {
         try
         {

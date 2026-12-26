@@ -474,6 +474,7 @@ const shortcutsDisabled = computed(() =>
   || Boolean(imageImportRequest.value)
   || imageFileBusy.value
   || imageExportOpen.value
+  || printWorkflow.mockup3dOpen.value
   || cloudSyncDialogOpen.value
   || cloudRoomDialogOpen.value
   || keyboardShortcutsDialogOpen.value
@@ -1676,7 +1677,6 @@ installSiteCloudRoomE2eBridge({
 
   <SitePrintMockup3DModal
     v-if="printWorkflow.mockup3dOpen.value"
-    :open="printWorkflow.mockup3dOpen.value"
     :template="activePrintTemplate"
     :soft-proof-enabled="printWorkflow.softProofEnabled.value"
     :transparent-background="activeTransparentBackground"

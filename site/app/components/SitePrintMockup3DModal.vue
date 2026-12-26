@@ -10,12 +10,11 @@ import {
   createPrintMockup3DRenderer,
   resolvePrintMockupPreset,
 } from '@saier/core'
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue'
 
 type CameraPresetId = 'front' | 'hero' | 'side' | 'back'
 
 const props = defineProps<{
-  open: boolean
   template: PrintTemplateSpec | null
   softProofEnabled: boolean
   transparentBackground: boolean
@@ -45,8 +44,9 @@ const capturing = ref(false)
 const isDragging = ref(false)
 const errorMessage = ref('')
 
-const canvasRef = ref<HTMLCanvasElement | null>(null)
-const stageRef = ref<HTMLDivElement | null>(null)
+const canvasRef = useTemplateRef<HTMLCanvasElement>('canvasRef')
+const stageRef = useTemplateRef<HTMLDivElement>('stageRef')
+const closeButton = useTemplateRef<HTMLButtonElement>('closeButton')
 
 let renderer: PrintMockup3DRenderer | null = null
 let resizeObserver: ResizeObserver | null = null
@@ -63,7 +63,7 @@ let autoPhase = 0
 let lastTickMs = 0
 let activePointerId: number | null = null
 let reducedMotion = false
-let keydownBound = false
+let returnFocus: HTMLElement | null = null
 
 const presetItems = computed<Array<{ id: PrintPresetId, label: string, icon: string }>>(() =>
   isZh.value
@@ -163,26 +163,6 @@ function setCameraView(id: CameraPresetId, instant = false): void {
   scheduleLoop()
 }
 
-function handleKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Escape' && props.open) {
-    event.preventDefault()
-    emit('close')
-  }
-}
-
-function bindEscapeListener(active: boolean): void {
-  if (typeof window === 'undefined')
-    return
-  if (active && !keydownBound) {
-    window.addEventListener('keydown', handleKeydown)
-    keydownBound = true
-  }
-  else if (!active && keydownBound) {
-    window.removeEventListener('keydown', handleKeydown)
-    keydownBound = false
-  }
-}
-
 function disposeRenderer(): void {
   if (rafId !== null && typeof window !== 'undefined') {
     window.cancelAnimationFrame(rafId)
@@ -196,7 +176,7 @@ function disposeRenderer(): void {
 
 function renderOnce(): void {
   const glCanvas = canvasRef.value
-  if (!props.open || !renderer || !glCanvas)
+  if (!renderer || !glCanvas)
     return
   const rect = glCanvas.getBoundingClientRect()
   const cssW = rect.width > 16 ? rect.width : 720
@@ -227,13 +207,13 @@ function renderOnce(): void {
 }
 
 function scheduleLoop(): void {
-  if (!props.open || rafId !== null || typeof window === 'undefined')
+  if (rafId !== null || typeof window === 'undefined')
     return
   if (reducedMotion || !renderer)
     return
   rafId = window.requestAnimationFrame((now) => {
     rafId = null
-    if (!props.open || !renderer)
+    if (!renderer)
       return
     const dt = Math.min(64, lastTickMs > 0 ? now - lastTickMs : 16)
     lastTickMs = now
@@ -259,12 +239,14 @@ function scheduleLoop(): void {
 }
 
 async function refreshArtwork(): Promise<void> {
-  if (capturing.value)
+  if (!renderer || capturing.value)
     return
   capturing.value = true
   errorMessage.value = ''
   try {
     const next = await props.captureArtwork()
+    if (!renderer)
+      return
     if (next) {
       capturedCanvas = next
       useDemoArtwork.value = false
@@ -289,20 +271,19 @@ async function refreshArtwork(): Promise<void> {
   }
 }
 
-async function initSession(): Promise<void> {
-  if (typeof window === 'undefined')
-    return
+// The parent lazily mounts a fresh dialog for each session.
+onMounted(async () => {
+  returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  closeButton.value?.focus({ preventScroll: true })
   reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false
   preset.value = resolvePrintMockupPreset(props.template)
   spineMm.value = Math.max(2, Math.min(20, props.template?.spine_width_mm ?? 8))
   softProof.value = props.softProofEnabled
   setCameraView('hero', true)
 
-  await nextTick()
   const canvas = canvasRef.value
   if (!canvas)
     return
-  disposeRenderer()
   const created = createPrintMockup3DRenderer(canvas)
   if (!created) {
     webglAvailable.value = false
@@ -315,10 +296,11 @@ async function initSession(): Promise<void> {
     resizeObserver.observe(stageRef.value)
   }
   await refreshArtwork()
+  if (renderer !== created)
+    return
   lastTickMs = performance.now()
-  renderOnce()
   scheduleLoop()
-}
+})
 
 function resetView(): void {
   setCameraView('hero')
@@ -381,33 +363,26 @@ function handlePointerUp(event: PointerEvent): void {
   scheduleLoop()
 }
 
-watch(() => props.open, (isOpen) => {
-  bindEscapeListener(isOpen)
-  if (isOpen)
-    void initSession()
-  else
-    disposeRenderer()
-})
-
 watch([preset, finish, spineMm, acrylicDieCut, acrylicMarginMm, acrylicPrintMode, acrylicGlare, softProof, useDemoArtwork, () => props.isDark], () => {
   renderOnce()
 })
 
 onBeforeUnmount(() => {
-  bindEscapeListener(false)
   disposeRenderer()
+  returnFocus?.focus({ preventScroll: true })
 })
 </script>
 
 <template>
   <Teleport to="body">
     <div
-      v-if="open"
       class="site-mockup-backdrop"
       role="dialog"
+      tabindex="-1"
       aria-modal="true"
       :aria-label="isZh ? '3D 实物样机预览' : '3D Print Mockup Preview'"
       @click.self="emit('close')"
+      @keydown.esc.stop.prevent="emit('close')"
     >
       <div class="site-mockup-dialog" :class="{ 'is-dark': isDark }">
         <header class="site-mockup-header">
@@ -417,15 +392,16 @@ onBeforeUnmount(() => {
             <span class="site-mockup-tag">WebGL2 · PBR</span>
           </div>
           <div class="site-mockup-header-actions">
-            <button type="button" class="site-mockup-btn" :disabled="capturing" @click="refreshArtwork">
+            <button type="button" class="site-mockup-btn" :disabled="!webglAvailable || capturing" @click="refreshArtwork">
               <span class="i-ph-arrows-clockwise" :class="{ 'is-spinning': capturing }" />
               <span>{{ capturing ? (isZh ? '提取中…' : 'Syncing…') : (isZh ? '刷新画布' : 'Sync Canvas') }}</span>
             </button>
-            <button type="button" class="site-mockup-btn is-primary" :disabled="!webglAvailable" @click="exportPng">
+            <button type="button" class="site-mockup-btn is-primary" :disabled="!webglAvailable || capturing" @click="exportPng">
               <span class="i-ph-download-simple" />
               <span>{{ isZh ? '导出 PNG' : 'Export PNG' }}</span>
             </button>
             <button
+              ref="closeButton"
               type="button"
               class="site-mockup-close"
               :aria-label="isZh ? '关闭' : 'Close'"

@@ -1,10 +1,8 @@
-using System.Runtime.InteropServices.WindowsRuntime;
 using System.Text.Json;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
-using Microsoft.UI.Xaml.Media.Imaging;
 using SaierWin.Interop;
 using SaierWin.Models;
 using SaierWin.Services;
@@ -223,14 +221,7 @@ internal static class BrushMarketplaceDialog
             };
             var previewImage = new Image { Width = 212, Height = 48, Stretch = Stretch.Uniform };
             var bgra = StudioFfi.RenderBrushPackagePreviewBgra(item.PackageJson, 220, 56, isDarkTheme);
-            if (bgra is not null)
-            {
-                var bmp = new WriteableBitmap(bgra.Width, bgra.Height);
-                using var stream = bmp.PixelBuffer.AsStream();
-                stream.Write(bgra.Pixels, 0, bgra.Pixels.Length);
-                bmp.Invalidate();
-                previewImage.Source = bmp;
-            }
+            BgraImageBuffer.TryUpdatePreview(previewImage, bgra);
             previewBorder.Child = previewImage;
 
             var info = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center };

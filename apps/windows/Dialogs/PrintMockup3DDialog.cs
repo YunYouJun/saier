@@ -1,10 +1,9 @@
-using System.Runtime.InteropServices.WindowsRuntime;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
-using Microsoft.UI.Xaml.Media.Imaging;
+using SaierWin.Interop;
 using SaierWin.Services;
 
 namespace SaierWin.Dialogs;
@@ -32,10 +31,8 @@ internal static class PrintMockup3DDialog
 
         const int previewW = 760;
         const int previewH = 420;
-        var bitmap = new WriteableBitmap(previewW, previewH);
         var image = new Image
         {
-            Source = bitmap,
             Width = previewW,
             Height = previewH,
             Stretch = Microsoft.UI.Xaml.Media.Stretch.Uniform,
@@ -45,9 +42,6 @@ internal static class PrintMockup3DDialog
             FontSize = 12,
             Opacity = 0.72,
             HorizontalAlignment = HorizontalAlignment.Center,
-            Text = preset == "acrylic_standee"
-                ? "拖拽 360° 旋转查看异形刀模切割边、透明亚克力折光与白墨/全透效果"
-                : "拖拽 360° 旋转查看金属卷边、凹凸烫金、双闪细闪与背面 3D 别针",
         };
 
         void Rerender()
@@ -68,15 +62,14 @@ internal static class PrintMockup3DDialog
                 acrylicMarginMm,
                 previewW,
                 previewH);
-            if (bgra is null)
+            if (!BgraImageBuffer.TryUpdatePreview(image, bgra))
             {
                 statusText.Text = "原生 GPU 视口尚未就绪，请先打开画布后重试。";
                 return;
             }
-            using var stream = bitmap.PixelBuffer.AsStream();
-            stream.Seek(0, SeekOrigin.Begin);
-            stream.Write(bgra.Pixels, 0, Math.Min(bgra.Pixels.Length, previewW * previewH * 4));
-            bitmap.Invalidate();
+            statusText.Text = preset == "acrylic_standee"
+                ? "拖拽 360° 旋转查看异形刀模切割边、透明亚克力折光与白墨/全透效果"
+                : "拖拽 360° 旋转查看金属卷边、凹凸烫金、双闪细闪与背面 3D 别针";
         }
 
         image.PointerPressed += (_, e) =>
@@ -147,9 +140,6 @@ internal static class PrintMockup3DDialog
                 preset = tag;
                 spinePanel.Visibility = preset == "book_cover" ? Visibility.Visible : Visibility.Collapsed;
                 acrylicPanel.Visibility = preset == "acrylic_standee" ? Visibility.Visible : Visibility.Collapsed;
-                statusText.Text = preset == "acrylic_standee"
-                    ? "拖拽 360° 旋转查看异形刀模切割边、透明亚克力折光与白墨/全透效果"
-                    : "拖拽 360° 旋转查看金属卷边、凹凸烫金、双闪细闪与背面 3D 别针";
                 yaw = preset == "book_cover" ? -0.46f : (preset == "acrylic_standee" ? -0.44f : -0.34f);
                 pitch = preset == "acrylic_standee" ? 0.14f : 0.18f;
                 Rerender();

@@ -6320,7 +6320,7 @@ public sealed partial class MainWindow : Window
     private async void OnNewPrintTemplateCanvasClick(object sender, RoutedEventArgs e) =>
         await NewCanvasTemplateDialog.ShowAsync(RootGrid.XamlRoot, _session);
     private async void OnOpenPrintMockup3dClick(object sender, RoutedEventArgs e) =>
-        await PrintMockup3DDialog.ShowAsync(RootGrid.XamlRoot, _session, _isDark);
+        await PrintMockup3DDialog.ShowAsync(RootGrid.XamlRoot, _session, RootGrid.ActualTheme == ElementTheme.Dark);
     private async void OnNewCustomCanvasClick(object sender, RoutedEventArgs e)
     {
         var size = await TextInputDialog.ShowCanvasSizeAsync(RootGrid.XamlRoot, "新建画布", 2048, 2048, showAnchor: false);

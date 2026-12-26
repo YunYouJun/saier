@@ -23,6 +23,15 @@ internal struct SaierViewportState
 
 internal readonly record struct BgraImageBuffer(byte[] Pixels, int Width, int Height)
 {
+    // A missing frame must leave the last rendered preview intact.
+    public static bool TryUpdatePreview(Image target, BgraImageBuffer? frame)
+    {
+        if (frame is not { } pixels) return false;
+        var bitmap = pixels.ToWriteableBitmap(target.Source as WriteableBitmap);
+        if (!ReferenceEquals(target.Source, bitmap)) target.Source = bitmap;
+        return true;
+    }
+
     public WriteableBitmap ToWriteableBitmap(WriteableBitmap? existing = null)
     {
         var bmp = existing is not null && existing.PixelWidth == Width && existing.PixelHeight == Height

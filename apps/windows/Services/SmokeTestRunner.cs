@@ -4,6 +4,9 @@ using System.Net.Http;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media.Imaging;
+using SaierWin.Interop;
 using Windows.Storage.Pickers;
 using Yunle.Support;
 
@@ -156,8 +159,33 @@ internal static partial class SmokeTestRunner
         }
     }
 
+    private static void CheckPreviewFrames()
+    {
+        var image = new Image();
+        using var catalog = JsonDocument.Parse(StudioFfi.GetBrushMarketplaceCuratedJson());
+        string package = catalog.RootElement.GetProperty("entries")[0].GetProperty("packageJson").GetString()!;
+        var frame = StudioFfi.RenderBrushPackagePreviewBgra(package, 220, 56, true);
+        if (!BgraImageBuffer.TryUpdatePreview(image, frame)
+            || image.Source is not WriteableBitmap { PixelWidth: 220, PixelHeight: 56 } first
+            || BgraImageBuffer.TryUpdatePreview(image, null)
+            || !ReferenceEquals(image.Source, first)
+            || !BgraImageBuffer.TryUpdatePreview(image, frame)
+            || !ReferenceEquals(image.Source, first))
+        {
+            throw new InvalidOperationException("Missing or repeated preview frames must preserve the bitmap");
+        }
+        var resized = new BgraImageBuffer([0, 0, 255, 255], 1, 1);
+        if (!BgraImageBuffer.TryUpdatePreview(image, resized)
+            || image.Source is not WriteableBitmap { PixelWidth: 1, PixelHeight: 1 })
+        {
+            throw new InvalidOperationException("Preview bitmap was not resized");
+        }
+    }
+
     public static async Task<SmokeFunctionalResults> RunFunctionalChecksAsync(string appVersion)
     {
+        // Run WinUI bitmap checks on the window thread, before any background continuations.
+        CheckPreviewFrames();
         var errors = new List<string>();
         bool prefsOk = false;
         bool pickerOk = false;

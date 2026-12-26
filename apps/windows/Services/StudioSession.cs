@@ -266,10 +266,11 @@ internal sealed partial class StudioSession : IDisposable
         try
         {
             string json = StudioFfi.GetPrintTemplatesJson();
-            _cachedPrintTemplates = System.Text.Json.JsonSerializer.Deserialize<List<PrintTemplatePresetDto>>(json) ?? [];
+            _cachedPrintTemplates = JsonSerializer.Deserialize(json, SaierJsonContext.Default.PrintTemplatePresets) ?? [];
         }
-        catch
+        catch (Exception ex)
         {
+            RecordLog("warn", "winui.print_templates", ex.Message);
             _cachedPrintTemplates = [];
         }
         return _cachedPrintTemplates;
@@ -289,7 +290,7 @@ internal sealed partial class StudioSession : IDisposable
         w.WriteNumber("dpi", dpi);
         w.WriteBoolean("transparent_bg", transparentBg);
         w.WritePropertyName("print_template");
-        System.Text.Json.JsonSerializer.Serialize(w, printTemplate);
+        JsonSerializer.Serialize(w, printTemplate, SaierJsonContext.Default.PrintTemplateSpecDto);
         w.WriteBoolean("enable_soft_proof", enableSoftProof);
         if (!string.IsNullOrWhiteSpace(title))
         {

@@ -213,11 +213,30 @@ internal static partial class SmokeTestRunner
         }
     }
 
-    public static async Task<SmokeFunctionalResults> RunFunctionalChecksAsync(string appVersion)
+    private static void CheckPrintTemplateRoundtrip(StudioSession session)
     {
-        // Run WinUI bitmap checks on the window thread, before any background continuations.
+        var draft = session.GetPrintTemplatePresets()
+            .FirstOrDefault(p => p.Spec.Id == "badge_58_circle")?.Spec.Clone()
+            ?? throw new InvalidOperationException("Built-in badge template missing from the print catalog");
+        // A non-default value distinguishes the edited command from the preset and DTO defaults.
+        draft.BleedMm = 4.5f;
+        session.NewDocumentTabWithTemplate(256, 256, draft.Dpi, draft.TransparentBackground,
+            draft, enableSoftProof: true, title: draft.NameZh);
+        session.SyncState(force: true);
+        var snapshot = session.LatestSnapshot;
+        if (snapshot?.PrintTemplate is not { Id: "badge_58_circle", BleedMm: 4.5f })
+        {
+            throw new InvalidOperationException("Edited print template did not round-trip through the native document");
+        }
+        session.CloseDocumentTab(snapshot.ActiveTabIndex);
+    }
+
+    public static async Task<SmokeFunctionalResults> RunFunctionalChecksAsync(string appVersion, StudioSession session)
+    {
+        // Exercise WinUI and the native session before any background continuations.
         CheckPreviewFrames();
         CheckProposalReview();
+        CheckPrintTemplateRoundtrip(session);
         var errors = new List<string>();
         bool prefsOk = false;
         bool pickerOk = false;

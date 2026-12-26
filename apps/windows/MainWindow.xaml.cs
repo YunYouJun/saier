@@ -719,7 +719,7 @@ public sealed partial class MainWindow : Window
                 errors.Add("WorkspaceOnboardingDialog skipped (snapshot or XamlRoot null)");
             }
 
-            func = await SmokeTestRunner.RunFunctionalChecksAsync(appVersion);
+            func = await SmokeTestRunner.RunFunctionalChecksAsync(appVersion, _session);
             if (!string.IsNullOrEmpty(func.Error))
             {
                 errors.Add(func.Error);

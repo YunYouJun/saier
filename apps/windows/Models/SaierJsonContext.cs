@@ -6,6 +6,8 @@ namespace SaierWin.Models;
 [JsonSourceGenerationOptions(WriteIndented = false)]
 [JsonSerializable(typeof(StudioSnapshot))]
 [JsonSerializable(typeof(SelectionOverlayDto))]
+[JsonSerializable(typeof(List<PrintTemplatePresetDto>), TypeInfoPropertyName = "PrintTemplatePresets")]
+[JsonSerializable(typeof(PrintTemplateSpecDto))]
 [JsonSerializable(typeof(WinUiPreferences))]
 [JsonSerializable(typeof(CloudSnapshotExportDto))]
 [JsonSerializable(typeof(RemoteHeadlessStatusDto))]

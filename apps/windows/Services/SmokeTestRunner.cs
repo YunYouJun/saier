@@ -231,12 +231,12 @@ internal static partial class SmokeTestRunner
         session.CloseDocumentTab(snapshot.ActiveTabIndex);
     }
 
-    public static async Task<SmokeFunctionalResults> RunFunctionalChecksAsync(string appVersion, StudioSession session)
+    public static async Task<SmokeFunctionalResults> RunFunctionalChecksAsync(string appVersion, StudioSession studioSession)
     {
         // Exercise WinUI and the native session before any background continuations.
         CheckPreviewFrames();
         CheckProposalReview();
-        CheckPrintTemplateRoundtrip(session);
+        CheckPrintTemplateRoundtrip(studioSession);
         var errors = new List<string>();
         bool prefsOk = false;
         bool pickerOk = false;

@@ -20,7 +20,8 @@ const quality = shallowRef(92)
 watch(() => props.open, (open) => {
   if (open)
     name.value = props.name.replace(/\.(?:png|jpe?g)$/i, '')
-})
+}, { immediate: true })
+
 function download(): void {
   emit('download', {
     name: name.value,

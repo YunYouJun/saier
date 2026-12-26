@@ -1,7 +1,10 @@
 import type { Painter } from 'saier'
 import { createPainter } from 'saier'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createApp, h, nextTick, ref } from 'vue'
+import SiteImageExportDialog from '../../components/image-files/SiteImageExportDialog.vue'
 import { exportDocumentImage } from './export'
+import { IMAGE_FILE_MESSAGES } from './messages'
 
 const painters: Painter[] = []
 afterEach(() => {
@@ -45,6 +48,33 @@ async function decode(blob: Blob): Promise<ImageData> {
 }
 
 describe('site image export', () => {
+  it('initializes the filename on lazy mount and resets it for the next document', async () => {
+    const open = ref(true)
+    const name = ref('my.work.JPEG')
+    const host = document.body.appendChild(document.createElement('div'))
+    const app = createApp(() => h(SiteImageExportDialog, {
+      open: open.value,
+      name: name.value,
+      busy: false,
+      size: { width: 32, height: 32 },
+      labels: IMAGE_FILE_MESSAGES.en,
+    }))
+    const filename = () => document.querySelector<HTMLInputElement>('.image-dialog input[autocomplete="off"]')
+    app.mount(host)
+    try {
+      await vi.waitFor(() => expect(filename()?.value).toBe('my.work'))
+      open.value = false
+      await nextTick()
+      name.value = 'second.png'
+      open.value = true
+      await vi.waitFor(() => expect(filename()?.value).toBe('second'))
+    }
+    finally {
+      app.unmount()
+      host.remove()
+    }
+  })
+
   it('exports transparent PNG pixels independent of DPR and viewport zoom', async () => {
     const painter = await fixture()
     await painter.openImage(image(800, 400), { name: 'art.png' })

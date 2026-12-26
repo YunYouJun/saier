@@ -1,5 +1,8 @@
 import { Buffer } from 'node:buffer'
+import process from 'node:process'
 import { expect, test } from '@playwright/test'
+
+test.use({ baseURL: process.env.SAIER_SITE_E2E_URL ?? 'http://127.0.0.1:8090' })
 
 test('composes a watermark locally, displays analysis regions and downloads a PNG', async ({ page }) => {
   await page.goto('/watermark-lab')

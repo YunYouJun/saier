@@ -4,7 +4,7 @@ title: Watermark Workbench & PSD Interchange
 
 # 快速水印工作台与 PSD 互通
 
-> 状态：P15-01 原尺寸图片工作流已实现；P15-02～06 待实施。更新于 2026-09-27。
+> 更新于 2026-12-26。主画板水印插件已支持本地图片、预设、手动和 AI 布局、工作文件、独立草稿恢复、PNG 与分层 PSD 导出。下文保留立项时的设计和分阶段验收记录。
 > 对应 [Roadmap P15](./roadmap#p15)。按下面的任务顺序逐项实施、验收，不把整份计划作为一次重构。
 
 ## 产品目标
@@ -94,9 +94,11 @@ Web 不把 `Ctrl/Cmd+T` 作为必需的变换入口，它与浏览器新建标�
 
 ### 个人素材库与云同步
 
-主界面的水印插件已支持自定义 PNG / JPEG / WebP，以及显式上传、搜索和选入个人私有素材。私有水印素材统一通过 `useStorageAccount()` 读写 `https://storage.yunle.fun/v1/storage`（`appId: 'saier', kind: 'asset'`），共享账号统一存储配额。前端发布开关 `NUXT_PUBLIC_SAIER_PRIVATE_ASSETS_ENABLED` 默认关闭，需要在发布此工作台时显式开启。
+「我的水印」始终提供本地导入。先选择素材用途和是否跟随配色，再点「添加自定义水印」。添加动作不需要登录，也不会发起上传。原有布局保留，素材会随预设和工作文件一起保存。
 
-未登录仍可本地使用；登录后提供「同步到我的素材库」，云端素材默认仅本人可见。
+环境变量 `NUXT_PUBLIC_SAIER_PRIVATE_ASSETS_ENABLED=true` 用于开启独立的「云端水印素材库」，默认关闭。登录云乐坊云存储后，可以显式上传、搜索和选用个人图片。选用时沿用上方的用途和配色选项。素材库保存单张图片，整套布局通过预设或工作文件传递。
+
+以下是 P15-03a 的完整同步目标，仍需按项验证。
 
 - 复用现有账号、`storage.yunle.fun` 上传预约／预签名 PUT 上传／确认、下载、共享配额与失败清理流程；新增明确的水印素材和预设数据契约，不伪装成工程文件或笔刷库。
 - `cloudFileKind.ts` 的 `project` / `brush-library` 与笔刷库单文件替换流程继续保持独立；水印素材使用 `kind: 'asset'`，按 owner 隔离和配额验收，不伪装成笔刷库文件。
@@ -210,7 +212,11 @@ CMYK、16/32 bit、PSB、可编辑 PSD 文字、智能对象往返和高级效�
 
 ## 实施顺序与验收
 
-P15-01 已完成下述验收，P15-02～06 待实施；只推进当前任务，完成对应验收后再进入下一项。
+P15-01 已完成。P15-02 至 P15-06 已分项交付，仍有以下边界。
+
+- 主画板已支持图片水印、快捷文字印章、手动编辑和可撤销布局。当前使用 `saier.watermark-workfile` v1 和专用草稿，通用 `saier.project` v3 与可编辑文字图层仍待完成。
+- P15-04a 已有云端部署、真实 AI 点预占、扣费和释放的验收记录。公开站点从 SSO 到下载的全流程，以及向已有桌面聊天追加任务，仍需单独验证。
+- 水印工作台已能导出分层 PSD，并有 Krita 打开记录。通用 PSD 分层往返与真实 Photoshop 验收仍在清单中。
 
 ### 后续实施的默认决策
 
@@ -309,7 +315,10 @@ SAIER_ANALYSIS_ORIGIN=http://localhost:8080 node scripts/watermark-bridge.mjs
 - [x] 明确在 Saier 内实施，统一文档与导出能力。
 - [x] 核对已有变换、快捷键、原生格式与 PSD reader。
 - [x] 明确首轮任务、数据边界、格式策略和验收条件。
-- [x] 完成 P15-01；后续任务依次推进。
+- [x] 完成 P15-01，保留原图尺寸并按文档名导出 PNG / JPEG。
+- [x] 未登录时导入本地素材，保存工作文件后保留已有布局和新增水印。
+- [x] 完成主画板水印工作文件、草稿恢复、分层 PSD 导出与 Krita 打开验证。
+- [ ] 完成通用工程的可编辑来源和整套预设同步验收。
 - [ ] 使用真实 Photoshop 完成互通验收。
 
 前一轮整包验收：11 项 Saier 单元／浏览器像素测试、3 项页面流程、41 项 Runtime／HTTP／计费相关测试通过；lint、类型检查、站点／Runtime artifact／文档构建通过。一次真实 Codex 调用在参考画面返回 26 个保护区域、3 个素材落点以及识别不确定性警告，双端协议校验通过；这不是角色检测准确率评测。
@@ -390,7 +399,7 @@ SAIER_ANALYSIS_ORIGIN=http://localhost:8080 node scripts/watermark-bridge.mjs
 选择素材用途及是否随画面调整颜色。单文件上限 25 MB、最长边 8192px，每套最多 12 个素材，
 合计 3200 万像素。新增素材保留已有布局；所有图片转换为内嵌 PNG，随预设与工作文件保存。
 
-「私有素材库」通过 `useStorageAccount()` 接入 `https://storage.yunle.fun/v1/storage`（`appId: 'saier', kind: 'asset'`）。
+「云端水印素材库」通过 `useStorageAccount()` 调用 `NUXT_PUBLIC_SAIER_STORAGE_API` 指定的接口，默认使用 `https://api.yunle.fun/v1/storage`（`appId: 'saier', kind: 'asset'`）。
 读取、搜索、分页、选用、删除和明确上传均走统一存储 HTTP API 与短期预签名 PUT 上传，不会自动
 上传画作，也不会把素材加入公开预设。角色、混合效果及布局继续由 Saier 预设管理。
 

@@ -1,15 +1,15 @@
 <script setup lang="ts">
-import type { LoadedPreset } from '~/features/watermark/preset'
 import type { PresetAssetDescriptor } from '~/features/watermark/preset-contract'
 import type { StorageWatermarkAsset } from '~/features/watermark/private-assets'
-import { computed, ref, watch } from 'vue'
+import PainterFileInput from '@saier/vue/components/PainterFileInput.vue'
+import { computed, shallowRef, watch } from 'vue'
+import { useRuntimeConfig } from '#imports'
 import { useStorageAccount } from '~/composables/useStorageAccount'
 import { WATERMARK_IMAGE_TYPES } from '~/features/watermark/custom-asset'
 import { WATERMARK_ROLE_NAMES } from '~/features/watermark/editing'
 import { usePrivateWatermarks } from '~/features/watermark/usePrivateWatermarks'
 
 const props = defineProps<{
-  preset?: LoadedPreset
   disabled?: boolean
 }>()
 
@@ -19,11 +19,11 @@ const emit = defineEmits<{
 
 const config = useRuntimeConfig()
 const storage = useStorageAccount()
-const enabled = computed(() => Boolean(config.public.saierPrivateAssetsEnabled))
-const role = ref<PresetAssetDescriptor['role']>('footer-signature')
-const recolorable = ref(true)
-const authError = ref('')
-const signingIn = ref(false)
+const enabled = computed(() => String(config.public.saierPrivateAssetsEnabled) === 'true')
+const role = shallowRef<PresetAssetDescriptor['role']>('footer-signature')
+const recolorable = shallowRef(true)
+const authError = shallowRef('')
+const signingIn = shallowRef(false)
 
 const library = usePrivateWatermarks({
   enabled: () => enabled.value,
@@ -60,6 +60,11 @@ async function onSignIn(): Promise<void> {
   }
 }
 
+function importAsset(file: File): void {
+  if (!props.disabled)
+    emit('import', file, role.value, recolorable.value)
+}
+
 async function onUpload(file: File): Promise<void> {
   if (props.disabled)
     return
@@ -71,7 +76,7 @@ async function onUse(item: StorageWatermarkAsset): Promise<void> {
     return
   const file = await library.download(item)
   if (file)
-    emit('import', file, role.value, recolorable.value)
+    importAsset(file)
 }
 
 async function onRemove(item: StorageWatermarkAsset): Promise<void> {
@@ -84,6 +89,35 @@ const displayError = computed(() => authError.value || library.error.value)
 </script>
 
 <template>
+  <section class="watermark-library-panel" aria-label="我的水印">
+    <div class="library-title">
+      我的水印
+    </div>
+    <div class="library-options">
+      <label class="library-field">
+        <span>素材用途</span>
+        <select v-model="role" aria-label="自定义水印用途" :disabled="disabled">
+          <option v-for="(label, key) in WATERMARK_ROLE_NAMES" :key="key" :value="key">
+            {{ label }}
+          </option>
+        </select>
+      </label>
+      <label class="library-checkbox">
+        <input v-model="recolorable" type="checkbox" :disabled="disabled">
+        <span>跟随配色</span>
+      </label>
+    </div>
+    <PainterFileInput
+      label="添加自定义水印"
+      :accept="WATERMARK_IMAGE_TYPES.join(',')"
+      :disabled="disabled"
+      @pick="importAsset"
+    />
+    <p class="editor-hint">
+      支持 PNG、JPEG、WebP，单张不超过 25 MB。添加到当前预设，不会自动上传。
+    </p>
+  </section>
+
   <section v-if="enabled" class="watermark-library-panel" aria-label="云端水印素材库">
     <header class="library-header">
       <div>
@@ -120,21 +154,6 @@ const displayError = computed(() => authError.value || library.error.value)
     </div>
 
     <template v-else>
-      <div class="library-options">
-        <label class="library-field">
-          <span>素材用途</span>
-          <select v-model="role" :disabled="disabled">
-            <option v-for="(label, key) in WATERMARK_ROLE_NAMES" :key="key" :value="key">
-              {{ label }}
-            </option>
-          </select>
-        </label>
-        <label class="library-checkbox">
-          <input v-model="recolorable" type="checkbox" :disabled="disabled">
-          <span>跟随配色</span>
-        </label>
-      </div>
-
       <div class="library-upload-row">
         <PainterFileInput
           label="上传到云端素材库"
@@ -227,9 +246,9 @@ const displayError = computed(() => authError.value || library.error.value)
   flex-direction: column;
   gap: 8px;
   padding: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  border: 1px solid var(--saier-color-border);
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.03);
+  background: var(--saier-color-surface);
 }
 
 .library-header {
@@ -273,9 +292,18 @@ const displayError = computed(() => authError.value || library.error.value)
 
 .library-field {
   display: flex;
+  min-width: 0;
   align-items: center;
   gap: 6px;
   font-size: 12px;
+}
+
+.library-field span {
+  flex: none;
+}
+
+.library-field select {
+  min-width: 0;
 }
 
 .library-checkbox {

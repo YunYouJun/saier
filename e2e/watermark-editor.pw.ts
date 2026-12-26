@@ -1,3 +1,4 @@
+import type { Page } from '@playwright/test'
 import { Buffer } from 'node:buffer'
 import { readFile } from 'node:fs/promises'
 import process from 'node:process'
@@ -21,7 +22,16 @@ async function workfile() {
   }
 }
 
-async function togglePlugin(page: import('@playwright/test').Page) {
+async function openWorkfile(page: Page) {
+  const file = await workfile()
+  const picker = page.getByLabel('打开水印工作文件', { exact: true })
+  await expect(picker).toBeEnabled()
+  await picker.setInputFiles({ name: 'workfile.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(file)) })
+  await expect(page.getByRole('button', { name: '下载 PNG', exact: true })).toBeEnabled()
+  return file
+}
+
+async function togglePlugin(page: Page) {
   await page.getByRole('menuitem', { name: '插件', exact: true }).click()
   await page.getByRole('menuitemcheckbox', { name: '水印', exact: true }).click()
   await page.keyboard.press('Escape')
@@ -35,9 +45,7 @@ test('uses the main canvas, keeps documents when the panel closes, and exports e
   await togglePlugin(page)
   const panel = page.getByRole('region', { name: '水印插件', exact: true })
   await expect(panel).toBeVisible()
-  const file = await workfile()
-  await page.getByLabel('打开水印工作文件', { exact: true }).setInputFiles({ name: 'workfile.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(file)) })
-  await expect(page.getByRole('button', { name: '下载 PNG', exact: true })).toBeEnabled()
+  const file = await openWorkfile(page)
   await expect(page).toHaveURL(/\/$/)
   await expect(page.getByLabel('Saier 主画布', { exact: true })).toHaveCount(1)
   await expect(page.locator('.watermark-workspace')).toHaveCount(0)
@@ -162,21 +170,27 @@ test('imports custom local watermarks without login and preserves the existing l
   page.on('pageerror', error => errors.push(error.message))
   await page.goto('/')
   await togglePlugin(page)
-  const file = await workfile()
-  await page.getByLabel('打开水印工作文件', { exact: true }).setInputFiles({ name: 'workfile.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(file)) })
-  await expect(page.getByRole('button', { name: '下载 PNG', exact: true })).toBeEnabled()
+  const file = await openWorkfile(page)
   await page.getByText('素材、布局与 AI 配置', { exact: true }).click()
-  await page.getByLabel('自定义水印用途', { exact: true }).selectOption('display-only')
-  await page.getByLabel('添加自定义水印', { exact: true }).setInputFiles({ name: '我的图标.png', mimeType: 'image/png', buffer: await readFile('site/public/pwa-192x192.png') })
+  const local = page.getByRole('region', { name: '我的水印', exact: true })
+  const cloud = page.getByRole('region', { name: '云端水印素材库', exact: true })
+  const uploads: string[] = []
+  page.on('request', (request) => {
+    if (['POST', 'PUT'].includes(request.method()) && /\/v1\/storage|storage\.yunle\.fun/.test(request.url()))
+      uploads.push(request.url())
+  })
+  await local.getByLabel('自定义水印用途', { exact: true }).selectOption('display-only')
+  await expect(local.getByRole('checkbox', { name: '跟随配色' })).toBeChecked()
+  await local.getByLabel('添加自定义水印', { exact: true }).setInputFiles({ name: '我的图标.png', mimeType: 'image/png', buffer: await readFile('site/public/pwa-192x192.png') })
   await expect(page.getByRole('button', { name: '在主画板应用布局', exact: true })).toBeEnabled()
-  await page.getByText('Drive 私有素材库', { exact: true }).click()
-  if (process.env.SAIER_E2E_PRIVATE_ASSETS === 'true')
-    await expect(page.getByRole('button', { name: '登录云乐坊', exact: true })).toBeVisible()
+  if (process.env.SAIER_E2E_PRIVATE_ASSETS === 'true' || process.env.NUXT_PUBLIC_SAIER_PRIVATE_ASSETS_ENABLED === 'true')
+    await expect(cloud.getByRole('button', { name: '登录云乐坊云存储', exact: true })).toBeVisible()
   else
-    await expect(page.getByText('云端同步尚未开通，本地素材可继续使用。', { exact: true })).toBeVisible()
-  await expect(page.getByRole('button', { name: '上传到 Drive', exact: true })).toHaveCount(0)
-  await expect(page.getByRole('list', { name: '我的 Drive 素材' })).toHaveCount(0)
-  await page.getByText('我的水印', { exact: true }).scrollIntoViewIfNeeded()
+    await expect(cloud).toHaveCount(0)
+  await expect(page.getByLabel('上传到云端素材库', { exact: true })).toHaveCount(0)
+  await local.scrollIntoViewIfNeeded()
+  if (process.env.SAIER_QA_SCREENSHOT_DIR)
+    await page.screenshot({ path: `${process.env.SAIER_QA_SCREENSHOT_DIR}/watermark-local.png` })
   await page.screenshot({ path: test.info().outputPath('private-material-library.png') })
   await page.getByRole('button', { name: '在主画板应用布局', exact: true }).click()
   await expect(page.locator('.site-workspace-tabs').getByRole('tab')).toHaveCount(3)
@@ -190,5 +204,6 @@ test('imports custom local watermarks without login and preserves the existing l
   expect(saved.analysis.placements[0]).toMatchObject({ assetId: 'heart', color: '#304050', opacity: 0.7, rotation: 0 })
   for (const field of ['x', 'y', 'width'] as const)
     expect(saved.analysis.placements[0][field]).toBeCloseTo(file.analysis.placements[0]![field], 10)
+  expect(uploads).toEqual([])
   expect(errors).toEqual([])
 })

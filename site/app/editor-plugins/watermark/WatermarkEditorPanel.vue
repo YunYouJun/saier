@@ -468,7 +468,7 @@ async function verifyUploadedImageWatermark(file: File): Promise<void> {
         <p v-if="artwork" class="editor-hint">
           已准备画作 {{ artwork.width }} × {{ artwork.height }}。应用后会在主画板新增水印文档。
         </p>
-        <WatermarkLibraryPanel :preset="preset" :disabled="locked" @import="addCustomAsset" />
+        <WatermarkLibraryPanel :disabled="locked" @import="addCustomAsset" />
         <WatermarkPresetControls :preset="preset" :placements="placements" :selected="selectedPlacement" :can-add="!!artwork" :can-undo="canUndo" :can-redo="canRedo" :disabled="locked" @select="selectedPlacement = $event" @undo="undo" @redo="redo" @add="addPlacement" @import="loadPreset" @toggle="toggleAsset" @update="updatePlacement" @remove="removePlacement" @export="exportPreset" />
         <label>分析方式
           <select v-model="provider">

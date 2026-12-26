@@ -6,6 +6,8 @@ import { expect, test } from '@playwright/test'
 
 test.use({ baseURL: process.env.SAIER_SITE_E2E_URL ?? 'http://127.0.0.1:8090', viewport: { width: 1440, height: 1000 } })
 test.beforeEach(async ({ page }) => {
+  // Both scenarios reload the editor several times and compare full-size exports.
+  test.slow()
   await page.addInitScript(() => {
     localStorage.setItem('saier:locale', 'zh')
     localStorage.setItem('saier:color-mode', 'light')
@@ -32,7 +34,10 @@ async function openFixture(page: Page, name: string) {
       { assetId: 'tile', x: 0, y: 0, width: 0.15, rotation: 0, opacity: 0.2, color: '#888888' },
     ] },
   }
-  await page.getByLabel('打开水印工作文件', { exact: true }).setInputFiles({ name: 'workfile.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(file)) })
+  const picker = page.getByLabel('打开水印工作文件', { exact: true })
+  await expect(picker).toBeEnabled()
+  await picker.setInputFiles({ name: 'workfile.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(file)) })
+  await expect(page.locator('.site-workspace-tabs').getByRole('tab', { selected: true })).toContainText(name)
   await expect(page.getByRole('button', { name: '下载 PNG', exact: true })).toBeEnabled()
   return file
 }

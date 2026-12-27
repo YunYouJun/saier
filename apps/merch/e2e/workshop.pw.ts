@@ -727,17 +727,29 @@ test('showcase on a touch screen keeps export, controls and the full poster in v
     await button(page, '工艺').tap()
     await button(page, '磨砂').tap()
     await button(page, '烫银').tap()
+    await expect(button(page, '烫银')).toHaveAttribute('aria-pressed', 'true')
     const canvas = page.locator('.showcase-frame canvas')
     const rect = (await canvas.boundingBox())!
     const client = await page.context().newCDPSession(page)
     const y = rect.y + rect.height / 2
     const x = rect.x + rect.width / 2
-    await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
-    await client.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: x + 60, y }] })
-    await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    // Model a deliberate drag that comes to rest before lift-off. A single
+    // instantaneous move can be read as a fling and consume the next tap.
+    const end = Date.now() / 1000
+    await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }], timestamp: end - 0.45 })
+    for (const [offset, beforeEnd] of [[30, 0.30], [56, 0.20], [60, 0.12]] as const) {
+      await client.send('Input.dispatchTouchEvent', {
+        type: 'touchMove',
+        touchPoints: [{ x: x + offset, y }],
+        timestamp: end - beforeEnd,
+      })
+    }
+    await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [], timestamp: end })
     await expect(canvas).toHaveAttribute('aria-valuenow', '8')
     await button(page, '版式').tap()
+    await expect(button(page, '版式')).toHaveAttribute('aria-expanded', 'true')
     await button(page, '方图 1:1').tap()
+    await expect(button(page, '方图 1:1')).toHaveAttribute('aria-pressed', 'true')
     const save = button(page, '导出展示图')
     for (const [width, height] of [[320, 568], [568, 320], [844, 390], [390, 844], [768, 1024]]) {
       await page.setViewportSize({ width, height })

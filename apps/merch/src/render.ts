@@ -1,4 +1,4 @@
-import type { PrintGuideRole, PrintSize } from '@saier/print'
+import type { DieCutContourResult, PrintGuideRole, PrintSize } from '@saier/print'
 import type { Design } from './workshop'
 import {
   buildDieCutSvgPath,
@@ -37,18 +37,28 @@ function draw(ctx: CanvasRenderingContext2D, design: Design, size: PrintSize): v
     drawPrintArtwork(ctx, art.image, art.size, size, design.transform)
 }
 
-/** Sample in normalized sheet coordinates so tall and wide art aligns with the overlay. */
-function contour(design: Design, size: [number, number]): string | null {
-  if (design.spec.category !== 'acrylic' || !design.dieCut || !design.artwork)
-    return null
+/** Sample just the placed artwork in normalized sheet coordinates, even for large exports. */
+export function sampleArtwork(design: Design): ImageData {
+  const size = printTemplatePixelSize(design.spec)
   const scratch = document.createElement('canvas')
   const side = 192
   scratch.width = scratch.height = side
   const ctx = context(scratch)
   ctx.scale(side / size[0], side / size[1])
   draw(ctx, design, size)
-  const pixels = ctx.getImageData(0, 0, side, side).data
-  const result = extractDieCutContour(pixels, side, side, printTemplateDieCutOptions(design.spec, 'sheet'))
+  return ctx.getImageData(0, 0, side, side)
+}
+
+/** Keep the exact same contour for preflight, preview and vector output. */
+export function sheetContour(design: Design, sample?: ImageData): DieCutContourResult | null | undefined {
+  if (design.spec.category !== 'acrylic' || !design.dieCut || !design.artwork)
+    return undefined
+  const { data, width, height } = sample ?? sampleArtwork(design)
+  return extractDieCutContour(data, width, height, printTemplateDieCutOptions(design.spec, 'sheet'))
+}
+
+function contour(design: Design, size: [number, number]): string | null {
+  const result = sheetContour(design)
   return result ? buildDieCutSvgPath(result.pointsNorm, size) : null
 }
 

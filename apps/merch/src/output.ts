@@ -11,10 +11,18 @@ export const formats = {
   mockup: { label: '样机图 PNG', hint: '保存当前角度与工艺效果', icon: 'i-ph-cube' },
 }
 
-async function sheetPng(design: Design, kind: 'print' | 'trim' | 'proof'): Promise<Blob> {
+/** Applied before the preflight prompt and again at the allocation boundary. */
+export function sheetSizeWarning(design: Design, kind: 'print' | 'trim' | 'proof'): string {
   const [w, h] = outputSize(design, kind)
   if (Math.max(w, h) > 8192 || w * h > 32 * 1024 * 1024)
-    throw new Error(`当前尺寸为 ${w} × ${h} px。请降低 DPI 或缩小成品，单边需在 8192 px 内且总像素不超过 3355 万。`)
+    return `当前尺寸为 ${w} × ${h} px。请降低 DPI 或缩小成品，单边需在 8192 px 内且总像素不超过 3355 万。`
+  return ''
+}
+
+async function sheetPng(design: Design, kind: 'print' | 'trim' | 'proof'): Promise<Blob> {
+  const warning = sheetSizeWarning(design, kind)
+  if (warning)
+    throw new Error(warning)
   const canvas = document.createElement('canvas')
   try {
     renderSheet(canvas, design, kind)

@@ -149,6 +149,32 @@ svg {
 }
 .export-popover {
   padding: 7px;
+  width: min(316px, 100vw - 36px - env(safe-area-inset-right) - env(safe-area-inset-left));
+}
+.preflight-entry {
+  --status: var(--saier-color-positive);
+  display: grid;
+  width: 100%;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  padding: 11px;
+  text-align: left;
+  gap: 10px;
+  margin-bottom: 4px;
+  color: var(--status);
+  background: color-mix(in srgb, var(--status) 8%, transparent);
+}
+.preflight-entry.warning {
+  --status: var(--saier-color-caution);
+}
+.preflight-entry:hover {
+  background: color-mix(in srgb, var(--status) 15%, transparent);
+}
+.preflight-entry small {
+  display: block;
+  color: var(--saier-color-text-muted);
+  margin-top: 3px;
+  font-size: var(--saier-font-size-caption);
 }
 
 .format {

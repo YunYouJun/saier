@@ -12,6 +12,8 @@
   --saier-color-hover: rgb(55 83 121 / 9%);
   --saier-color-accent: var(--ylf-editor-accent);
   --saier-color-selected-text: #144ebd;
+  --saier-color-positive: #117351;
+  --saier-color-caution: #97500b;
   --saier-color-on-accent: #fff;
   --saier-color-active: #e1edff;
   --saier-color-workspace: #e3e8ee;
@@ -45,6 +47,8 @@
   --saier-color-hover: rgb(207 226 255 / 10%);
   --saier-color-accent: #88b8ff;
   --saier-color-selected-text: #a5caff;
+  --saier-color-positive: #73dcb1;
+  --saier-color-caution: #ffbf73;
   --saier-color-active: #263f63;
   --saier-color-workspace: #171b22;
   --saier-color-dot: rgb(194 212 242 / 19%);

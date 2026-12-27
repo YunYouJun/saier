@@ -30,3 +30,21 @@ export function drawBadge<Image>(ctx: PrintDrawingContext<Image>, image: Image, 
 5. 平台负责像素上限检查、PNG 编码、保存和分享。`printTemplatePixelSize` 返回实际所需像素，`resolvePrintTemplateCanvasSize` 保留原画板的尺寸上限。可用 `setPrintPngDpi(bytes, spec.dpi)` 写入 PNG 物理分辨率。
 
 浏览器 3D 渲染单独位于 [@saier/print-web](../print-web/README.md)。本包不访问 DOM、WebGL、文件系统或微信 API。
+
+## 印前检查
+
+`printResolution(spec, source, transform.scale)` 只依赖原始像素和排版参数，适合显示实时有效 PPI。`preflightPrint` 额外检查出血覆盖、安全区与裁切轮廓，返回分组问题码，文案及导出确认流程由宿主处理。
+
+```ts
+import type { PrintArtworkTransform, PrintSheetSample, PrintSize, PrintTemplateSpec } from '@saier/print'
+import { extractDieCutContour, preflightPrint, printTemplateDieCutOptions } from '@saier/print'
+
+export function checkSheet(spec: PrintTemplateSpec, source: PrintSize, transform: PrintArtworkTransform, sample: PrintSheetSample, automatic: boolean) {
+  const contour = automatic && spec.category === 'acrylic'
+    ? extractDieCutContour(sample.data, sample.width, sample.height, printTemplateDieCutOptions(spec, 'sheet'))
+    : undefined
+  return preflightPrint({ spec, source, transform, sample, contour })
+}
+```
+
+传入的 `sample` 是整张含出血稿件按比例映射到采样网格后的 RGBA（工坊使用 192 × 192）。先按导出坐标系变换，再采样。不要加入白底、遮罩或参考线。使用模板裁切时省略 `contour`，自动提取失败时传 `null`，成功时传用于导出的同一轮廓。透明像素只能辅助识别图案边界，不能判断哪些内容最重要。

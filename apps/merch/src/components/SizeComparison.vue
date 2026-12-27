@@ -1,97 +1,89 @@
 <script setup lang="ts">
 import { printTemplateTotalWidthMm } from '@saier/print'
-import { computed, onMounted, onUnmounted, shallowRef, useId, useTemplateRef, watch } from 'vue'
-import { renderSheet } from '../render'
+import { computed, reactive, shallowRef, useId } from 'vue'
+import { references } from '../references'
 import { useWorkshop } from '../workshop'
+import ComparisonPair from './ComparisonPair.vue'
 
-// Nominal sizes in mm: PBOC Announcement [2019] No. 4 and ISO/IEC 7810 ID-1.
-const references = [
-  { id: 'yuan2019', name: '2019 版一元', width: 22.25, height: 22.25 },
-  { id: 'yuan1999', name: '1999 版一元', width: 25, height: 25 },
-  { id: 'card', name: '银行卡', width: 85.6, height: 53.98 },
-] as const
 const reference = shallowRef<typeof references[number]>(references[0])
-const id = useId()
 const ws = useWorkshop()
-const space = useTemplateRef('space')
-const product = useTemplateRef('product')
-const room = shallowRef({ width: 0, height: 0 })
+const id = useId()
+const angle = shallowRef(0)
+const views = [
+  { label: '正面', angle: 0, icon: 'i-ph-circle' },
+  { label: '斜视', angle: 60, icon: 'i-ph-cylinder' },
+  { label: '侧面', angle: 90, icon: 'i-ph-rows' },
+]
+const thicknesses = reactive<Record<string, number>>({})
+// Illustrative material only. Never use spine width, punch or slot dimensions as thickness.
+const defaults = { badge: 3, acrylic: 3, paper: 0.4, book: 0.15 }
+const thickness = computed(() => thicknesses[ws.spec.id] ?? defaults[ws.spec.category])
+const example = computed(() => thicknesses[ws.spec.id] == null)
 const width = computed(() => printTemplateTotalWidthMm({ ...ws.spec, bleed_mm: 0 }))
 const height = computed(() => ws.spec.trim_height_mm)
-const dieCut = computed(() => ws.spec.category === 'acrylic' && ws.design.dieCut)
-const gap = computed(() => Math.min(48, room.value.width * 0.07))
-// One common scale, independent of export DPI, canvas zoom, and device pixel ratio.
-const scale = computed(() => Math.min(
-  (room.value.width - gap.value) / (width.value + reference.value.width),
-  room.value.height / Math.max(height.value, reference.value.height),
-))
-const label = computed(() => {
+const sizeLabel = computed(() => {
   const w = Number(width.value.toFixed(3))
   if (ws.spec.shape === 'circle')
     return `直径 ${w} mm`
-  const kind = ws.spec.spine_width_mm ? '展开' : dieCut.value ? '规格框' : '成品'
+  const acrylic = ws.spec.category === 'acrylic' && ws.design.dieCut
+  const kind = ws.spec.spine_width_mm ? '展开' : acrylic ? '规格框' : '成品'
   return `${kind} ${w} × ${Number(height.value.toFixed(3))} mm`
 })
 const comparison = computed(() => {
+  if (angle.value) {
+    const name = reference.value.id === 'card' ? '卡片' : '硬币'
+    const ratio = thickness.value / reference.value.thickness
+    return `约为${name}厚度的 ${Number(ratio.toFixed(2))} 倍`
+  }
   const tall = height.value > width.value
   const side = ws.spec.shape === 'circle' ? '' : tall ? '高' : '宽'
   const against = reference.value.id === 'card' ? (tall ? '卡高' : '卡宽') : '硬币直径'
   const ratio = tall ? height.value / reference.value.height : width.value / reference.value.width
   return `${side}约为${against}的 ${Number(ratio.toFixed(2))} 倍`
 })
-let observer: ResizeObserver
-let frame = 0
 
-function size(w: number, h: number) {
-  return { width: `${w * scale.value}px`, height: `${h * scale.value}px` }
+function updateThickness(event: Event): void {
+  const el = event.target as HTMLInputElement
+  const next = el.valueAsNumber
+  if (Number.isFinite(next)) {
+    thicknesses[ws.spec.id] = Number(Math.min(100, Math.max(0.01, next)).toFixed(3))
+    if (!angle.value)
+      angle.value = 60
+  }
+  el.value = String(thickness.value)
 }
-
-function draw(): void {
-  if (!product.value || !scale.value)
-    return
-  const dpr = Math.min(window.devicePixelRatio || 1, 2560 / (scale.value * Math.max(width.value, height.value)))
-  const pixelsPerMm = scale.value * dpr
-  renderSheet(product.value, ws.design, 'comparison', [width.value * pixelsPerMm, height.value * pixelsPerMm], dpr)
-}
-
-watch([scale, () => ws.design], () => {
-  cancelAnimationFrame(frame)
-  if (scale.value)
-    frame = requestAnimationFrame(draw)
-})
-onMounted(() => {
-  observer = new ResizeObserver(([entry]) => {
-    if (entry)
-      room.value = entry.contentRect
-  })
-  observer.observe(space.value!)
-})
-onUnmounted(() => {
-  observer.disconnect()
-  cancelAnimationFrame(frame)
-})
 </script>
 
 <template>
   <section class="size-comparison" aria-label="制品尺寸对比">
-    <div ref="space" class="comparison-space">
-      <div class="comparison-pair" :style="{ gap: `${gap}px` }">
-        <canvas ref="product" :class="{ framed: dieCut }" :aria-label="label" :style="size(width, height)" />
-        <div
-          role="img" class="reference-object" :class="reference.id === 'card' ? 'bank-card' : 'coin'"
-          :aria-label="reference.name" :aria-describedby="id + reference.id" :style="size(reference.width, reference.height)"
+    <div class="comparison-controls">
+      <div class="view-picker acrylic" role="group" aria-label="对比视角">
+        <button
+          v-for="item in views" :key="item.label" :aria-pressed="item.angle === 60 ? angle > 0 && angle < 90 : angle === item.angle"
+          :title="`${item.label} ${item.angle}°`" @click="angle = item.angle"
         >
-          <template v-if="reference.id === 'card'">
-            <span>Saier</span>
-            <span class="chip" />
-            <span class="i-ph-contactless-payment" />
-          </template>
-          <span v-else>1<small>元</small></span>
-        </div>
+          <span :class="item.icon" />{{ item.label }}
+        </button>
       </div>
+      <label class="thickness">
+        <span>{{ example ? '示例厚度' : '制品厚度' }}</span>
+        <span class="number-box">
+          <input
+            :key="ws.spec.id" aria-label="制品厚度" type="number" inputmode="decimal" min="0.01" max="100"
+            :value="thickness" step="any" :aria-describedby="id" @change="updateThickness"
+            @keydown.enter="($event.target as HTMLInputElement).blur()"
+            @keydown.esc="($event.target as HTMLInputElement).value = String(thickness)"
+          >
+          <span>mm</span>
+        </span>
+      </label>
     </div>
+    <ComparisonPair
+      v-model:angle="angle" :design="ws.design" :width="width" :height="height" :thickness="thickness"
+      :reference="reference" :label="angle ? `制品厚度 ${thickness} mm` : sizeLabel" :description-id="id + reference.id"
+    />
     <output class="comparison-summary">
-      <strong>{{ label }}</strong>
+      <strong>{{ angle ? `制品厚 ${thickness} mm` : sizeLabel }}</strong>
       <span>{{ comparison }}</span>
     </output>
     <div class="reference-picker acrylic" role="group" aria-label="尺寸参照物">
@@ -100,10 +92,14 @@ onUnmounted(() => {
         :aria-describedby="id + item.id" @click="reference = item"
       >
         {{ item.name }}
-        <small :id="id + item.id">{{ item.id === 'card' ? `${item.width} × ${item.height}` : `Ø ${item.width}` }} mm</small>
+        <small :id="id + item.id">
+          {{ angle ? `厚约 ${item.thickness}` : item.id === 'card' ? `${item.width} × ${item.height}` : `Ø ${item.width}` }} mm
+        </small>
       </button>
     </div>
-    <small class="comparison-note">等比例示意 · 不含出血 · 参照物不会导出</small>
+    <small :id="id" class="comparison-note">
+      {{ angle ? `${angle}° · ${example ? '可按实物厚度修改' : '自定厚度，仅用于对比'}` : '上下拖动看厚度 · 等比例示意 · 不会导出' }}
+    </small>
   </section>
 </template>
 
@@ -112,56 +108,66 @@ onUnmounted(() => {
   position: absolute;
   inset: var(--room-top) 0 clamp(12px, 2.2dvh, 26px);
   display: grid;
-  grid-template-rows: minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto auto auto;
   justify-items: center;
-  gap: clamp(10px, 2.4cqh, 24px);
+  gap: clamp(9px, 1.9cqh, 18px);
   padding-inline: 10px;
 }
-.comparison-space {
-  display: grid;
-  grid-template: 100% / 100%;
-  width: 93%;
-  min-height: 0;
-  place-items: center;
-}
-.comparison-pair {
+.comparison-controls,
+.view-picker,
+.thickness {
   display: flex;
-  align-items: flex-end;
-  position: relative;
+  gap: 12px;
+  align-items: center;
+  font-size: 13px;
 }
-.comparison-pair::after {
-  content: '';
+.comparison-controls {
   position: absolute;
-  inset: auto -3% -9px;
-  height: 1px;
-  background: linear-gradient(90deg, transparent, var(--saier-color-border-control) 10% 90%, transparent);
+  top: calc(-1 * var(--room-top));
+  right: var(--gutter);
 }
-.comparison-pair > * {
-  display: block;
-  flex: none;
-  filter: drop-shadow(0 2px 2px rgb(var(--saier-color-shade) / 13%))
-    drop-shadow(0 8px 10px rgb(var(--saier-color-shade) / 13%));
+.view-picker {
+  gap: 2px;
+  border-radius: 12px;
+  padding: 3px;
 }
-.framed {
-  outline: 1px dashed var(--saier-color-border-control);
+.view-picker button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding-inline: 10px;
+  min-height: 32px;
+  white-space: nowrap;
+}
+.view-picker button[aria-pressed='true'] {
+  color: var(--saier-color-selected-text);
+  background: var(--saier-color-field);
+  box-shadow: var(--saier-shadow-control);
+  font-weight: 600;
+}
+.thickness {
+  gap: 6px;
+  color: var(--saier-color-text-muted);
+  white-space: nowrap;
+}
+.thickness .number-box {
+  color: var(--saier-color-text);
+  height: 36px;
+}
+.thickness input {
+  width: 60px;
+  padding: 0 5px;
+  font-size: 14px;
+  text-align: center;
+}
+.thickness .number-box > span {
+  padding-right: 8px;
 }
 .comparison-note {
-  position: absolute;
-  right: var(--gutter);
-  top: calc(-1 * var(--room-top) + 10px);
   color: var(--saier-color-text-muted);
   font-size: var(--saier-font-size-caption);
-}
-@media (max-width: 960px) {
-  .comparison-note {
-    position: static;
-    margin-top: -3px;
-  }
-}
-@container (max-height: 380px) {
-  .comparison-note {
-    display: none;
-  }
 }
 .comparison-summary {
   display: flex;
@@ -179,6 +185,7 @@ onUnmounted(() => {
 }
 .reference-picker {
   display: grid;
+  min-width: 0;
   grid-template-columns: 1fr 1fr 1.2fr;
   width: min(100%, 406px);
   padding: 4px;
@@ -207,6 +214,22 @@ onUnmounted(() => {
 .reference-picker button[aria-pressed='true'] small {
   color: inherit;
 }
+@media (max-width: 960px) {
+  .size-comparison {
+    grid-template-rows: auto minmax(0, 1fr) auto auto auto;
+  }
+  .comparison-controls {
+    position: static;
+  }
+  .thickness input {
+    font-size: 16px;
+  }
+}
+@container (max-width: 546px) {
+  .view-picker button span {
+    display: none;
+  }
+}
 @container (max-width: 420px) {
   .comparison-summary {
     font-size: 13px;
@@ -223,6 +246,20 @@ onUnmounted(() => {
   .size-comparison {
     padding-inline: 5px;
   }
+  .comparison-controls {
+    gap: 6px;
+  }
+  .view-picker button {
+    padding-inline: 5px;
+  }
+  .thickness {
+    font-size: 12px;
+    gap: 4px;
+  }
+  .thickness input {
+    width: 52px;
+    padding-inline: 2px;
+  }
   .reference-picker button {
     font-size: 12px;
   }
@@ -230,7 +267,10 @@ onUnmounted(() => {
     font-size: 11px;
   }
 }
-@container (max-height: 350px) {
+@container (max-height: 380px) {
+  .comparison-note {
+    display: none;
+  }
   .size-comparison {
     bottom: 6px;
     gap: 6px;
@@ -240,82 +280,43 @@ onUnmounted(() => {
     gap: 0;
   }
 }
-
-/* Illustrative objects use their own materials, independent of the editor theme. */
-.reference-object {
-  container-type: size;
-  position: relative;
-  overflow: hidden;
-  user-select: none;
-}
-@media (forced-colors: active) {
-  .reference-object {
-    forced-color-adjust: none;
-    outline: 1px solid CanvasText;
+@container (max-width: 285px) {
+  .view-picker button {
+    padding-inline: 4px;
+    font-size: 12px;
+  }
+  .thickness input {
+    width: 46px;
+    font-size: 14px;
+  }
+  .thickness .number-box > span {
+    padding-right: 4px;
+  }
+  .reference-picker {
+    gap: 1px;
+    padding: 2px;
+  }
+  .comparison-summary {
+    font-size: 12px;
+    gap: 2px 5px;
+  }
+  .comparison-summary strong {
+    font-size: 13px;
   }
 }
-.coin {
-  border-radius: 50%;
-  background: conic-gradient(from 20deg, #fafbfb, #a4a8b0, #f9fafb, #adb1b7, #eef1f3, #8b9099, #fafbfb);
-  box-shadow: inset 0 0 0 1px #757e8b, inset 0 -2px 2px #626974;
-}
-.coin::before,
-.coin::after {
-  content: '';
-  position: absolute;
-  border-radius: 50%;
-}
-.coin::before {
-  inset: 4%;
-  background: linear-gradient(135deg, #a7abb0 0%, #fbfbfc 35%, #c5c8ce 60%, #eeeff0 85%);
-  box-shadow: inset 0 2px 4px #646b77, 0 1px 1px white;
-}
-.coin::after {
-  inset: 9%;
-  border: 1.2cqi dotted #868c9580;
-}
-.coin span {
-  position: absolute;
-  inset: 0;
-  display: flex;
-  align-items: baseline;
-  justify-content: center;
-  padding-top: 21%;
-  color: #727986;
-  font: 600 54cqi/1 Georgia, serif;
-  text-shadow: 0 -0.6cqi 0 #565d67, 0 0.8cqi 0 white;
-}
-.coin small {
-  font: 600 15cqi/1 var(--saier-font-ui);
-}
-.bank-card {
-  background:
-    radial-gradient(ellipse 80% 120% at 90% -35%, #94d4ff 5%, transparent 82%),
-    repeating-radial-gradient(ellipse 90% 120% at 112% 135%, transparent 0 4%, #ffffff25 4.1% 4.4%),
-    linear-gradient(115deg, #294776, #3363ad 56%, #635bbb);
-  color: white;
-  border-radius: 3.72% / 5.89%;
-  box-shadow: inset 0 1px 1px #ffffff80, inset 0 -1px 1px #10163c40;
-}
-.bank-card span {
-  position: absolute;
-  top: 9%;
-  left: 8%;
-  font: 650 8cqi/1.2 ui-rounded, var(--saier-font-ui);
-}
-.bank-card .chip {
-  top: 40%;
-  width: 15%;
-  height: 18%;
-  background:
-    linear-gradient(transparent 47%, #8c671d99 48% 52%, transparent 53%),
-    linear-gradient(90deg, transparent 28%, #8c671d99 29% 31%, transparent 32% 68%, #8c671d99 69% 71%, transparent 72%),
-    linear-gradient(120deg, #d6ae61, #fff2ce 46%, #d4a15b);
-  border-radius: 16%;
-}
-.bank-card .i-ph-contactless-payment {
-  left: 26%;
-  top: 43%;
-  font-size: 8cqi;
+@container (max-height: 298px) {
+  .size-comparison {
+    grid-template-rows: auto minmax(0, 1fr) auto auto;
+    gap: 4px;
+  }
+  .comparison-summary {
+    margin-top: 5px;
+  }
+  .comparison-controls {
+    position: static;
+  }
+  .reference-picker button {
+    min-height: 39px;
+  }
 }
 </style>

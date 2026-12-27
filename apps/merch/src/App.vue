@@ -1,16 +1,19 @@
 <script setup lang="ts">
+import type { CheckRow } from './preflight'
 import type { OutputKind } from './render'
 import type { MobilePanel } from './workshop'
-import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, shallowRef, useTemplateRef, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, shallowRef, useTemplateRef, watch } from 'vue'
 import logo from './assets/brush.svg'
 import AppearancePanel from './components/AppearancePanel.vue'
 import Artboard from './components/Artboard.vue'
 import ArtworkPanel from './components/ArtworkPanel.vue'
 import GuidePanel from './components/GuidePanel.vue'
+import PreflightDialog from './components/PreflightDialog.vue'
 import SizeComparison from './components/SizeComparison.vue'
 import SpecPanel from './components/SpecPanel.vue'
 import TemplateLibrary from './components/TemplateLibrary.vue'
-import { downloadDesign, formats } from './output'
+import { downloadDesign, formats, sheetSizeWarning } from './output'
+import { inspectDesign } from './preflight'
 import { useAppearance } from './useAppearance'
 import { provideWorkshop } from './workshop'
 
@@ -27,6 +30,8 @@ const help = useTemplateRef('help')
 const mockup = useTemplateRef('mockup')
 const inspector = useTemplateRef('inspector')
 const menu = shallowRef<'appearance' | 'export' | null>(null)
+const review = shallowRef<'print' | 'svg' | null>(null)
+const report = computed(() => inspectDesign(ws.design))
 const dragging = ref(false)
 const mockupReady = ref(false)
 // A temporary comparison keeps the previous camera or canvas position intact.
@@ -57,7 +62,7 @@ function openPicker(): void {
 }
 
 function load(file?: File): void {
-  if (file)
+  if (file && !review.value)
     void ws.openFile(file)
 }
 
@@ -83,8 +88,38 @@ function closeMenu(): void {
   trigger.value?.focus()
 }
 
-async function save(kind: OutputKind): Promise<void> {
+function requestExport(kind: OutputKind, inspect = false): void {
   closeMenu()
+  ws.notice = kind === 'print' && !inspect ? sheetSizeWarning(ws.design, kind) : ''
+  if (ws.notice)
+    return
+  if ((kind === 'print' && (inspect || report.value.count)) || (kind === 'svg' && report.value.confirmSvg)) {
+    review.value = kind
+    return
+  }
+  void save(kind)
+}
+
+async function dismissReview(row?: CheckRow): Promise<void> {
+  review.value = null
+  if (row) {
+    view.value = 'flat'
+    ws.panel = row.panel
+  }
+  await nextTick()
+  if (!row) {
+    exportButton.value?.focus()
+    return
+  }
+  const section = inspector.value?.querySelector<HTMLElement>(`.${row.panel}-panel`)
+  const control = section?.querySelector<HTMLElement>(`[aria-label="${row.field}"]`)
+    ?? section?.querySelector<HTMLElement>('input, select, .switch')
+  control?.scrollIntoView({ block: 'nearest' })
+  control?.focus({ preventScroll: true })
+}
+
+async function save(kind: OutputKind): Promise<void> {
+  review.value = null
   ws.exporting = true
   ws.notice = ''
   try {
@@ -95,6 +130,8 @@ async function save(kind: OutputKind): Promise<void> {
   }
   finally {
     ws.exporting = false
+    await nextTick()
+    exportButton.value?.focus()
   }
 }
 
@@ -107,7 +144,7 @@ function outside(e: Event): void {
 }
 
 function shortcuts(e: KeyboardEvent): void {
-  if (help.value?.open)
+  if (help.value?.open || review.value)
     return
   if (e.key === 'Escape' && menu.value) {
     closeMenu()
@@ -153,7 +190,7 @@ onUnmounted(() => {
 <template>
   <div
     class="workshop" :data-panel="ws.panel" :data-theme="dark ? 'dark' : 'light'" :data-acrylic="acrylic"
-    @dragover.prevent="dragging = true" @dragleave.self="dragging = false" @drop.prevent="drop"
+    @dragover.prevent="dragging = !review" @dragleave.self="dragging = false" @drop.prevent="drop"
   >
     <header class="topbar">
       <h1>
@@ -185,7 +222,18 @@ onUnmounted(() => {
             <span class="i-ph-download-simple" />{{ ws.exporting ? '导出中' : '导出' }}<span class="i-ph-caret-down" />
           </button>
           <div v-if="menu === 'export'" class="popover export-popover acrylic" aria-label="导出选项" role="group">
-            <button v-for="kind in availableFormats" :key="kind" class="format" @click="save(kind)">
+            <button
+              class="preflight-entry" :class="{ warning: report.count }" aria-haspopup="dialog"
+              @click="requestExport('print', true)"
+            >
+              <span :class="report.count ? 'i-ph-warning-fill' : 'i-ph-check-circle-fill'" />
+              <span>
+                <strong>印前检查 · {{ report.count ? `${report.count} 项需确认` : '未发现异常' }}</strong>
+                <small>{{ report.summary }}</small>
+              </span>
+              <span class="i-ph-caret-right" />
+            </button>
+            <button v-for="kind in availableFormats" :key="kind" class="format" @click="requestExport(kind)">
               <span :class="formats[kind].icon" />
               <span><strong>{{ formats[kind].label }}</strong><small>{{ formats[kind].hint }}</small></span>
             </button>
@@ -241,6 +289,10 @@ onUnmounted(() => {
       <GuidePanel />
     </aside>
     <div v-if="dragging" class="drop-target" @dragleave="dragging = false">松开以导入图片</div>
+    <PreflightDialog
+      v-if="review" :kind="review" :report="report" :design="ws.design"
+      @dismiss="dismissReview()" @revise="dismissReview" @confirm="save(review)"
+    />
     <dialog ref="help" class="acrylic" aria-labelledby="help-title" @click.self="help?.close()">
       <div class="help-content">
         <div class="section-heading">
@@ -254,8 +306,9 @@ onUnmounted(() => {
         <h3>检查印刷范围</h3>
         <p>让背景铺满红色出血线，沿青色裁切线预览成品，重要内容放在绿色安全线内。透明图片可生成亚克力刀模参考。样机只供预览，工艺与尺寸请和制作方确认。</p>
         <h3>对比实物大小</h3>
-        <p>切换到「尺寸对比」，用一元硬币或银行卡对照去掉出血后的制品。两者按相同比例缩放，屏幕显示大小取决于设备。参照物仅供预览，不会导出。按 Esc 返回之前的视图。</p>
+        <p>切换到「尺寸对比」，用一元硬币或银行卡对照去掉出血后的制品。上下拖动查看厚度，或选「侧面」对比边缘。厚度默认为示例值，可改成实测值，不含别针等配件。两者按相同比例缩放，不能直接在屏幕上量取实物尺寸。参照物和厚度不会导出。按 Esc 返回之前的视图。</p>
         <h3>选择导出格式</h3>
+        <p>导出菜单会检查原图有效分辨率、出血、安全边距与刀线。点击「印前检查」可查看完整参考线。点击检查项返回编辑，或确认风险后继续导出。透明轮廓由采样估算，请自行核对文字、人脸和工厂要求。</p>
         <p>印刷稿保留出血和完整矩形画面，成品图去除出血。校对图保留当前参考线和遮罩。SVG 只含参考线，样机图可在 3D 模式中导出。</p>
         <h3>示例插画</h3>
         <p>

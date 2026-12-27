@@ -36,10 +36,11 @@ export function printTemplatePixelSize(spec: PrintTemplateSpec): [number, number
   ]
 }
 
-function coverRatio([w, h]: PrintSize, [iw, ih]: PrintSize): number {
-  if (![w, h, iw, ih].every(v => Number.isFinite(v) && v > 0))
+/** Sheet units per original pixel at the specified placement scale. */
+export function printArtworkScale([w, h]: PrintSize, [iw, ih]: PrintSize, scale = 1): number {
+  if (![w, h, iw, ih, scale].every(v => Number.isFinite(v) && v > 0))
     throw new RangeError('Invalid sheet or artwork dimensions')
-  return Math.max(w / iw, h / ih)
+  return Math.max(w / iw, h / ih) * scale
 }
 
 /** Fit a rotated image completely inside the sheet or cover all four corners. */
@@ -57,7 +58,7 @@ export function fitPrintArtwork(
   const ratio = fit === 'contain'
     ? Math.min(w / (iw * c + ih * s), h / (iw * s + ih * c))
     : Math.max((w * c + h * s) / iw, (w * s + h * c) / ih)
-  return { offsetX: 0, offsetY: 0, scale: ratio / coverRatio(sheet, image), rotation }
+  return { offsetX: 0, offsetY: 0, scale: ratio / printArtworkScale(sheet, image), rotation }
 }
 
 /** Draw only the artwork. Background, proof overlays and output encoding belong to the caller. */
@@ -68,7 +69,7 @@ export function drawPrintArtwork<Image>(
   sheet: PrintSize,
   transform: PrintArtworkTransform,
 ): void {
-  const k = coverRatio(sheet, source) * transform.scale
+  const k = printArtworkScale(sheet, source, transform.scale)
   const w = source[0] * k
   const h = source[1] * k
   ctx.save()

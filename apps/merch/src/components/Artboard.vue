@@ -154,7 +154,7 @@ onUnmounted(() => {
       :style="{ width: `${bounds.width}px`, height: `${bounds.height}px`, translate: `${pan.x}px ${pan.y}px` }"
     />
   </div>
-  <div class="stage-footer">
+  <div class="stage-footer view-tools acrylic">
     <div class="zoom controls">
       <button class="icon-button" aria-label="缩小画布" :disabled="ws.zoom <= 0.25" @click="zoom(-0.25)"><span class="i-ph-minus" /></button>
       <button class="zoom-value" title="重置视图" @click="fitViewport">{{ Math.round(ws.zoom * 100) }}%</button>
@@ -162,6 +162,10 @@ onUnmounted(() => {
       <span class="divider" />
       <button class="icon-button" aria-label="适合窗口" title="适合窗口" @click="fitViewport"><span class="i-ph-corners-out" /></button>
     </div>
-    <output class="dimensions">{{ ws.pixels[0] }} × {{ ws.pixels[1] }} px <span>·</span> {{ ws.spec.dpi }} DPI</output>
+    <output class="dimensions">
+      <span>{{ ws.pixels[0] }} × {{ ws.pixels[1] }} px</span>
+      <span aria-hidden="true">·</span>
+      <span>{{ ws.spec.dpi }} DPI</span>
+    </output>
   </div>
 </template>

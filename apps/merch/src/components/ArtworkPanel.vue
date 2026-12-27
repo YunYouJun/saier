@@ -30,7 +30,10 @@ function read(key: 'scale' | 'rotation'): number {
     </div>
     <div class="artwork-row">
       <img v-if="ws.artwork" :src="ws.artwork.thumb" alt="">
-      <span :title="ws.artwork?.name">{{ ws.artwork?.name || '选择图片' }}</span>
+      <div class="artwork-info">
+        <span :title="ws.artwork?.name">{{ ws.artwork?.name || '选择图片' }}</span>
+        <small v-if="ws.artwork">{{ ws.artwork.size[0] }} × {{ ws.artwork.size[1] }} px</small>
+      </div>
       <button class="button small" @click="$emit('import')">
         <span class="i-ph-arrows-clockwise" />替换
       </button>

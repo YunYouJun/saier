@@ -10,7 +10,8 @@ export default defineConfig({
     vue(),
     UnoCSS({
       configFile: false,
-      presets: [presetIcons({ warn: true })],
+      // Hosted builds can run outside this workspace package.
+      presets: [presetIcons({ collectionsNodeResolvePath: import.meta.dirname, warn: true })],
       content: { pipeline: { include: [/\.(vue|ts)$/] } },
     }),
   ],

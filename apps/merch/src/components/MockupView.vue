@@ -5,6 +5,7 @@ import { onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue'
 import { renderSheet } from '../render'
 import { useWorkshop } from '../workshop'
 
+const props = defineProps<{ dark: boolean }>()
 const emit = defineEmits<{ ready: [boolean] }>()
 const ws = useWorkshop()
 const canvas = useTemplateRef('preview')
@@ -16,7 +17,6 @@ const finishes = { glossy: '亮膜', foil: '烫金', glitter: '双闪', holo: '�
 const cameras = { 正面: [0, 0], 斜侧: [-0.45, 0.18], 侧面: [-1.24, 0.1], 背面: [Math.PI, 0] } as const
 const angle = ref({ yaw: -0.45, pitch: 0.18 })
 const texture = document.createElement('canvas')
-const dark = matchMedia('(prefers-color-scheme: dark)')
 let renderer: PrintMockup3DRenderer | null = null
 let version = 0
 let frame = 0
@@ -44,7 +44,7 @@ function render(): void {
     finish: finish.value,
     spineMm: spec.spine_width_mm ?? 0,
     softProof: proof.value,
-    isDark: dark.matches,
+    isDark: props.dark,
     timeSec: 0,
     artworkSource: texture,
     artworkVersion: version,
@@ -92,7 +92,7 @@ function capture(): string | null {
 }
 
 defineExpose({ capture })
-watch([angle, finish, printMode, proof], schedule)
+watch([angle, finish, printMode, proof, () => props.dark], schedule)
 watch(() => ws.design, (next, prev) => {
   // Guide visibility and the trim mask never affect the texture.
   dirty ||= next.artwork !== prev.artwork || next.transform !== prev.transform
@@ -110,12 +110,10 @@ onMounted(() => {
   }
   resize = new ResizeObserver(schedule)
   resize.observe(canvas.value!)
-  dark.addEventListener('change', schedule)
   schedule()
 })
 onBeforeUnmount(() => {
   emit('ready', false)
-  dark.removeEventListener('change', schedule)
   cancelAnimationFrame(frame)
   resize?.disconnect()
   renderer?.dispose()
@@ -135,7 +133,7 @@ onBeforeUnmount(() => {
       @pointerdown="start" @pointermove="move" @pointerup="release" @pointercancel="release" @lostpointercapture="release"
     />
     <div class="mockup-actions stage-footer">
-      <div class="controls">
+      <div class="controls acrylic" role="group" aria-label="样机视角">
         <button
           v-for="([yaw, pitch], label) in cameras" :key="label"
           :aria-pressed="yaw === angle.yaw && pitch === angle.pitch"
@@ -144,7 +142,7 @@ onBeforeUnmount(() => {
           {{ label }}
         </button>
       </div>
-      <div class="controls">
+      <div class="controls acrylic" role="group" aria-label="样机工艺">
         <select v-model="finish" aria-label="表面工艺">
           <option v-for="(label, id) in finishes" :key="id" :value="id">{{ label }}</option>
         </select>

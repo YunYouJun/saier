@@ -1,0 +1,115 @@
+/* Keep the desk and property panels opaque. Only floating tools sample the backdrop. */
+.workshop {
+  color-scheme: light;
+  --saier-color-panel: #f6f8fb;
+  --saier-color-field: #fff;
+  --saier-color-text: #192334;
+  --saier-color-text-muted: #515f73;
+  --saier-color-border: rgb(47 66 98 / 13%);
+  --saier-color-border-control: rgb(47 66 98 / 21%);
+  --saier-color-surface: #e8ecf2;
+  --saier-color-track: rgb(47 66 98 / 9%);
+  --saier-color-hover: rgb(55 83 121 / 9%);
+  --saier-color-accent: var(--ylf-editor-accent);
+  --saier-color-selected-text: #144ebd;
+  --saier-color-on-accent: #fff;
+  --saier-color-active: #e1edff;
+  --saier-color-workspace: #e3e8ee;
+  --saier-color-dot: rgb(48 72 108 / 20%);
+  --saier-color-scrim: rgb(12 20 36 / 42%);
+  --saier-color-knob: white;
+  --saier-color-rim: rgb(255 255 255 / 92%);
+  --saier-color-reflection: rgb(255 255 255 / 55%);
+  --saier-color-glass: rgb(249 252 255 / 72%);
+  --saier-color-glass-muted: #324055;
+  --saier-color-shade: 34 52 83;
+  --saier-color-glint: #accffa;
+  --saier-color-prism: #c6c2f9;
+  --saier-shadow-control: 0 1px 2px rgb(var(--saier-color-shade) / 8%);
+  --saier-shadow-panel:
+    0 1px 3px rgb(var(--saier-color-shade) / 6%), 0 6px 20px -8px rgb(var(--saier-color-shade) / 17%);
+  --saier-shadow-float:
+    0 1px 2px rgb(var(--saier-color-shade) / 10%), 0 7px 20px -6px rgb(var(--saier-color-shade) / 22%);
+}
+
+.workshop[data-theme='dark'] {
+  color-scheme: dark;
+  --saier-color-panel: #242932;
+  --saier-color-field: #323944;
+  --saier-color-text: #f1f4fa;
+  --saier-color-text-muted: #bac5d7;
+  --saier-color-border: rgb(222 232 255 / 12%);
+  --saier-color-border-control: rgb(222 232 255 / 21%);
+  --saier-color-surface: #353c48;
+  --saier-color-track: rgb(5 13 26 / 48%);
+  --saier-color-hover: rgb(207 226 255 / 10%);
+  --saier-color-accent: #88b8ff;
+  --saier-color-selected-text: #a5caff;
+  --saier-color-active: #263f63;
+  --saier-color-workspace: #171b22;
+  --saier-color-dot: rgb(194 212 242 / 19%);
+  --saier-color-on-accent: #112543;
+  --saier-color-scrim: rgb(4 7 13 / 60%);
+  --saier-color-rim: rgb(240 245 255 / 18%);
+  --saier-color-reflection: rgb(237 244 255 / 7%);
+  --saier-color-glass: rgb(31 37 49 / 84%);
+  --saier-color-glass-muted: #d9e3f4;
+  --saier-color-shade: 0 0 0;
+  --saier-color-glint: #295d8e;
+  --saier-color-prism: #483779;
+}
+
+.topbar::before,
+.acrylic {
+  background: var(--saier-color-panel);
+  border: 1px solid var(--saier-color-border-control);
+  box-shadow: var(--saier-shadow-float);
+}
+
+/* A separate backing keeps the toolbar from becoming a backdrop root for its menus. */
+.topbar::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  box-shadow: var(--saier-shadow-panel);
+}
+.topbar h1,
+.file-actions {
+  position: relative;
+}
+
+[data-acrylic='true'] .topbar::before,
+[data-acrylic='true'] .acrylic {
+  --saier-color-text-muted: var(--saier-color-glass-muted);
+  border-color: var(--saier-color-rim);
+  background:
+    linear-gradient(
+      119deg,
+      var(--saier-color-reflection),
+      transparent 34%,
+      transparent 74%,
+      var(--saier-color-reflection)
+    ),
+    var(--saier-color-glass);
+  -webkit-backdrop-filter: saturate(145%) blur(18px);
+  backdrop-filter: saturate(145%) blur(18px);
+  box-shadow:
+    inset 0 1px 0 var(--saier-color-reflection),
+    inset 0 -1px 1px var(--saier-color-border),
+    var(--saier-shadow-float);
+}
+
+[data-acrylic='true'] .topbar {
+  background:
+    radial-gradient(ellipse 32% 190% at 19% 0%, var(--saier-color-glint), transparent),
+    radial-gradient(ellipse 38% 230% at 82% 110%, var(--saier-color-prism), transparent);
+}
+[data-acrylic='true'] .topbar::before {
+  background-color: color-mix(in srgb, var(--saier-color-glass) 72%, transparent);
+}
+/* Keep text legible even when a graphics backend composites the tint without blur. */
+[data-acrylic='true'] :is(.popover, .notice, dialog) {
+  background-color: color-mix(in srgb, var(--saier-color-glass) 50%, var(--saier-color-panel));
+}

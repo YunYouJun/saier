@@ -34,7 +34,8 @@ function tile(spec: PrintTemplateSpec) {
     acrylic_standee_18cm: '立牌 18 cm',
     acrylic_keychain_6cm: '挂件 6 cm',
   } as Record<string, string>)[spec.id] ?? spec.name_zh.split(' (')[0]!
-  return { spec, w, h, path, title, short: spec.category === 'badge' ? title.replace(/ mm| \d+×\d+/, '') : title }
+  const short = title.replace(/ mm| \d+×\d+|单页|书脊| \/ 票根/, '').replace(' cm', 'cm').replace('漫画内页', '漫画')
+  return { spec, w, h, path, title, short }
 }
 
 const groups = [
@@ -55,7 +56,7 @@ watch(() => ws.spec.id, () => { open.value = ws.spec.category })
   <aside class="library" aria-label="模板库">
     <div class="library-title">
       <h2>模板库</h2>
-      <span>{{ BUILTIN_PRINT_TEMPLATES.length }}</span>
+      <span>{{ BUILTIN_PRINT_TEMPLATES.length }} 款</span>
     </div>
     <div class="categories">
       <div v-for="group in categories" :key="group.id" class="category">

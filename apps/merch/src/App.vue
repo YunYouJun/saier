@@ -1,25 +1,30 @@
 <script setup lang="ts">
 import type { OutputKind } from './render'
 import type { MobilePanel } from './workshop'
-import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, useTemplateRef, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, shallowRef, useTemplateRef, watch } from 'vue'
 import logo from './assets/brush.svg'
+import AppearancePanel from './components/AppearancePanel.vue'
 import Artboard from './components/Artboard.vue'
 import ArtworkPanel from './components/ArtworkPanel.vue'
 import GuidePanel from './components/GuidePanel.vue'
 import SpecPanel from './components/SpecPanel.vue'
 import TemplateLibrary from './components/TemplateLibrary.vue'
 import { downloadDesign, formats } from './output'
+import { useAppearance } from './useAppearance'
 import { provideWorkshop } from './workshop'
 
 const MockupView = defineAsyncComponent(() => import('./components/MockupView.vue'))
 const ws = provideWorkshop()
+const { theme, dark, acrylic, disabledReason } = useAppearance()
 const fileInput = useTemplateRef('fileInput')
+const appearanceArea = useTemplateRef('appearanceArea')
+const appearanceButton = useTemplateRef('appearanceButton')
 const exportArea = useTemplateRef('exportArea')
 const exportButton = useTemplateRef('exportButton')
 const help = useTemplateRef('help')
 const mockup = useTemplateRef('mockup')
 const inspector = useTemplateRef('inspector')
-const showExport = ref(false)
+const menu = shallowRef<'appearance' | 'export' | null>(null)
 const dragging = ref(false)
 const mockupReady = ref(false)
 const availableFormats = computed<OutputKind[]>(() => {
@@ -60,13 +65,14 @@ function paste(e: ClipboardEvent): void {
     load(e.clipboardData?.files[0])
 }
 
-function closeExport(): void {
-  showExport.value = false
-  exportButton.value?.focus()
+function closeMenu(): void {
+  const trigger = menu.value === 'appearance' ? appearanceButton : exportButton
+  menu.value = null
+  trigger.value?.focus()
 }
 
 async function save(kind: OutputKind): Promise<void> {
-  closeExport()
+  closeMenu()
   ws.exporting = true
   ws.notice = ''
   try {
@@ -81,15 +87,18 @@ async function save(kind: OutputKind): Promise<void> {
 }
 
 function outside(e: Event): void {
-  if (!exportArea.value?.contains(e.target as Node))
-    showExport.value = false
+  if (!menu.value)
+    return
+  const area = menu.value === 'appearance' ? appearanceArea : exportArea
+  if (!area.value?.contains(e.target as Node))
+    menu.value = null
 }
 
 function shortcuts(e: KeyboardEvent): void {
   if (help.value?.open)
     return
-  if (e.key === 'Escape' && showExport.value) {
-    closeExport()
+  if (e.key === 'Escape' && menu.value) {
+    closeMenu()
     return
   }
   if (!(e.metaKey || e.ctrlKey) || e.target instanceof HTMLInputElement)
@@ -126,7 +135,7 @@ onUnmounted(() => {
 
 <template>
   <div
-    class="workshop" :data-panel="ws.panel"
+    class="workshop" :data-panel="ws.panel" :data-theme="dark ? 'dark' : 'light'" :data-acrylic="acrylic"
     @dragover.prevent="dragging = true" @dragleave.self="dragging = false" @drop.prevent="drop"
   >
     <header class="topbar">
@@ -135,6 +144,18 @@ onUnmounted(() => {
         制品工坊 <span>Saier</span>
       </h1>
       <div class="file-actions">
+        <div ref="appearanceArea" class="appearance-area">
+          <button
+            ref="appearanceButton" class="appearance icon-button" title="外观" aria-label="外观"
+            :aria-expanded="menu === 'appearance'" @click="menu = menu === 'appearance' ? null : 'appearance'"
+          >
+            <span class="i-ph-circle-half" /><span class="desktop-only">外观</span>
+          </button>
+          <AppearancePanel
+            v-if="menu === 'appearance'" v-model:theme="theme" v-model:acrylic="acrylic"
+            :disabled-reason="disabledReason"
+          />
+        </div>
         <input ref="fileInput" type="file" hidden accept="image/png,image/jpeg,image/webp" aria-label="选择本地图片" @change="picked">
         <button class="button import" aria-label="导入图片" :disabled="ws.busy" @click="openPicker">
           <span class="i-ph-upload-simple" /><span>导入<span class="desktop-only">图片</span></span>
@@ -142,11 +163,11 @@ onUnmounted(() => {
         <div ref="exportArea" class="export-area">
           <button
             ref="exportButton" class="button primary" :disabled="!ws.artwork || ws.busy || ws.exporting"
-            :aria-expanded="showExport" @click="showExport = !showExport"
+            :aria-expanded="menu === 'export'" @click="menu = menu === 'export' ? null : 'export'"
           >
             <span class="i-ph-download-simple" />{{ ws.exporting ? '导出中' : '导出' }}<span class="i-ph-caret-down" />
           </button>
-          <div v-if="showExport" class="export-popover" aria-label="导出选项" role="group">
+          <div v-if="menu === 'export'" class="popover export-popover acrylic" aria-label="导出选项" role="group">
             <button v-for="kind in availableFormats" :key="kind" class="format" @click="save(kind)">
               <span :class="formats[kind].icon" />
               <span><strong>{{ formats[kind].label }}</strong><small>{{ formats[kind].hint }}</small></span>
@@ -161,27 +182,29 @@ onUnmounted(() => {
     </header>
     <TemplateLibrary @help="help?.showModal()" />
     <main class="stage">
-      <div class="modes" role="group" aria-label="预览方式">
-        <button :aria-pressed="ws.mode === 'flat'" @click="ws.mode = 'flat'">
-          <span class="i-ph-image" />平面设计
-        </button>
-        <button :aria-pressed="ws.mode === 'mockup'" @click="ws.mode = 'mockup'">
-          <span class="i-ph-cube" />3D 样机
-        </button>
-      </div>
-      <div class="history">
-        <button class="icon-button" title="撤销" aria-label="撤销" :disabled="!ws.canUndo" @click="ws.travel(false)">
-          <span class="i-ph-arrow-bend-up-left" />
-        </button>
-        <button class="icon-button" title="重做" aria-label="重做" :disabled="!ws.canRedo" @click="ws.travel(true)">
-          <span class="i-ph-arrow-bend-up-right" />
-        </button>
+      <div class="stage-tools acrylic">
+        <div class="history acrylic">
+          <button class="icon-button" title="撤销" aria-label="撤销" :disabled="!ws.canUndo" @click="ws.travel(false)">
+            <span class="i-ph-arrow-bend-up-left" />
+          </button>
+          <button class="icon-button" title="重做" aria-label="重做" :disabled="!ws.canRedo" @click="ws.travel(true)">
+            <span class="i-ph-arrow-bend-up-right" />
+          </button>
+        </div>
+        <div class="modes" role="group" aria-label="预览方式">
+          <button :aria-pressed="ws.mode === 'flat'" @click="ws.mode = 'flat'">
+            <span class="i-ph-image" />平面设计
+          </button>
+          <button :aria-pressed="ws.mode === 'mockup'" @click="ws.mode = 'mockup'">
+            <span class="i-ph-cube" />3D 样机
+          </button>
+        </div>
       </div>
       <div class="stage-surface">
         <Artboard v-if="ws.mode === 'flat'" />
-        <MockupView v-else ref="mockup" @ready="mockupReady = $event" />
+        <MockupView v-else ref="mockup" :dark="dark" @ready="mockupReady = $event" />
       </div>
-      <div v-if="ws.notice || ws.busy" class="notice" role="alert">
+      <div v-if="ws.notice || ws.busy" class="notice acrylic" role="alert">
         {{ ws.busy ? '正在载入图片…' : ws.notice }}
         <button v-if="!ws.busy" class="icon-button" aria-label="关闭提示" @click="ws.notice = ''"><span class="i-ph-x" /></button>
       </div>
@@ -197,7 +220,7 @@ onUnmounted(() => {
       <GuidePanel />
     </aside>
     <div v-if="dragging" class="drop-target" @dragleave="dragging = false">松开以导入图片</div>
-    <dialog ref="help" aria-labelledby="help-title" @click.self="help?.close()">
+    <dialog ref="help" class="acrylic" aria-labelledby="help-title" @click.self="help?.close()">
       <div class="help-content">
         <div class="section-heading">
           <h2 id="help-title">使用帮助</h2>

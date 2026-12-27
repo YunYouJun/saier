@@ -58,6 +58,64 @@ async function checkMockupArtwork(page: Page): Promise<void> {
   await button(page, '撤销').click()
 }
 
+test('appearance persists separately from design history and print pixels', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'light' })
+  await open(page)
+  const appearance = button(page, '外观')
+  const material = page.getByRole('switch', { name: '亚克力毛玻璃' })
+  const tools = page.locator('.view-tools')
+  const editor = page.locator('.workshop')
+  const png = await output(page, '印刷稿 PNG')
+  await expect(tools).toHaveCSS('backdrop-filter', /blur\(/)
+  await expect(page.locator('.inspector')).toHaveCSS('backdrop-filter', 'none')
+  await appearance.press('Enter')
+  await expect(material).toBeChecked()
+  await button(page, '深色').click()
+  await material.click()
+  await expect(tools).toHaveCSS('backdrop-filter', 'none')
+  await page.keyboard.press('Escape')
+  await expect(appearance).toBeFocused()
+  await expect(button(page, '撤销')).toBeDisabled()
+  expect((await output(page, '印刷稿 PNG')).equals(png)).toBe(true)
+
+  await page.reload()
+  await expect(editor).toHaveAttribute('data-theme', 'dark')
+  await appearance.click()
+  await expect(material).not.toBeChecked()
+  await material.click()
+  await button(page, '跟随系统').click()
+  await expect(editor).toHaveAttribute('data-theme', 'light')
+  await page.emulateMedia({ colorScheme: 'dark' })
+  await expect(editor).toHaveAttribute('data-theme', 'dark')
+  await expect(tools).toHaveCSS('backdrop-filter', /blur\(/)
+  await button(page, '导出').click()
+  await expect(material).toBeHidden()
+  await expect(page.locator('.export-popover')).toBeVisible()
+})
+
+test('system accessibility settings temporarily override acrylic on mobile', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 667 })
+  await open(page)
+  const client = await page.context().newCDPSession(page)
+  const material = page.getByRole('switch', { name: '亚克力毛玻璃' })
+  await expect(button(page, '外观').locator('.i-ph-circle-half')).toHaveCSS('mask-image', /url\(/)
+  await button(page, '外观').click()
+  await expect(material).toBeInViewport({ ratio: 1 })
+  for (const feature of [
+    { name: 'prefers-reduced-transparency', value: 'reduce' },
+    { name: 'prefers-contrast', value: 'more' },
+    { name: 'forced-colors', value: 'active' },
+  ]) {
+    await client.send('Emulation.setEmulatedMedia', { features: [feature] })
+    await expect(material).toBeDisabled()
+    await expect(material).not.toBeChecked()
+    await expect(page.locator('.popover')).toHaveCSS('backdrop-filter', 'none')
+    await client.send('Emulation.setEmulatedMedia', { features: [] })
+    await expect(material).toBeEnabled()
+    await expect(material).toBeChecked()
+  }
+})
+
 test('exports real physical pixels and separates print, preview, trim and vector guides', async ({ page }) => {
   await open(page)
   const clean = await output(page, '印刷稿 PNG')
@@ -219,7 +277,15 @@ test('mobile tabs, a real pinch, rotation and resizing keep the editor usable', 
       await page.setViewportSize({ width, height })
       await expect(button(page, '57×52mm 心形吧唧')).toBeInViewport({ ratio: 0.95 })
       await expect(button(page, '导出')).toBeInViewport()
+      await expect(button(page, '外观')).toBeInViewport({ ratio: 1 })
+      await expect(page.locator('.view-tools')).toBeInViewport({ ratio: 1 })
+      expect(await page.locator('.library').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
+      await button(page, '图片').tap()
+      const artwork = (await page.locator('.artwork-row').boundingBox())!
+      const scale = (await page.locator('.slider-row').first().boundingBox())!
+      expect(artwork.y + artwork.height).toBeLessThanOrEqual(scale.y)
+      await button(page, '模板').tap()
     }
     await button(page, '本子印刷').tap()
     await button(page, '16开 内页单页').tap()

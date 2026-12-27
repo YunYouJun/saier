@@ -80,9 +80,13 @@ watch(() => ws.spec.id, () => { open.value = ws.spec.category })
             <svg :viewBox="`0 0 ${item.w} ${item.h}`" aria-hidden="true" :class="{ small: item.spec.id === 'badge_58_circle' }">
               <clipPath :id="`tile-${item.spec.id}`"><path :d="item.path" /></clipPath>
               <g :clip-path="`url(#tile-${item.spec.id})`">
-                <rect :width="item.w" :height="item.h" fill="white" />
+                <rect v-if="item.spec.category !== 'acrylic'" :width="item.w" :height="item.h" fill="white" />
                 <image v-bind="ws.thumbnail(item.spec, item.w, item.h)" />
               </g>
+              <ellipse
+                v-if="item.spec.standee_slot_mm" :cx="item.w / 2" :cy="item.h * 0.94" :rx="item.w * 0.34" :ry="item.h * 0.033"
+                fill="#c2d6e780" stroke="#a0bed1" :stroke-width="item.h / 120"
+              />
             </svg>
             <span class="desktop-only">{{ item.title }}</span>
             <span class="mobile-only">{{ item.short }}</span>

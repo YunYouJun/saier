@@ -4,68 +4,58 @@
   min-height: 0;
   min-width: 0;
   position: relative;
-  --room-top: clamp(42px, 5dvh, 60px);
-  --room-bottom: clamp(80px, 10.5dvh, 106px);
+  --room-top: clamp(65px, 8.4dvh, 83px);
+  --room-bottom: clamp(78px, 9dvh, 94px);
 }
 .stage::before {
   content: '';
   position: absolute;
   inset: 0;
-  background: radial-gradient(var(--saier-color-dot) 0.85px, transparent 1px) center / 18px 18px;
-  mask-image: linear-gradient(transparent, black 11%, black 87%, transparent);
+  background: radial-gradient(var(--saier-color-dot) 0.85px, transparent 1px) center / 23px 23px;
+
   pointer-events: none;
 }
 .stage-surface {
   position: absolute;
   inset: 0;
   overflow: hidden;
-  border-radius: var(--saier-radius-panel);
 }
-/* Desktop splits the view switch and undo group. Mobile shares a single floating bar. */
 .stage-tools {
-  display: contents;
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  position: absolute;
+  inset: clamp(12px, 2dvh, 22px) clamp(12px, 1.4vw, 24px) auto;
+  z-index: var(--saier-z-canvas-overlay);
+  pointer-events: none;
+}
+.stage-tools > * {
+  pointer-events: auto;
+  border-radius: 13px;
+  padding: 3px;
 }
 .modes {
   display: flex;
-  position: absolute;
-  left: 50%;
-  top: calc(-1 * var(--topbar) / 2 - var(--gutter));
-  translate: -50% -50%;
   white-space: nowrap;
-  border-radius: 12px;
-  padding: 3px;
-  background: var(--saier-color-track);
-  box-shadow: inset 0 1px 2px rgb(var(--saier-color-shade) / 8%);
-  z-index: var(--saier-z-panels);
+  order: -1;
+  margin-right: auto;
 }
-
 .modes button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  color: var(--saier-color-text-muted);
-  padding-inline: clamp(12px, 1.45vw, 26px);
-  min-height: clamp(32px, 3.8dvh, 38px);
-  font-size: clamp(14px, 1vw, 16px);
+  gap: 6px;
+  padding-inline: 12px;
+  min-height: 34px;
+  font-size: 13px;
   font-weight: 550;
+  color: var(--saier-color-text-muted);
 }
-
-.modes button[aria-pressed='true'] {
-  background: var(--saier-color-field);
+.modes button[aria-pressed='true'],
+.focus-toggle[aria-pressed='true'] {
+  background-color: var(--saier-color-active);
   color: var(--saier-color-selected-text);
-  box-shadow:
-    0 1px 4px rgb(var(--saier-color-shade) / 16%),
-    0 0 0 1px var(--saier-color-border);
-}
-@media (min-width: 961px) and (max-width: 1120px) {
-  .modes button {
-    padding-inline: 10px;
-    gap: 5px;
-  }
-  .appearance .desktop-only {
-    display: none;
-  }
+  font-weight: 650;
 }
 .modes [class*='i-ph-'],
 .file-actions [class*='i-ph-'] {
@@ -77,23 +67,69 @@
 }
 .history {
   display: flex;
-  align-items: center;
-  gap: 3px;
-  padding: 3px;
-  border-radius: 13px;
-  position: absolute;
-  top: 0;
-  left: var(--gutter);
-  z-index: var(--saier-z-canvas-overlay);
 }
-
 .history button {
-  min-width: 36px;
-  min-height: 32px;
+  min-width: 34px;
+  min-height: 34px;
 }
 .history button:disabled {
   opacity: 0.58;
   color: var(--saier-color-text-muted);
+}
+.focus-toggle {
+  min-width: 42px;
+  min-height: 42px;
+  padding-inline: 12px;
+  font-size: 13px;
+}
+@container (max-width: 638px) {
+  .modes .mode-detail,
+  .focus-toggle span:last-child {
+    display: none;
+  }
+  .focus-toggle {
+    padding-inline: 0;
+  }
+  .modes button {
+    padding-inline: 9px;
+  }
+}
+@container (max-width: 484px) {
+  .stage-tools {
+    inset: 10px 9px auto;
+    gap: 5px;
+  }
+  .modes {
+    flex: 1;
+    order: 0;
+    margin: 0;
+  }
+  .modes button {
+    flex: 1;
+    padding-inline: 2px;
+  }
+}
+@container (max-width: 430px) {
+  .modes:not(.market-modes) button [class*='i-ph-'] {
+    display: none;
+  }
+}
+@container (max-width: 382px) {
+  .modes button [class*='i-ph-'] {
+    display: none;
+  }
+}
+@container (max-width: 344px) {
+  .stage-tools {
+    inset-inline: 5px;
+    gap: 4px;
+  }
+  .stage-tools > * {
+    padding-inline: 2px;
+  }
+  .stage-tools button:not(.switch) {
+    min-width: 34px;
+  }
 }
 .viewport {
   position: absolute;
@@ -128,7 +164,7 @@
 }
 .view-tools {
   padding: 4px 16px 4px 5px;
-  border-radius: 99px;
+  border-radius: 14px;
 }
 .controls {
   display: flex;
@@ -167,16 +203,15 @@
   background: var(--saier-color-workspace);
 }
 @media (min-width: 961px) {
-  .stage[data-view='mockup']::before {
-    display: none;
-  }
+  /* Frame the 3D camera like a portrait photo even on a wide desk. */
   .stage-surface:has(.mockup) {
-    inset-inline: var(--gutter);
-    border: 1px solid var(--saier-color-border);
-  }
-  .stage[data-view='mockup'] .history {
-    top: var(--gutter);
-    left: calc(2 * var(--gutter));
+    inset: var(--gutter) 0;
+    width: min(100% - 2 * var(--gutter), max(560px, 84cqh));
+    margin-inline: auto;
+    border-radius: var(--saier-radius-panel);
+    box-shadow:
+      0 0 0 1px var(--saier-color-border),
+      var(--saier-shadow-panel);
   }
 }
 .mockup {
@@ -248,49 +283,6 @@
     --room-top: 66px;
     --room-bottom: 76px;
   }
-  .stage-tools {
-    display: flex;
-    align-items: center;
-    position: absolute;
-    z-index: var(--saier-z-panels);
-    top: 12px;
-    left: 50%;
-    translate: -50% 0;
-    width: min(420px, 100% - 20px);
-    padding: 4px;
-    border-radius: 15px;
-  }
-  .history {
-    display: contents;
-  }
-  .history button {
-    min-height: 34px;
-    min-width: 44px;
-  }
-  .modes {
-    position: static;
-    translate: none;
-    padding: 0;
-    flex: 1;
-    align-items: center;
-    background: none;
-    box-shadow: none;
-  }
-  .modes::before {
-    content: '';
-    height: 18px;
-    width: 1px;
-    margin-inline: 4px 10px;
-    background: var(--saier-color-border-control);
-  }
-  .modes button {
-    flex: 1;
-    min-height: 34px;
-    padding: 0 4px;
-    gap: 6px;
-    font-size: 14px;
-    border-radius: 10px;
-  }
   .viewport {
     left: 3%;
     right: 3%;
@@ -314,9 +306,6 @@
   .mockup-actions select {
     padding: 0 8px;
     height: 32px;
-  }
-  .stage-surface {
-    border-radius: 0;
   }
 }
 
@@ -355,23 +344,6 @@
   }
   .dimensions [aria-hidden] {
     display: inline;
-  }
-  .modes button {
-    font-size: 13px;
-    gap: 4px;
-  }
-}
-@container (max-width: 426px) {
-  .modes button [class*='i-ph-'] {
-    display: none;
-  }
-}
-@container (max-width: 315px) {
-  .modes .mode-detail {
-    display: none;
-  }
-  .modes button {
-    padding-inline: 0;
   }
 }
 @container (max-width: 305px) {

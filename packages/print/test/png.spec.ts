@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer'
 import { crc32 } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
-import { setPrintPngDpi } from '../src'
+import { createPrintPngTextChunk, setPrintPngDpi } from '../src'
 
 describe('physical resolution metadata', () => {
   const data = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
@@ -26,4 +26,14 @@ describe('physical resolution metadata', () => {
     expect(() => setPrintPngDpi(data.subarray(0, 41), 300)).toThrow()
     expect(() => setPrintPngDpi(data, Number.NaN)).toThrow(RangeError)
   })
+})
+
+it('encodes an independent text chunk with a valid checksum for artwork credits', () => {
+  const text = Buffer.from(createPrintPngTextChunk('Description', 'Original artwork'))
+  expect(text.readUInt32BE(0)).toBe(text.length - 12)
+  expect(text.subarray(4, -4).toString('ascii')).toBe('tEXtDescription\0Original artwork')
+  expect(text.readUInt32BE(text.length - 4)).toBe(crc32(text.subarray(4, -4)))
+  expect(() => createPrintPngTextChunk('', 'test')).toThrow(RangeError)
+  expect(() => createPrintPngTextChunk('Credit', 'A\0B')).toThrow(RangeError)
+  expect(() => createPrintPngTextChunk('Credit', '小云')).toThrow(RangeError)
 })

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { printTemplateTotalWidthMm } from '@saier/print'
-import { computed, reactive, shallowRef, useId } from 'vue'
+import { computed, shallowRef, toRefs, useId } from 'vue'
 import { references } from '../references'
 import { useWorkshop } from '../workshop'
 import ComparisonPair from './ComparisonPair.vue'
@@ -14,11 +14,7 @@ const views = [
   { label: '斜视', angle: 60, icon: 'i-ph-cylinder' },
   { label: '侧面', angle: 90, icon: 'i-ph-rows' },
 ]
-const thicknesses = reactive<Record<string, number>>({})
-// Illustrative material only. Never use spine width, punch or slot dimensions as thickness.
-const defaults = { badge: 3, acrylic: 3, paper: 0.4, book: 0.15 }
-const thickness = computed(() => thicknesses[ws.spec.id] ?? defaults[ws.spec.category])
-const example = computed(() => thicknesses[ws.spec.id] == null)
+const { thickness, exampleThickness: example } = toRefs(ws)
 const width = computed(() => printTemplateTotalWidthMm({ ...ws.spec, bleed_mm: 0 }))
 const height = computed(() => ws.spec.trim_height_mm)
 const sizeLabel = computed(() => {
@@ -46,7 +42,7 @@ function updateThickness(event: Event): void {
   const el = event.target as HTMLInputElement
   const next = el.valueAsNumber
   if (Number.isFinite(next)) {
-    thicknesses[ws.spec.id] = Number(Math.min(100, Math.max(0.01, next)).toFixed(3))
+    thickness.value = next
     if (!angle.value)
       angle.value = 60
   }
@@ -98,7 +94,7 @@ function updateThickness(event: Event): void {
       </button>
     </div>
     <small :id="id" class="comparison-note">
-      {{ angle ? `${angle}° · ${example ? '可按实物厚度修改' : '自定厚度，仅用于对比'}` : '上下拖动看厚度 · 等比例示意 · 不会导出' }}
+      {{ angle ? `${angle}° · ${example ? '可按实物厚度修改' : '自定厚度，与实物预览共用'}` : '上下拖动看厚度 · 等比例示意 · 不会导出' }}
     </small>
   </section>
 </template>
@@ -109,7 +105,7 @@ function updateThickness(event: Event): void {
   inset: var(--room-top) 0 clamp(12px, 2.2dvh, 26px);
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr) auto auto auto;
+  grid-template-rows: auto minmax(0, 1fr) auto auto auto;
   justify-items: center;
   gap: clamp(9px, 1.9cqh, 18px);
   padding-inline: 10px;
@@ -121,11 +117,6 @@ function updateThickness(event: Event): void {
   gap: 12px;
   align-items: center;
   font-size: 13px;
-}
-.comparison-controls {
-  position: absolute;
-  top: calc(-1 * var(--room-top));
-  right: var(--gutter);
 }
 .view-picker {
   gap: 2px;
@@ -215,12 +206,6 @@ function updateThickness(event: Event): void {
   color: inherit;
 }
 @media (max-width: 960px) {
-  .size-comparison {
-    grid-template-rows: auto minmax(0, 1fr) auto auto auto;
-  }
-  .comparison-controls {
-    position: static;
-  }
   .thickness input {
     font-size: 16px;
   }
@@ -311,9 +296,6 @@ function updateThickness(event: Event): void {
   }
   .comparison-summary {
     margin-top: 5px;
-  }
-  .comparison-controls {
-    position: static;
   }
   .reference-picker button {
     min-height: 39px;

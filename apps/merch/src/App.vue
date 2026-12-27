@@ -9,16 +9,24 @@ import Artboard from './components/Artboard.vue'
 import ArtworkPanel from './components/ArtworkPanel.vue'
 import GuidePanel from './components/GuidePanel.vue'
 import PreflightDialog from './components/PreflightDialog.vue'
+import ShowcasePanel from './components/ShowcasePanel.vue'
+import ShowcaseView from './components/ShowcaseView.vue'
 import SizeComparison from './components/SizeComparison.vue'
 import SpecPanel from './components/SpecPanel.vue'
 import TemplateLibrary from './components/TemplateLibrary.vue'
 import { downloadDesign, formats, sheetSizeWarning } from './output'
 import { inspectDesign } from './preflight'
+import { provideShowcase } from './showcase/settings'
 import { useAppearance } from './useAppearance'
 import { provideWorkshop } from './workshop'
 
 const MockupView = defineAsyncComponent(() => import('./components/MockupView.vue'))
 const ws = provideWorkshop()
+const studio = provideShowcase(ws)
+const showcase = useTemplateRef('showcase')
+const focusButton = useTemplateRef('focusButton')
+const boothButton = useTemplateRef('boothButton')
+const sampleButton = useTemplateRef('sampleButton')
 const { theme, dark, acrylic, disabledReason } = useAppearance()
 const fileInput = useTemplateRef('fileInput')
 const appearanceArea = useTemplateRef('appearanceArea')
@@ -34,19 +42,59 @@ const review = shallowRef<'print' | 'svg' | null>(null)
 const report = computed(() => inspectDesign(ws.design))
 const dragging = ref(false)
 const mockupReady = ref(false)
-// A temporary comparison keeps the previous camera or canvas position intact.
-const comparing = ref(false)
-const view = computed<'flat' | 'mockup' | 'compare'>({
-  get: () => comparing.value ? 'compare' : ws.mode,
+// Temporary physical views leave the previous zoom and 3D camera mounted.
+type View = 'flat' | 'mockup' | 'compare' | 'sample'
+type Tray = 'closed' | 'templates' | 'finish' | 'light' | 'poster'
+const overlay = shallowRef<'compare' | 'sample' | null>(null)
+const market = ref(false)
+const focused = ref(false)
+const tray = shallowRef<Tray>('closed')
+const view = computed<View>({
+  get: () => overlay.value ?? ws.mode,
   set: (next) => {
-    comparing.value = next === 'compare'
-    if (next !== 'compare')
+    market.value = false
+    if (next === 'compare' || next === 'sample') {
+      overlay.value = next
+    }
+    else {
+      overlay.value = null
       ws.mode = next
+    }
   },
 })
+const showing = computed(() => market.value || view.value === 'sample')
+const panel = computed(() => showing.value ? tray.value : ws.panel)
+const scene = computed(() => market.value ? 'market' : dark.value ? 'night' : 'day')
+const showcaseTabs: { id: Exclude<Tray, 'closed'>, label: string, icon: string }[] = [
+  { id: 'templates', label: '模板', icon: 'i-ph-stack' },
+  { id: 'finish', label: '工艺', icon: 'i-ph-sparkle' },
+  { id: 'light', label: '灯光', icon: 'i-ph-sun' },
+  { id: 'poster', label: '版式', icon: 'i-ph-layout' },
+]
+
+function chooseDesk(choice: 'light' | 'dark'): void {
+  market.value = false
+  theme.value = choice
+}
+
+function edit(): void {
+  focused.value = false
+  view.value = 'flat'
+}
+
+function toggleFocus(): void {
+  focused.value = !focused.value
+  focusButton.value?.focus()
+}
+
+function savePoster(): void {
+  menu.value = null
+  void showcase.value?.save()
+}
+
 const availableFormats = computed<OutputKind[]>(() => {
   const flat: OutputKind[] = ['print', 'trim', 'proof', 'svg']
-  return view.value === 'mockup' && mockupReady.value ? ['mockup', ...flat] : flat
+  return !market.value && view.value === 'mockup' && mockupReady.value ? ['mockup', ...flat] : flat
 })
 const tabs: { id: MobilePanel, label: string, icon: string }[] = [
   { id: 'templates', label: '模板', icon: 'i-ph-stack' },
@@ -55,7 +103,10 @@ const tabs: { id: MobilePanel, label: string, icon: string }[] = [
   { id: 'guides', label: '参考线', icon: 'i-ph-crosshair' },
 ]
 
-watch(() => ws.panel, () => inspector.value?.scrollTo(0, 0), { flush: 'post' })
+watch([market, showing], () => {
+  tray.value = 'closed'
+})
+watch([panel, market], () => inspector.value?.scrollTo(0, 0), { flush: 'post' })
 
 function openPicker(): void {
   fileInput.value?.click()
@@ -78,6 +129,8 @@ function drop(e: DragEvent): void {
 }
 
 function paste(e: ClipboardEvent): void {
+  if (e.target instanceof HTMLInputElement && e.target.type === 'text')
+    return
   if (!help.value?.open)
     load(e.clipboardData?.files[0])
 }
@@ -103,7 +156,7 @@ function requestExport(kind: OutputKind, inspect = false): void {
 async function dismissReview(row?: CheckRow): Promise<void> {
   review.value = null
   if (row) {
-    view.value = 'flat'
+    edit()
     ws.panel = row.panel
   }
   await nextTick()
@@ -150,12 +203,31 @@ function shortcuts(e: KeyboardEvent): void {
     closeMenu()
     return
   }
-  if (e.key === 'Escape' && comparing.value && !(e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement)) {
-    comparing.value = false
-    comparisonButton.value?.focus()
+  if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement || e.isComposing)
+    return
+  if (e.key === 'Escape') {
+    if (focused.value) {
+      toggleFocus()
+    }
+    else if (showing.value && tray.value !== 'closed') {
+      tray.value = 'closed'
+    }
+    else if (market.value) {
+      market.value = false
+      boothButton.value?.focus()
+    }
+    else if (overlay.value) {
+      const trigger = overlay.value === 'compare' ? comparisonButton : sampleButton
+      overlay.value = null
+      trigger.value?.focus()
+    }
     return
   }
-  if (!(e.metaKey || e.ctrlKey) || e.target instanceof HTMLInputElement)
+  if (e.key.toLowerCase() === 'f' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.repeat) {
+    toggleFocus()
+    return
+  }
+  if (!(e.metaKey || e.ctrlKey))
     return
   switch (e.key.toLowerCase()) {
     case 'z':
@@ -189,7 +261,7 @@ onUnmounted(() => {
 
 <template>
   <div
-    class="workshop" :data-panel="ws.panel" :data-theme="dark ? 'dark' : 'light'" :data-acrylic="acrylic"
+    class="workshop" :class="{ focused, showing }" :data-scene="scene" :data-panel="panel" :data-theme="dark ? 'dark' : 'light'" :data-acrylic="acrylic"
     @dragover.prevent="dragging = !review" @dragleave.self="dragging = false" @drop.prevent="drop"
   >
     <header class="topbar">
@@ -197,6 +269,17 @@ onUnmounted(() => {
         <img :src="logo" width="36" height="36" alt="">
         制品工坊 <span>Saier</span>
       </h1>
+      <nav class="scene-tabs" aria-label="工作场景">
+        <button :aria-pressed="scene === 'day'" @click="chooseDesk('light')">
+          <span class="i-ph-sun" />雾白工作台
+        </button>
+        <button :aria-pressed="scene === 'night'" @click="chooseDesk('dark')">
+          <span class="i-ph-moon" />夜间灯箱
+        </button>
+        <button ref="boothButton" :aria-pressed="market" @click="market = true">
+          <span class="i-ph-storefront" />同人摊位
+        </button>
+      </nav>
       <div class="file-actions">
         <div ref="appearanceArea" class="appearance-area">
           <button
@@ -216,7 +299,7 @@ onUnmounted(() => {
         </button>
         <div ref="exportArea" class="export-area">
           <button
-            ref="exportButton" class="button primary" :disabled="!ws.artwork || ws.busy || ws.exporting"
+            ref="exportButton" class="button" :class="{ primary: !market }" :disabled="!ws.artwork || ws.busy || ws.exporting"
             :aria-expanded="menu === 'export'" @click="menu = menu === 'export' ? null : 'export'"
           >
             <span class="i-ph-download-simple" />{{ ws.exporting ? '导出中' : '导出' }}<span class="i-ph-caret-down" />
@@ -233,6 +316,10 @@ onUnmounted(() => {
               </span>
               <span class="i-ph-caret-right" />
             </button>
+            <button v-if="market" class="format" :disabled="studio.loadingMask" @click="savePoster">
+              <span class="i-ph-storefront" />
+              <span><strong>展示图 PNG</strong><small>当前摊位构图 · {{ studio.size.join(' × ') }} px</small></span>
+            </button>
             <button v-for="kind in availableFormats" :key="kind" class="format" @click="requestExport(kind)">
               <span :class="formats[kind].icon" />
               <span><strong>{{ formats[kind].label }}</strong><small>{{ formats[kind].hint }}</small></span>
@@ -246,8 +333,8 @@ onUnmounted(() => {
       </div>
     </header>
     <TemplateLibrary @help="help?.showModal()" />
-    <main class="stage" :data-view="view">
-      <div class="stage-tools acrylic">
+    <main class="stage" :data-view="market ? 'market' : view">
+      <div class="stage-tools">
         <div class="history acrylic">
           <button class="icon-button" title="撤销" aria-label="撤销" :disabled="!ws.canUndo" @click="ws.travel(false)">
             <span class="i-ph-arrow-bend-up-left" />
@@ -256,37 +343,68 @@ onUnmounted(() => {
             <span class="i-ph-arrow-bend-up-right" />
           </button>
         </div>
-        <div class="modes" role="group" aria-label="预览方式">
+        <div v-if="market" class="modes market-modes acrylic" role="group" aria-label="摊位场景">
+          <button :aria-pressed="studio.poster.scene === 'card'" @click="studio.poster.scene = 'card'">
+            <span class="i-ph-cards" />背卡陈列
+          </button>
+          <button :aria-pressed="studio.poster.scene === 'bag'" @click="studio.poster.scene = 'bag'">
+            <span class="i-ph-handbag" />帆布包
+          </button>
+        </div>
+        <div v-else class="modes acrylic" role="group" aria-label="预览方式">
           <button aria-label="平面设计" :aria-pressed="view === 'flat'" @click="view = 'flat'">
             <span class="i-ph-image" /><span>平面<span class="mode-detail">设计</span></span>
+          </button>
+          <button ref="sampleButton" aria-label="实物预览" :aria-pressed="view === 'sample'" @click="view = 'sample'">
+            <span class="i-ph-sparkle" /><span>实物<span class="mode-detail">预览</span></span>
           </button>
           <button aria-label="3D 样机" :aria-pressed="view === 'mockup'" @click="view = 'mockup'">
             <span class="i-ph-cube" /><span>3D<span class="mode-detail"> 样机</span></span>
           </button>
-          <button ref="comparisonButton" aria-label="尺寸对比" :aria-pressed="comparing" @click="view = 'compare'">
+          <button ref="comparisonButton" aria-label="尺寸对比" :aria-pressed="view === 'compare'" @click="view = 'compare'">
             <span class="i-ph-ruler" /><span><span class="mode-detail">尺寸</span>对比</span>
           </button>
         </div>
+        <button
+          ref="focusButton" class="icon-button focus-toggle acrylic" :aria-pressed="focused"
+          :aria-label="focused ? '退出专注' : '专注'" title="专注视图 (F)" aria-keyshortcuts="F" @click="toggleFocus"
+        >
+          <span :class="focused ? 'i-ph-corners-in' : 'i-ph-frame-corners'" />
+          <span>{{ focused ? '退出' : '专注' }}</span>
+        </button>
       </div>
-      <div v-show="!comparing" class="stage-surface">
+      <div v-show="!market && !overlay" class="stage-surface">
         <Artboard v-if="ws.mode === 'flat'" />
         <MockupView v-else ref="mockup" :dark="dark" @ready="mockupReady = $event" />
       </div>
-      <SizeComparison v-show="comparing" />
+      <SizeComparison v-show="!market && view === 'compare'" />
+      <ShowcaseView v-if="showing" ref="showcase" :market="market" :dark="dark" />
       <div v-if="ws.notice || ws.busy" class="notice acrylic" role="alert">
         {{ ws.busy ? '正在载入图片…' : ws.notice }}
         <button v-if="!ws.busy" class="icon-button" aria-label="关闭提示" @click="ws.notice = ''"><span class="i-ph-x" /></button>
       </div>
     </main>
-    <nav class="panel-tabs mobile-only" aria-label="编辑面板">
+    <nav v-if="showing" class="panel-tabs mobile-only showcase-tabs" aria-label="展示面板">
+      <button
+        v-for="tab in showcaseTabs.slice(0, market ? 4 : 3)" :key="tab.id" :aria-pressed="tray === tab.id"
+        :aria-expanded="tray === tab.id" @click="tray = tray === tab.id ? 'closed' : tab.id"
+      >
+        <span :class="tab.icon" />{{ tab.label }}
+      </button>
+      <button v-if="!market" @click="edit"><span class="i-ph-pencil-simple" />编辑</button>
+    </nav>
+    <nav v-else class="panel-tabs mobile-only" aria-label="编辑面板">
       <button v-for="tab in tabs" :key="tab.id" :aria-pressed="ws.panel === tab.id" @click="ws.panel = tab.id">
         <span :class="tab.icon" />{{ tab.label }}
       </button>
     </nav>
     <aside ref="inspector" class="inspector" aria-label="制品参数">
-      <SpecPanel />
-      <ArtworkPanel @import="openPicker" />
-      <GuidePanel />
+      <ShowcasePanel v-if="showing" :market="market" :report="report" @inspect="requestExport('print', true)" @edit="edit" />
+      <template v-else>
+        <SpecPanel />
+        <ArtworkPanel @import="openPicker" />
+        <GuidePanel />
+      </template>
     </aside>
     <div v-if="dragging" class="drop-target" @dragleave="dragging = false">松开以导入图片</div>
     <PreflightDialog
@@ -303,10 +421,14 @@ onUnmounted(() => {
         <p>支持 PNG、JPG 和 WebP，也可拖放或粘贴。图片只在本机处理。导入会开启新的撤销记录，离开前请导出作品。</p>
         <h3>调整构图</h3>
         <p>单指或鼠标拖动图片，双指缩放图片。选中画布后用方向键微调，按住 Shift 每次移动 10 像素。滚轮和底部倍率只改变视图，按住 Shift 拖动可平移画布。</p>
+        <h3>实物预览与同人摊位</h3>
+        <p>雾白工作台和夜间灯箱共用同一份稿件。在「实物」里左右拖动查看反光，按 F 专注预览。手机上点下方的工艺、灯光或版式可展开设置，再点一次收起。</p>
+        <p>进入「同人摊位」选择背卡或帆布包。选择 6 cm 挂件可查看扣环上包效果。标题和署名均可留空。点击「导出展示图」即可保存完整 PNG。</p>
+        <p>在「工艺」中选烫印色，默认沿轮廓描边。导入与原图同宽高比的透明 PNG 可指定局部烫印位置。工艺和光影仅为示意，不会生成生产用的烫印版。</p>
         <h3>检查印刷范围</h3>
         <p>让背景铺满红色出血线，沿青色裁切线预览成品，重要内容放在绿色安全线内。透明图片可生成亚克力刀模参考。样机只供预览，工艺与尺寸请和制作方确认。</p>
         <h3>对比实物大小</h3>
-        <p>切换到「尺寸对比」，用一元硬币或银行卡对照去掉出血后的制品。上下拖动查看厚度，或选「侧面」对比边缘。厚度默认为示例值，可改成实测值，不含别针等配件。两者按相同比例缩放，不能直接在屏幕上量取实物尺寸。参照物和厚度不会导出。按 Esc 返回之前的视图。</p>
+        <p>切换到「尺寸对比」，用一元硬币或银行卡对照去掉出血后的制品。上下拖动查看厚度，或选「侧面」对比边缘。厚度默认为示例值，可改成实测值，不含别针等配件。两者按相同比例缩放，不能直接在屏幕上量取实物尺寸。厚度也用于实物预览和摊位展示，不会写入印刷稿。按 Esc 返回之前的视图。</p>
         <h3>选择导出格式</h3>
         <p>导出菜单会检查原图有效分辨率、出血、安全边距与刀线。点击「印前检查」可查看完整参考线。点击检查项返回编辑，或确认风险后继续导出。透明轮廓由采样估算，请自行核对文字、人脸和工厂要求。</p>
         <p>印刷稿保留出血和完整矩形画面，成品图去除出血。校对图保留当前参考线和遮罩。SVG 只含参考线，样机图可在 3D 模式中导出。</p>
@@ -315,7 +437,7 @@ onUnmounted(() => {
           <a href="https://github.com/YunYouJun/yun" target="_blank" rel="noopener noreferrer">小云</a>
           由云游君委托 Ai_Floverse 绘制，按
           <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/deed.zh" target="_blank" rel="noopener noreferrer">CC BY-NC-SA 4.0</a>
-          许可使用。商用制品请换用已获授权的图片。
+          许可使用。示例展示图会在 PNG 文件信息中保留插画来源，自己的图片不会附加示例信息。商用制品请换用已获授权的图片。
         </p>
       </div>
     </dialog>

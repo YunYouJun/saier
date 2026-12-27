@@ -4,6 +4,7 @@
 @import './controls.css';
 @import './panels.css';
 @import './stage.css';
+@import './scenes.css';
 
 :root {
   --saier-radius-control: 9px;
@@ -15,7 +16,7 @@
   --pad: clamp(16px, 1.4vw, 24px);
   --section-gap: clamp(8px, 4.7dvh - 26px, 24px);
   --gap: clamp(6px, 2.5dvh - 11.5px, 16px);
-  --topbar: clamp(56px, 6.7dvh, 68px);
+  --topbar: clamp(58px, 7.8dvh, 72px);
   --gutter: clamp(10px, 1vw, 16px);
   --title: clamp(16px, 1.2vw, 18px);
   font: 400 var(--saier-font-size-control) / 1.45 var(--saier-font-ui);
@@ -64,12 +65,10 @@ svg {
   grid-template:
     'header header header' var(--topbar)
     'library stage inspector' minmax(0, 1fr)
-    / clamp(226px, 20.2vw, 320px) minmax(0, 1fr) clamp(274px, 24vw, 366px);
-  row-gap: var(--gutter);
+    / clamp(224px, 17.8vw, 286px) minmax(0, 1fr) clamp(286px, 22.6vw, 352px);
   height: 100vh;
   height: 100dvh;
-  padding: calc(env(safe-area-inset-top) + var(--gutter)) calc(env(safe-area-inset-right) + var(--gutter))
-    calc(env(safe-area-inset-bottom) + var(--gutter)) calc(env(safe-area-inset-left) + var(--gutter));
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
   color: var(--saier-color-text);
   background: var(--saier-color-workspace);
   overflow: hidden;
@@ -81,8 +80,9 @@ svg {
   grid-area: header;
   justify-content: space-between;
   align-items: center;
-  padding-inline: 16px 12px;
-  border-radius: var(--saier-radius-panel);
+  padding-inline: var(--pad);
+  border-bottom: 1px solid var(--saier-color-border);
+  z-index: var(--saier-z-panels);
 }
 
 .topbar h1 {
@@ -276,16 +276,14 @@ dialog::backdrop {
     row-gap: 0;
     padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
     grid-template:
-      'header' calc(var(--topbar) + var(--gutter))
+      'header' var(--bar-space)
       'stage' minmax(0, 1fr)
       'tabs' 46px
       'tools' calc(clamp(185px, 25dvh, 262px) + env(safe-area-inset-bottom))
       / minmax(0, 1fr);
   }
   .topbar {
-    margin: var(--gutter) var(--gutter) 0;
     padding-inline: 10px 8px;
-    border-radius: 15px;
   }
   .topbar h1 {
     font-size: 17px;
@@ -319,8 +317,7 @@ dialog::backdrop {
     grid-template-columns: repeat(4, 1fr);
     background: var(--saier-color-panel);
     padding: 4px 8px;
-    border-radius: var(--saier-radius-panel) var(--saier-radius-panel) 0 0;
-    box-shadow: 0 -2px 12px rgb(var(--saier-color-shade) / 6%);
+    border-top: 1px solid var(--saier-color-border);
   }
   .panel-tabs button {
     display: flex;
@@ -366,13 +363,10 @@ dialog::backdrop {
   .workshop {
     padding-bottom: env(safe-area-inset-bottom);
     grid-template:
-      'header header' calc(var(--topbar) + 2 * var(--gutter))
+      'header header' var(--bar-space)
       'stage tabs' 42px
       'stage tools' minmax(0, 1fr)
       / minmax(0, 1fr) clamp(280px, 40vw, 320px);
-  }
-  .topbar {
-    margin-bottom: var(--gutter);
   }
   .panel-tabs {
     padding-inline: 4px;

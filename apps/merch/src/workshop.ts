@@ -49,6 +49,16 @@ function createWorkshop() {
   const busy = ref(false)
   const exporting = ref(false)
   const samples = shallowRef<{ avatar: Artwork, chibi: Artwork, portrait: Artwork }>()
+  // A material estimate is shared by both physical views, separate from print history.
+  const thicknesses = reactive<Record<string, number>>({})
+  const defaults = { badge: 3, acrylic: 3, paper: 0.4, book: 0.15 }
+  const thickness = computed({
+    get: () => thicknesses[design.value.spec.id] ?? defaults[design.value.spec.category],
+    set: (value: number) => {
+      if (Number.isFinite(value))
+        thicknesses[design.value.spec.id] = Number(Math.min(100, Math.max(0.01, value)).toFixed(3))
+    },
+  })
   const past = shallowRef<Design[]>([])
   const future = shallowRef<Design[]>([])
   let start: Design | undefined
@@ -225,6 +235,9 @@ function createWorkshop() {
     design,
     artwork: computed(() => design.value.artwork),
     spec: computed(() => design.value.spec),
+    demo: computed(() => Boolean(samples.value)),
+    thickness,
+    exampleThickness: computed(() => thicknesses[design.value.spec.id] == null),
     pixels,
     mode,
     panel,
@@ -246,7 +259,7 @@ function createWorkshop() {
   })
 }
 
-type Workshop = ReturnType<typeof createWorkshop>
+export type Workshop = ReturnType<typeof createWorkshop>
 const key: InjectionKey<Workshop> = Symbol('merch')
 
 /** Provide one independent workspace per mounted editor. */

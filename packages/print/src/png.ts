@@ -1,3 +1,32 @@
+function writeChecksum(chunk: Uint8Array): void {
+  let crc = 0xFFFFFFFF
+  for (const byte of chunk.subarray(4, -4)) {
+    crc ^= byte
+    for (let i = 0; i < 8; i++)
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xEDB88320 : 0)
+  }
+  new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength).setUint32(chunk.length - 4, (crc ^ 0xFFFFFFFF) >>> 0)
+}
+
+/** Encode one ASCII tEXt field for insertion after IHDR, without decoding or copying the image. */
+export function createPrintPngTextChunk(keyword: string, value: string): Uint8Array<ArrayBuffer> {
+  if (!keyword.length || keyword.length > 79 || keyword.trim() !== keyword || keyword.includes('  '))
+    throw new RangeError('Invalid PNG keyword')
+  const payload = `${keyword}\0${value}`
+  const chunk = new Uint8Array(payload.length + 12)
+  const view = new DataView(chunk.buffer)
+  view.setUint32(0, payload.length)
+  view.setUint32(4, 0x74455874) // tEXt
+  for (let i = 0; i < payload.length; i++) {
+    const code = payload.charCodeAt(i)
+    if (i !== keyword.length && (code < 32 || code > 126))
+      throw new RangeError('Expected printable ASCII in PNG text field')
+    chunk[i + 8] = code
+  }
+  writeChecksum(chunk)
+  return chunk
+}
+
 /**
  * Set the physical pixel size of an encoded PNG without touching the image data.
  * The pHYs chunk stores pixels per metre with a CRC-32 over its type and payload.
@@ -17,13 +46,7 @@ export function setPrintPngDpi(png: Uint8Array, dpi: number): Uint8Array<ArrayBu
   view.setUint32(8, ppm)
   view.setUint32(12, ppm)
   chunk[16] = 1
-  let crc = 0xFFFFFFFF
-  for (const byte of chunk.subarray(4, 17)) {
-    crc ^= byte
-    for (let i = 0; i < 8; i++)
-      crc = (crc >>> 1) ^ (crc & 1 ? 0xEDB88320 : 0)
-  }
-  view.setUint32(17, (crc ^ 0xFFFFFFFF) >>> 0)
+  writeChecksum(chunk)
 
   const input = new DataView(png.buffer, png.byteOffset, png.byteLength)
   let offset = 8

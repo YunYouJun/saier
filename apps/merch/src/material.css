@@ -1,23 +1,23 @@
 /* Keep the desk and property panels opaque. Only floating tools sample the backdrop. */
 .workshop {
   color-scheme: light;
-  --saier-color-panel: #f6f8fb;
+  --saier-color-panel: #f8fafc;
   --saier-color-field: #fff;
-  --saier-color-text: #192334;
-  --saier-color-text-muted: #515f73;
+  --saier-color-text: #192e44;
+  --saier-color-text-muted: #52697e;
   --saier-color-border: rgb(47 66 98 / 13%);
   --saier-color-border-control: rgb(47 66 98 / 21%);
   --saier-color-surface: #e8ecf2;
   --saier-color-track: rgb(47 66 98 / 9%);
   --saier-color-hover: rgb(55 83 121 / 9%);
-  --saier-color-accent: var(--ylf-editor-accent);
-  --saier-color-selected-text: #144ebd;
+  --saier-color-accent: #126fa9;
+  --saier-color-selected-text: #086ca9;
   --saier-color-positive: #117351;
   --saier-color-caution: #97500b;
   --saier-color-on-accent: #fff;
-  --saier-color-active: #e1edff;
-  --saier-color-workspace: #e3e8ee;
-  --saier-color-dot: rgb(48 72 108 / 20%);
+  --saier-color-active: #e0f1ff;
+  --saier-color-workspace: #e1ebf1;
+  --saier-color-dot: rgb(48 72 108 / 12%);
   --saier-color-scrim: rgb(12 20 36 / 42%);
   --saier-color-knob: white;
   --saier-color-rim: rgb(255 255 255 / 92%);
@@ -36,8 +36,8 @@
 
 .workshop[data-theme='dark'] {
   color-scheme: dark;
-  --saier-color-panel: #242932;
-  --saier-color-field: #323944;
+  --saier-color-panel: #1b222e;
+  --saier-color-field: #252f40;
   --saier-color-text: #f1f4fa;
   --saier-color-text-muted: #bac5d7;
   --saier-color-border: rgb(222 232 255 / 12%);
@@ -50,8 +50,8 @@
   --saier-color-positive: #73dcb1;
   --saier-color-caution: #ffbf73;
   --saier-color-active: #263f63;
-  --saier-color-workspace: #171b22;
-  --saier-color-dot: rgb(194 212 242 / 19%);
+  --saier-color-workspace: #101722;
+  --saier-color-dot: rgb(194 212 242 / 11%);
   --saier-color-on-accent: #112543;
   --saier-color-scrim: rgb(4 7 13 / 60%);
   --saier-color-rim: rgb(240 245 255 / 18%);
@@ -63,28 +63,16 @@
   --saier-color-prism: #483779;
 }
 
-.topbar::before,
 .acrylic {
   background: var(--saier-color-panel);
   border: 1px solid var(--saier-color-border-control);
   box-shadow: var(--saier-shadow-float);
 }
 
-/* A separate backing keeps the toolbar from becoming a backdrop root for its menus. */
-.topbar::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  pointer-events: none;
-  box-shadow: var(--saier-shadow-panel);
-}
-.topbar h1,
-.file-actions {
-  position: relative;
+.topbar {
+  background: var(--saier-color-panel);
 }
 
-[data-acrylic='true'] .topbar::before,
 [data-acrylic='true'] .acrylic {
   --saier-color-text-muted: var(--saier-color-glass-muted);
   border-color: var(--saier-color-rim);
@@ -105,14 +93,6 @@
     var(--saier-shadow-float);
 }
 
-[data-acrylic='true'] .topbar {
-  background:
-    radial-gradient(ellipse 32% 190% at 19% 0%, var(--saier-color-glint), transparent),
-    radial-gradient(ellipse 38% 230% at 82% 110%, var(--saier-color-prism), transparent);
-}
-[data-acrylic='true'] .topbar::before {
-  background-color: color-mix(in srgb, var(--saier-color-glass) 72%, transparent);
-}
 /* Keep text legible even when a graphics backend composites the tint without blur. */
 [data-acrylic='true'] :is(.popover, .notice, dialog) {
   background-color: color-mix(in srgb, var(--saier-color-glass) 50%, var(--saier-color-panel));

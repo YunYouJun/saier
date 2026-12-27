@@ -578,3 +578,204 @@ test('WebGL2 unavailable leaves all flat formats available', async ({ page }) =>
   await button(page, '返回平面设计').click()
   await expect(page.locator('.viewport canvas')).toBeVisible()
 })
+
+async function posterDownload(page: Page, width: number, height: number): Promise<Buffer> {
+  const pending = page.waitForEvent('download')
+  await button(page, '导出展示图').click()
+  const file = await pending
+  expect(file.suggestedFilename()).toMatch(/^(badge|acrylic|book|paper)_.+-(bag|card)-(portrait|square)\.png$/)
+  const png = await readFile(await file.path())
+  expect(png.toString('ascii', 1, 4)).toBe('PNG')
+  expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([width, height])
+  expect(png.length).toBeGreaterThan(100_000)
+  return png
+}
+
+test('showcase lighting, material and bag settings preserve the working design and its exports', async ({ page }) => {
+  test.slow()
+  await open(page)
+  await button(page, '亚克力').click()
+  await button(page, '6cm 亚克力挂件').click()
+  await button(page, '放大画布').click()
+  const print = await output(page, '印刷稿 PNG')
+  const svg = await output(page, '模板线稿 SVG')
+  await button(page, '雾白工作台').click()
+  await button(page, '实物预览').click()
+  const scene = page.locator('.showcase-frame canvas')
+  await expect(scene).toBeVisible()
+  await button(page, '夜间灯箱').click()
+  await expect(page.locator('.workshop')).toHaveAttribute('data-theme', 'dark')
+  await button(page, '幻彩').click()
+  await button(page, '玫瑰金').click()
+  await button(page, '5 mm').click()
+  await scene.press('ArrowRight')
+  await expect(scene).toHaveAttribute('aria-valuenow', '-10')
+  await page.getByRole('switch', { name: '金属扣环' }).click()
+  await page.keyboard.press('f')
+  await expect(page.locator('.inspector')).toBeHidden()
+  await page.keyboard.press('Escape')
+  await expect(page.locator('.inspector')).toBeVisible()
+  await button(page, '同人摊位').click()
+  const signature = page.getByLabel('展示图署名')
+  await expect(signature).toBeEditable()
+  await expect(signature).toHaveValue('')
+  await expect(signature).toHaveAttribute('placeholder', '如 XX 社团（选填）')
+  const card = await posterDownload(page, 1536, 2048)
+  expect(card.includes('Xiao Yun illustration by Ai_Floverse')).toBe(true)
+  expect(card.includes('CC BY-NC-SA 4.0')).toBe(true)
+  await signature.fill('晴空社')
+  await signature.press('Tab')
+  const signed = await posterDownload(page, 1536, 2048)
+  expect(signed.equals(card)).toBe(false)
+  await button(page, '帆布包').click()
+  await expect(page.getByRole('switch', { name: '金属扣环' })).toBeHidden()
+  const bag = await posterDownload(page, 1536, 2048)
+  expect(bag.equals(card)).toBe(false)
+  expect(await sample(page, bag)).toMatchObject({ corner: 255, center: 255 })
+  await button(page, '方图 1:1').click()
+  await posterDownload(page, 1800, 1800)
+  await page.keyboard.press('Escape')
+  await expect(button(page, '实物预览')).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.getByRole('switch', { name: '金属扣环' })).not.toBeChecked()
+  await button(page, '尺寸对比').click()
+  await expect(page.getByLabel('制品厚度', { exact: true })).toHaveValue('5')
+  await button(page, '平面设计').click()
+  await expect(page.locator('.zoom-value')).toHaveText('125%')
+  expect((await output(page, '印刷稿 PNG')).equals(print)).toBe(true)
+  expect((await output(page, '模板线稿 SVG')).equals(svg)).toBe(true)
+  await button(page, '撤销').click()
+  await expect(page.locator('.dimensions')).toContainText('965 × 965 px')
+})
+
+test('showcase uses the current artwork, transforms a local foil mask and clears private data on import', async ({ page }) => {
+  await open(page)
+  const art = await page.evaluate(() => {
+    const canvas = document.createElement('canvas')
+    canvas.width = canvas.height = 240
+    const g = canvas.getContext('2d')!
+    g.fillStyle = '#002255'
+    g.fillRect(0, 0, 240, 240)
+    const full = canvas.toDataURL()
+    g.clearRect(0, 0, 240, 240)
+    g.fillRect(58, 100, 36, 40)
+    const mask = canvas.toDataURL()
+    canvas.width = 160
+    return { full, mask, wrong: canvas.toDataURL() }
+  })
+  const file = (data: string) => ({ name: 'private-unpublished.png', mimeType: 'image/png', buffer: Buffer.from(data.split(',')[1]!, 'base64') })
+  const upload = page.getByLabel('选择本地图片')
+  await button(page, '同人摊位').click()
+  await upload.setInputFiles(file(art.full))
+  const title = page.getByLabel('展示图标题')
+  const author = page.getByLabel('展示图署名')
+  await expect(title).toHaveValue('')
+  await expect(author).toHaveValue('')
+  await title.fill('午后的星')
+  await author.fill('测试社团')
+  await button(page, '烫金').click()
+  const layer = page.getByLabel('选择烫印图层')
+  await layer.setInputFiles(file(art.wrong))
+  await expect(page.getByRole('alert')).toContainText('宽高比')
+  await layer.setInputFiles(file(art.full))
+  await expect(page.getByRole('alert')).toContainText('透明')
+  await layer.setInputFiles(file(art.mask))
+  await expect(button(page, '移除图层')).toBeVisible()
+  const goldPosition = () => page.locator('.showcase-frame canvas').evaluate((el) => {
+    const canvas = el as HTMLCanvasElement
+    const g = canvas.getContext('2d')!
+    const { width, height } = canvas
+    const { data } = g.getImageData(0, 0, width, height)
+    let sum = 0
+    let count = 0
+    for (let y = Math.floor(height * 0.4); y < height * 0.56; y += 3) {
+      for (let x = Math.floor(width * 0.32); x < width * 0.68; x += 3) {
+        const i = (y * width + x) * 4
+        if (data[i]! - data[i + 2]! > 70) {
+          sum += x / width
+          count++
+        }
+      }
+    }
+    return count > 8 ? sum / count : 0
+  })
+  await expect.poll(goldPosition).toBeGreaterThan(0.32)
+  expect(await goldPosition()).toBeLessThan(0.48)
+  await button(page, '返回平面设计').click()
+  const angle = page.getByLabel('旋转', { exact: true })
+  await angle.fill('180')
+  await angle.press('Enter')
+  await button(page, '同人摊位').click()
+  await expect.poll(goldPosition).toBeGreaterThan(0.52)
+  await expect(title).toHaveValue('午后的星')
+  await expect(author).toHaveValue('测试社团')
+  const custom = await posterDownload(page, 1536, 2048)
+  expect(custom.includes('Ai_Floverse')).toBe(false)
+  expect(custom.includes('private-unpublished')).toBe(false)
+  await upload.setInputFiles(file(art.mask))
+  await expect(title).toHaveValue('')
+  await expect(author).toHaveValue('')
+  await expect(button(page, '移除图层')).toHaveCount(0)
+})
+
+test('showcase on a touch screen keeps export, controls and the full poster in view', async ({ browser, baseURL }) => {
+  const page = await browser.newPage({ baseURL, isMobile: true, hasTouch: true, deviceScaleFactor: 2, viewport: { width: 390, height: 844 } })
+  try {
+    await open(page)
+    await button(page, '同人摊位').tap()
+    await button(page, '帆布包').tap()
+    await button(page, '换成挂件').tap()
+    await button(page, '工艺').tap()
+    await button(page, '磨砂').tap()
+    await button(page, '烫银').tap()
+    const canvas = page.locator('.showcase-frame canvas')
+    const rect = (await canvas.boundingBox())!
+    const client = await page.context().newCDPSession(page)
+    const y = rect.y + rect.height / 2
+    const x = rect.x + rect.width / 2
+    await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
+    await client.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: x + 60, y }] })
+    await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    await expect(canvas).toHaveAttribute('aria-valuenow', '8')
+    await button(page, '版式').tap()
+    await button(page, '方图 1:1').tap()
+    const save = button(page, '导出展示图')
+    for (const [width, height] of [[320, 568], [568, 320], [844, 390], [390, 844], [768, 1024]]) {
+      await page.setViewportSize({ width, height })
+      await expect(save).toBeInViewport({ ratio: 1 })
+      await expect(canvas).toBeInViewport({ ratio: 0.99 })
+      await expect(button(page, '方图 1:1')).toBeInViewport()
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
+      const a = (await canvas.boundingBox())!
+      const b = (await save.boundingBox())!
+      expect(a.y + a.height <= b.y || a.x + a.width <= b.x).toBe(true)
+    }
+    await button(page, '版式').tap()
+    const pending = page.waitForEvent('download')
+    await save.tap()
+    const png = await readFile(await (await pending).path())
+    expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([1800, 1800])
+    await button(page, '雾白工作台').tap()
+    await expect(button(page, '平面设计')).toHaveAttribute('aria-pressed', 'true')
+    await expect(button(page, '6cm 亚克力挂件')).toHaveAttribute('aria-pressed', 'true')
+  }
+  finally {
+    await page.close()
+  }
+})
+
+test('the booth keeps print review accessible and returns to the flagged editor control', async ({ page }) => {
+  await open(page)
+  await button(page, '同人摊位').click()
+  await button(page, '专注').click()
+  await button(page, '导出').click()
+  const options = page.locator('.export-popover')
+  await expect(options.getByText('展示图 PNG')).toBeVisible()
+  await options.getByText('印刷稿 PNG').click()
+  const dialog = page.getByRole('dialog', { name: /印前检查/ })
+  await expect(dialog.locator('.check-row')).toHaveCount(4)
+  await dialog.locator('.check-row').first().click()
+  await expect(button(page, '平面设计')).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.locator('.inspector')).toBeVisible()
+  await expect(page.locator('.inspector :focus')).toHaveCount(1)
+  await expect(button(page, '撤销')).toBeDisabled()
+})

@@ -7,9 +7,7 @@
   scrollbar-width: thin;
   background: var(--saier-color-panel);
   padding-inline: var(--pad);
-  border: 1px solid var(--saier-color-rim);
-  border-radius: var(--saier-radius-panel);
-  box-shadow: var(--saier-shadow-panel);
+  border-inline: 1px solid var(--saier-color-border);
 }
 
 .library {
@@ -89,8 +87,7 @@
   font-size: clamp(12px, 0.95vw, 15px);
   font-weight: 500;
   line-height: 1.25;
-  background: linear-gradient(145deg, var(--saier-color-reflection), transparent), var(--saier-color-surface);
-  box-shadow: inset 0 0 0 1px rgb(var(--saier-color-shade) / 4%);
+  background: color-mix(in srgb, var(--saier-color-surface) 63%, transparent);
 }
 
 .tile:enabled:hover {
@@ -106,9 +103,8 @@
   scale: 0.91;
 }
 button.tile[aria-pressed='true'] {
-  border-color: var(--saier-color-accent);
+  border-color: color-mix(in srgb, var(--saier-color-accent) 50%, transparent);
   background: var(--saier-color-active);
-  box-shadow: inset 0 0 0 1px var(--saier-color-accent);
   color: var(--saier-color-selected-text);
   font-weight: 600;
 }

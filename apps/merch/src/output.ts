@@ -39,22 +39,28 @@ async function sheetPng(design: Design, kind: 'print' | 'trim' | 'proof'): Promi
 
 /** Browser download adapter. Only render pixels once the user selects an output. */
 export async function downloadDesign(design: Design, kind: OutputKind, capture: () => string | null): Promise<void> {
-  const link = document.createElement('a')
   const stem = design.artwork?.name.replace(/\.[^.]+$/, '') || 'saier'
-  link.download = `${stem}-${design.spec.id}-${kind}.${kind === 'svg' ? 'svg' : 'png'}`
+  const name = `${stem}-${design.spec.id}-${kind}.${kind === 'svg' ? 'svg' : 'png'}`
   if (kind === 'mockup') {
     const data = capture()
     if (!data)
       throw new Error('样机尚未准备好，请稍后重试。')
-    link.href = data
+    download(name, data)
   }
   else {
     const blob = kind === 'svg'
       ? new Blob([guideSvg(design)], { type: 'image/svg+xml' })
       : await sheetPng(design, kind)
-    const url = URL.createObjectURL(blob)
-    link.href = url
-    setTimeout(() => URL.revokeObjectURL(url), 30000)
+    download(name, blob)
   }
+}
+
+/** Save a local asset and give the browser time to start reading its object URL. */
+export function download(name: string, data: string | Blob): void {
+  const link = document.createElement('a')
+  link.download = name
+  link.href = typeof data === 'string' ? data : URL.createObjectURL(data)
+  if (typeof data !== 'string')
+    setTimeout(() => URL.revokeObjectURL(link.href), 30000)
   link.click()
 }

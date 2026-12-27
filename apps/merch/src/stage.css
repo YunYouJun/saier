@@ -45,7 +45,7 @@
   justify-content: center;
   gap: 8px;
   color: var(--saier-color-text-muted);
-  padding-inline: clamp(18px, 1.8vw, 30px);
+  padding-inline: clamp(12px, 1.45vw, 26px);
   min-height: clamp(32px, 3.8dvh, 38px);
   font-size: clamp(14px, 1vw, 16px);
   font-weight: 550;
@@ -57,6 +57,15 @@
   box-shadow:
     0 1px 4px rgb(var(--saier-color-shade) / 16%),
     0 0 0 1px var(--saier-color-border);
+}
+@media (min-width: 961px) and (max-width: 1120px) {
+  .modes button {
+    padding-inline: 10px;
+    gap: 5px;
+  }
+  .appearance .desktop-only {
+    display: none;
+  }
 }
 .modes [class*='i-ph-'],
 .file-actions [class*='i-ph-'] {
@@ -158,14 +167,14 @@
   background: var(--saier-color-workspace);
 }
 @media (min-width: 961px) {
-  .stage:has(.mockup)::before {
+  .stage[data-view='mockup']::before {
     display: none;
   }
   .stage-surface:has(.mockup) {
     inset-inline: var(--gutter);
     border: 1px solid var(--saier-color-border);
   }
-  .stage:has(.mockup) .history {
+  .stage[data-view='mockup'] .history {
     top: var(--gutter);
     left: calc(2 * var(--gutter));
   }
@@ -247,7 +256,7 @@
     top: 12px;
     left: 50%;
     translate: -50% 0;
-    width: min(350px, 100% - 24px);
+    width: min(420px, 100% - 20px);
     padding: 4px;
     border-radius: 15px;
   }
@@ -352,10 +361,20 @@
     gap: 4px;
   }
 }
-@container (max-width: 305px) {
-  .modes button span {
+@container (max-width: 426px) {
+  .modes button [class*='i-ph-'] {
     display: none;
   }
+}
+@container (max-width: 315px) {
+  .modes .mode-detail {
+    display: none;
+  }
+  .modes button {
+    padding-inline: 0;
+  }
+}
+@container (max-width: 305px) {
   .mockup-actions button,
   .mockup-actions label,
   .mockup-actions select {

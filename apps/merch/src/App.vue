@@ -7,6 +7,7 @@ import AppearancePanel from './components/AppearancePanel.vue'
 import Artboard from './components/Artboard.vue'
 import ArtworkPanel from './components/ArtworkPanel.vue'
 import GuidePanel from './components/GuidePanel.vue'
+import SizeComparison from './components/SizeComparison.vue'
 import SpecPanel from './components/SpecPanel.vue'
 import TemplateLibrary from './components/TemplateLibrary.vue'
 import { downloadDesign, formats } from './output'
@@ -19,6 +20,7 @@ const { theme, dark, acrylic, disabledReason } = useAppearance()
 const fileInput = useTemplateRef('fileInput')
 const appearanceArea = useTemplateRef('appearanceArea')
 const appearanceButton = useTemplateRef('appearanceButton')
+const comparisonButton = useTemplateRef('comparisonButton')
 const exportArea = useTemplateRef('exportArea')
 const exportButton = useTemplateRef('exportButton')
 const help = useTemplateRef('help')
@@ -27,9 +29,19 @@ const inspector = useTemplateRef('inspector')
 const menu = shallowRef<'appearance' | 'export' | null>(null)
 const dragging = ref(false)
 const mockupReady = ref(false)
+// A temporary comparison keeps the previous camera or canvas position intact.
+const comparing = ref(false)
+const view = computed<'flat' | 'mockup' | 'compare'>({
+  get: () => comparing.value ? 'compare' : ws.mode,
+  set: (next) => {
+    comparing.value = next === 'compare'
+    if (next !== 'compare')
+      ws.mode = next
+  },
+})
 const availableFormats = computed<OutputKind[]>(() => {
   const flat: OutputKind[] = ['print', 'trim', 'proof', 'svg']
-  return ws.mode === 'mockup' && mockupReady.value ? ['mockup', ...flat] : flat
+  return view.value === 'mockup' && mockupReady.value ? ['mockup', ...flat] : flat
 })
 const tabs: { id: MobilePanel, label: string, icon: string }[] = [
   { id: 'templates', label: '模板', icon: 'i-ph-stack' },
@@ -99,6 +111,11 @@ function shortcuts(e: KeyboardEvent): void {
     return
   if (e.key === 'Escape' && menu.value) {
     closeMenu()
+    return
+  }
+  if (e.key === 'Escape' && comparing.value && !(e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement)) {
+    comparing.value = false
+    comparisonButton.value?.focus()
     return
   }
   if (!(e.metaKey || e.ctrlKey) || e.target instanceof HTMLInputElement)
@@ -181,7 +198,7 @@ onUnmounted(() => {
       </div>
     </header>
     <TemplateLibrary @help="help?.showModal()" />
-    <main class="stage">
+    <main class="stage" :data-view="view">
       <div class="stage-tools acrylic">
         <div class="history acrylic">
           <button class="icon-button" title="撤销" aria-label="撤销" :disabled="!ws.canUndo" @click="ws.travel(false)">
@@ -192,18 +209,22 @@ onUnmounted(() => {
           </button>
         </div>
         <div class="modes" role="group" aria-label="预览方式">
-          <button :aria-pressed="ws.mode === 'flat'" @click="ws.mode = 'flat'">
-            <span class="i-ph-image" />平面设计
+          <button aria-label="平面设计" :aria-pressed="view === 'flat'" @click="view = 'flat'">
+            <span class="i-ph-image" /><span>平面<span class="mode-detail">设计</span></span>
           </button>
-          <button :aria-pressed="ws.mode === 'mockup'" @click="ws.mode = 'mockup'">
-            <span class="i-ph-cube" />3D 样机
+          <button aria-label="3D 样机" :aria-pressed="view === 'mockup'" @click="view = 'mockup'">
+            <span class="i-ph-cube" /><span>3D<span class="mode-detail"> 样机</span></span>
+          </button>
+          <button ref="comparisonButton" aria-label="尺寸对比" :aria-pressed="comparing" @click="view = 'compare'">
+            <span class="i-ph-ruler" /><span><span class="mode-detail">尺寸</span>对比</span>
           </button>
         </div>
       </div>
-      <div class="stage-surface">
+      <div v-show="!comparing" class="stage-surface">
         <Artboard v-if="ws.mode === 'flat'" />
         <MockupView v-else ref="mockup" :dark="dark" @ready="mockupReady = $event" />
       </div>
+      <SizeComparison v-show="comparing" />
       <div v-if="ws.notice || ws.busy" class="notice acrylic" role="alert">
         {{ ws.busy ? '正在载入图片…' : ws.notice }}
         <button v-if="!ws.busy" class="icon-button" aria-label="关闭提示" @click="ws.notice = ''"><span class="i-ph-x" /></button>
@@ -232,6 +253,8 @@ onUnmounted(() => {
         <p>单指或鼠标拖动图片，双指缩放图片。选中画布后用方向键微调，按住 Shift 每次移动 10 像素。滚轮和底部倍率只改变视图，按住 Shift 拖动可平移画布。</p>
         <h3>检查印刷范围</h3>
         <p>让背景铺满红色出血线，沿青色裁切线预览成品，重要内容放在绿色安全线内。透明图片可生成亚克力刀模参考。样机只供预览，工艺与尺寸请和制作方确认。</p>
+        <h3>对比实物大小</h3>
+        <p>切换到「尺寸对比」，用一元硬币或银行卡对照去掉出血后的制品。两者按相同比例缩放，屏幕显示大小取决于设备。参照物仅供预览，不会导出。按 Esc 返回之前的视图。</p>
         <h3>选择导出格式</h3>
         <p>印刷稿保留出血和完整矩形画面，成品图去除出血。校对图保留当前参考线和遮罩。SVG 只含参考线，样机图可在 3D 模式中导出。</p>
         <h3>示例插画</h3>

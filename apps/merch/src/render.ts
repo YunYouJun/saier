@@ -22,7 +22,7 @@ export const guides = {
 } satisfies Record<PrintGuideRole | 'contour', { label: string, color: string, dash: number[] }>
 
 export type OutputKind = 'print' | 'proof' | 'trim' | 'svg' | 'mockup'
-type SheetKind = 'preview' | 'texture' | Exclude<OutputKind, 'svg' | 'mockup'>
+type SheetKind = 'preview' | 'texture' | 'comparison' | Exclude<OutputKind, 'svg' | 'mockup'>
 
 function context(canvas: HTMLCanvasElement): CanvasRenderingContext2D {
   const ctx = canvas.getContext('2d')
@@ -66,7 +66,7 @@ export function guideSvg(design: Design): string {
 
 /** Pixel dimensions without cropping the bleed in the print or proof file. */
 export function outputSize(design: Design, kind: SheetKind): [number, number] {
-  if (kind === 'trim' || kind === 'texture')
+  if (kind === 'trim' || kind === 'texture' || kind === 'comparison')
     return printTemplatePixelSize({ ...design.spec, bleed_mm: 0 })
   return printTemplatePixelSize(design.spec)
 }
@@ -98,10 +98,22 @@ export function renderSheet(
   const die = kind === 'print' || kind === 'texture' ? null : contour(design, size)
   if (kind === 'preview')
     ctx.clip(new Path2D(bleed))
-  if (kind === 'trim') {
-    ctx.clip(new Path2D(die || trim))
-    for (const line of lines.filter(g => g.role === 'punch'))
+  if (kind === 'trim' || kind === 'comparison') {
+    const outline = new Path2D(die || trim)
+    ctx.clip(outline)
+    for (const line of lines.filter(g => g.role === 'punch')) {
       ctx.clip(new Path2D(`M0 0H${w}V${h}H0Z ${line.d}`), 'evenodd')
+      if (kind === 'comparison')
+        outline.addPath(new Path2D(line.d))
+    }
+    if (kind === 'comparison' && spec.transparent_background) {
+      // Show the clear material around the artwork, including the rim of the hole.
+      ctx.fillStyle = 'rgba(221, 236, 255, 0.46)'
+      ctx.fillRect(0, 0, w, h)
+      ctx.lineWidth = 3 * dpr * outW / canvas.width
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)'
+      ctx.stroke(outline)
+    }
   }
   if (!spec.transparent_background) {
     ctx.fillStyle = '#fff'

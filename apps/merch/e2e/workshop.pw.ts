@@ -116,6 +116,62 @@ test('system accessibility settings temporarily override acrylic on mobile', asy
   }
 })
 
+// Read the rendered boxes, including fractional CSS pixels and responsive resizing.
+async function checkScale(page: Page, width: number, height: number, refWidth: number, refHeight: number): Promise<void> {
+  const art = page.locator('.comparison-pair canvas')
+  const reference = page.locator('.reference-object')
+  await expect(art).toBeInViewport({ ratio: 0.99 })
+  await expect(reference).toBeInViewport({ ratio: 0.99 })
+  await expect.poll(async () => {
+    const [a, b] = await Promise.all([art.boundingBox(), reference.boundingBox()])
+    if (!a?.width || !b?.width || a.x + a.width >= b.x)
+      return Infinity
+    const scale = a.width / width
+    return Math.max(
+      Math.abs(a.height - height * scale),
+      Math.abs(b.width - refWidth * scale),
+      Math.abs(b.height - refHeight * scale),
+      Math.abs(a.y + a.height - b.y - b.height),
+    )
+  }).toBeLessThan(0.25)
+}
+
+test('size comparison uses physical trim dimensions and stays out of artwork and history', async ({ page }) => {
+  await open(page)
+  const png = await output(page, '印刷稿 PNG')
+  const trim = await output(page, '成品图 PNG')
+  await button(page, '放大画布').click()
+  const compare = button(page, '尺寸对比')
+  await compare.click()
+  await expect(button(page, '2019 版一元')).toHaveAccessibleDescription('Ø 22.25 mm')
+  await expect(page.locator('.comparison-summary')).toContainText('直径 58 mm')
+  await expect(page.locator('.comparison-summary')).toContainText('2.61 倍')
+  await checkScale(page, 58, 58, 22.25, 22.25)
+  await button(page, '1999 版一元').click()
+  await checkScale(page, 58, 58, 25, 25)
+  await button(page, '银行卡').click()
+  await checkScale(page, 58, 58, 85.6, 53.98)
+  expect((await output(page, '印刷稿 PNG')).equals(png)).toBe(true)
+  expect((await output(page, '成品图 PNG')).equals(trim)).toBe(true)
+  await expect(button(page, '撤销')).toBeDisabled()
+  await page.keyboard.press('Escape')
+  await expect(compare).toBeFocused()
+  await expect(page.locator('.zoom-value')).toHaveText('125%')
+
+  await compare.click()
+  await button(page, '本子印刷').click()
+  await button(page, 'B5 封面展开（含书脊）').click()
+  const spine = page.getByLabel('书脊宽度')
+  await spine.fill('8')
+  await spine.press('Enter')
+  await page.getByLabel('分辨率').selectOption('1200')
+  await expect(page.locator('.comparison-summary')).toContainText('展开 372 × 257 mm')
+  await checkScale(page, 372, 257, 85.6, 53.98)
+  await button(page, '撤销').click()
+  await button(page, '撤销').click()
+  await checkScale(page, 369, 257, 85.6, 53.98)
+})
+
 test('exports real physical pixels and separates print, preview, trim and vector guides', async ({ page }) => {
   await open(page)
   const clean = await output(page, '印刷稿 PNG')
@@ -273,6 +329,14 @@ test('mobile tabs, a real pinch, rotation and resizing keep the editor usable', 
     await button(page, '安全线').tap()
     await expect(button(page, '安全线')).toHaveAttribute('aria-pressed', 'false')
     await button(page, '模板').tap()
+    await button(page, '尺寸对比').tap()
+    await checkScale(page, 58, 58, 22.25, 22.25)
+    await button(page, '57×52mm 心形吧唧').tap()
+    await checkScale(page, 57, 52, 22.25, 22.25)
+    await button(page, '银行卡').tap()
+    await page.setViewportSize({ width: 320, height: 568 })
+    await checkScale(page, 57, 52, 85.6, 53.98)
+    await button(page, '平面设计').tap()
     for (const [width, height] of [[844, 390], [320, 568], [568, 320], [768, 1024]]) {
       await page.setViewportSize({ width, height })
       await expect(button(page, '57×52mm 心形吧唧')).toBeInViewport({ ratio: 0.95 })
@@ -304,6 +368,10 @@ test('3D renders the artwork on badges, paper and acrylic and downloads the curr
   await button(page, '3D 样机').click()
   await expect(page.locator('canvas.mockup')).toBeVisible({ timeout: 60_000 })
   await button(page, '正面').click()
+  await button(page, '尺寸对比').click()
+  await checkScale(page, 58, 58, 22.25, 22.25)
+  await page.keyboard.press('Escape')
+  await expect(button(page, '正面')).toHaveAttribute('aria-pressed', 'true')
   await checkMockupArtwork(page)
   await button(page, '纸品票根').click()
   await button(page, '明信片 (100×148mm)').click()

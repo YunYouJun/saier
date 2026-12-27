@@ -12,6 +12,7 @@
   "dependencies": {
     "@saier/print": "workspace:*",
     "@saier/print-web": "workspace:*",
+    "mediabunny": "^1.66.8",
     "vue": "catalog:"
   },
   "devDependencies": {

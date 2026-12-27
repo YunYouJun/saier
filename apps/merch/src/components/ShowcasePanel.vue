@@ -2,10 +2,11 @@
 import type { Inspection } from '../preflight'
 import { printTemplateTotalWidthMm } from '@saier/print'
 import { computed, useTemplateRef } from 'vue'
+import { seconds, videoSizes } from '../motion/model'
 import { finishes, foils, palettes, useShowcase } from '../showcase/settings'
 import { useWorkshop } from '../workshop'
 
-defineProps<{ market: boolean, report: Inspection }>()
+defineProps<{ market: boolean, motion: boolean, report: Inspection }>()
 defineEmits<{ inspect: [], edit: [] }>()
 const ws = useWorkshop()
 const studio = useShowcase()
@@ -38,8 +39,17 @@ function pickMask(): void {
         <span class="i-ph-arrow-counter-clockwise" />
       </button>
     </section>
-    <section v-if="market" class="properties poster-options">
-      <div class="setting-row">
+    <section v-if="market || motion" class="properties poster-options">
+      <div v-if="motion" class="setting-row">
+        <h3>动态展示</h3>
+        <small>{{ videoSizes[studio.videoShape].join(' × ') }} · {{ seconds }} 秒</small>
+      </div>
+      <div v-if="motion" class="segments video-shapes" role="group" aria-label="视频画幅">
+        <button :aria-pressed="studio.videoShape === 'portrait'" @click="studio.videoShape = 'portrait'">竖版 3:4</button>
+        <button :aria-pressed="studio.videoShape === 'square'" @click="studio.videoShape = 'square'">方图 1:1</button>
+        <button :aria-pressed="studio.videoShape === 'story'" @click="studio.videoShape = 'story'">全屏 9:16</button>
+      </div>
+      <div v-else class="setting-row">
         <h3>展示图</h3>
         <div class="segments" role="group" aria-label="画幅">
           <button :aria-pressed="poster.shape === 'portrait'" @click="poster.shape = 'portrait'">竖版 3:4</button>
@@ -47,8 +57,8 @@ function pickMask(): void {
         </div>
       </div>
       <div class="setting-row">
-        <span>{{ poster.scene === 'bag' ? '帆布包' : '背卡' }}配色</span>
-        <div class="swatches" role="group" aria-label="展示图配色">
+        <span>{{ motion ? '场景' : poster.scene === 'bag' ? '帆布包' : '背卡' }}配色</span>
+        <div class="swatches" role="group" :aria-label="motion ? '视频配色' : '展示图配色'">
           <button
             v-for="color in palettes" :key="color.id" :aria-label="color.title"
             :title="color.title" :aria-pressed="poster.palette === color.id"
@@ -56,19 +66,27 @@ function pickMask(): void {
           ><span /></button>
         </div>
       </div>
+      <div v-if="motion" class="setting-row">
+        <span>制品轮廓</span>
+        <div class="segments" role="group" aria-label="制品轮廓">
+          <button :aria-pressed="studio.cutout" @click="studio.cutout = true">随形</button>
+          <button :aria-pressed="!studio.cutout" @click="studio.cutout = false">按模板</button>
+        </div>
+      </div>
       <label class="setting-row">
         标题
         <span class="number-box">
-          <input v-model="poster.title" maxlength="18" type="text" placeholder="作品名称（可留空）" aria-label="展示图标题">
+          <input v-model="poster.title" maxlength="18" type="text" placeholder="作品名称（可留空）" :aria-label="motion ? '视频标题' : '展示图标题'">
         </span>
       </label>
       <label class="setting-row">
         署名
         <span class="number-box">
-          <input v-model="poster.author" maxlength="24" type="text" placeholder="如 XX 社团（选填）" aria-label="展示图署名">
+          <input v-model="poster.author" maxlength="24" type="text" placeholder="如 XX 社团（选填）" :aria-label="motion ? '视频署名' : '展示图署名'">
         </span>
       </label>
-      <small>留空不显示署名，填写后按原文展示。</small>
+      <small v-if="motion">随形适合透明插画。标题和署名与同人摊位共用，均可留空。</small>
+      <small v-else>留空不显示署名，填写后按原文展示。</small>
     </section>
     <section class="properties material-options">
       <div class="setting-row">
@@ -132,7 +150,7 @@ function pickMask(): void {
           投影 <span class="switch" aria-hidden="true" />
         </button>
         <button
-          v-if="ws.spec.punch_hole_mm && !(market && poster.scene === 'bag')" role="switch"
+          v-if="!motion && ws.spec.punch_hole_mm && !(market && poster.scene === 'bag')" role="switch"
           class="setting-row" :aria-checked="styling.ring" @click="styling.ring = !styling.ring"
         >
           金属扣环 <span class="switch" aria-hidden="true" />
@@ -283,6 +301,9 @@ output {
 .segments > span {
   padding-inline: 4px;
   font-size: 12px;
+}
+.video-shapes button {
+  flex: 1;
 }
 .segments [aria-pressed='true'] {
   background: var(--saier-color-field);

@@ -70,14 +70,14 @@ function outline(path: Path2D, points: Point[], smooth: boolean): void {
 }
 
 /** Cache a bounded, guide-free face and the actual cut loop. The longest trimmed side is 60 drawing units. */
-export function prepareProduct(design: Design, layer?: HTMLImageElement | null): Product {
+export function prepareProduct(design: Design, layer?: HTMLImageElement | null, maxSide = 2048): Product {
   const { spec } = design
   const width = printTemplateTotalWidthMm(spec)
   const height = printTemplateTotalHeightMm(spec)
   const unit = 60 / (Math.max(width, height) - spec.bleed_mm * 2)
   const w = width * unit
   const h = height * unit
-  const scale = 2048 / Math.max(w, h)
+  const scale = maxSide / Math.max(w, h)
   const face = document.createElement('canvas')
   renderSheet(face, design, 'print', [w * scale, h * scale])
 
@@ -115,6 +115,14 @@ export function prepareProduct(design: Design, layer?: HTMLImageElement | null):
     bounds: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)],
     hole: spec.punch_hole_mm ? [w / 2, (spec.bleed_mm + spec.punch_hole_mm.offset_top_mm) * unit] : undefined,
   }
+}
+
+/** Release native bitmap storage immediately when changing artwork or leaving a view. */
+export function releaseProduct(product?: Product): void {
+  if (product)
+    product.face.width = product.face.height = 1
+  if (product?.mask)
+    product.mask.width = product.mask.height = 1
 }
 
 function hasRing(product: Product, style: Styling, light: Lighting): boolean {

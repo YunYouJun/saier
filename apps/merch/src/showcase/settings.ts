@@ -1,4 +1,5 @@
 import type { InjectionKey } from 'vue'
+import type { VideoShape } from '../motion/model'
 import type { Workshop } from '../workshop'
 import { computed, inject, provide, reactive, ref, shallowRef, watch } from 'vue'
 import { readFoilMask } from './mask'
@@ -61,6 +62,8 @@ function createShowcase(ws: Workshop) {
   })
   const mask = shallowRef<HTMLImageElement | null>(null)
   const loadingMask = ref(false)
+  const cutout = ref(true)
+  const videoShape = ref<VideoShape>('portrait')
   const zoom = ref(100)
   const size = computed(() => sizes[poster.shape])
   watch(() => ws.artwork, () => {
@@ -100,7 +103,7 @@ function createShowcase(ws: Workshop) {
     zoom.value = 100
   }
 
-  return reactive({ styling, poster, zoom, size, reset, mask, loadingMask, loadMask })
+  return reactive({ styling, poster, cutout, videoShape, zoom, size, reset, mask, loadingMask, loadMask })
 }
 
 type Studio = ReturnType<typeof createShowcase>

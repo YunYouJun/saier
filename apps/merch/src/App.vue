@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { Action } from './motion/model'
 import type { CheckRow } from './preflight'
 import type { OutputKind } from './render'
 import type { MobilePanel } from './workshop'
@@ -14,6 +15,7 @@ import ShowcaseView from './components/ShowcaseView.vue'
 import SizeComparison from './components/SizeComparison.vue'
 import SpecPanel from './components/SpecPanel.vue'
 import TemplateLibrary from './components/TemplateLibrary.vue'
+import { actions, seconds } from './motion/model'
 import { downloadDesign, formats, sheetSizeWarning } from './output'
 import { inspectDesign } from './preflight'
 import { provideShowcase } from './showcase/settings'
@@ -21,11 +23,14 @@ import { useAppearance } from './useAppearance'
 import { provideWorkshop } from './workshop'
 
 const MockupView = defineAsyncComponent(() => import('./components/MockupView.vue'))
+const MotionView = defineAsyncComponent(() => import('./components/MotionView.vue'))
 const ws = provideWorkshop()
 const studio = provideShowcase(ws)
 const showcase = useTemplateRef('showcase')
 const focusButton = useTemplateRef('focusButton')
 const boothButton = useTemplateRef('boothButton')
+const motionButton = useTemplateRef('motionButton')
+const player = useTemplateRef('player')
 const sampleButton = useTemplateRef('sampleButton')
 const { theme, dark, acrylic, disabledReason } = useAppearance()
 const fileInput = useTemplateRef('fileInput')
@@ -47,12 +52,32 @@ type View = 'flat' | 'mockup' | 'compare' | 'sample'
 type Tray = 'closed' | 'templates' | 'finish' | 'light' | 'poster'
 const overlay = shallowRef<'compare' | 'sample' | null>(null)
 const market = ref(false)
+// Optional direct links select a demo only. Artwork and captions never enter the URL.
+const motion = ref(false)
+const action = shallowRef<Action>('peel')
+function followDemoLink(): void {
+  const demo = actions.find(item => location.hash === `#motion/${item.id}`)
+  if (demo)
+    action.value = demo.id
+  motion.value = !!demo
+}
+followDemoLink()
+watch([motion, action], () => {
+  if (location.hash && !location.hash.startsWith('#motion/'))
+    return
+  const url = new URL(location.href)
+  url.hash = motion.value ? `motion/${action.value}` : ''
+  if (url.href !== location.href)
+    history.replaceState(history.state, '', url)
+})
+const presenting = computed(() => motion.value || market.value)
 const focused = ref(false)
 const tray = shallowRef<Tray>('closed')
 const view = computed<View>({
   get: () => overlay.value ?? ws.mode,
   set: (next) => {
     market.value = false
+    motion.value = false
     if (next === 'compare' || next === 'sample') {
       overlay.value = next
     }
@@ -62,9 +87,9 @@ const view = computed<View>({
     }
   },
 })
-const showing = computed(() => market.value || view.value === 'sample')
+const showing = computed(() => presenting.value || view.value === 'sample')
 const panel = computed(() => showing.value ? tray.value : ws.panel)
-const scene = computed(() => market.value ? 'market' : dark.value ? 'night' : 'day')
+const scene = computed(() => motion.value ? 'motion' : market.value ? 'market' : dark.value ? 'night' : 'day')
 const showcaseTabs: { id: Exclude<Tray, 'closed'>, label: string, icon: string }[] = [
   { id: 'templates', label: '模板', icon: 'i-ph-stack' },
   { id: 'finish', label: '工艺', icon: 'i-ph-sparkle' },
@@ -74,7 +99,13 @@ const showcaseTabs: { id: Exclude<Tray, 'closed'>, label: string, icon: string }
 
 function chooseDesk(choice: 'light' | 'dark'): void {
   market.value = false
+  motion.value = false
   theme.value = choice
+}
+
+function enterBooth(): void {
+  motion.value = false
+  market.value = true
 }
 
 function edit(): void {
@@ -92,9 +123,14 @@ function savePoster(): void {
   void showcase.value?.save()
 }
 
+function saveMotion(): void {
+  menu.value = null
+  void player.value?.save()
+}
+
 const availableFormats = computed<OutputKind[]>(() => {
   const flat: OutputKind[] = ['print', 'trim', 'proof', 'svg']
-  return !market.value && view.value === 'mockup' && mockupReady.value ? ['mockup', ...flat] : flat
+  return !presenting.value && view.value === 'mockup' && mockupReady.value ? ['mockup', ...flat] : flat
 })
 const tabs: { id: MobilePanel, label: string, icon: string }[] = [
   { id: 'templates', label: '模板', icon: 'i-ph-stack' },
@@ -103,10 +139,10 @@ const tabs: { id: MobilePanel, label: string, icon: string }[] = [
   { id: 'guides', label: '参考线', icon: 'i-ph-crosshair' },
 ]
 
-watch([market, showing], () => {
+watch([market, motion, showing], () => {
   tray.value = 'closed'
 })
-watch([panel, market], () => inspector.value?.scrollTo(0, 0), { flush: 'post' })
+watch([panel, market, motion], () => inspector.value?.scrollTo(0, 0), { flush: 'post' })
 
 function openPicker(): void {
   fileInput.value?.click()
@@ -212,6 +248,10 @@ function shortcuts(e: KeyboardEvent): void {
     else if (showing.value && tray.value !== 'closed') {
       tray.value = 'closed'
     }
+    else if (motion.value) {
+      motion.value = false
+      motionButton.value?.focus()
+    }
     else if (market.value) {
       market.value = false
       boothButton.value?.focus()
@@ -246,12 +286,14 @@ function shortcuts(e: KeyboardEvent): void {
 }
 
 onMounted(() => {
+  window.addEventListener('hashchange', followDemoLink)
   document.addEventListener('paste', paste)
   document.addEventListener('pointerdown', outside)
   document.addEventListener('focusin', outside)
   document.addEventListener('keydown', shortcuts)
 })
 onUnmounted(() => {
+  window.removeEventListener('hashchange', followDemoLink)
   document.removeEventListener('paste', paste)
   document.removeEventListener('pointerdown', outside)
   document.removeEventListener('focusin', outside)
@@ -276,8 +318,11 @@ onUnmounted(() => {
         <button :aria-pressed="scene === 'night'" @click="chooseDesk('dark')">
           <span class="i-ph-moon" />夜间灯箱
         </button>
-        <button ref="boothButton" :aria-pressed="market" @click="market = true">
+        <button ref="boothButton" :aria-pressed="scene === 'market'" @click="enterBooth">
           <span class="i-ph-storefront" />同人摊位
+        </button>
+        <button ref="motionButton" :aria-pressed="motion" @click="motion = true">
+          <span class="i-ph-hand-tap" />互动试玩
         </button>
       </nav>
       <div class="file-actions">
@@ -299,7 +344,7 @@ onUnmounted(() => {
         </button>
         <div ref="exportArea" class="export-area">
           <button
-            ref="exportButton" class="button" :class="{ primary: !market }" :disabled="!ws.artwork || ws.busy || ws.exporting"
+            ref="exportButton" class="button" :class="{ primary: !presenting }" :disabled="!ws.artwork || ws.busy || ws.exporting"
             :aria-expanded="menu === 'export'" @click="menu = menu === 'export' ? null : 'export'"
           >
             <span class="i-ph-download-simple" />{{ ws.exporting ? '导出中' : '导出' }}<span class="i-ph-caret-down" />
@@ -316,7 +361,11 @@ onUnmounted(() => {
               </span>
               <span class="i-ph-caret-right" />
             </button>
-            <button v-if="market" class="format" :disabled="studio.loadingMask" @click="savePoster">
+            <button v-if="motion" class="format" :disabled="!player || studio.loadingMask" @click="saveMotion">
+              <span class="i-ph-film-strip" />
+              <span><strong>动态展示视频</strong><small>完整演示 · {{ seconds }} 秒 · 优先 MP4</small></span>
+            </button>
+            <button v-else-if="market" class="format" :disabled="studio.loadingMask" @click="savePoster">
               <span class="i-ph-storefront" />
               <span><strong>展示图 PNG</strong><small>当前摊位构图 · {{ studio.size.join(' × ') }} px</small></span>
             </button>
@@ -333,7 +382,7 @@ onUnmounted(() => {
       </div>
     </header>
     <TemplateLibrary @help="help?.showModal()" />
-    <main class="stage" :data-view="market ? 'market' : view">
+    <main class="stage" :data-view="presenting ? scene : view">
       <div class="stage-tools">
         <div class="history acrylic">
           <button class="icon-button" title="撤销" aria-label="撤销" :disabled="!ws.canUndo" @click="ws.travel(false)">
@@ -343,7 +392,12 @@ onUnmounted(() => {
             <span class="i-ph-arrow-bend-up-right" />
           </button>
         </div>
-        <div v-if="market" class="modes market-modes acrylic" role="group" aria-label="摊位场景">
+        <div v-if="motion" class="modes motion-modes acrylic" role="group" aria-label="互动玩法">
+          <button v-for="item in actions" :key="item.id" :aria-pressed="action === item.id" @click="action = item.id">
+            <span :class="item.icon" />{{ item.label }}
+          </button>
+        </div>
+        <div v-else-if="market" class="modes market-modes acrylic" role="group" aria-label="摊位场景">
           <button :aria-pressed="studio.poster.scene === 'card'" @click="studio.poster.scene = 'card'">
             <span class="i-ph-cards" />背卡陈列
           </button>
@@ -373,12 +427,13 @@ onUnmounted(() => {
           <span>{{ focused ? '退出' : '专注' }}</span>
         </button>
       </div>
-      <div v-show="!market && !overlay" class="stage-surface">
+      <div v-show="!presenting && !overlay" class="stage-surface">
         <Artboard v-if="ws.mode === 'flat'" />
         <MockupView v-else ref="mockup" :dark="dark" @ready="mockupReady = $event" />
       </div>
-      <SizeComparison v-show="!market && view === 'compare'" />
-      <ShowcaseView v-if="showing" ref="showcase" :market="market" :dark="dark" />
+      <SizeComparison v-show="!presenting && view === 'compare'" />
+      <MotionView v-if="motion" ref="player" :action="action" />
+      <ShowcaseView v-else-if="showing" ref="showcase" :market="market" :dark="dark" />
       <div v-if="ws.notice || ws.busy" class="notice acrylic" role="alert">
         {{ ws.busy ? '正在载入图片…' : ws.notice }}
         <button v-if="!ws.busy" class="icon-button" aria-label="关闭提示" @click="ws.notice = ''"><span class="i-ph-x" /></button>
@@ -386,12 +441,12 @@ onUnmounted(() => {
     </main>
     <nav v-if="showing" class="panel-tabs mobile-only showcase-tabs" aria-label="展示面板">
       <button
-        v-for="tab in showcaseTabs.slice(0, market ? 4 : 3)" :key="tab.id" :aria-pressed="tray === tab.id"
+        v-for="tab in showcaseTabs.slice(0, presenting ? 4 : 3)" :key="tab.id" :aria-pressed="tray === tab.id"
         :aria-expanded="tray === tab.id" @click="tray = tray === tab.id ? 'closed' : tab.id"
       >
         <span :class="tab.icon" />{{ tab.label }}
       </button>
-      <button v-if="!market" @click="edit"><span class="i-ph-pencil-simple" />编辑</button>
+      <button v-if="!presenting" @click="edit"><span class="i-ph-pencil-simple" />编辑</button>
     </nav>
     <nav v-else class="panel-tabs mobile-only" aria-label="编辑面板">
       <button v-for="tab in tabs" :key="tab.id" :aria-pressed="ws.panel === tab.id" @click="ws.panel = tab.id">
@@ -399,7 +454,7 @@ onUnmounted(() => {
       </button>
     </nav>
     <aside ref="inspector" class="inspector" aria-label="制品参数">
-      <ShowcasePanel v-if="showing" :market="market" :report="report" @inspect="requestExport('print', true)" @edit="edit" />
+      <ShowcasePanel v-if="showing" :market="market" :motion="motion" :report="report" @inspect="requestExport('print', true)" @edit="edit" />
       <template v-else>
         <SpecPanel />
         <ArtworkPanel @import="openPicker" />
@@ -425,6 +480,10 @@ onUnmounted(() => {
         <p>雾白工作台和夜间灯箱共用同一份稿件。在「实物」里左右拖动查看反光，按 F 专注预览。手机上点下方的工艺、灯光或版式可展开设置，再点一次收起。</p>
         <p>进入「同人摊位」选择背卡或帆布包。选择 6 cm 挂件可查看扣环上包效果。标题和署名均可留空。点击「导出展示图」即可保存完整 PNG。</p>
         <p>在「工艺」中选烫印色，默认沿轮廓描边。导入与原图同宽高比的透明 PNG 可指定局部烫印位置。工艺和光影仅为示意，不会生成生产用的烫印版。</p>
+        <h3>互动试玩和视频</h3>
+        <p>从任一边向内揭贴纸，沿封条撕开再向下抽袋，拖动票根撕开卡片，或左右摇晃挂件。轻点画面播放或暂停，拖动下方滑块可逐步查看。键盘可用空格、方向键和 Home。音效与触感默认关闭。</p>
+        <p>「随形」根据透明度生成轮廓，「按模板」沿用稿件裁切。未编辑的初始示例在随形时使用透明版小云。切换玩法不会改动稿件或增加挂孔。</p>
+        <p>在「版式」选择 3:4、1:1 或全屏 9:16。「导出视频」会从头生成约 {{ seconds }} 秒的完整演示，优先 MP4，也可自动保存为 WebM。请留在当前页面，完成后可再次保存。浏览器支持时可直接分享并保留开启的音效。</p>
         <h3>检查印刷范围</h3>
         <p>让背景铺满红色出血线，沿青色裁切线预览成品，重要内容放在绿色安全线内。透明图片可生成亚克力刀模参考。样机只供预览，工艺与尺寸请和制作方确认。</p>
         <h3>对比实物大小</h3>
@@ -437,7 +496,7 @@ onUnmounted(() => {
           <a href="https://github.com/YunYouJun/yun" target="_blank" rel="noopener noreferrer">小云</a>
           由云游君委托 Ai_Floverse 绘制，按
           <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/deed.zh" target="_blank" rel="noopener noreferrer">CC BY-NC-SA 4.0</a>
-          许可使用。示例展示图会在 PNG 文件信息中保留插画来源，自己的图片不会附加示例信息。商用制品请换用已获授权的图片。
+          许可使用。示例展示图和逐帧编码的视频会在文件信息中保留插画来源，自己的图片不会附加示例信息。商用制品请换用已获授权的图片。
         </p>
       </div>
     </dialog>

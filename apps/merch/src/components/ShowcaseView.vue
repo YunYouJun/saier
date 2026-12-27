@@ -3,7 +3,7 @@ import type { Product } from '../showcase/product'
 import { BUILTIN_PRINT_TEMPLATES } from '@saier/print'
 import { nextTick, onMounted, onUnmounted, useTemplateRef, watch } from 'vue'
 import { download } from '../output'
-import { prepareProduct } from '../showcase/product'
+import { prepareProduct, releaseProduct } from '../showcase/product'
 import { drawPoster, drawSample, posterPng, showcaseContext } from '../showcase/render'
 import { useShowcase } from '../showcase/settings'
 import { useWorkshop } from '../workshop'
@@ -21,10 +21,7 @@ let frame = 0
 let drag: { x: number, yaw: number, id: number } | undefined
 
 function release(): void {
-  if (cached)
-    cached.face.width = cached.face.height = 1
-  if (cached?.mask)
-    cached.mask.width = cached.mask.height = 1
+  releaseProduct(cached)
   cached = undefined
 }
 

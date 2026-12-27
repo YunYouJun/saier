@@ -13,6 +13,7 @@ export interface Artwork {
   image: HTMLImageElement
   size: PrintSize
   thumb: string
+  hasTransparency: boolean
 }
 
 export interface Design {
@@ -35,8 +36,12 @@ async function decode(url: string, name: string): Promise<Artwork> {
   const k = Math.min(1, 256 / Math.max(...size))
   thumbnail.width = Math.max(1, Math.round(size[0] * k))
   thumbnail.height = Math.max(1, Math.round(size[1] * k))
-  thumbnail.getContext('2d')!.drawImage(image, 0, 0, thumbnail.width, thumbnail.height)
-  return { image, size, name, thumb: thumbnail.toDataURL() }
+  const ctx = thumbnail.getContext('2d')!
+  ctx.drawImage(image, 0, 0, thumbnail.width, thumbnail.height)
+  // Check the source before placement. Empty sheet margins are not an alpha silhouette.
+  const { data } = ctx.getImageData(0, 0, thumbnail.width, thumbnail.height)
+  const hasTransparency = data.some((value, i) => i % 4 === 3 && value < 38)
+  return { image, size, name, thumb: thumbnail.toDataURL(), hasTransparency }
 }
 
 function createWorkshop() {
@@ -236,6 +241,10 @@ function createWorkshop() {
     artwork: computed(() => design.value.artwork),
     spec: computed(() => design.value.spec),
     demo: computed(() => Boolean(samples.value)),
+    // Only the untouched opening example has a matching transparent alternate.
+    sampleCutout: computed(() => design.value.spec === first && design.value.transform === origin
+      ? samples.value?.chibi
+      : undefined),
     thickness,
     exampleThickness: computed(() => thicknesses[design.value.spec.id] == null),
     pixels,

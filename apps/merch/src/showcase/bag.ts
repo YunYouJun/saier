@@ -10,7 +10,7 @@ const tones = {
 
 // Repeat a small, deterministic interlaced weave, independent of the preview DPR.
 let textile: HTMLCanvasElement | undefined
-function canvasWeave(g: Context): CanvasPattern {
+export function canvasWeave(g: Context): CanvasPattern {
   if (!textile) {
     const tile = document.createElement('canvas')
     tile.width = tile.height = 96

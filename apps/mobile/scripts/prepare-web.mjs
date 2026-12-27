@@ -26,6 +26,9 @@ if (!await pathExists(siteIndexFile)) {
 
 await rm(mobileWebDir, { force: true, recursive: true })
 await mkdir(mobileWebDir, { recursive: true })
-await cp(siteOutputDir, mobileWebDir, { recursive: true })
+await cp(siteOutputDir, mobileWebDir, {
+  recursive: true,
+  filter: source => source !== resolve(siteOutputDir, 'merch'),
+})
 
 console.log(`Prepared Capacitor web bundle: ${mobileWebDir}`)

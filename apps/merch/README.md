@@ -17,7 +17,7 @@ pnpm preview:merch
 
 将 `apps/merch/dist/` 的内容放入独立静态站点或子目录，通过 HTTP(S) 访问。产物使用相对路径，保留 `assets/` 目录。要对部署后的工坊运行相同的端到端测试，可设置 `SAIER_MERCH_E2E_URL` 为以斜杠结尾的站点地址。
 
-Saier 主站的发布命令 `pnpm generate` 会在生成画板后，将工坊单独构建到 `site/.output/public/merch/`。此时资源路径以 `/merch/` 开头。主站的 Service Worker 不会将该路径回退到画板。单独运行 `pnpm generate:site` 仍只生成画板，供移动客户端使用。
+Saier 主站通过 Nuxt 的静态资源构建钩子发布工坊。从根目录运行 `pnpm generate` 或直接执行 `pnpm -C site run generate` 都会将工坊放到当前发布目录下的 `merch/`，资源路径以 `/merch/` 开头。EdgeOne 的发布目录为 `site/.output/public`，Cloudflare Pages 模式下为 `site/dist`。主站的 Service Worker 不预缓存工坊文件，也不会将该路径回退到画板。Capacitor 客户端打包时跳过该目录。
 
 ## 工作流程
 

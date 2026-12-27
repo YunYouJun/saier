@@ -22,6 +22,7 @@ export const pwa = {
   },
   generateSW: {
     globIgnores: [
+      'merch/**',
       '**/activity-*.*.js',
       '**/activity-*.*.css',
       '**/*ActivityPlugin.*.js',

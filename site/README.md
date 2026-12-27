@@ -8,6 +8,7 @@ Nuxt 4 SPA frontend for **云绘 Saier**, combining the Web painting workspace (
 | ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
 | `/`                                        | Main Web painting workspace & cloud rooms                                                                        |
 | `/download`                                | Native desktop client (`Saier Studio`) download portal with `studio-latest.json` metadata & SHA-256 verification |
+| `/merch/`                                  | [Standalone merch workshop](../apps/merch/README.md) built as a separate static entry for web deployments        |
 | `/shodo`                                   | Experimental calligraphy stroke playground                                                                       |
 | `/watermark-lab`                           | Quick watermark workbench                                                                                        |
 | `/auth/callback`, `/auth/storage/callback` | OAuth 2.1 + PKCE callbacks                                                                                       |

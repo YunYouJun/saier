@@ -69,6 +69,14 @@ export default defineNuxtConfig({
 
   pwa,
 
+  hooks: {
+    // Both root and site-only deployments must include the separate Vite entry.
+    'nitro:build:public-assets': async function (nitro) {
+      const { buildHostedWorkshop } = await import('../apps/merch/build')
+      await buildHostedWorkshop(nitro.options.output.publicDir)
+    },
+  },
+
   alias: {
     '@saier/core': '../packages/core/src/index.ts',
     '@saier/print': '../packages/print/src/index.ts',

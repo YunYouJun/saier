@@ -22,7 +22,7 @@
     "build": "pnpm build:lib && pnpm build:site && pnpm build:merch",
     "build:merch": "pnpm -C apps/merch run build",
     "build:mobile": "pnpm generate:site && pnpm -C apps/mobile run prepare:web && pnpm -C apps/mobile run check",
-    "generate": "pnpm generate:site && pnpm build:merch --base /merch/ --outDir ../../site/.output/public/merch",
+    "generate": "pnpm generate:site",
     "build:react": "pnpm -C examples/react run build",
     "build:vue": "pnpm -C examples/vue run build",
     "build:lib": "pnpm -r --filter \"./packages/*\" run --if-present build",

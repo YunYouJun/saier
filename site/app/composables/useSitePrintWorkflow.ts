@@ -1,4 +1,4 @@
-import type { PrintTemplateSpec } from '@saier/core'
+import type { PrintTemplateSpec } from '@saier/print'
 import type { Painter, PainterViewportSnapshot } from 'saier'
 import type { ComputedRef, ShallowRef } from 'vue'
 import { onBeforeUnmount, shallowRef, watch } from 'vue'
@@ -74,9 +74,9 @@ export function useSitePrintWorkflow(options: UseSitePrintWorkflowOptions) {
     }
     const seq = ++dieCutSeq
     try {
-      const [artwork, core] = await Promise.all([
+      const [artwork, print] = await Promise.all([
         captureMockupArtwork(),
-        import('@saier/core'),
+        import('@saier/print'),
       ])
       if (seq !== dieCutSeq || !artwork || artwork.width <= 0 || artwork.height <= 0) {
         if (seq === dieCutSeq)
@@ -97,27 +97,11 @@ export function useSitePrintWorkflow(options: UseSitePrintWorkflowOptions) {
       ctx.clearRect(0, 0, sw, sh)
       ctx.drawImage(artwork, 0, 0, sw, sh)
       const pixels = ctx.getImageData(0, 0, sw, sh).data
-      const totalH = Math.max(1, core.printTemplateTotalHeightMm(tpl))
-      const totalW = Math.max(1, core.printTemplateTotalWidthMm(tpl))
-      const marginRatio = Math.max(0.02, Math.min(0.12, (tpl.bleed_mm || 3.5) / totalH))
-      const punchHole = tpl.punch_hole_mm
-        ? {
-            cxNorm: 0.5,
-            cyNorm: (tpl.bleed_mm + tpl.punch_hole_mm.offset_top_mm) / totalH,
-            radiusNorm: Math.max(tpl.punch_hole_mm.diameter_mm, 3) / Math.min(totalW, totalH),
-          }
-        : null
-      const extracted = core.extractDieCutContour(pixels, sw, sh, {
-        marginRatio,
-        gridSize: 128,
-        includeStandeeTab: Boolean(tpl.standee_slot_mm),
-        tabWidthRatio: tpl.standee_slot_mm ? Math.max(0.18, Math.min(0.55, tpl.standee_slot_mm.width_mm / totalW)) : 0.36,
-        punchHole,
-      })
+      const extracted = print.extractDieCutContour(pixels, sw, sh, print.printTemplateDieCutOptions(tpl))
       if (seq !== dieCutSeq)
         return
       acrylicDieCutPath.value = extracted
-        ? core.buildDieCutSvgPath(extracted.pointsNorm, [vp.documentWidth, vp.documentHeight])
+        ? print.buildDieCutSvgPath(extracted.pointsNorm, [vp.documentWidth, vp.documentHeight])
         : null
     }
     catch {

@@ -5,6 +5,8 @@ import { join, resolve } from 'node:path'
 import process from 'node:process'
 
 const PUBLIC_PACKAGE_DIRS = [
+  'packages/print',
+  'packages/print-web',
   'packages/core',
   'packages/pixi',
   'packages/saier',

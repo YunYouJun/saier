@@ -133,6 +133,9 @@ jobs:
       - name: Test
         run: pnpm test
 
+      - name: Test standalone merch workshop
+        run: pnpm test:merch
+
   native:
     needs: changes
     if: >-

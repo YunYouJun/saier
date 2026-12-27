@@ -28,7 +28,8 @@ export const pwa = {
       '**/*ActivityPlugin.*.css',
     ],
     globPatterns: ['**/*.{js,css,html,txt,png,ico,svg,wasm}'],
-    navigateFallbackDenylist: [/^\/api\//, /^\/auth\/macos\//],
+    // The standalone workshop has its own HTML entry outside the Nuxt router.
+    navigateFallbackDenylist: [/^\/api\//, /^\/auth\/macos\//, /^\/merch(?:[/?]|$)/],
     navigateFallback: '/',
     cleanupOutdatedCaches: true,
     runtimeCaching: [

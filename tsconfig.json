@@ -4,6 +4,8 @@
     "paths": {
       "@saier/collaboration": ["./packages/collaboration/src/index.ts"],
       "@saier/core": ["./packages/core/src/index.ts"],
+      "@saier/print": ["./packages/print/src/index.ts"],
+      "@saier/print-web": ["./packages/print-web/src/index.ts"],
       "@saier/core/brush": ["./packages/core/src/brush/index.ts"],
       "@saier/core/input": ["./packages/core/src/input/index.ts"],
       "@saier/pixi": ["./packages/pixi/src/index.ts"],

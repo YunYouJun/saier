@@ -8,6 +8,7 @@ trustPolicy: no-downgrade
 shellEmulator: true
 
 packages:
+  - apps/merch
   - apps/mobile
   - docs
   - examples/*

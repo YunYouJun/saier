@@ -1,0 +1,25 @@
+{
+  "name": "saier-merch",
+  "type": "module",
+  "version": "0.1.6-beta.1",
+  "private": true,
+  "scripts": {
+    "build": "vite build",
+    "dev": "vite --port 5176",
+    "preview": "vite preview",
+    "typecheck": "vue-tsc --noEmit"
+  },
+  "dependencies": {
+    "@saier/print": "workspace:*",
+    "@saier/print-web": "workspace:*",
+    "vue": "catalog:"
+  },
+  "devDependencies": {
+    "@iconify-json/ph": "catalog:",
+    "@vitejs/plugin-vue": "catalog:",
+    "typescript": "catalog:",
+    "unocss": "catalog:",
+    "vite": "catalog:",
+    "vue-tsc": "catalog:"
+  }
+}

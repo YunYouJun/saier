@@ -1,4 +1,5 @@
-import { pointsToSvgPath } from './printTemplate'
+import type { PrintTemplateSpec } from './printTemplate'
+import { pointsToSvgPath, printTemplateTotalHeightMm, printTemplateTotalWidthMm } from './printTemplate'
 
 /**
  * Shared mechanical dimensions (model space) keeping the standee plug tab and
@@ -44,12 +45,38 @@ export interface DieCutContourOptions {
   maxPoints?: number
   /** Attach a mechanically fitted bottom plug tab for the standee slot. Default: `false`. */
   includeStandeeTab?: boolean
+  /** Optional 2D slot bounds in sheet coordinates. The 3D socket defaults stay in model space. */
+  sheetTab?: { widthNorm: number, bottomNorm: number }
   /** Width of the bottom tab relative to artwork width (used when non-standee fallback applies). Default: `0.36`. */
   tabWidthRatio?: number
   /** Legacy bottom overshoot override (kept for API compatibility; standee tabs use shared mechanical constants). */
   tabBottomOvershoot?: number
   /** Optional top punch-hole boss for acrylic keychains. */
   punchHole?: DieCutPunchHole | null
+}
+
+/** Resolve the shared acrylic guide settings for a template. */
+export function printTemplateDieCutOptions(tpl: PrintTemplateSpec, target: 'model' | 'sheet' = 'model'): DieCutContourOptions {
+  const totalH = Math.max(1, printTemplateTotalHeightMm(tpl))
+  const totalW = Math.max(1, printTemplateTotalWidthMm(tpl))
+  const marginRatio = Math.max(0.02, Math.min(0.12, (tpl.bleed_mm || 3.5) / totalH))
+  const punchHole = tpl.punch_hole_mm
+    ? {
+        cxNorm: 0.5,
+        cyNorm: (tpl.bleed_mm + tpl.punch_hole_mm.offset_top_mm) / totalH,
+        radiusNorm: Math.max(tpl.punch_hole_mm.diameter_mm, 3) / Math.min(totalW, totalH),
+      }
+    : null
+  return {
+    marginRatio,
+    gridSize: 128,
+    includeStandeeTab: Boolean(tpl.standee_slot_mm),
+    sheetTab: target === 'sheet' && tpl.standee_slot_mm
+      ? { widthNorm: tpl.standee_slot_mm.width_mm / totalW, bottomNorm: 1 - tpl.bleed_mm / totalH }
+      : undefined,
+    tabWidthRatio: tpl.standee_slot_mm ? Math.max(0.18, Math.min(0.55, tpl.standee_slot_mm.width_mm / totalW)) : 0.36,
+    punchHole,
+  }
 }
 
 /** Extracted single-loop die-cut contour in normalized top-left image space. */
@@ -645,6 +672,7 @@ function extractContourFromSolid(
   const smoothIterations = Math.round(clamp(options.smoothIterations ?? 6, 0, 20))
   const maxPoints = Math.round(clamp(options.maxPoints ?? 160, 24, 320))
   const includeTab = Boolean(options.includeStandeeTab)
+  const tabBottom = options.sheetTab?.bottomNorm ?? STANDEE_PLUG_BOTTOM_NORM_Y
   const marginCells = Math.max(1.5, marginRatio * gridSize)
 
   const { mainCells, mainCount } = bridgeDisconnectedIslands(solid, w, h, marginCells)
@@ -695,13 +723,14 @@ function extractContourFromSolid(
     }
     if (countBottom > 0)
       nearestX = sumX / countBottom
-    tabCenterXNorm = clamp((nearestX - pad) / gridSize, STANDEE_TAB_MIN_NORM_X, STANDEE_TAB_MAX_NORM_X)
+    tabCenterXNorm = options.sheetTab ? 0.5 : clamp((nearestX - pad) / gridSize, STANDEE_TAB_MIN_NORM_X, STANDEE_TAB_MAX_NORM_X)
 
     // Subtract marginCells so the dilated outer plug matches the exact mechanical socket
     // dimensions regardless of whether decorative margin is 2mm, 3.5mm, or 8mm.
     const tabCenterGridX = pad + tabCenterXNorm * gridSize
-    const plugTargetBottomGrid = pad + STANDEE_PLUG_BOTTOM_NORM_Y * gridSize
-    const plugHalfWGrid = Math.max(1.5, STANDEE_PLUG_HALF_W_NORM * gridSize - marginCells)
+    const plugTargetBottomGrid = pad + tabBottom * gridSize
+    const plugHalfWidth = options.sheetTab ? options.sheetTab.widthNorm / 2 : STANDEE_PLUG_HALF_W_NORM
+    const plugHalfWGrid = Math.max(1.5, plugHalfWidth * gridSize - marginCells)
     const plugSolidBottom = Math.max(pad + gridSize * 0.5, plugTargetBottomGrid - marginCells)
     const neckTopY = Math.max(pad, maxGy - 2)
     const plugTopY = Math.min(neckTopY, pad + gridSize - marginCells)
@@ -767,7 +796,7 @@ function extractContourFromSolid(
     const nx = (gx - pad + 0.5) / gridSize
     const rawNy = (gy - pad + 0.5) / gridSize
     // Guarantee zero penetration below the acrylic socket floor.
-    const ny = includeTab ? Math.min(STANDEE_PLUG_BOTTOM_NORM_Y, rawNy) : rawNy
+    const ny = includeTab ? Math.min(tabBottom, rawNy) : rawNy
     if (nx < minX)
       minX = nx
     if (ny < minY)

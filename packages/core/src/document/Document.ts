@@ -1,6 +1,6 @@
+import type { PrintTemplateSpec } from '@saier/print'
 import type { Emitter } from 'mitt'
 import type { LayerTransform } from '../math'
-import type { PrintTemplateSpec } from './printTemplate'
 import type {
   BlendMode,
   CreateLayerGroupOptions,
@@ -9,8 +9,8 @@ import type {
   LayerNode,
   RasterLayer,
 } from './RasterLayer'
+import { sanitizePrintTemplateSpec } from '@saier/print'
 import mitt from 'mitt'
-import { sanitizePrintTemplateSpec } from './printTemplate'
 import { createLayerGroup, createRasterLayer } from './RasterLayer'
 
 export interface LayerNodeMoveTarget {

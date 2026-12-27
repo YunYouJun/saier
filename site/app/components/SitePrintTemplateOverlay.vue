@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import type { PrintGuideRole, PrintTemplateSpec } from '@saier/core'
+import type { PrintGuideRole, PrintTemplateSpec } from '@saier/print'
 import type { PainterViewportSnapshot } from 'saier'
-import { buildPrintTemplateSvgData } from '@saier/core'
+import { buildPrintTemplateSvgData } from '@saier/print'
 import { computed } from 'vue'
 
 const props = defineProps<{

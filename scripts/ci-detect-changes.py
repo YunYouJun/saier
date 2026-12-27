@@ -45,6 +45,7 @@ def _normalize(path: str) -> str:
 
 def _is_web_path(p: str) -> bool:
     if p.startswith((
+        "apps/merch/",
         "packages/",
         "site/",
         "examples/",

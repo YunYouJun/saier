@@ -81,6 +81,8 @@ title: Design Overview
 
 ```
 packages/
+  print/           # 纯 TS 制品模板、排版、参考线、刀模和 PNG 分辨率
+  print-web/       # WebGL2 制品样机，仅依赖 print
   core/            # ★ 与 Pixi 无关，纯 TS，可单测
     input/                 # PointerSampler, PressureCurve, Stabilizer, coalesced events
     brush/                 # BrushEngine 接口 + SimpleBrushEngine + (收割 shodo) CalligraphyEngine
@@ -100,7 +102,10 @@ packages/
   saier/                   # umbrella runtime：默认装配 core + pixi + 兼容 API
   vue/                     # @saier/vue：Vue UI 面板（纯 DOM；绑定到 core controller）
   shodo/                   # @saier/shodo：CalligraphyEngine 的实验场 / 算法来源
+apps/merch/                # 独立制品工坊，Vue + Vite，复用 print 和 print-web
 ```
+
+主站和制品工坊共享 `@saier/print` 的模板与 `saier.print-template.v1` 数据结构。原有 `@saier/core` 和 `saier` 的制品接口保留，工程文件无需迁移。小程序等宿主可直接使用 `@saier/print`，自行实现图片解码、二维画布与保存操作。浏览器样机由 `@saier/print-web` 提供，工坊仅在切换到 3D 模式时加载。
 
 ::: tip 兼容性策略
 `pixi-painter` 是历史 npm 包名。正式发布时保留为 deprecated compatibility alias，主包与文档统一使用 `saier` / `@saier/*`。

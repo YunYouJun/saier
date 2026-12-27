@@ -63,6 +63,8 @@
     "prepublishOnly": "pnpm run build"
   },
   "dependencies": {
+    "@saier/print": "workspace:*",
+    "@saier/print-web": "workspace:*",
     "ag-psd": "catalog:",
     "mitt": "catalog:"
   },

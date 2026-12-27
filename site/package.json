@@ -24,6 +24,8 @@
     "@saier/collaboration": "workspace:*",
     "@saier/core": "workspace:*",
     "@saier/pixi": "workspace:*",
+    "@saier/print": "workspace:*",
+    "@saier/print-web": "workspace:*",
     "@saier/vue": "workspace:*",
     "@yunlefun/auth": "^0.7.0",
     "ag-psd": "catalog:",

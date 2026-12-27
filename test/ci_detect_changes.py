@@ -61,6 +61,12 @@ class TestCiDetectChanges(unittest.TestCase):
             },
         )
 
+    def test_standalone_merch_runs_the_web_package_checks(self):
+        self.assertEqual(
+            detector.classify_changed_paths(["apps/merch/src/workshop.ts"]),
+            detector.classify_changed_paths(["packages/print/src/artwork.ts"]),
+        )
+
     def test_macos_only_runs_macos_native(self):
         self.assertEqual(
             detector.classify_changed_paths(["apps/macos/Sources/SaierMac/StudioModel.swift"]),

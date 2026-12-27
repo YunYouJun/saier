@@ -19,6 +19,7 @@
 | ----------------------------- | --------------------------------------------------------------------------- |
 | 🏠 **Landing / Homepage**     | <https://www.yunle.fun/apps/saier>                                          |
 | 🖼️ **Web App / Preview**      | <https://saier.yunle.fun>                                                   |
+| 🎨 **Merch Workshop**         | <https://saier.yunle.fun/merch/>                                            |
 | 💻 **Native Client Download** | <https://saier.yunle.fun/download>                                          |
 | 📦 **GitHub Releases**        | <https://github.com/YunYouJun/saier/releases>                               |
 | 📖 **Docs**                   | <https://docs.saier.yunle.fun/en/> (mirror: <https://saier-docs.pages.dev>) |
@@ -70,6 +71,8 @@ The macOS 0.4.0 packages are signed and notarized. Windows 0.4.0 has a signed do
 
 ## Web Workspace & SDK
 
+The [merch workshop](./apps/merch/README.md) runs as a standalone responsive site for laying out illustrations, checking 3D mockups and exporting print files. It shares its template library with the studio.
+
 - **Pixi-Agnostic Raster Engine**: `saier` is the umbrella runtime, `@saier/core` houses the renderer-independent tiled raster, brush, layer, lock-alpha, clipping, and luminance mask engine, `@saier/pixi` provides PixiJS v8 backends and touch/wheel viewport controls, `@saier/vue` provides Vue UI controls, and `@saier/shodo` is the experimental calligraphy engine.
 - **Web App Features**: 21 cross-platform print & merchandise templates (`saier.print-template.v1` — badges, doujinshi spreads w/ adjustable spine, acrylic standees/keychains, postcards/shikishi/polaroids/clear cards/tickets), unified drawing trajectory recording, replay & redraw (`saier.trajectory.v1`, `.saier.trajectory.json`), Quick Watermark Workbench (`/watermark-lab`), IndexedDB local draft crash recovery, OAuth 2.1 cloud sync, and multiplayer cloud rooms.
 
@@ -104,10 +107,13 @@ painter.useTool('brush')
 packages/
   saier/          # umbrella library (painter, board, brush, eraser, layers, history; re-exports core + pixi)
   core/           # @saier/core — Pixi-agnostic raster engine
+  print/          # @saier/print — portable print geometry, placement and die cuts
+  print-web/      # @saier/print-web — WebGL2 product mockups
   pixi/           # @saier/pixi — PixiJS v8 backends (RenderTexture + tile) & viewport
   vue/            # @saier/vue — Vue UI controls
   shodo/          # @saier/shodo — experimental calligraphy stroke engine
 crates/           # Rust native engine (saier-{scene,brush,command,gpu,mcp,storage,timelapse,studio,studio-ffi})
+apps/merch/       # Standalone Vue + Vite merch workshop
 apps/macos/     # Native macOS SwiftUI + AppKit + Metal desktop shell (links saier-studio-ffi)
 apps/windows/   # Native Windows WinUI 3 + Fluent 2 + DX12 desktop shell (links saier-studio-ffi)
 addons/           # Blender 5.2 LTS live bridge extension (addons/blender-saier-bridge)
@@ -134,6 +140,8 @@ examples/         # Vue / React integration examples
 pnpm i
 pnpm dev                        # run the Nuxt site (Web studio + /download)
 pnpm dev:vue                    # lightweight Vue example sandbox
+pnpm dev:merch                  # standalone merch workshop on port 5176
+pnpm build:merch                # static site in apps/merch/dist
 pnpm docs:dev                   # VitePress docs site
 pnpm rust:check                 # cargo fmt + clippy + test --workspace
 pnpm studio:desktop             # run native SDL3 + wgpu + egui desktop studio

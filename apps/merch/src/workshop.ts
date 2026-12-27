@@ -1,0 +1,262 @@
+import type { PrintArtworkTransform, PrintGuideRole, PrintSize, PrintTemplateSpec } from '@saier/print'
+import type { InjectionKey } from 'vue'
+import { BUILTIN_PRINT_TEMPLATES, fitPrintArtwork, printTemplatePixelSize, sanitizePrintTemplateSpec } from '@saier/print'
+import { computed, inject, onUnmounted, provide, reactive, ref, shallowRef } from 'vue'
+import portraitUrl from './assets/yun-alpha-compressed.webp'
+import chibiUrl from './assets/yun-good-alpha-compressed.png'
+import avatarUrl from './assets/yun-good-with-bg.jpg'
+
+export type MobilePanel = 'templates' | 'spec' | 'image' | 'guides'
+
+export interface Artwork {
+  name: string
+  image: HTMLImageElement
+  size: PrintSize
+  thumb: string
+}
+
+export interface Design {
+  spec: PrintTemplateSpec
+  transform: PrintArtworkTransform
+  artwork: Artwork | null
+  hidden: PrintGuideRole[]
+  dieCut: boolean
+}
+
+const origin = { offsetX: 0, offsetY: 0, scale: 1, rotation: 0 }
+const first = BUILTIN_PRINT_TEMPLATES[0]!.spec
+
+async function decode(url: string, name: string): Promise<Artwork> {
+  const image = new Image()
+  image.src = url
+  await image.decode()
+  const size: PrintSize = [image.naturalWidth, image.naturalHeight]
+  const thumbnail = document.createElement('canvas')
+  const k = Math.min(1, 256 / Math.max(...size))
+  thumbnail.width = Math.max(1, Math.round(size[0] * k))
+  thumbnail.height = Math.max(1, Math.round(size[1] * k))
+  thumbnail.getContext('2d')!.drawImage(image, 0, 0, thumbnail.width, thumbnail.height)
+  return { image, size, name, thumb: thumbnail.toDataURL() }
+}
+
+function createWorkshop() {
+  const design = shallowRef<Design>({ spec: first, artwork: null, transform: origin, hidden: [], dieCut: true })
+  const panel = ref<MobilePanel>('templates')
+  const mode = ref<'flat' | 'mockup'>('flat')
+  const pixels = computed(() => printTemplatePixelSize(design.value.spec))
+  const zoom = ref(1)
+  const notice = ref('')
+  const busy = ref(false)
+  const exporting = ref(false)
+  const samples = shallowRef<{ avatar: Artwork, chibi: Artwork, portrait: Artwork }>()
+  const past = shallowRef<Design[]>([])
+  const future = shallowRef<Design[]>([])
+  let start: Design | undefined
+  let loadId = 0
+
+  // Only immutable parameters and image references enter history, never canvas snapshots.
+  function finish(): void {
+    if (!start)
+      return
+    if (start !== design.value) {
+      past.value = [...past.value.slice(-39), start]
+      future.value = []
+    }
+    start = undefined
+  }
+
+  function edit(patch: Partial<Design>, live = false): void {
+    start ??= design.value
+    design.value = { ...design.value, ...patch }
+    if (!live)
+      finish()
+  }
+
+  function travel(redo: boolean): void {
+    finish()
+    const from = redo ? future : past
+    const to = redo ? past : future
+    const next = from.value.at(-1)
+    if (!next)
+      return
+    from.value = from.value.slice(0, -1)
+    to.value = [...to.value, design.value]
+    if (next.spec.id !== design.value.spec.id)
+      zoom.value = 1
+    design.value = next
+  }
+
+  function changeSpec(patch: Partial<PrintTemplateSpec>): void {
+    edit({ spec: sanitizePrintTemplateSpec({ ...design.value.spec, ...patch }) })
+  }
+
+  function artworkFor(spec: PrintTemplateSpec): Artwork | null {
+    const demo = samples.value
+    if (!demo)
+      return design.value.artwork
+    if (spec.standee_slot_mm || spec.spine_width_mm || spec.id === 'paper_laser_ticket')
+      return demo.portrait
+    return spec.category === 'acrylic' ? demo.chibi : demo.avatar
+  }
+
+  function initialTransform(spec: PrintTemplateSpec, art: Artwork | null): PrintArtworkTransform {
+    if (!art)
+      return origin
+    // Keep the face clear of the heart's point and the rectangular badge's bottom edge.
+    if (art === samples.value?.avatar && spec.category === 'badge' && spec.shape !== 'circle')
+      return { ...origin, offsetY: spec.shape === 'heart' ? -0.11 : -0.16 }
+    const portrait = art === samples.value?.portrait
+    if (portrait && spec.id === 'paper_laser_ticket')
+      return { ...origin, scale: 0.78, offsetX: -0.01 }
+    if (spec.category !== 'acrylic' && !(portrait && spec.spine_width_mm))
+      return origin
+    const fit = fitPrintArtwork(printTemplatePixelSize(spec), art.size, 'contain')
+    // Place the illustration on the front cover, or above the standee's base slot.
+    if (portrait && spec.spine_width_mm)
+      return { ...fit, scale: fit.scale * 0.9, offsetX: 0.25 }
+    if (portrait && spec.standee_slot_mm)
+      return { ...fit, scale: fit.scale * 0.9, offsetY: -0.015 }
+    return { ...fit, scale: fit.scale * 0.82, offsetY: spec.standee_slot_mm ? 0.12 : 0 }
+  }
+
+  function thumbnail(spec: PrintTemplateSpec, w: number, h: number) {
+    const art = artworkFor(spec)
+    if (!art)
+      return
+    const { scale, offsetX, offsetY } = initialTransform(spec, art)
+    const k = Math.max(w / art.size[0], h / art.size[1]) * scale
+    const width = art.size[0] * k
+    const height = art.size[1] * k
+    return { href: art.thumb, width, height, x: w * (0.5 + offsetX) - width / 2, y: h * (0.5 + offsetY) - height / 2 }
+  }
+
+  function select(spec: PrintTemplateSpec): void {
+    if (spec.id === design.value.spec.id)
+      return
+    const artwork = artworkFor(spec)
+    edit({ spec, artwork, transform: initialTransform(spec, artwork), hidden: [], dieCut: true })
+    zoom.value = 1
+  }
+
+  function transform(patch: Partial<PrintArtworkTransform>, live = false): void {
+    const current = design.value.transform
+    const next = { ...current, ...patch }
+    if (next.offsetX === current.offsetX && next.offsetY === current.offsetY && next.scale === current.scale && next.rotation === current.rotation)
+      return
+    edit({ transform: next }, live)
+  }
+
+  function fit(kind: 'cover' | 'contain' | 'center' | 'reset'): void {
+    const { artwork, spec, transform: t } = design.value
+    if (!artwork)
+      return
+    if (kind === 'center')
+      transform({ offsetX: 0, offsetY: 0 })
+    else if (kind === 'reset')
+      transform(initialTransform(spec, artwork))
+    else
+      transform(fitPrintArtwork(pixels.value, artwork.size, kind, t.rotation))
+  }
+
+  function installArt(artwork: Artwork): void {
+    // Start a new history on import so old full-resolution images can be released.
+    start = undefined
+    past.value = []
+    future.value = []
+    design.value = { ...design.value, artwork, transform: initialTransform(design.value.spec, artwork) }
+    zoom.value = 1
+    notice.value = ''
+  }
+
+  async function openFile(file: File): Promise<void> {
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      notice.value = '请选择 PNG、JPG 或 WebP 图片。'
+      return
+    }
+    const id = ++loadId
+    busy.value = true
+    const url = URL.createObjectURL(file)
+    try {
+      const art = await decode(url, file.name)
+      if (id === loadId) {
+        samples.value = undefined
+        installArt(art)
+      }
+    }
+    catch {
+      if (id === loadId)
+        notice.value = '无法读取图片，请确认文件完整后重试。'
+    }
+    finally {
+      URL.revokeObjectURL(url)
+      if (id === loadId)
+        busy.value = false
+    }
+  }
+
+  async function loadSamples(): Promise<void> {
+    const id = ++loadId
+    const [avatar, chibi, portrait] = await Promise.all([
+      decode(avatarUrl, '云游君头像.jpg').catch(() => null),
+      decode(chibiUrl, '小云点赞.png').catch(() => null),
+      decode(portraitUrl, '小云立绘.webp').catch(() => null),
+    ])
+    if (id !== loadId)
+      return
+    const available = avatar ?? chibi ?? portrait
+    if (!available) {
+      notice.value = '示例加载失败，可以直接导入自己的图片。'
+      return
+    }
+    samples.value = {
+      avatar: avatar ?? available,
+      chibi: chibi ?? portrait ?? available,
+      portrait: portrait ?? chibi ?? available,
+    }
+    installArt(artworkFor(design.value.spec) ?? available)
+  }
+
+  onUnmounted(() => {
+    loadId++
+  })
+  void loadSamples()
+
+  return reactive({
+    design,
+    artwork: computed(() => design.value.artwork),
+    spec: computed(() => design.value.spec),
+    pixels,
+    mode,
+    panel,
+    zoom,
+    notice,
+    busy,
+    exporting,
+    thumbnail,
+    canUndo: computed(() => past.value.length > 0),
+    canRedo: computed(() => future.value.length > 0),
+    travel,
+    edit,
+    finish,
+    select,
+    changeSpec,
+    transform,
+    fit,
+    openFile,
+  })
+}
+
+type Workshop = ReturnType<typeof createWorkshop>
+const key: InjectionKey<Workshop> = Symbol('merch')
+
+/** Provide one independent workspace per mounted editor. */
+export function provideWorkshop(): Workshop {
+  const state = createWorkshop()
+  provide(key, state)
+  return state
+}
+
+/** Access the current editor's state and undoable actions. */
+export function useWorkshop(): Workshop {
+  return inject(key)!
+}

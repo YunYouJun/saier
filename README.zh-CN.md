@@ -19,6 +19,7 @@
 | ----------------------------- | ----------------------------------------------------------------------- |
 | 🏠 **Landing / Homepage**     | <https://www.yunle.fun/apps/saier>                                      |
 | 🖼️ **Web App / Preview**      | <https://saier.yunle.fun>                                               |
+| 🎨 **制品工坊**               | <https://saier.yunle.fun/merch/>                                        |
 | 💻 **Native Client Download** | <https://saier.yunle.fun/download>                                      |
 | 📦 **GitHub Releases**        | <https://github.com/YunYouJun/saier/releases>                           |
 | 📖 **Docs**                   | <https://docs.saier.yunle.fun> (mirror: <https://saier-docs.pages.dev>) |
@@ -70,6 +71,8 @@ macOS 0.4.0 安装包已签名并通过公证。Windows 0.4.0 提供签名核验
 
 ## Web 在线工作台与 SDK（Web Workspace & SDK）
 
+[制品工坊](./apps/merch/README.md) 可独立部署，支持在电脑或手机上导入插画、选择模板、调整构图、预览 3D 样机与导出印刷文件。工坊和画板共用同一套制品模板。
+
 - **Pixi-agnostic 光栅引擎**：`saier` 为默认绘画运行时，`@saier/core` 提供与渲染器解耦的瓦片光栅、笔刷、图层、锁透明、剪贴蒙版与亮度蒙版引擎，`@saier/pixi` 负责 PixiJS v8 显示与手势视口，`@saier/vue` 提供可复用控件，`@saier/shodo` 为实验性书法笔迹引擎。
 - **在线工作台能力**：支持统一轨迹录制回放与重绘（`saier.trajectory.v1` / `.saier.trajectory.json`）、快速水印工作台（`/watermark-lab`）、IndexedDB 本地草稿崩溃恢复，以及基于 OAuth 2.1 的云端工程/笔刷库同步与多人共享房间。
 
@@ -104,10 +107,13 @@ painter.useTool('brush')
 packages/
   saier/          # umbrella library (painter, board, brush, eraser, layers, history; re-exports core + pixi)
   core/           # @saier/core — Pixi-agnostic raster engine
+  print/          # @saier/print — 跨平台制品几何、排版与刀模
+  print-web/      # @saier/print-web — WebGL2 制品样机
   pixi/           # @saier/pixi — PixiJS v8 backends (RenderTexture + tile) & viewport
   vue/            # @saier/vue — Vue UI controls
   shodo/          # @saier/shodo — experimental calligraphy stroke engine
 crates/           # Rust native engine (saier-{scene,brush,command,gpu,mcp,storage,timelapse,studio,studio-ffi})
+apps/merch/       # 独立响应式制品工坊
 apps/macos/       # Native macOS SwiftUI + AppKit + Metal desktop shell (links saier-studio-ffi)
 addons/           # Blender 5.2 LTS live bridge extension (addons/blender-saier-bridge)
 schemas/          # Shared TS <-> Rust JSON schemas (MCP, presets, project, release manifest)
@@ -133,6 +139,8 @@ examples/         # Vue / React integration examples
 pnpm i
 pnpm dev                        # run the Nuxt site (Web studio + /download)
 pnpm dev:vue                    # lightweight Vue example sandbox
+pnpm dev:merch                  # 制品工坊，默认端口 5176
+pnpm build:merch                # 静态站产物位于 apps/merch/dist
 pnpm docs:dev                   # VitePress docs site
 pnpm rust:check                 # cargo fmt + clippy + test --workspace
 pnpm studio:desktop             # run native SDL3 + wgpu + egui desktop studio

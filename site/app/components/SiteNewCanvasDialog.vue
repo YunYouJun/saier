@@ -4,7 +4,7 @@ import type {
   PrintTemplateCategory,
   PrintTemplatePreset,
   PrintTemplateSpec,
-} from '@saier/core'
+} from '@saier/print'
 import type { SiteNewCanvasRequest } from '~/types/painter-app'
 import {
   BUILTIN_PRINT_TEMPLATES,
@@ -13,7 +13,7 @@ import {
   printTemplateTotalWidthMm,
   resolvePrintTemplateCanvasSize,
   sanitizePrintTemplateSpec,
-} from '@saier/core'
+} from '@saier/print'
 import PainterButton from '@saier/vue/components/PainterButton.vue'
 import PainterDialog from '@saier/vue/components/PainterDialog.vue'
 import { computed, shallowRef, watch } from 'vue'

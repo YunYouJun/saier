@@ -30,6 +30,8 @@ export default defineConfig({
   resolve: {
     alias: {
       '@saier/core': path.resolve(import.meta.dirname, '../../packages/core/src'),
+      '@saier/print': path.resolve(import.meta.dirname, '../../packages/print/src'),
+      '@saier/print-web': path.resolve(import.meta.dirname, '../../packages/print-web/src'),
       '@saier/pixi': path.resolve(import.meta.dirname, '../../packages/pixi/src'),
       '@saier/vue': path.resolve(import.meta.dirname, '../../packages/vue'),
       'saier': path.resolve(import.meta.dirname, '../../packages/saier/src'),

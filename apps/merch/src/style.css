@@ -1,0 +1,351 @@
+/* Use Saier's density tokens without pulling the painter or its UI runtime into the app. */
+@import '../../../packages/vue/styles/tokens.css';
+@import './controls.css';
+@import './panels.css';
+@import './stage.css';
+
+:root {
+  color-scheme: light;
+  --saier-color-panel: #fff;
+  --saier-color-text: #181d2a;
+  --saier-color-text-muted: #535c70;
+  --saier-color-border: #dfe3eb;
+  --saier-color-border-control: #cdd3df;
+  --saier-color-surface: #f3f5f8;
+  --saier-color-hover: #eef1f7;
+  --saier-color-accent: var(--ylf-editor-accent);
+  --saier-color-on-accent: #fff;
+  --saier-color-active: #eff5ff;
+  --saier-color-workspace: #f7f8fb;
+  --saier-color-dot: #cdd3df;
+  --saier-shadow-control: 0 1px 3px rgb(36 43 61 / 8%);
+  --saier-shadow-panel: 0 2px 5px rgb(29 42 69 / 8%), 0 7px 20px rgb(29 42 69 / 4%);
+  --saier-radius-control: 7px;
+  --saier-font-size-control: 14px;
+  --saier-font-size-caption: 12px;
+  --saier-control-size: clamp(32px, 3.95dvh, 39px);
+  --saier-icon-size: 18px;
+  --pad: clamp(16px, 1.6vw, 26px);
+  --section-gap: clamp(12px, 4dvh - 18px, 24px);
+  --gap: clamp(8px, 2.1dvh - 7px, 16px);
+  --topbar: clamp(58px, 7dvh, 72px);
+  --title: clamp(16px, 1.35vw, 21px);
+  font: 400 var(--saier-font-size-control) / 1.45 var(--saier-font-ui);
+  font-variant-numeric: tabular-nums;
+  color: var(--saier-color-text);
+  background: var(--saier-color-panel);
+  -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --saier-color-panel: #24262d;
+    --saier-color-text: #f1f2f5;
+    --saier-color-text-muted: #b5bccb;
+    --saier-color-border: #393e48;
+    --saier-color-border-control: #515867;
+    --saier-color-surface: #2e313a;
+    --saier-color-hover: #363c48;
+    --saier-color-accent: #83b3ff;
+    --saier-color-active: #293c59;
+    --saier-color-workspace: #181a20;
+    --saier-color-dot: #3b404e;
+    --saier-color-on-accent: #14233c;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+body,
+h1,
+h2,
+h3,
+p {
+  margin: 0;
+}
+body {
+  overscroll-behavior: none;
+}
+h2 {
+  font-size: var(--title);
+  font-weight: 650;
+}
+h3 {
+  font-size: var(--saier-font-size-control);
+  margin-block: 20px 5px;
+}
+img {
+  display: block;
+}
+img,
+svg {
+  user-select: none;
+  -webkit-user-drag: none;
+}
+.mobile-only {
+  display: none;
+}
+
+.workshop {
+  position: relative;
+  display: grid;
+  grid-template:
+    'header header header' var(--topbar)
+    'library stage inspector' minmax(0, 1fr)
+    / clamp(240px, 21.7vw, 338px) minmax(0, 1fr) clamp(282px, 25.3vw, 390px);
+  height: 100vh;
+  height: 100dvh;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  overflow: hidden;
+}
+
+.topbar {
+  display: flex;
+  grid-area: header;
+  justify-content: space-between;
+  align-items: center;
+  border-bottom: 1px solid var(--saier-color-border);
+  padding-inline: var(--saier-space-4);
+}
+
+.topbar h1 {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-family: ui-rounded, var(--saier-font-ui);
+  font-size: clamp(19px, 1.5vw, 23px);
+  letter-spacing: 0.02em;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.topbar h1 img {
+  width: clamp(32px, 2.8vw, 42px);
+  height: auto;
+}
+
+.topbar h1 span {
+  margin-left: 6px;
+  padding-left: 17px;
+  border-left: 1px solid var(--saier-color-border-control);
+  color: var(--saier-color-text-muted);
+  font-size: 0.93em;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+}
+
+.file-actions {
+  display: flex;
+  gap: 14px;
+}
+.file-actions .button {
+  min-height: clamp(36px, 4.5dvh, 45px);
+  padding-inline: clamp(14px, 1.4vw, 24px);
+  gap: 8px;
+  font-size: clamp(14px, 1.1vw, 17px);
+}
+
+.export-area {
+  position: relative;
+}
+.export-popover,
+.notice {
+  background: var(--saier-color-panel);
+  box-shadow: var(--saier-shadow-panel);
+  border: 1px solid var(--saier-color-border);
+  border-radius: var(--saier-radius-panel);
+}
+
+.export-popover {
+  position: absolute;
+  z-index: var(--saier-z-popover);
+  inset: calc(100% + 8px) 0 auto auto;
+  padding: 6px;
+  width: min(272px, 94vw);
+  max-height: calc(100dvh - var(--topbar) - 24px);
+  overflow-y: auto;
+}
+
+.format {
+  display: flex;
+  align-items: center;
+  text-align: left;
+  gap: 14px;
+  width: 100%;
+  padding: 10px 12px;
+}
+.format :first-child[class] {
+  font-size: 22px;
+}
+.format small {
+  display: block;
+  color: var(--saier-color-text-muted);
+  margin-top: 2px;
+  font-size: var(--saier-font-size-caption);
+}
+.format strong {
+  font-weight: 600;
+}
+.export-check {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  border-top: 1px solid var(--saier-color-border);
+  padding: 12px;
+  cursor: pointer;
+}
+
+.notice {
+  position: absolute;
+  left: 50%;
+  top: 60px;
+  max-width: 90%;
+  width: max-content;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 10px 12px;
+  z-index: var(--saier-z-notice);
+}
+
+.drop-target {
+  position: fixed;
+  inset: 0;
+  z-index: var(--saier-z-notice);
+  display: grid;
+  place-items: center;
+  color: var(--saier-color-accent);
+  background: color-mix(in srgb, var(--saier-color-active) 92%, transparent);
+  font-size: 22px;
+  font-weight: 600;
+  outline: 2px dashed currentColor;
+  outline-offset: -16px;
+}
+
+dialog {
+  padding: 0;
+  border: 1px solid var(--saier-color-border);
+  border-radius: var(--saier-radius-panel);
+  width: min(470px, 94vw);
+  max-height: var(--saier-dialog-max-height);
+  background: var(--saier-color-panel);
+  color: var(--saier-color-text);
+  box-shadow: var(--saier-shadow-panel);
+}
+dialog::backdrop {
+  background: rgb(14 22 40 / 32%);
+}
+.help-content {
+  padding: 22px;
+}
+.help-content p {
+  color: var(--saier-color-text-muted);
+  line-height: 1.65;
+}
+.help-content a {
+  color: var(--saier-color-accent);
+}
+
+@media (max-width: 960px) {
+  :root {
+    --topbar: 54px;
+    --saier-control-size: 36px;
+    --pad: 14px;
+    --section-gap: 10px;
+    --gap: 10px;
+    --title: 15px;
+  }
+  .desktop-only {
+    display: none;
+  }
+  .mobile-only {
+    display: inline;
+  }
+  .workshop {
+    grid-template:
+      'header' var(--topbar)
+      'stage' minmax(0, 1fr)
+      'tabs' 46px
+      'tools' clamp(185px, 25dvh, 262px)
+      / minmax(0, 1fr);
+  }
+  .topbar {
+    padding-inline: 12px;
+  }
+  .topbar h1 {
+    font-size: 17px;
+    gap: 6px;
+  }
+  .topbar h1 img {
+    width: 29px;
+  }
+  .topbar h1 span {
+    font-size: 15px;
+    margin-left: 2px;
+    padding-left: 10px;
+  }
+  .file-actions {
+    gap: 8px;
+  }
+  .file-actions .button {
+    font-size: 14px;
+    min-height: 36px;
+    padding-inline: 10px;
+    gap: 5px;
+  }
+  .panel-tabs {
+    display: grid;
+    grid-area: tabs;
+    grid-template-columns: repeat(4, 1fr);
+    border-block: 1px solid var(--saier-color-border);
+  }
+  .panel-tabs button {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    justify-content: center;
+    white-space: nowrap;
+    font-weight: 500;
+    line-height: 1;
+    border-radius: 0;
+  }
+  .panel-tabs button[aria-pressed='true'] {
+    color: var(--saier-color-accent);
+    box-shadow: inset 0 -2px var(--saier-color-accent);
+  }
+}
+
+@media (max-width: 385px) {
+  .topbar h1 span {
+    display: none;
+  }
+  .panel-tabs button {
+    gap: 4px;
+    font-size: 13px;
+  }
+  .file-actions .button {
+    padding-inline: 8px;
+  }
+}
+@media (max-width: 960px) and (max-height: 560px) and (min-width: 540px) {
+  .workshop {
+    grid-template:
+      'header header' var(--topbar)
+      'stage tabs' 42px
+      'stage tools' minmax(0, 1fr)
+      / minmax(0, 1fr) clamp(280px, 40vw, 320px);
+  }
+  .panel-tabs button {
+    font-size: 13px;
+    gap: 4px;
+  }
+}
+@media (max-height: 500px) and (max-width: 539px) {
+  .workshop {
+    min-height: 530px;
+  }
+}

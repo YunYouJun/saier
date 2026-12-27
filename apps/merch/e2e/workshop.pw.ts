@@ -1,0 +1,273 @@
+import type { Page } from '@playwright/test'
+import { Buffer } from 'node:buffer'
+import { readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
+import { expect, test } from '@playwright/test'
+import { BUILTIN_PRINT_TEMPLATES } from '@saier/print'
+
+function button(page: Page, name: string) {
+  return page.getByRole('button', { name, exact: true })
+}
+
+async function open(page: Page): Promise<void> {
+  await page.goto('./')
+  await expect(button(page, '导出')).toBeEnabled()
+  await expect(page.locator('.dimensions')).toContainText('965 × 965 px')
+}
+
+async function output(page: Page, label: string): Promise<Buffer> {
+  await button(page, '导出').click()
+  const download = page.waitForEvent('download')
+  await page.getByRole('button', { name: new RegExp(`^${label}`) }).click()
+  return readFile(await (await download).path())
+}
+
+function checkPng(png: Buffer, size: number, dpi = 350): void {
+  expect(png.toString('ascii', 1, 4)).toBe('PNG')
+  expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([size, size])
+  const density = png.indexOf('pHYs') + 4
+  expect(density).toBeGreaterThan(4)
+  expect([png.readUInt32BE(density), png.readUInt32BE(density + 4), png[density + 8]])
+    .toEqual([Math.round(dpi / 0.0254), Math.round(dpi / 0.0254), 1])
+}
+
+async function sample(page: Page, png: Buffer) {
+  return page.evaluate(async (data) => {
+    const img = new Image()
+    img.src = `data:image/png;base64,${data}`
+    await img.decode()
+    const ctx = new OffscreenCanvas(48, 48).getContext('2d')!
+    ctx.drawImage(img, 0, 0, 48, 48)
+    const pixels = ctx.getImageData(0, 0, 48, 48).data
+    const brightness = []
+    for (let i = 0; i < pixels.length; i += 4)
+      brightness.push((pixels[i]! + pixels[i + 1]! + pixels[i + 2]!) / 3)
+    return { brightness, corner: pixels[3], center: pixels[4 * (24 * 48 + 24) + 3] }
+  }, png.toString('base64'))
+}
+
+// Keep the camera fixed and verify the print changes, independent of the illustration's palette.
+async function checkMockupArtwork(page: Page): Promise<void> {
+  const before = await sample(page, await output(page, '样机图 PNG'))
+  const rotation = page.getByLabel('旋转', { exact: true })
+  await rotation.fill('180')
+  await rotation.press('Enter')
+  const after = await sample(page, await output(page, '样机图 PNG'))
+  const changed = before.brightness.filter((value, i) => Math.abs(value - after.brightness[i]!) > 15)
+  expect(changed.length).toBeGreaterThan(60)
+  await button(page, '撤销').click()
+}
+
+test('exports real physical pixels and separates print, preview, trim and vector guides', async ({ page }) => {
+  await open(page)
+  const clean = await output(page, '印刷稿 PNG')
+  checkPng(clean, 965)
+  expect((await sample(page, clean)).corner).toBe(255)
+  const proof = await output(page, '校对图 PNG')
+  checkPng(proof, 965)
+  expect(proof.equals(clean)).toBe(false)
+  const trim = await output(page, '成品图 PNG')
+  checkPng(trim, 799)
+  expect(await sample(page, trim)).toMatchObject({ corner: 0, center: 255 })
+  await button(page, '放大画布').click()
+  await page.getByRole('switch', { name: '显示参考线' }).click()
+  await page.getByRole('switch', { name: '成品遮罩' }).click()
+  expect((await output(page, '印刷稿 PNG')).equals(clean)).toBe(true)
+  expect((await output(page, '校对图 PNG')).equals(clean)).toBe(true)
+  const svg = (await output(page, '模板线稿 SVG')).toString()
+  expect(svg).toContain('width="70mm" height="70mm"')
+  expect(svg).toContain('data-role="safe"')
+  expect(svg).not.toContain('<image')
+})
+
+test('every built-in template is selectable and exports its physical guides', async ({ page }) => {
+  const errors: string[] = []
+  page.on('pageerror', e => errors.push(e.message))
+  await open(page)
+  const categories = { badge: '吧唧徽章', acrylic: '亚克力', paper: '纸品票根', book: '本子印刷' }
+  const selected = new Set<string>()
+  for (const [id, title] of Object.entries(categories)) {
+    const category = button(page, title)
+    if (await category.getAttribute('aria-expanded') !== 'true')
+      await category.click()
+    const templates = BUILTIN_PRINT_TEMPLATES.filter(p => p.spec.category === id)
+    await expect(page.locator('.tile')).toHaveCount(templates.length)
+    for (const { spec, recommended_width_px: w, recommended_height_px: h } of templates) {
+      const tile = button(page, spec.name_zh)
+      await tile.click()
+      await expect(tile).toHaveAttribute('aria-pressed', 'true')
+      await expect(page.locator('.dimensions')).toContainText(`${w} × ${h} px`)
+      const portrait = spec.standee_slot_mm || spec.spine_width_mm || spec.id === 'paper_laser_ticket'
+      const sampleName = portrait ? '小云立绘.webp' : spec.punch_hole_mm ? '小云点赞.png' : '云游君头像.jpg'
+      await expect(page.locator('.artwork-row')).toContainText(sampleName)
+      expect(await tile.locator('image').getAttribute('href')).toBe(await page.locator('.artwork-row img').getAttribute('src'))
+      const svg = (await output(page, '模板线稿 SVG')).toString()
+      expect(svg).toContain(`viewBox="0 0 ${w} ${h}"`)
+      expect(svg).toContain('data-role="trim"')
+      expect(svg).toContain('data-role="bleed"')
+      if (spec.category === 'acrylic')
+        expect(svg).toContain('data-role="contour"')
+      if (spec.standee_slot_mm)
+        expect(svg).toContain('data-role="slot"')
+      if (spec.spine_width_mm)
+        expect(svg).toContain('data-role="fold"')
+      if (spec.punch_hole_mm)
+        expect(svg).toContain('data-role="punch"')
+      selected.add(spec.id)
+    }
+  }
+  expect(selected.size).toBe(BUILTIN_PRINT_TEMPLATES.length)
+  expect(errors).toEqual([])
+})
+
+test('switches stock, edits dimensions and recovers from an oversized export', async ({ page }) => {
+  await open(page)
+  await button(page, '57×52mm 心形吧唧').click()
+  await expect(page.locator('.dimensions')).toContainText('951 × 882')
+  await button(page, '撤销').click()
+  await expect(page.locator('.dimensions')).toContainText('965 × 965')
+  await button(page, '重做').click()
+  await expect(button(page, '57×52mm 心形吧唧')).toHaveAttribute('aria-pressed', 'true')
+  await button(page, '本子印刷').click()
+  await button(page, 'B5 封面展开（含书脊）').click()
+  const spine = page.getByLabel('书脊宽度')
+  await spine.fill('8')
+  await spine.press('Enter')
+  const svg = (await output(page, '模板线稿 SVG')).toString()
+  expect(svg).toContain('width="378mm" height="263mm"')
+  expect(svg.match(/data-role="fold"/g)).toHaveLength(3)
+  await page.getByLabel('分辨率').selectOption('1200')
+  await button(page, '导出').click()
+  await page.getByRole('button', { name: /^印刷稿 PNG/ }).click()
+  await expect(page.getByRole('alert')).toContainText('8192')
+  await button(page, '关闭提示').click()
+  await button(page, '亚克力').click()
+  await button(page, '6cm 亚克力挂件').click()
+  const keychain = (await output(page, '模板线稿 SVG')).toString()
+  expect(keychain).toContain('data-role="punch"')
+  expect(keychain).toContain('data-role="contour"')
+  await page.getByRole('switch', { name: '自动刀模边' }).click()
+  expect((await output(page, '模板线稿 SVG')).toString()).not.toContain('data-role="contour"')
+})
+
+test('imports locally, keeps the artwork on template changes and groups a drag as one edit', async ({ page }) => {
+  await open(page)
+  const choose = page.locator('input[type="file"]')
+  await choose.setInputFiles({ name: 'bad.png', mimeType: 'image/png', buffer: Buffer.from('invalid') })
+  await expect(page.getByRole('alert')).toContainText('无法读取图片')
+  const file = fileURLToPath(new URL('../src/assets/yun-good-alpha-compressed.png', import.meta.url))
+  await choose.setInputFiles(file)
+  await expect(page.locator('.artwork-row')).toContainText('yun-good-alpha-compressed.png')
+  await expect(page.getByRole('alert')).toHaveCount(0)
+  await expect(button(page, '撤销')).toBeDisabled()
+  const original = await output(page, '印刷稿 PNG')
+  const rect = (await page.locator('.viewport canvas').boundingBox())!
+  const x = rect.x + rect.width / 2
+  const y = rect.y + rect.height / 2
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await page.mouse.move(x + 62, y - 6, { steps: 6 })
+  await page.mouse.up()
+  expect((await output(page, '印刷稿 PNG')).equals(original)).toBe(false)
+  await page.keyboard.press('Control+z')
+  expect((await output(page, '印刷稿 PNG')).equals(original)).toBe(true)
+  await expect(button(page, '撤销')).toBeDisabled()
+  await button(page, '亚克力').click()
+  await button(page, '10cm 亚克力立牌').click()
+  await expect(page.locator('.artwork-row')).toContainText('yun-good-alpha-compressed.png')
+  await button(page, '纸品票根').click()
+  await button(page, '明信片 (100×148mm)').click()
+  await expect(page.locator('.artwork-row')).toContainText('yun-good-alpha-compressed.png')
+  await choose.setInputFiles(file)
+  await expect(button(page, '撤销')).toBeDisabled()
+})
+
+test('mobile tabs, a real pinch, rotation and resizing keep the editor usable', async ({ browser, baseURL }) => {
+  const page = await browser.newPage({ baseURL, isMobile: true, hasTouch: true, deviceScaleFactor: 2, viewport: { width: 390, height: 844 } })
+  try {
+    await open(page)
+    await button(page, '吧唧徽章').tap()
+    await expect(page.locator('.tile')).toHaveCount(4)
+    await button(page, '图片').tap()
+    const rect = (await page.locator('.viewport canvas').boundingBox())!
+    const touchPoints = (span: number) => [-1, 1].map((sign, id) => ({
+      id,
+      x: rect.x + rect.width / 2 + span * sign,
+      y: rect.y + rect.height / 2,
+    }))
+    const client = await page.context().newCDPSession(page)
+    await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: touchPoints(42) })
+    await client.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: touchPoints(63) })
+    await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    await expect(page.getByLabel('缩放', { exact: true })).toHaveValue('150')
+    await button(page, '撤销').tap()
+    await expect(page.getByLabel('缩放', { exact: true })).toHaveValue('100')
+    const rotation = page.getByLabel('旋转', { exact: true })
+    await rotation.fill('45')
+    await rotation.press('Enter')
+    await button(page, '铺满').tap()
+    await expect(page.getByLabel('缩放', { exact: true })).toHaveValue('141')
+    await button(page, '规格').tap()
+    await page.getByLabel('分辨率').selectOption('300')
+    await expect(page.locator('.dimensions')).toContainText('827 × 827')
+    checkPng(await output(page, '印刷稿 PNG'), 827, 300)
+    await button(page, '参考线').tap()
+    await button(page, '安全线').tap()
+    await expect(button(page, '安全线')).toHaveAttribute('aria-pressed', 'false')
+    await button(page, '模板').tap()
+    for (const [width, height] of [[844, 390], [320, 568], [568, 320], [768, 1024]]) {
+      await page.setViewportSize({ width, height })
+      await expect(button(page, '57×52mm 心形吧唧')).toBeInViewport({ ratio: 0.95 })
+      await expect(button(page, '导出')).toBeInViewport()
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width)
+    }
+    await button(page, '本子印刷').tap()
+    await button(page, '16开 内页单页').tap()
+    await expect(button(page, '吧唧徽章')).toBeInViewport({ ratio: 1 })
+  }
+  finally {
+    await page.close()
+  }
+})
+
+test('3D renders the artwork on badges, paper and acrylic and downloads the current view', async ({ page }) => {
+  test.slow()
+  const errors: string[] = []
+  page.on('pageerror', e => errors.push(e.message))
+  await open(page)
+  await button(page, '3D 样机').click()
+  await expect(page.locator('canvas.mockup')).toBeVisible({ timeout: 60_000 })
+  await button(page, '正面').click()
+  await checkMockupArtwork(page)
+  await button(page, '纸品票根').click()
+  await button(page, '明信片 (100×148mm)').click()
+  await checkMockupArtwork(page)
+  await button(page, '亚克力').click()
+  await button(page, '10cm 亚克力立牌').click()
+  await checkMockupArtwork(page)
+  await button(page, '6cm 亚克力挂件').click()
+  await page.getByLabel('印刷工艺').selectOption('white_back')
+  await checkMockupArtwork(page)
+  await button(page, '平面设计').click()
+  await expect(page.locator('.viewport canvas')).toBeVisible()
+  expect(errors).toEqual([])
+})
+
+test('WebGL2 unavailable leaves all flat formats available', async ({ page }) => {
+  await open(page)
+  await page.evaluate(() => {
+    HTMLCanvasElement.prototype.getContext = new Proxy(HTMLCanvasElement.prototype.getContext, {
+      apply(target, canvas, args) {
+        return args[0] === 'webgl2' ? null : Reflect.apply(target, canvas, args)
+      },
+    })
+  })
+  await button(page, '3D 样机').click()
+  await expect(page.getByText('当前浏览器无法使用 WebGL2')).toBeVisible()
+  await button(page, '导出').click()
+  await expect(page.locator('.format')).toHaveCount(4)
+  await expect(page.getByText('样机图 PNG')).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await button(page, '返回平面设计').click()
+  await expect(page.locator('.viewport canvas')).toBeVisible()
+})

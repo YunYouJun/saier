@@ -12,6 +12,8 @@ export default defineConfig({
   resolve: {
     alias: {
       '@saier/core': path.resolve(__dirname, '../../packages/core/src/index.ts'),
+      '@saier/print': path.resolve(__dirname, '../../packages/print/src/index.ts'),
+      '@saier/print-web': path.resolve(__dirname, '../../packages/print-web/src/index.ts'),
       '@saier/pixi': path.resolve(__dirname, '../../packages/pixi/src/index.ts'),
       'saier': path.resolve(__dirname, '../../packages/saier/src/index.ts'),
     },

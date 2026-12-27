@@ -71,6 +71,8 @@ export default defineNuxtConfig({
 
   alias: {
     '@saier/core': '../packages/core/src/index.ts',
+    '@saier/print': '../packages/print/src/index.ts',
+    '@saier/print-web': '../packages/print-web/src/index.ts',
     '@saier/pixi': '../packages/pixi/src/index.ts',
     '@saier/vue': path.resolve(import.meta.dirname, '../packages/vue'),
     'saier': '../packages/saier/src/index.ts',

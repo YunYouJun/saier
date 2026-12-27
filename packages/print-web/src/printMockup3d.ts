@@ -1,5 +1,6 @@
-import type { PrintTemplateSpec } from './printTemplate'
+import type { PrintTemplateSpec } from '@saier/print'
 import {
+  buildPrintTemplateGeometry,
   downsampleAlphaCoverage,
   extractDieCutContourFromAlpha,
   polygonHasSelfIntersection,
@@ -8,7 +9,7 @@ import {
   STANDEE_SOCKET_TOP_Y,
   STANDEE_TAB_MAX_CENTER_X,
   triangulateSimplePolygon2D,
-} from './printDieCut'
+} from '@saier/print'
 
 /** Physical stock and cut of the preview. */
 export type PrintPresetId = 'badge_58_circle' | 'badge_57x52_heart' | 'book_b5_cover_spread' | 'acrylic_standee_15cm'
@@ -23,6 +24,8 @@ export type PrintMockupArtworkSource = HTMLCanvasElement | HTMLImageElement | Im
 /** Angles in radians, yaw about Y followed by pitch about X. */
 export interface PrintMockup3DRenderParams {
   preset: PrintPresetId
+  /** Optional physical stock for precomposed, trim-only textures. Omit for the four classic models. */
+  template?: PrintTemplateSpec
   finish: PrintCraftFinish
   yaw: number
   pitch: number
@@ -77,6 +80,7 @@ const book = 'book_b5_cover_spread'
 const stand = 'acrylic_standee_15cm'
 const heart = 'badge_57x52_heart'
 const stride = 9
+const slabH = 0.044
 
 function cross([x, y, z]: Vec, [a, b, c]: Vec): Vec {
   return [y * c - z * b, z * a - x * c, x * b - y * a]
@@ -106,6 +110,19 @@ class Mesh {
   indices: number[] = []
   glassStart = -1
   slabGlassStart = -1
+  glassVertexStart = 0
+
+  /** Scale positions and transform their normals by the inverse transpose. */
+  scale(x: number, y: number, z: number): void {
+    for (let i = 0; i < this.vertices.length; i += stride) {
+      this.vertices[i] = this.vertices[i]! * x
+      this.vertices[i + 1] = this.vertices[i + 1]! * y
+      this.vertices[i + 2] = this.vertices[i + 2]! * z
+      this.vertices[i + 3] = this.vertices[i + 3]! / x
+      this.vertices[i + 4] = this.vertices[i + 4]! / y
+      this.vertices[i + 5] = this.vertices[i + 5]! / z
+    }
+  }
 
   private samePosition(a: number, b: number): boolean {
     const p = this.vertices
@@ -201,10 +218,10 @@ class Mesh {
       this.wire(t => [x, 0.085, -0.024 - 0.088 * t], 0.026, 2, axis)
   }
 
-  cover(mm: number): void {
-    const w = 182 / 257
-    const d = mm / 257
-    const backEnd = (1 - spreadWidth(mm)) / 2
+  cover(mm: number, pageWidth: number, pageHeight: number): void {
+    const w = pageWidth / pageHeight
+    const d = mm / pageHeight
+    const backEnd = pageWidth / (2 * pageWidth + mm)
     for (const side of [-1, 1]) {
       this.grid(0, 160, 1, (u, v) => {
         const t = side > 0 ? u : 1 - u
@@ -222,12 +239,44 @@ class Mesh {
     this.grid(3, 1, 1, (u, v) => [w - 0.008, 2 * v * 0.994 - 0.994, d * 0.94 * (1 - 2 * u)])
   }
 
-  acrylic(dieCut?: { contour: Array<[number, number]>, tabCenterX: number } | null): void {
+  /** Extrude the convex trim outline with independent front, edge and back materials. */
+  sheet(template: PrintTemplateSpec): void {
+    const { trim_width_mm: width, trim_height_mm: height } = template
+    const longest = Math.max(width, height)
+    const halfDepth = (template.category === 'badge' ? 3 : 0.4) / longest
+    const rim = buildPrintTemplateGeometry({ ...template, bleed_mm: 0 }, [width, height])
+      .trim_mask_loop_doc
+      .reverse()
+      .map(([x, y]): Pair => [(2 * x - width) / longest, (height - 2 * y) / longest])
+    const edge = template.category === 'badge' ? 1 : 3
+    for (const side of [1, -1]) {
+      this.grid(side > 0 ? 0 : edge, 1, rim.length, (u, v) => {
+        const index = Math.round((side > 0 ? v : 1 - v) * rim.length) % rim.length
+        const [x, y] = rim[index]!
+        return [u * x, u * y, side * halfDepth]
+      }, ([x, y]) => [0.5 + x * longest / (2 * width), 0.5 + y * longest / (2 * height)], () => [0, 0, side])
+    }
+    for (let i = 0; i < rim.length; i++) {
+      const [x, y] = rim[i]!
+      const [tx, ty] = rim[(i + 1) % rim.length]!
+      this.grid(edge, 1, 1, (u, v) => [x + (tx - x) * u, y + (ty - y) * u, (2 * v - 1) * halfDepth])
+    }
+  }
+
+  acrylic(dieCut?: { contour: Array<[number, number]>, tabCenterX: number } | null, withBase = true): void {
     // Registered artwork sandwich: front (mat 0) + mirrored back (mat 5)
     this.grid(0, 1, 1, (u, v) => [0.56 * (2 * u - 1), 0.85 * (2 * v - 1) + 0.055, 0.005], (_, u, v) => [u, v], () => [0, 0, 1])
     this.grid(5, 1, 1, (u, v) => [0.56 * (1 - 2 * u), 0.85 * (2 * v - 1) + 0.055, -0.005], (_, u, v) => [1 - u, v], () => [0, 0, -1])
 
-    const tabX = Math.max(-STANDEE_TAB_MAX_CENTER_X, Math.min(STANDEE_TAB_MAX_CENTER_X, dieCut?.tabCenterX ?? 0))
+    this.glassStart = this.indices.length
+    this.glassVertexStart = this.vertices.length
+    if (withBase)
+      this.acrylicBase(Math.max(-STANDEE_TAB_MAX_CENTER_X, Math.min(STANDEE_TAB_MAX_CENTER_X, dieCut?.tabCenterX ?? 0)))
+    this.slabGlassStart = this.indices.length
+    this.acrylicSlab(dieCut?.contour)
+  }
+
+  private acrylicBase(tabX: number): void {
     const slotHalfD = 0.050
     const slot = (v: number): Pair => {
       const x = cos(tau * v)
@@ -237,7 +286,6 @@ class Mesh {
     }
 
     // Separate index range for neutral clear base (mat 6)
-    this.glassStart = this.indices.length
     const baseH = 0.056
     const socketFloor = STANDEE_SOCKET_FLOOR_Y
     const socketHeight = STANDEE_SOCKET_TOP_Y - socketFloor + 0.018
@@ -271,20 +319,28 @@ class Mesh {
         return [0.68 * r * cos(tau * v), z - 0.94, -0.39 * r * sin(tau * v)]
       }, (_, u) => [isWall ? wallCut : edgeA + (edgeB - edgeA) * u, isWall ? u : depthA + (depthB - depthA) * u], a * c === 0 ? () => [0, Math.sign(b), 0] : undefined)
     }
+  }
 
-    // Separate index range for die-cut standee slab (mat 4)
-    this.slabGlassStart = this.indices.length
+  /** The cylindrical inner wall joins the two holes clipped out of the flat caps. */
+  punchWall(centerY: number, radius: number): void {
+    this.grid(4, 64, 1, (u, v) => [
+      radius * cos(tau * u),
+      centerY + radius * sin(tau * u),
+      slabH * (1 - 2 * v),
+    ], (_, _u, v) => [1, v])
+  }
 
+  private acrylicSlab(contour?: Pair[]): void {
     let outer: Pair[]
-    if (dieCut && dieCut.contour.length >= 6) {
-      outer = dieCut.contour.map(([u, v]) => [0.56 * (2 * u - 1), 0.85 * (1 - 2 * v) + 0.055])
+    if (contour && contour.length >= 6) {
+      outer = contour.map(([u, v]) => [0.56 * (2 * u - 1), 0.85 * (1 - 2 * v) + 0.055])
     }
     else {
       outer = []
       const count = 128
       for (let i = 0; i < count; i++) {
         const a = (i / count) * tau
-        outer.push([0.608 * cos(a) * sqrt(1 + 0.78 * sin(a) ** 2), Math.max(socketFloor + 0.002, 0.932 * sin(a) * sqrt(1 + 0.94 * cos(a) ** 2) + 0.04)])
+        outer.push([0.608 * cos(a) * sqrt(1 + 0.78 * sin(a) ** 2), Math.max(STANDEE_SOCKET_FLOOR_Y + 0.002, 0.932 * sin(a) * sqrt(1 + 0.94 * cos(a) ** 2) + 0.04)])
       }
     }
 
@@ -298,7 +354,6 @@ class Mesh {
       outer.reverse()
 
     const n = outer.length
-    const slabH = 0.044
     const maxBevelZ = 0.011
     const edgeNormals: Pair[] = []
     const edgeLengths: number[] = []
@@ -993,6 +1048,7 @@ function prepareExternalArtwork(
   foilSource: PrintMockupArtworkSource | null | undefined,
   preset: PrintPresetId,
   proof: boolean,
+  flatStock: boolean,
 ): CanvasRenderingContext2D[] {
   const size = 1024
   const c = document.createElement('canvas').getContext('2d', { willReadFrequently: true })!
@@ -1037,7 +1093,7 @@ function prepareExternalArtwork(
       md[i + 3] = v
     }
     mask.putImageData(out, 0, 0)
-    if (preset === 'badge_58_circle' || preset === heart) {
+    if (!flatStock && (preset === 'badge_58_circle' || preset === heart)) {
       mask.strokeStyle = 'rgba(255,255,255,0.68)'
       mask.lineWidth = 8
       mask.beginPath()
@@ -1099,6 +1155,7 @@ in vec2 uv;
 flat in int material;
 uniform sampler2D uArtTex, uFoilMaskTex;
 uniform bool uStudio, uDark, uStand, uGlare;
+uniform vec3 uPunch;
 uniform int uPrintMode;
 uniform int uFinish;
 uniform float uTime;
@@ -1130,7 +1187,7 @@ vec3 studio(){
   if(uFloorSlope!=0.) contact=exp(-2.4*sq(q.y)-6.*sq(max(abs(q.x)-.75,0.)));
   float soft=exp(-.9*sq(q.x-.12)-.19*sq(q.y));
   bg*=1.-.22*contact-.13*soft;
-  if(uStand) bg+=vec3(.01,.12,.14)*exp(-6.*sq(length(q)-.84));
+  if(uStand && uPunch.z==0.) bg+=vec3(.01,.12,.14)*exp(-6.*sq(length(q)-.84));
   return bg+(hash(gl_FragCoord.xy)-.5)/255.;
 }
 float card(vec2 p,vec2 extent,float blur){
@@ -1173,6 +1230,7 @@ vec3 flakes(vec2 p,vec3 h,float seed){
 }
 void main(){
   if(uStudio){outColor=vec4(studio(),1.);return;}
+  if(uPunch.z>0. && (material!=4 || uv.x<.2) && distance(model.xy,uPunch.xy)<uPunch.z) discard;
   vec4 art=texture(uArtTex,uv);
   float mask=texture(uFoilMaskTex,uv).a;
   vec3 V=normalize(vec3(0,0,6)-world);
@@ -1434,6 +1492,7 @@ function pipeline(gl: WebGL2RenderingContext) {
     rotation: loc('uRotation'),
     studio: loc('uStudio'),
     stand: loc('uStand'),
+    punch: loc('uPunch'),
     printMode: loc('uPrintMode'),
     glare: loc('uGlare'),
     dark: loc('uDark'),
@@ -1450,6 +1509,7 @@ function pipeline(gl: WebGL2RenderingContext) {
   let key = ''
   function render({
     preset,
+    template,
     finish,
     yaw,
     pitch,
@@ -1469,22 +1529,36 @@ function pipeline(gl: WebGL2RenderingContext) {
     const resolvedPrintMode: AcrylicPrintMode = acrylicPrintMode
       ?? (acrylicTranslucent ? 'translucent' : 'double_sided')
     const printModeId = resolvedPrintMode === 'double_sided' ? 0 : (resolvedPrintMode === 'white_back' ? 1 : 2)
-    const mm = preset === book ? Math.max(2, Math.min(20, Math.round(spineMm * 2) / 2)) : 0
+    const sheet = !!template && (template.category === 'paper'
+      || (template.category === 'book' && !template.spine_width_mm)
+      || (template.category === 'badge' && template.shape === 'rounded_rect'))
+    const punch = preset === stand ? template?.punch_hole_mm : null
+    const mm = preset === book && !sheet
+      ? template?.spine_width_mm ?? Math.max(2, Math.min(20, Math.round(spineMm * 2) / 2))
+      : 0
+    const pageWidth = template?.trim_width_mm ?? 182
+    const pageHeight = template?.trim_height_mm ?? 257
+    const longest = Math.max(pageWidth, pageHeight, mm)
+    const punchY = punch ? (0.905 * pageHeight - 1.7 * punch.offset_top_mm) / longest : 0
+    const punchRadius = punch ? 0.85 * punch.diameter_mm / longest : 0
     const dieCutActive = preset === stand && acrylicDieCut
     const marginQ = dieCutActive ? Math.max(15, Math.min(80, Math.round(acrylicMarginMm * 10))) : 0
     const printKey = artworkSource
-      ? `${preset}:${mm}:${softProof}:ext:${artworkVersion ?? 0}:${foilMaskSource ? 1 : 0}`
+      ? `${preset}:${mm}:${softProof}:${sheet}:ext:${artworkVersion ?? 0}:${foilMaskSource ? 1 : 0}`
       : `${preset}:${mm}:${softProof}:demo`
     const artSourceKey = artworkSource ? `ext:${artworkVersion ?? 0}` : 'demo'
-    const shape = preset === stand
-      ? `${preset}:${dieCutActive ? 1 : 0}:${marginQ}:${artSourceKey}`
-      : `${preset}:${mm}`
+    const stockKey = template ? [template.id, template.trim_width_mm, template.trim_height_mm, template.corner_radius_mm, punch?.offset_top_mm, punch?.diameter_mm].join(':') : ''
+    const shape = sheet
+      ? `sheet:${stockKey}`
+      : preset === stand
+        ? `${preset}:${dieCutActive ? 1 : 0}:${marginQ}:${artSourceKey}:${stockKey}`
+        : `${preset}:${mm}:${stockKey}`
     gl.useProgram(program)
     gl.bindVertexArray(vao)
     let entry = cache.get(printKey)
     if (!entry) {
       const sheets = artworkSource
-        ? prepareExternalArtwork(artworkSource, foilMaskSource, preset, softProof)
+        ? prepareExternalArtwork(artworkSource, foilMaskSource, preset, softProof, sheet)
         : artwork(preset, softProof, mm)
       const textures: WebGLTexture[] = []
       for (const ctx of sheets) {
@@ -1519,22 +1593,32 @@ function pipeline(gl: WebGL2RenderingContext) {
     }
     if (key !== shape) {
       mesh = new Mesh()
-      if (preset === book) {
-        mesh.cover(mm)
+      if (sheet && template) {
+        mesh.sheet(template)
+      }
+      else if (preset === book) {
+        mesh.cover(mm, pageWidth, pageHeight)
+        if (longest > pageHeight) {
+          const k = pageHeight / longest
+          mesh.scale(k, k, k)
+        }
       }
       else if (preset === stand) {
         let dieCut: { contour: Array<[number, number]>, tabCenterX: number } | null = null
         if (dieCutActive && entry.coverage128) {
-          const cKey = `${artSourceKey}:${marginQ}`
+          const cKey = `${artSourceKey}:${marginQ}:${stockKey}`
           if (contourCache.has(cKey)) {
             dieCut = contourCache.get(cKey) ?? null
           }
           else {
-            const marginRatio = Math.max(0.012, Math.min(0.12, (marginQ / 10) / 150))
+            const marginRatio = Math.max(0.012, Math.min(0.12, (marginQ / 10) / (template?.trim_height_mm ?? 150)))
             const extracted = extractDieCutContourFromAlpha(entry.coverage128, 128, {
               marginRatio,
               gridSize: 128,
-              includeStandeeTab: true,
+              includeStandeeTab: !punch,
+              punchHole: punch && template
+                ? { cxNorm: 0.5, cyNorm: punch.offset_top_mm / template.trim_height_mm, radiusNorm: punch.diameter_mm / template.trim_width_mm }
+                : null,
             })
             if (extracted) {
               dieCut = {
@@ -1549,7 +1633,12 @@ function pipeline(gl: WebGL2RenderingContext) {
             contourCache.set(cKey, dieCut)
           }
         }
-        mesh.acrylic(dieCut)
+        mesh.acrylic(dieCut, !punch)
+        if (template) {
+          mesh.scale(1.7 * pageWidth / longest / 1.12, pageHeight / longest, 1)
+          if (punch)
+            mesh.punchWall(punchY, punchRadius)
+        }
       }
       else {
         mesh.badge(preset === heart)
@@ -1574,7 +1663,9 @@ function pipeline(gl: WebGL2RenderingContext) {
     let top = -Infinity
     let width = 0
     const p = mesh.vertices
-    for (let i = 0; i < p.length; i += stride) {
+    // The artwork quad has transparent corners outside the cut acrylic.
+    const firstVertex = template && dieCutActive ? mesh.glassVertexStart : 0
+    for (let i = firstVertex; i < p.length; i += stride) {
       const px = p[i]!
       const py = p[i + 1]!
       const pz = p[i + 2]!
@@ -1587,7 +1678,7 @@ function pipeline(gl: WebGL2RenderingContext) {
     }
     let left = Infinity
     let right = -Infinity
-    for (let i = 0; i < p.length; i += stride) {
+    for (let i = firstVertex; i < p.length; i += stride) {
       const px = p[i]!
       const py = p[i + 1]!
       const pz = p[i + 2]!
@@ -1606,16 +1697,16 @@ function pipeline(gl: WebGL2RenderingContext) {
     let slope = 0
     let centerY = bottom
     let radius = Math.max(0.22, (right - left) * 0.68)
-    if (preset === book && Math.abs(cy) > 0.25 && Math.abs(cp) > 0.45) {
+    if ((preset === book || sheet) && Math.abs(cy) > 0.25 && Math.abs(cp) > 0.45) {
       const edge = (x: number): Pair => {
-        const z = mm / 257 * Math.sign(sp + 0.00001) * Math.sign(cy)
+        const z = mm / longest * Math.sign(sp + 0.00001) * Math.sign(cy)
         const depth = cy * z - sy * x
-        const y = -Math.sign(cp)
+        const y = -Math.sign(cp) * pageHeight / longest
         const w = 1 - (cp * depth + sp * y) / 6
         return [(cy * x + sy * z) / w, (cp * y - sp * depth) / w]
       }
-      const [x1, y1] = edge(-182 / 257)
-      const [x2, y2] = edge(182 / 257)
+      const [x1, y1] = edge(-pageWidth / longest)
+      const [x2, y2] = edge(pageWidth / longest)
       slope = (y2 - y1) / (x2 - x1)
       centerY = (y1 + y2) / 2
       left = x1
@@ -1625,6 +1716,7 @@ function pipeline(gl: WebGL2RenderingContext) {
     gl.uniform1f(uniforms.floorSlope, slope)
     gl.uniform4f(uniforms.shadow, (left + right) / 2, centerY, radius, 0.056 + 0.04 * Math.abs(sp))
     gl.uniform1i(uniforms.dark, Number(isDark))
+    gl.uniform3f(uniforms.punch, 0, punchY, punchRadius)
     gl.uniform1i(uniforms.stand, Number(preset === stand))
     gl.uniform1i(uniforms.printMode, preset === stand ? printModeId : 0)
     gl.uniform1i(uniforms.glare, Number(preset === stand && acrylicGlare))

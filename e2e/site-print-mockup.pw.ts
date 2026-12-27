@@ -25,6 +25,24 @@ async function openMockup(page: Page) {
   return dialog
 }
 
+test('creates a badge from the shared presets and retains the studio guide controls', async ({ page }) => {
+  await page.locator('.site-workspace-tabs').getByTitle('新建画布', { exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '新建画布' })
+  await dialog.getByRole('button', { name: '吧唧徽章' }).click()
+  await dialog.getByRole('button', { name: /57×52mm 心形吧唧/ }).click()
+  await expect(dialog.locator('.site-new-canvas__preview-meta')).toContainText('951 × 882 px')
+  await dialog.getByRole('button', { name: '创建' }).click()
+  const guides = page.getByRole('toolbar', { name: '制品参考线' })
+  await expect(guides).toContainText('57×52mm 心形吧唧')
+  const overlay = page.locator('.site-print-overlay')
+  await expect(overlay).toHaveAttribute('viewBox', '0 0 951 882')
+  const toggle = guides.getByRole('button', { name: '参考线', exact: true })
+  await toggle.click()
+  await expect(overlay).toBeHidden()
+  await toggle.click()
+  await expect(overlay).toBeVisible()
+})
+
 test('lazy 3D preview renders a real PNG, handles Escape and can be reopened', async ({ page }) => {
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))

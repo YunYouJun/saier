@@ -57,6 +57,8 @@ jobs:
               process.exit(1);
             }
             const pkgPaths = [
+              "packages/print/package.json",
+              "packages/print-web/package.json",
               "packages/core/package.json",
               "packages/pixi/package.json",
               "packages/saier/package.json",
@@ -93,6 +95,8 @@ jobs:
             TAG_ARGS=(--tag "$DIST_TAG")
           fi
           pnpm -r \
+            --filter @saier/print \
+            --filter @saier/print-web \
             --filter @saier/core \
             --filter @saier/pixi \
             --filter saier \

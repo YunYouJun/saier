@@ -1,15 +1,15 @@
 <script setup lang="ts">
+import type { PrintTemplateSpec } from '@saier/print'
 import type {
   AcrylicPrintMode,
   PrintCraftFinish,
   PrintMockup3DRenderer,
   PrintPresetId,
-  PrintTemplateSpec,
-} from '@saier/core'
+} from '@saier/print-web'
 import {
   createPrintMockup3DRenderer,
   resolvePrintMockupPreset,
-} from '@saier/core'
+} from '@saier/print-web'
 import { computed, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue'
 
 type CameraPresetId = 'front' | 'hero' | 'side' | 'back'

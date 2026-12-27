@@ -9,6 +9,8 @@
     "docs:api": "typedoc"
   },
   "devDependencies": {
+    "@saier/print": "workspace:*",
+    "@saier/print-web": "workspace:*",
     "@shikijs/vitepress-twoslash": "catalog:",
     "@unocss/reset": "catalog:",
     "@vueuse/core": "catalog:",

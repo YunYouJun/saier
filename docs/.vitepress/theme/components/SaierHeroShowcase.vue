@@ -1,17 +1,17 @@
 <script setup lang="ts">
 import type { BrushDab, BrushEngine } from '../../../../packages/core/src/types'
 import type { Stabilizer } from '../utils/brushCore'
-import type { PrintCraftFinish, PrintMockup3DRenderer } from '../../../../packages/core/src/document/printMockup3d'
+import type { PrintCraftFinish, PrintMockup3DRenderer } from '@saier/print-web'
 import { useData } from 'vitepress'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { createPrintMockup3DRenderer } from '../../../../packages/core/src/document/printMockup3d'
+import { createPrintMockup3DRenderer } from '@saier/print-web'
 import {
   buildPrintTemplateGeometry,
   BUILTIN_PRINT_TEMPLATES,
   printTemplateTotalHeightMm,
   printTemplateTotalWidthMm,
   resolvePrintTemplateCanvasSize,
-} from '../../../../packages/core/src/document/printTemplate'
+} from '@saier/print'
 
 type ShowcaseMode = 'brush' | 'mcp' | 'timelapse' | 'print'
 type PrintViewMode = '3d' | '2d'

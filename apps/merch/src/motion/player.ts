@@ -11,6 +11,7 @@ interface Drag {
   start: Pose
   moved: boolean
   pause: boolean
+  timeline: boolean
   tick: number
 }
 
@@ -20,6 +21,9 @@ export function usePlayer(action: () => Action) {
   const sound = ref(false)
   const pose = shallowRef(rest())
   const playing = ref(false)
+  // Manual gestures change the material's displacement. Playback has a distinct,
+  // linear clock even when the sticker rolls back or the charm crosses zero.
+  const timeline = shallowRef(false)
   const active = ref(false)
   const reduced = matchMedia('(prefers-reduced-motion: reduce)')
   const pendulum = computed(() => action() === 'swing')
@@ -28,15 +32,16 @@ export function usePlayer(action: () => Action) {
   const hint = computed(() => {
     if (playing.value)
       return '正在演示 · 轻点暂停'
+    if (timeline.value && pose.value.time > 0 && pose.value.time < seconds)
+      return '轻点继续，或拖动进度条'
     if (!pendulum.value && value.value === 100)
       return '轻点还原，或反向拖动'
     if (action() === 'open' && value.value >= 52)
       return '向下拉开包装袋'
-    return info.value.hint
+    return `轻点播放，或${info.value.hint}`
   })
   let drag: Drag | undefined
   let frame = 0
-  let paused = 0
 
   function mute(): void {
     sound.value = !sound.value
@@ -61,14 +66,20 @@ export function usePlayer(action: () => Action) {
 
   function reset(): void {
     stop()
-    paused = 0
+    timeline.value = false
     pose.value = rest()
   }
 
   function seek(percent: number): void {
     stop()
-    paused = 0
+    timeline.value = false
     apply({ ...pose.value, amount: clamp(percent / 100, pendulum.value ? -1 : 0, 1), velocity: 0, time: 0 })
+  }
+
+  function scrub(time: number): void {
+    stop()
+    timeline.value = true
+    pose.value = perform(action(), clamp(time, 0, seconds), pose.value)
   }
 
   function play(): void {
@@ -80,25 +91,27 @@ export function usePlayer(action: () => Action) {
     if (sound.value)
       feedback.enable()
     playing.value = true
-    const start = performance.now() - paused * 1000
     const direction = pose.value
-    pose.value = perform(action(), paused, direction)
+    const from = timeline.value && direction.time < seconds ? direction.time : 0
+    timeline.value = true
+    const start = performance.now() - from * 1000
+    pose.value = perform(action(), from, direction)
     function step(now: number): void {
-      paused = clamp((now - start) / 1000, 0, seconds)
-      apply(perform(action(), paused, direction))
-      if (paused < seconds) {
+      const time = clamp((now - start) / 1000, from, seconds)
+      apply(perform(action(), time, direction))
+      if (time < seconds) {
         frame = requestAnimationFrame(step)
       }
       else {
         playing.value = false
-        paused = 0
       }
     }
     frame = requestAnimationFrame(step)
   }
 
   function settle(goal: number, touch: boolean): void {
-    const from = pose.value
+    timeline.value = false
+    const from = { ...pose.value, time: 0 }
     const start = performance.now()
     const duration = reduced.matches ? 1 : 170 + 530 * Math.abs(from.amount - goal)
     function step(now: number): void {
@@ -143,6 +156,7 @@ export function usePlayer(action: () => Action) {
       tick: e.timeStamp,
       moved: false,
       pause,
+      timeline: timeline.value,
     }
     const target = e.currentTarget as HTMLCanvasElement
     target.setPointerCapture(e.pointerId)
@@ -160,7 +174,7 @@ export function usePlayer(action: () => Action) {
     const next = { ...pose.value, time: 0 }
     if (!d.moved) {
       d.moved = true
-      paused = 0
+      timeline.value = false
       const x = (d.x - rect.left) / rect.width - 0.5
       const y = (d.y - rect.top - rect.height * 0.46) / rect.width
       if (d.start.amount < 0.12) {
@@ -196,10 +210,11 @@ export function usePlayer(action: () => Action) {
     const t = pose.value.amount
     if (e.type !== 'pointerup') {
       pose.value = d.start
+      timeline.value = d.timeline
     }
     else if (!d.moved) {
       if (!d.pause) {
-        if (t === 1 && !pendulum.value && !paused)
+        if (t === 1 && !pendulum.value && (!timeline.value || pose.value.time === seconds))
           settle(0, d.touch)
         else
           play()
@@ -223,5 +238,5 @@ export function usePlayer(action: () => Action) {
     stop()
     feedback.close()
   })
-  return { pose, sound, playing, active, value, pendulum, hint, info, start, move, end, play, seek, reset, mute }
+  return { pose, sound, playing, active, value, timeline, pendulum, hint, info, start, move, end, play, seek, scrub, reset, mute }
 }

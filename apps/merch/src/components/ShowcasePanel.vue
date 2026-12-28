@@ -30,7 +30,7 @@ function pickMask(): void {
 
 <template>
   <div class="showcase-panel">
-    <section class="properties product-info desktop-only">
+    <section v-if="!motion" class="properties product-info desktop-only">
       <div>
         <h2>{{ ws.spec.name_zh }}</h2>
         <small>{{ Number(width.toFixed(3)) }} × {{ ws.spec.trim_height_mm }} mm</small>
@@ -41,7 +41,7 @@ function pickMask(): void {
     </section>
     <section v-if="market || motion" class="properties poster-options">
       <div v-if="motion" class="setting-row">
-        <h3>动态展示</h3>
+        <h3>视频版式</h3>
         <small>{{ videoSizes[studio.videoShape].join(' × ') }} · {{ seconds }} 秒</small>
       </div>
       <div v-if="motion" class="segments video-shapes" role="group" aria-label="视频画幅">
@@ -91,7 +91,7 @@ function pickMask(): void {
     <section class="properties material-options">
       <div class="setting-row">
         <h3>表面工艺</h3>
-        <button class="mobile-only reset" @click="studio.reset">重置工艺和灯光</button>
+        <button class="reset" :class="{ 'mobile-only': !motion }" @click="studio.reset">重置工艺和灯光</button>
       </div>
       <div class="samples" role="group" aria-label="表面工艺">
         <button
@@ -163,6 +163,7 @@ function pickMask(): void {
         <span :class="report.count ? 'i-ph-warning-fill' : 'i-ph-check-circle-fill'" />
         <span>
           <strong>印前检查 · {{ report.count ? `${report.count} 项需确认` : '未发现异常' }}</strong>
+          <small v-if="motion">{{ Number(width.toFixed(3)) }} × {{ ws.spec.trim_height_mm }} mm</small>
           <small>{{ ws.pixels.join(' × ') }} px · {{ ws.spec.dpi }} DPI</small>
         </span>
         <span class="i-ph-caret-right" />
@@ -235,8 +236,9 @@ output {
   box-shadow: inset 0 1px 2px #45325c21, 0 1px 2px #45325c1a;
   background: var(--swatch);
 }
-.swatches [aria-pressed="true"] {
-  box-shadow: inset 0 0 0 1.5px var(--saier-color-selected-text);
+.swatches [aria-pressed="true"] span {
+  outline: 2px solid var(--saier-color-selected-text);
+  outline-offset: 2px;
 }
 .edit-link,
 .reset {
@@ -352,6 +354,7 @@ output {
 }
 @media (max-width: 960px) {
   .showcase-panel {
+    container: settings / inline-size;
     --row-gap: 7px;
     max-width: 495px;
     margin: auto;
@@ -380,6 +383,15 @@ output {
   }
   .light-options label {
     grid-column: span 2;
+  }
+}
+@container settings (max-width: 225px) {
+  .segments button {
+    padding-inline: 4px;
+  }
+  .setting-row .number-box {
+    min-width: 0;
+    margin-left: 0;
   }
 }
 </style>

@@ -5,6 +5,7 @@
 @import './panels.css';
 @import './stage.css';
 @import './scenes.css';
+@import './motion.css';
 
 :root {
   --saier-radius-control: 9px;

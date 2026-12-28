@@ -6,25 +6,28 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, useTem
 import { seconds } from '../motion/model'
 import { usePlayer } from '../motion/player'
 import { createScene } from '../motion/render'
-import { download } from '../output'
+import { download, loadMovieEncoder } from '../output'
 import { showcaseContext } from '../showcase/render'
 import { useShowcase } from '../showcase/settings'
 import { useWorkshop } from '../workshop'
+import MotionPicker from './motion/MotionPicker.vue'
+import MotionTransport from './motion/MotionTransport.vue'
 
-const props = defineProps<{ action: Action }>()
+const props = defineProps<{ action: Action, dock: string }>()
+defineEmits<{ select: [action: Action] }>()
 const ws = useWorkshop()
 const studio = useShowcase()
 const canvas = useTemplateRef('canvas')
 const saveButton = useTemplateRef('saveButton')
 const saveAgain = useTemplateRef('saveAgain')
-const { pose, sound, playing, active, value, pendulum, hint, info, start, move, end, play, seek, reset, mute } = usePlayer(() => props.action)
+const { pose, sound, playing, active, value, timeline, pendulum, hint, info, start, move, end, play, seek, scrub, reset, mute } = usePlayer(() => props.action)
 const ready = ref(false)
 const progress = ref(0)
 const saved = shallowRef<Movie>()
 const exporting = ref(false)
 const canShare = computed(() => saved.value && typeof navigator.share === 'function' && navigator.canShare?.({ files: [saved.value.file] }))
 const disabled = computed(() => !ready.value || !ws.artwork || ws.busy || ws.exporting || studio.loadingMask)
-const meter = computed(() => `${pendulum.value ? value.value / 2 + 50 : value.value}%`)
+
 const composition = computed<Composition>(() => {
   const { cutout, mask } = studio
   const alternate = cutout && !mask && ws.sampleCutout
@@ -100,12 +103,12 @@ async function save(): Promise<void> {
   if (playing.value)
     play()
   try {
-    const { makeMovie } = await import('../motion/video')
+    const { makeMovie } = await loadMovieEncoder()
     const result = await makeMovie(input, direction, audio, fraction => progress.value = Math.floor(fraction * 100), signal)
     if (signal.aborted)
       return
     // The user may have changed the layout while the independent export was running.
-    if (input === composition.value)
+    if (input === composition.value && audio === sound.value)
       saved.value = result
     download(result.file.name, result.file)
     if (audio && !result.sound)
@@ -146,6 +149,7 @@ watch(() => ws.artwork, () => {
   cancel()
   reset()
 })
+watch(sound, () => { saved.value = undefined })
 watch(pose, schedule)
 onMounted(() => {
   resize = new ResizeObserver(schedule)
@@ -164,7 +168,7 @@ onBeforeUnmount(() => {
     <canvas
       ref="canvas" role="slider" tabindex="0" :class="{ active }"
       :aria-label="`${info.label}，${hint}`" :aria-valuemin="pendulum ? -100 : 0" :aria-valuemax="100"
-      :aria-valuenow="value" :aria-valuetext="`${value}%`" aria-keyshortcuts="Space Enter Home End ArrowLeft ArrowRight"
+      :aria-valuenow="value" :aria-valuetext="`${value}%`" aria-keyshortcuts="Space Enter Home End ArrowLeft ArrowRight ArrowUp ArrowDown"
       @pointerdown="start" @pointermove="move" @pointerup="end" @pointercancel="end" @lostpointercapture="end"
       @keydown.left.prevent="seek(value - 5)" @keydown.right.prevent="seek(value + 5)"
       @keydown.up.prevent="seek(value + 5)" @keydown.down.prevent="seek(value - 5)"
@@ -172,59 +176,59 @@ onBeforeUnmount(() => {
       @keydown.enter.prevent="play" @keydown.space.prevent="play"
     />
   </div>
-  <div class="motion-dock">
-    <div v-if="saved" class="motion-saved acrylic" role="status">
-      <span class="motion-status">
-        <span class="i-ph-check-circle-fill" />已生成 {{ saved.file.type === 'video/mp4' ? 'MP4' : 'WebM' }}
-      </span>
-      <button ref="saveAgain" @click="download(saved.file.name, saved.file)">
-        再次保存
-      </button>
-      <button v-if="canShare" @click="share">
-        分享
-      </button>
-      <button class="icon-button" aria-label="关闭视频提示" @click="saved = undefined">
-        <span class="i-ph-x" />
-      </button>
-    </div>
-    <div v-else class="motion-hint">
+  <div v-if="saved" class="motion-saved" role="status">
+    <span class="motion-status">
+      <span class="i-ph-check-circle-fill" />已生成 {{ saved.file.type === 'video/mp4' ? 'MP4' : 'WebM' }}
+    </span>
+    <button ref="saveAgain" @click="download(saved.file.name, saved.file)">
+      再次保存
+    </button>
+    <button v-if="canShare" @click="share">
+      分享
+    </button>
+    <button class="icon-button" aria-label="关闭视频提示" @click="saved = undefined">
+      <span class="i-ph-x" />
+    </button>
+  </div>
+  <div v-else class="motion-hint">
+    <span class="motion-hint-pill">
       <span :class="exporting ? 'i-ph-film-strip' : 'i-ph-hand-tap'" />
       {{ exporting ? '请保持页面在前台' : hint }}
-    </div>
-    <div v-if="exporting" class="motion-controls rendering acrylic">
-      <span role="status">生成视频 {{ progress }}%</span>
-      <progress :value="progress" max="100" aria-label="视频导出进度" />
-      <button class="button" aria-label="取消导出" @click="cancel">
-        取消
-      </button>
-    </div>
-    <div v-else class="motion-controls acrylic">
-      <div class="transport">
-        <button class="icon-button play" :disabled="!ready" :aria-label="playing ? '暂停演示' : '播放演示'" :title="playing ? '暂停演示' : '播放完整演示'" @click="play">
-          <span :class="playing ? 'i-ph-pause-fill' : 'i-ph-play-fill'" />
-        </button>
-        <button class="icon-button" aria-label="复位" title="复位" @click="reset">
-          <span class="i-ph-arrow-counter-clockwise" />
-        </button>
-        <button class="icon-button" :aria-pressed="sound" aria-label="音效与触感" title="音效与触感，导出时包含音效" @click="mute">
-          <span :class="sound ? 'i-ph-speaker-high' : 'i-ph-speaker-slash'" />
+    </span>
+  </div>
+
+  <!-- Keep playback, pointer and export state in one place as the dock changes grid areas. -->
+  <Teleport defer :to="`#${dock}`">
+    <div class="player-strip">
+      <div class="player-heading">
+        <h3>试玩动效</h3>
+        <span>不改变印刷稿</span>
+      </div>
+      <MotionPicker :action="action" @select="$emit('select', $event)" />
+      <MotionTransport
+        :playing="playing" :sound="sound" :disabled="!ready || exporting" :pendulum="pendulum"
+        :time="timeline ? pose.time : null" :amount="value"
+        @play="play" @reset="reset" @mute="mute" @seek="seek" @scrub="scrub"
+      />
+      <div v-if="exporting" class="movie-progress">
+        <progress :value="progress" max="100" aria-label="视频导出进度" />
+        <span role="status">生成视频 {{ progress }}%</span>
+        <button class="button" aria-label="取消导出" @click="cancel">
+          取消
         </button>
       </div>
-      <input
-        type="range" :aria-label="pendulum ? '挂件摆幅' : '互动进度'" :min="pendulum ? -100 : 0" max="100"
-        :value="value" :style="{ '--progress': meter }" @input="seek(($event.target as HTMLInputElement).valueAsNumber)"
-      >
-      <button ref="saveButton" class="button primary" aria-label="导出视频" :disabled="disabled" @click="save">
-        <span class="i-ph-film-strip" />导出视频 <small>{{ seconds }}s</small>
+      <button v-else ref="saveButton" class="button export-video" :aria-label="`导出完整视频 · ${seconds} 秒`" :disabled="disabled" @click="save">
+        <span class="i-ph-film-strip" />
+        <span>导出<span class="full-label">完整</span><span class="video-label">视频</span><span class="duration"> · {{ seconds }} 秒</span></span>
       </button>
     </div>
-  </div>
+  </Teleport>
 </template>
 
 <style scoped>
 .motion-frame {
   position: absolute;
-  inset: var(--room-top) 12px calc(104px + clamp(12px, 2dvh, 23px));
+  inset: calc(var(--motion-bar) + clamp(10px, 3cqh, 24px)) clamp(10px, 2cqw, 28px) clamp(46px, 7cqh, 60px);
   container-type: size;
   display: grid;
   place-items: center;
@@ -234,10 +238,11 @@ canvas {
   cursor: grab;
   width: min(100cqw, 75cqh);
   height: min(133.3333cqw, 100cqh);
-  border-radius: 12px;
+  border-radius: 10px;
   box-shadow:
-    0 1px 3px var(--saier-color-border-control),
-    0 14px 40px -11px rgb(var(--saier-color-shade) / 30%);
+    0 0 0 1px var(--saier-color-border),
+    0 3px 8px -2px rgb(var(--saier-color-shade) / 10%),
+    0 18px 38px -10px rgb(var(--saier-color-shade) / 24%);
 }
 canvas.active {
   cursor: grabbing;
@@ -250,184 +255,254 @@ canvas.active {
   width: min(100cqw, 56.25cqh);
   height: min(177.7778cqw, 100cqh);
 }
-.motion-dock {
-  position: absolute;
-  bottom: clamp(12px, 2dvh, 23px);
-  left: 50%;
-  translate: -50% 0;
-  width: min(438px, 100% - 16px);
-  display: grid;
-  justify-items: center;
-  gap: 8px;
-}
 .motion-hint,
 .motion-saved,
-.motion-controls,
-.transport {
+.motion-status,
+.player-heading,
+.movie-progress {
   display: flex;
   align-items: center;
 }
-.motion-hint {
-  font-size: 13px;
-  gap: 6px;
+.motion-hint,
+.motion-saved {
+  position: absolute;
+  inset: auto 0 0;
+  justify-content: center;
+  gap: 7px;
+  min-height: clamp(44px, 6.8cqh, 58px);
   color: var(--saier-color-text-muted);
+  font-size: clamp(13px, 2cqw, 14px);
 }
-.motion-hint span {
+.motion-hint-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 14px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--saier-color-panel) 88%, transparent);
+  border: 1px solid var(--saier-color-border);
+  box-shadow: var(--saier-shadow-control);
+}
+.motion-hint-pill span {
+  color: var(--saier-color-accent);
   font-size: 17px;
 }
-.motion-controls {
-  width: 100%;
-  border-radius: 16px;
-  padding: 5px;
-  gap: 10px;
-  font-size: 13px;
-  font-weight: 550;
-}
-.motion-controls .icon-button {
-  min-width: 38px;
-  min-height: 38px;
-  border-radius: 11px;
-}
-.play,
-.motion-controls [aria-pressed='true'] {
-  background: var(--saier-color-active);
-  color: var(--saier-color-selected-text);
-}
-.motion-controls input {
-  height: 38px;
-  flex: 1;
-  width: 0;
-  min-width: 38px;
-  margin-right: 6px;
-}
-.motion-controls .button {
-  font-size: 14px;
-  font-weight: 600;
-  min-height: 40px;
-  border-radius: 11px;
-  padding-inline: 12px;
-}
-.motion-controls small {
-  font-size: 12px;
-  font-weight: 500;
-  opacity: 0.85;
-}
-.rendering {
-  padding-left: 14px;
-  gap: 12px;
-  white-space: nowrap;
-}
-progress {
-  flex: 1;
-  width: 100%;
-  height: 8px;
-  accent-color: var(--saier-color-accent);
-}
 .motion-saved {
-  gap: 8px;
-  font-size: 13px;
-  padding-left: 10px;
-  border-radius: 12px;
+  background: var(--saier-color-panel);
+  border-top: 1px solid var(--saier-color-border);
+  box-shadow: 0 -2px 12px -4px rgb(var(--saier-color-shade) / 12%);
   white-space: nowrap;
 }
 .motion-saved button {
   color: var(--saier-color-selected-text);
-  min-height: 34px;
+  min-height: 44px;
+  min-width: 44px;
+  padding-inline: 12px;
+  border-radius: 999px;
   font-weight: 600;
 }
 .motion-status {
-  display: inline-flex;
-  align-items: center;
   gap: 5px;
 }
 .motion-status span {
   color: var(--saier-color-positive);
 }
-@container (max-width: 360px) {
-  .motion-controls small {
-    display: none;
-  }
-  .motion-controls .button {
-    padding-inline: 8px;
-  }
-  .motion-controls {
-    gap: 6px;
-  }
-}
-@container (max-height: 420px) {
-  .motion-dock {
-    bottom: 6px;
-    gap: 4px;
-  }
-  .motion-frame {
-    bottom: 106px;
-  }
-}
-@container (max-height: 335px) and (max-width: 509px) {
-  .motion-hint,
-  .motion-saved + .motion-controls {
-    display: none;
-  }
+@container (max-width: 325px) {
   .motion-saved {
-    min-height: 48px;
-  }
-  .motion-frame {
-    inset: 54px 5px 64px;
-  }
-}
-@container (min-width: 510px) and (max-height: 420px) {
-  .motion-frame {
-    inset: 8px 142px 8px 160px;
-  }
-  .motion-dock {
-    width: 126px;
-    inset: 50% 8px auto auto;
-    translate: 0 -50%;
-    gap: 10px;
-  }
-  .motion-controls {
-    flex-direction: column;
-    gap: 4px;
-    padding: 5px;
-  }
-  .motion-controls input {
-    width: 92%;
-    flex: none;
-    height: 32px;
-    margin-right: 0;
-  }
-  .motion-controls .button {
-    width: 100%;
-    padding-inline: 4px;
-  }
-  .motion-hint,
-  .motion-saved {
-    text-align: center;
+    gap: 3px;
     font-size: 12px;
   }
-  .motion-hint span {
-    display: none;
+}
+@container (max-height: 290px) {
+  .motion-frame {
+    inset: 8px 49px 33px;
   }
-  .motion-saved {
-    width: 100%;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: 2px 5px;
-    padding: 4px 1px;
+  .motion-frame:has(+ .motion-saved) {
+    bottom: 48px;
   }
-  .motion-saved .icon-button {
-    min-width: 32px;
+  .motion-hint {
+    min-height: 32px;
+    font-size: 12px;
   }
-  .rendering {
-    gap: 10px;
-  }
-  progress {
-    flex: none;
+  .motion-hint-pill {
+    padding: 2px 10px;
   }
 }
-@container (max-height: 215px) {
-  .motion-saved + .motion-controls {
+@container (max-height: 164px) {
+  .motion-hint {
     display: none;
+  }
+  .motion-frame {
+    bottom: 6px;
+  }
+}
+/* Only the wide desktop inspector and focus mode have room for a 2×2 ticket. */
+.player-strip {
+  --motion-cell: clamp(56px, 50cqh - 94px, 104px);
+  --motion-symbol: clamp(26px, 10cqh, 37px);
+  --motion-label-gap: clamp(2px, 1cqh, 6px);
+  height: 100%;
+  max-width: 560px;
+  margin: auto;
+  padding: 0 clamp(12px, 6cqw, 26px);
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: clamp(8px, 3.5cqh, 18px);
+}
+.player-heading {
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--saier-color-text-muted);
+}
+.player-heading span {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--saier-color-surface);
+}
+.player-heading h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  color: var(--saier-color-text);
+}
+.movie-progress,
+button.export-video {
+  min-height: 48px;
+  white-space: nowrap;
+}
+button.export-video {
+  background: linear-gradient(180deg, var(--motion-cta-top), transparent 72%), var(--motion-press);
+  border-color: transparent;
+  color: var(--motion-on-press);
+  box-shadow:
+    inset 0 1px 0 var(--motion-cta-top),
+    var(--motion-cta-shadow);
+  padding-inline: 6px;
+  gap: 9px;
+  font-size: 15px;
+  letter-spacing: 0.04em;
+  font-weight: 650;
+  border-radius: 11px;
+}
+.export-video .i-ph-film-strip {
+  font-size: 21px;
+}
+@media (hover: hover) {
+  button.export-video:hover:enabled {
+    background: linear-gradient(180deg, var(--motion-cta-top), transparent 72%), color-mix(in srgb, var(--motion-press), var(--motion-on-press) 10%);
+    border-color: transparent;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  button.export-video {
+    transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 140ms ease;
+  }
+  button.export-video:active:enabled {
+    transform: translateY(1px) scale(0.99);
+  }
+}
+.movie-progress {
+  position: relative;
+  justify-content: space-between;
+  font-size: 13px;
+  font-weight: 600;
+}
+.movie-progress button {
+  min-height: 44px;
+}
+progress {
+  flex: 1;
+  min-width: 0;
+  width: 0;
+  margin-right: 8px;
+  height: 9px;
+  accent-color: var(--saier-color-accent);
+}
+.movie-progress span {
+  margin-right: 12px;
+}
+@container player (min-height: 370px) {
+  .motion-controls {
+    border-top: 1px solid var(--saier-color-border);
+    padding-top: clamp(8px, 2.3cqh, 14px);
+  }
+}
+@container player (max-height: 262px) {
+  .player-strip {
+    --motion-cell: clamp(50px, 100cqh - 162px, 68px);
+    --motion-symbol: clamp(26px, 100cqh - 190px, 31px);
+    --motion-caption: 13px;
+    --motion-label-gap: 2px;
+    padding-inline: clamp(12px, 4cqw, 20px);
+    gap: clamp(3px, 10cqh - 13px, 10px);
+  }
+  .player-heading span {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--saier-color-surface);
+}
+.player-heading h3 {
+    font-size: 14px;
+  }
+}
+@container player (max-height: 195px) {
+  .player-strip {
+    gap: 4px;
+  }
+  .movie-progress,
+  button.export-video {
+    min-height: 44px;
+  }
+}
+@container player (max-height: 179px) {
+  .player-heading {
+    display: none;
+  }
+}
+@container player (max-height: 152px) {
+  .player-strip {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: auto 44px;
+    align-content: center;
+    gap: 5px;
+    padding-inline: 8px;
+  }
+  .motion-modes {
+    grid-column: 1 / -1;
+  }
+  .export-video .i-ph-film-strip,
+  .duration,
+  .motion-controls:has(+ .movie-progress) {
+    display: none;
+  }
+  .movie-progress {
+    grid-column: 1 / -1;
+  }
+  button.export-video {
+    width: 112px;
+    font-size: 14px;
+    letter-spacing: 0;
+  }
+}
+@container player (max-height: 152px) and (max-width: 310px) {
+  .full-label {
+    display: none;
+  }
+  button.export-video {
+    width: 76px;
+  }
+}
+@container player (max-height: 152px) and (max-width: 260px) {
+  .video-label {
+    display: none;
+  }
+  button.export-video {
+    width: 48px;
   }
 }
 </style>

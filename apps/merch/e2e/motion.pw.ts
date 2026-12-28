@@ -3,6 +3,8 @@ import { Buffer } from 'node:buffer'
 import { readFile } from 'node:fs/promises'
 import { expect, test } from '@playwright/test'
 
+const exportLabel = '导出完整视频 · 6 秒'
+
 function button(page: Page, name: string) {
   return page.getByRole('button', { name, exact: true })
 }
@@ -11,7 +13,7 @@ async function open(page: Page): Promise<void> {
   await page.goto('./')
   await expect(button(page, '导出')).toBeEnabled()
   await button(page, '互动试玩').click()
-  await expect(button(page, '导出视频')).toBeEnabled()
+  await expect(button(page, exportLabel)).toBeEnabled()
 }
 
 async function image(page: Page): Promise<string> {
@@ -24,6 +26,42 @@ async function image(page: Page): Promise<string> {
     return mini.toDataURL()
   })
 }
+
+test('direct play distinguishes hand gestures from the linear movie timeline', async ({ page }) => {
+  await open(page)
+  const canvas = page.locator('.motion-frame canvas')
+  const picker = page.getByRole('group', { name: '试玩动效' })
+  await expect(picker.getByRole('button')).toHaveText(['揭贴纸', '拆包装', '撕卡片', '摇挂件'])
+  await expect(picker.locator('svg')).toHaveCount(4)
+  await expect(page.locator('.motion-template')).toContainText('58 mm 圆形吧唧')
+  await expect(page.locator('.motion-hint')).toContainText('轻点播放')
+  await expect(button(page, '撤销')).toBeHidden()
+  const amount = page.getByRole('slider', { name: '互动进度' })
+  await amount.fill('38')
+  await expect(canvas).toHaveAttribute('aria-valuenow', '38')
+  await canvas.click()
+  await button(page, '暂停演示').click()
+  const timeline = page.getByRole('slider', { name: '播放进度' })
+  await timeline.fill('45')
+  await expect(timeline).toHaveAttribute('aria-valuetext', '1.5 秒，共 6 秒')
+  await timeline.press('ArrowRight')
+  await expect(timeline).toHaveValue('46')
+  await canvas.click()
+  await expect.poll(async () => Number(await timeline.inputValue())).toBeGreaterThan(46)
+  await timeline.fill('120')
+  await expect(button(page, '播放演示')).toBeVisible()
+  await expect(canvas).toHaveAttribute('aria-valuenow', '100')
+  await timeline.press('End')
+  await expect(timeline).toHaveValue('180')
+  await expect(canvas).toHaveAttribute('aria-valuenow', '0')
+  await button(page, '复位').click()
+  await expect(amount).toHaveValue('0')
+  await button(page, '摇挂件').click()
+  await canvas.press('ArrowLeft')
+  await expect(page.getByRole('slider', { name: '挂件摆幅' })).toHaveValue('-5')
+  await expect(button(page, exportLabel)).toBeEnabled()
+  await expect(button(page, '撤销')).toBeHidden()
+})
 
 test('four reversible interactions preserve the booth, poster controls and print history', async ({ page }) => {
   await page.goto('./')
@@ -103,15 +141,33 @@ test('touch pulls start at either edge, with a two-stage opening and a bounded s
     await button(page, '复位').tap()
     await button(page, '版式').tap()
     await button(page, '全屏 9:16').tap()
-    for (const [width, height] of [[320, 568], [568, 320], [844, 390], [390, 844], [768, 1024]]) {
+    for (const [width, height] of [[320, 568], [568, 320], [812, 375], [844, 390], [390, 844], [768, 1024]]) {
       await page.setViewportSize({ width, height })
-      await expect(button(page, '导出视频')).toBeInViewport({ ratio: 1 })
+      const inset = width === 812 ? 58 : 0
+      await client.send('Emulation.setSafeAreaInsetsOverride', { insets: { left: inset, right: inset, bottom: inset ? 21 : 0 } })
+      const menu = button(page, '更多导出')
+      await expect(menu).toBeInViewport({ ratio: 1 })
+      const rect = (await menu.boundingBox())!
+      expect(rect.x + rect.width).toBeLessThanOrEqual(width - inset)
+      await expect(button(page, exportLabel)).toBeInViewport({ ratio: 1 })
       await expect(canvas).toBeInViewport({ ratio: 0.99 })
+      await expect.poll(async () => (await canvas.boundingBox())!.height).toBeGreaterThan(120)
       await expect(button(page, '全屏 9:16')).toBeInViewport({ ratio: 1 })
-      await expect(button(page, '摇挂件')).toBeInViewport({ ratio: 1 })
+      for (const label of ['揭贴纸', '拆包装', '撕卡片', '摇挂件']) {
+        const choice = button(page, label)
+        await expect(choice).toBeInViewport({ ratio: 1 })
+        await choice.tap({ trial: true })
+      }
     }
     await button(page, '版式').tap()
     await expect(button(page, '复位')).toBeInViewport({ ratio: 1 })
+    await canvas.tap()
+    await button(page, '暂停演示').tap()
+    const timeline = page.getByRole('slider', { name: '播放进度' })
+    await timeline.fill('63')
+    await page.setViewportSize({ width: 390, height: 844 })
+    await expect(timeline).toHaveValue('63')
+    await expect(button(page, '摇挂件')).toHaveAttribute('aria-pressed', 'true')
   }
   finally {
     await page.close()
@@ -140,7 +196,7 @@ test('one click saves a decodable full motion video of the local art without the
   await canvas.press('End')
   const before = await image(page)
   const pending = page.waitForEvent('download', { timeout: 75_000 })
-  await button(page, '导出视频').click()
+  await button(page, exportLabel).click()
   const file = await pending
   expect(file.suggestedFilename()).toMatch(/^badge_58_circle-peel-square\.(mp4|webm)$/)
   const bytes = await readFile(await file.path())
@@ -198,7 +254,9 @@ test('one click saves a decodable full motion video of the local art without the
   const rect = (await canvas.boundingBox())!
   expect((await saved.boundingBox())!.y).toBeGreaterThan(rect.y + rect.height)
   await button(page, '关闭视频提示').click()
-  await expect(button(page, '导出视频')).toBeVisible()
+  await expect(button(page, exportLabel)).toBeVisible()
+  await expect(button(page, '撤销')).toBeHidden()
+  await button(page, '雾白工作台').click()
   await expect(button(page, '撤销')).toBeDisabled()
 })
 
@@ -206,18 +264,18 @@ test('cancel, missing encoders and preflight leave the working design accessible
   await open(page)
   let downloads = 0
   page.on('download', () => downloads++)
-  await button(page, '导出').click()
+  await button(page, '更多导出').click()
   await page.getByText('动态展示视频', { exact: true }).click()
   await button(page, '取消导出').click()
-  await expect(button(page, '导出视频')).toBeEnabled()
+  await expect(button(page, exportLabel)).toBeEnabled()
   await page.evaluate(() => {
     Object.defineProperty(window, 'VideoEncoder', { value: undefined })
     Object.defineProperty(window, 'MediaRecorder', { value: undefined })
   })
-  await button(page, '导出视频').click()
+  await button(page, exportLabel).click()
   await expect(page.getByRole('alert')).toContainText('当前浏览器无法导出视频')
   await button(page, '关闭提示').click()
-  await button(page, '导出').click()
+  await button(page, '更多导出').click()
   await page.getByText('印刷稿 PNG', { exact: true }).click()
   const dialog = page.getByRole('dialog', { name: /印前检查/ })
   await expect(dialog.locator('.check-row')).toHaveCount(4)
@@ -235,8 +293,9 @@ test('demo links load just the selected player and an offset opaque source retai
   })
   await page.goto('./#motion/tear')
   await expect(button(page, '撕卡片')).toHaveAttribute('aria-pressed', 'true')
-  await expect(button(page, '导出视频')).toBeEnabled()
+  await expect(button(page, exportLabel)).toBeEnabled()
   await button(page, '57×52mm 心形吧唧').click()
+  await expect(page.locator('.motion-template')).toContainText('57×52 mm 心形吧唧')
   await button(page, '烫银').click()
   const heart = await image(page)
   await button(page, '按模板').click()
@@ -270,7 +329,7 @@ test('reduced motion stops a manual fling, and a new image cancels an active com
   expect(await image(page)).toBe(await image(page))
   let downloads = 0
   page.on('download', () => downloads++)
-  await button(page, '导出视频').click()
+  await button(page, exportLabel).click()
   const bar = page.getByRole('progressbar')
   await expect(bar).toBeVisible()
   await expect.poll(() => bar.evaluate((el: HTMLProgressElement) => el.value)).toBeGreaterThan(0)
@@ -281,7 +340,7 @@ test('reduced motion stops a manual fling, and a new image cancels an active com
     buffer: Buffer.from(data.split(',')[1]!, 'base64'),
   })
   await expect(page.getByLabel('视频标题')).toHaveValue('')
-  await expect(button(page, '导出视频')).toBeEnabled()
+  await expect(button(page, exportLabel)).toBeEnabled()
   await expect(canvas).toHaveAttribute('aria-valuenow', '0')
   await expect(button(page, '再次保存')).toHaveCount(0)
   await expect(page.getByRole('alert')).toHaveCount(0)

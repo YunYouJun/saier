@@ -3,8 +3,9 @@ import type { Action } from './motion/model'
 import type { CheckRow } from './preflight'
 import type { OutputKind } from './render'
 import type { MobilePanel } from './workshop'
-import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, shallowRef, useTemplateRef, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, shallowRef, useId, useTemplateRef, watch } from 'vue'
 import logo from './assets/brush.svg'
+import cloud from './assets/motion-cloud.svg'
 import AppearancePanel from './components/AppearancePanel.vue'
 import Artboard from './components/Artboard.vue'
 import ArtworkPanel from './components/ArtworkPanel.vue'
@@ -31,6 +32,7 @@ const focusButton = useTemplateRef('focusButton')
 const boothButton = useTemplateRef('boothButton')
 const motionButton = useTemplateRef('motionButton')
 const player = useTemplateRef('player')
+const playerDock = useId()
 const sampleButton = useTemplateRef('sampleButton')
 const { theme, dark, acrylic, disabledReason } = useAppearance()
 const fileInput = useTemplateRef('fileInput')
@@ -55,6 +57,7 @@ const market = ref(false)
 // Optional direct links select a demo only. Artwork and captions never enter the URL.
 const motion = ref(false)
 const action = shallowRef<Action>('peel')
+const templateName = computed(() => ws.spec.name_zh.replace(/(\d)(mm|cm)/g, '$1 $2'))
 function followDemoLink(): void {
   const demo = actions.find(item => location.hash === `#motion/${item.id}`)
   if (demo)
@@ -347,7 +350,7 @@ onUnmounted(() => {
             ref="exportButton" class="button" :class="{ primary: !presenting }" :disabled="!ws.artwork || ws.busy || ws.exporting"
             :aria-expanded="menu === 'export'" @click="menu = menu === 'export' ? null : 'export'"
           >
-            <span class="i-ph-download-simple" />{{ ws.exporting ? '导出中' : '导出' }}<span class="i-ph-caret-down" />
+            <span class="i-ph-download-simple" />{{ ws.exporting ? '导出中' : motion ? '更多导出' : '导出' }}<span class="i-ph-caret-down" />
           </button>
           <div v-if="menu === 'export'" class="popover export-popover acrylic" aria-label="导出选项" role="group">
             <button
@@ -382,9 +385,13 @@ onUnmounted(() => {
       </div>
     </header>
     <TemplateLibrary @help="help?.showModal()" />
-    <main class="stage" :data-view="presenting ? scene : view">
+    <main class="stage" :data-view="presenting ? scene : view" :aria-label="motion ? `互动试玩，印刷模板 ${templateName}` : undefined">
       <div class="stage-tools">
-        <div class="history acrylic">
+        <div v-if="motion" class="motion-heading">
+          <h2><img :src="cloud" width="35" height="22" alt=""><span>互动试玩</span></h2>
+          <span class="motion-template" :title="templateName">印刷模板 <b>{{ templateName }}</b></span>
+        </div>
+        <div v-if="!motion || ws.canUndo || ws.canRedo" class="history" :class="{ acrylic: !motion }">
           <button class="icon-button" title="撤销" aria-label="撤销" :disabled="!ws.canUndo" @click="ws.travel(false)">
             <span class="i-ph-arrow-bend-up-left" />
           </button>
@@ -392,12 +399,7 @@ onUnmounted(() => {
             <span class="i-ph-arrow-bend-up-right" />
           </button>
         </div>
-        <div v-if="motion" class="modes motion-modes acrylic" role="group" aria-label="互动玩法">
-          <button v-for="item in actions" :key="item.id" :aria-pressed="action === item.id" @click="action = item.id">
-            <span :class="item.icon" />{{ item.label }}
-          </button>
-        </div>
-        <div v-else-if="market" class="modes market-modes acrylic" role="group" aria-label="摊位场景">
+        <div v-if="!motion && market" class="modes market-modes acrylic" role="group" aria-label="摊位场景">
           <button :aria-pressed="studio.poster.scene === 'card'" @click="studio.poster.scene = 'card'">
             <span class="i-ph-cards" />背卡陈列
           </button>
@@ -405,7 +407,7 @@ onUnmounted(() => {
             <span class="i-ph-handbag" />帆布包
           </button>
         </div>
-        <div v-else class="modes acrylic" role="group" aria-label="预览方式">
+        <div v-else-if="!motion" class="modes acrylic" role="group" aria-label="预览方式">
           <button aria-label="平面设计" :aria-pressed="view === 'flat'" @click="view = 'flat'">
             <span class="i-ph-image" /><span>平面<span class="mode-detail">设计</span></span>
           </button>
@@ -420,7 +422,7 @@ onUnmounted(() => {
           </button>
         </div>
         <button
-          ref="focusButton" class="icon-button focus-toggle acrylic" :aria-pressed="focused"
+          ref="focusButton" class="icon-button focus-toggle" :class="{ acrylic: !motion }" :aria-pressed="focused"
           :aria-label="focused ? '退出专注' : '专注'" title="专注视图 (F)" aria-keyshortcuts="F" @click="toggleFocus"
         >
           <span :class="focused ? 'i-ph-corners-in' : 'i-ph-frame-corners'" />
@@ -432,13 +434,14 @@ onUnmounted(() => {
         <MockupView v-else ref="mockup" :dark="dark" @ready="mockupReady = $event" />
       </div>
       <SizeComparison v-show="!presenting && view === 'compare'" />
-      <MotionView v-if="motion" ref="player" :action="action" />
+      <MotionView v-if="motion" ref="player" :action="action" :dock="playerDock" @select="action = $event" />
       <ShowcaseView v-else-if="showing" ref="showcase" :market="market" :dark="dark" />
       <div v-if="ws.notice || ws.busy" class="notice acrylic" role="alert">
         {{ ws.busy ? '正在载入图片…' : ws.notice }}
         <button v-if="!ws.busy" class="icon-button" aria-label="关闭提示" @click="ws.notice = ''"><span class="i-ph-x" /></button>
       </div>
     </main>
+    <div v-if="motion" :id="playerDock" class="motion-dock" />
     <nav v-if="showing" class="panel-tabs mobile-only showcase-tabs" aria-label="展示面板">
       <button
         v-for="tab in showcaseTabs.slice(0, presenting ? 4 : 3)" :key="tab.id" :aria-pressed="tray === tab.id"
@@ -481,9 +484,9 @@ onUnmounted(() => {
         <p>进入「同人摊位」选择背卡或帆布包。选择 6 cm 挂件可查看扣环上包效果。标题和署名均可留空。点击「导出展示图」即可保存完整 PNG。</p>
         <p>在「工艺」中选烫印色，默认沿轮廓描边。导入与原图同宽高比的透明 PNG 可指定局部烫印位置。工艺和光影仅为示意，不会生成生产用的烫印版。</p>
         <h3>互动试玩和视频</h3>
-        <p>从任一边向内揭贴纸，沿封条撕开再向下抽袋，拖动票根撕开卡片，或左右摇晃挂件。轻点画面播放或暂停，拖动下方滑块可逐步查看。键盘可用空格、方向键和 Home。音效与触感默认关闭。</p>
+        <p>从任一边向内揭贴纸，沿封条撕开再向下抽袋，拖动票根撕开卡片，或左右摇晃挂件。轻点画面播放或暂停。手动试玩时滑块调节幅度，播放后可拖动滑块定位到某一帧。键盘可用空格、方向键和 Home。音效与触感默认关闭。</p>
         <p>「随形」根据透明度生成轮廓，「按模板」沿用稿件裁切。未编辑的初始示例在随形时使用透明版小云。切换玩法不会改动稿件或增加挂孔。</p>
-        <p>在「版式」选择 3:4、1:1 或全屏 9:16。「导出视频」会从头生成约 {{ seconds }} 秒的完整演示，优先 MP4，也可自动保存为 WebM。请留在当前页面，完成后可再次保存。浏览器支持时可直接分享并保留开启的音效。</p>
+        <p>在「版式」选择 3:4、1:1 或全屏 9:16。随时点「导出完整视频」都能从头生成 {{ seconds }} 秒的演示，无需先播放。优先保存 MP4，也可自动保存为 WebM。请留在当前页面，完成后可再次保存。浏览器支持时可直接分享并保留开启的音效。</p>
         <h3>检查印刷范围</h3>
         <p>让背景铺满红色出血线，沿青色裁切线预览成品，重要内容放在绿色安全线内。透明图片可生成亚克力刀模参考。样机只供预览，工艺与尺寸请和制作方确认。</p>
         <h3>对比实物大小</h3>

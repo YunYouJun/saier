@@ -1,8 +1,8 @@
 export const actions = [
-  { id: 'peel', label: '揭贴纸', icon: 'i-ph-sticker', hint: '从边缘向内揭开' },
-  { id: 'open', label: '拆包装', icon: 'i-ph-package', hint: '沿封条撕开，再向下抽出' },
-  { id: 'tear', label: '撕卡片', icon: 'i-ph-ticket', hint: '捏住票根，沿齿线撕开' },
-  { id: 'swing', label: '摇挂件', icon: 'i-ph-key', hint: '左右拖动，松手摇晃' },
+  { id: 'peel', label: '揭贴纸', hint: '从边缘向内揭' },
+  { id: 'open', label: '拆包装', hint: '沿封口滑开再向下抽' },
+  { id: 'tear', label: '撕卡片', hint: '沿虚线横向撕开' },
+  { id: 'swing', label: '摇挂件', hint: '左右拖动，松手摇摆' },
 ] as const
 export type Action = typeof actions[number]['id']
 export const seconds = 6

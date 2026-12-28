@@ -55,6 +55,11 @@ export async function downloadDesign(design: Design, kind: OutputKind, capture: 
   }
 }
 
+/** Load the encoder on demand from the entry bundle so the player doesn't preload that bundle again. */
+export function loadMovieEncoder(): Promise<typeof import('./motion/video')> {
+  return import('./motion/video')
+}
+
 /** Save a local asset and give the browser time to start reading its object URL. */
 export function download(name: string, data: string | Blob): void {
   const link = document.createElement('a')

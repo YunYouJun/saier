@@ -1,5 +1,6 @@
 minimumReleaseAgeExcludePrune: true
 minimumReleaseAgeExclude:
+  - '@yunlefun/auth@0.7.1'
   - ag-psd@34.2.9
   - vite@8.4.6
   - vue-router@5.7.7

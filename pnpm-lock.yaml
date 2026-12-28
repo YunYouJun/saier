@@ -678,8 +678,8 @@ importers:
         specifier: workspace:*
         version: link:../packages/vue
       '@yunlefun/auth':
-        specifier: ^0.7.0
-        version: 0.7.0
+        specifier: ^0.7.1
+        version: 0.7.1
       ag-psd:
         specifier: 'catalog:'
         version: 34.2.9
@@ -3970,8 +3970,8 @@ packages:
   '@xtuc/long@4.2.2':
     resolution: {integrity: sha512-NuHqBY1PB/D8xU6s/thBgOAiAP7HOYDQ32+BFZILJ8ivkUkAHQnWfn6WhL79Owj1qmUnoN/YPhktdIoucipkAQ==}
 
-  '@yunlefun/auth@0.7.0':
-    resolution: {integrity: sha512-jdQZnS8TBTRb/rjpJ+3xUuupFAS7+fBFevRnMx9hNRWbjuJVMtxDujfKoyZ3xAuKZsbyf4IViU4gjaA7Laj1XQ==}
+  '@yunlefun/auth@0.7.1':
+    resolution: {integrity: sha512-MXhFCOl82INhCxTSxuK3ewy2e29A4vzZfpJnyQc0iBCjHNbX7bjH3IPO/y1z3KCt6Zt7gbHyvA5nXq3L4e1Oow==}
 
   '@yunlefun/types@0.2.1':
     resolution: {integrity: sha512-KwfJo4efOA4yb5652Q6MHwSDd/wr4BsuFm4CPDQCLRQ6xpVmBMamgVmp+y1Ouh4CMhOHOcgGee1etflREG8ECg==}
@@ -11478,7 +11478,7 @@ snapshots:
 
   '@xtuc/long@4.2.2': {}
 
-  '@yunlefun/auth@0.7.0':
+  '@yunlefun/auth@0.7.1':
     dependencies:
       '@yunlefun/types': 0.2.1
       jose: 6.3.1

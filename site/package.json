@@ -27,7 +27,7 @@
     "@saier/print": "workspace:*",
     "@saier/print-web": "workspace:*",
     "@saier/vue": "workspace:*",
-    "@yunlefun/auth": "^0.7.0",
+    "@yunlefun/auth": "^0.7.1",
     "ag-psd": "catalog:",
     "reka-ui": "catalog:",
     "saier": "workspace:*"

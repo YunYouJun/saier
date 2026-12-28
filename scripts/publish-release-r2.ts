@@ -75,6 +75,9 @@ export interface PublishReleaseOptions {
   manifestPath?: string
   checksumsPath?: string
   tag: string
+  tagPrefix?: string
+  manifestName?: string
+  prereleaseManifestName?: string
   bucket?: string
   endpoint?: string
   region?: string
@@ -134,12 +137,40 @@ interface CliOptions {
   manifestPath?: string
   checksumsPath?: string
   tag?: string
+  tagPrefix: string
+  manifestName: string
+  prereleaseManifestName: string
   bucket?: string
   endpoint?: string
   region?: string
   appPrefix: string
   publicBaseUrl: string
   verifyPublic: boolean
+}
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code < 0x20 || code === 0x7F)
+      return true
+  }
+  return false
+}
+
+function assertSafeManifestFileName(fileName: string, label: string): string {
+  if (
+    typeof fileName !== 'string'
+    || !fileName
+    || fileName === '.'
+    || fileName === '..'
+    || fileName.includes('/')
+    || fileName.includes('\\')
+    || fileName.includes('..')
+    || hasControlChar(fileName)
+  ) {
+    throw new Error(`Invalid ${label}: '${String(fileName)}'`)
+  }
+  return fileName
 }
 
 /**
@@ -438,6 +469,7 @@ async function validateReleaseInputs(params: {
   manifestPath: string
   checksumsPath: string
   tag: string
+  tagPrefix: string
   normalizedPrefix: string
   normalizedBaseUrl: string
 }): Promise<ValidatedReleaseInputs> {
@@ -446,6 +478,7 @@ async function validateReleaseInputs(params: {
     manifestPath,
     checksumsPath,
     tag,
+    tagPrefix,
     normalizedPrefix,
     normalizedBaseUrl,
   } = params
@@ -473,7 +506,7 @@ async function validateReleaseInputs(params: {
 
   // Validate SemVer formatting and consistency with tag early.
   parseSemVer(parsed.version)
-  const expectedVersion = normalizeVersion(tag)
+  const expectedVersion = normalizeVersion(tag, tagPrefix)
   if (parsed.version !== expectedVersion) {
     throw new Error(
       `Manifest version '${parsed.version}' does not match expected version '${expectedVersion}' for tag '${tag}'`,
@@ -482,7 +515,7 @@ async function validateReleaseInputs(params: {
 
   if (typeof parsed.prerelease !== 'boolean')
     throw new TypeError('Manifest prerelease flag must be a boolean')
-  const expectedPrerelease = isPrereleaseVersion(tag)
+  const expectedPrerelease = isPrereleaseVersion(tag, tagPrefix)
   if (parsed.prerelease !== expectedPrerelease) {
     throw new Error(
       `Manifest prerelease (${String(parsed.prerelease)}) does not match expected prerelease (${String(expectedPrerelease)}) for tag '${tag}'`,
@@ -736,9 +769,12 @@ async function verifyPublicUrlWithRetry(params: {
 export async function publishReleaseToS3(options: PublishReleaseOptions): Promise<PublishReleaseResult> {
   const {
     assetsDir,
-    manifestPath = assetsDir ? join(assetsDir, 'studio-latest.json') : '',
-    checksumsPath = assetsDir ? join(assetsDir, 'SHA256SUMS.txt') : '',
     tag,
+    tagPrefix = 'studio-v',
+    manifestName = 'studio-latest.json',
+    prereleaseManifestName = 'studio-prerelease.json',
+    manifestPath = assetsDir ? join(assetsDir, manifestName) : '',
+    checksumsPath = assetsDir ? join(assetsDir, 'SHA256SUMS.txt') : '',
     bucket,
     endpoint,
     region,
@@ -750,6 +786,9 @@ export async function publishReleaseToS3(options: PublishReleaseOptions): Promis
     maxVerifyAttempts = 4,
     verifyDelayMs = 1500,
   } = options ?? {}
+
+  assertSafeManifestFileName(manifestName, 'manifestName')
+  assertSafeManifestFileName(prereleaseManifestName, 'prereleaseManifestName')
 
   const normalizedPrefix = String(appPrefix).replace(/^\/+|\/+$/g, '')
   const normalizedBaseUrl = String(publicBaseUrl).replace(/\/+$/, '')
@@ -765,6 +804,7 @@ export async function publishReleaseToS3(options: PublishReleaseOptions): Promis
     manifestPath,
     checksumsPath,
     tag,
+    tagPrefix,
     normalizedPrefix,
     normalizedBaseUrl,
   })
@@ -799,8 +839,8 @@ export async function publishReleaseToS3(options: PublishReleaseOptions): Promis
     }
   }
 
-  // 2. Upload (or reuse) immutable per-tag manifest snapshot: <appPrefix>/<tag>/studio-latest.json.
-  const versionManifestKey = `${normalizedPrefix}/${tag}/studio-latest.json`
+  // 2. Upload (or reuse) immutable per-tag manifest snapshot: <appPrefix>/<tag>/<manifestName>.
+  const versionManifestKey = `${normalizedPrefix}/${tag}/${manifestName}`
   let effectiveManifest = manifest
   let effectiveManifestJson = rawManifest.endsWith('\n') ? rawManifest : `${rawManifest}\n`
 
@@ -863,8 +903,8 @@ export async function publishReleaseToS3(options: PublishReleaseOptions): Promis
 
   // 4. Monotonically promote single channel pointer (no floating SHA256SUMS.txt).
   const pointerKey = effectiveManifest.prerelease
-    ? `${normalizedPrefix}/studio-prerelease.json`
-    : `${normalizedPrefix}/studio-latest.json`
+    ? `${normalizedPrefix}/${prereleaseManifestName}`
+    : `${normalizedPrefix}/${manifestName}`
 
   const currentPointer = await s3.getObjectWithEtag(pointerKey)
   if (currentPointer) {
@@ -958,21 +998,27 @@ function printHelp(): void {
   console.log(`Usage: node scripts/publish-release-r2.ts [options]
 
 Options:
-  --assets-dir <dir>         Directory containing release artifacts (required)
-  --manifest <path>          Path to R2-backed studio-latest.json (default: <assets-dir>/studio-latest.json)
-  --checksums <path>         Path to SHA256SUMS.txt (default: <assets-dir>/SHA256SUMS.txt)
-  --tag <tag>                Git release tag, e.g. studio-v0.1.0 (required)
-  --bucket <name>            S3 / R2 bucket name (or env RELEASE_S3_BUCKET)
-  --endpoint <url>           S3 / R2 endpoint URL (or env RELEASE_S3_ENDPOINT)
-  --region <region>          AWS region override (default: AWS_DEFAULT_REGION or 'auto')
-  --app-prefix <prefix>      Object key prefix (default: saier)
-  --public-base-url <url>    Public CDN base URL (default: https://dl.yunle.fun)
-  --skip-verify-public       Skip public HEAD verification before pointer promotion
-  -h, --help                 Show help`)
+  --assets-dir <dir>              Directory containing release artifacts (required)
+  --manifest <path>               Path to R2-backed manifest JSON (default: <assets-dir>/<manifest-name>)
+  --checksums <path>              Path to SHA256SUMS.txt (default: <assets-dir>/SHA256SUMS.txt)
+  --tag <tag>                     Git release tag, e.g. studio-v0.1.0 (required)
+  --tag-prefix <prefix>           Tag prefix stripped before SemVer (default: studio-v)
+  --manifest-name <name>          Stable manifest filename (default: studio-latest.json)
+  --prerelease-manifest-name <n>  Prerelease manifest filename (default: studio-prerelease.json)
+  --bucket <name>                 S3 / R2 bucket name (or env RELEASE_S3_BUCKET)
+  --endpoint <url>                S3 / R2 endpoint URL (or env RELEASE_S3_ENDPOINT)
+  --region <region>               AWS region override (default: AWS_DEFAULT_REGION or 'auto')
+  --app-prefix <prefix>           Object key prefix (default: saier)
+  --public-base-url <url>         Public CDN base URL (default: https://dl.yunle.fun)
+  --skip-verify-public            Skip public HEAD verification before pointer promotion
+  -h, --help                      Show help`)
 }
 
 function parseCliArgs(argv: string[]): CliOptions {
   const opts: CliOptions = {
+    tagPrefix: 'studio-v',
+    manifestName: 'studio-latest.json',
+    prereleaseManifestName: 'studio-prerelease.json',
     appPrefix: 'saier',
     publicBaseUrl: 'https://dl.yunle.fun',
     verifyPublic: true,
@@ -1003,6 +1049,15 @@ function parseCliArgs(argv: string[]): CliOptions {
         break
       case '--tag':
         opts.tag = readValue(arg, ++i)
+        break
+      case '--tag-prefix':
+        opts.tagPrefix = readValue(arg, ++i)
+        break
+      case '--manifest-name':
+        opts.manifestName = readValue(arg, ++i)
+        break
+      case '--prerelease-manifest-name':
+        opts.prereleaseManifestName = readValue(arg, ++i)
         break
       case '--bucket':
         opts.bucket = readValue(arg, ++i)
@@ -1041,7 +1096,7 @@ async function main(): Promise<number> {
     throw new Error('--assets-dir and --tag are required')
 
   const assetsDir = resolve(opts.assetsDir)
-  const manifestPath = opts.manifestPath ? resolve(opts.manifestPath) : join(assetsDir, 'studio-latest.json')
+  const manifestPath = opts.manifestPath ? resolve(opts.manifestPath) : join(assetsDir, opts.manifestName)
   const checksumsPath = opts.checksumsPath ? resolve(opts.checksumsPath) : join(assetsDir, 'SHA256SUMS.txt')
   const bucket = opts.bucket || process.env.RELEASE_S3_BUCKET
   const endpoint = opts.endpoint || process.env.RELEASE_S3_ENDPOINT
@@ -1051,6 +1106,9 @@ async function main(): Promise<number> {
     manifestPath,
     checksumsPath,
     tag: opts.tag,
+    tagPrefix: opts.tagPrefix,
+    manifestName: opts.manifestName,
+    prereleaseManifestName: opts.prereleaseManifestName,
     bucket,
     endpoint,
     region: opts.region,

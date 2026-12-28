@@ -1619,5 +1619,165 @@ describe('publish-release-github helpers', () => {
       'studio-v0.2.0-beta.1',
     ], { encoding: 'utf8' })
     expect(preOut.trim()).toBe('true')
+
+    const merchStableOut = execFileSync(process.execPath, [
+      PUBLISH_GITHUB_SCRIPT_PATH,
+      'is-prerelease',
+      '--tag',
+      'merch-v0.1.0+build-1',
+      '--tag-prefix',
+      'merch-v',
+    ], { encoding: 'utf8' })
+    expect(merchStableOut.trim()).toBe('false')
+
+    const merchPreOut = execFileSync(process.execPath, [
+      PUBLISH_GITHUB_SCRIPT_PATH,
+      'is-prerelease',
+      '--tag',
+      'merch-v0.1.0-beta.1',
+      '--tag-prefix',
+      'merch-v',
+    ], { encoding: 'utf8' })
+    expect(merchPreOut.trim()).toBe('true')
+  })
+
+  describe('multi-app YunMerch (merch-v*) release support', () => {
+    const MERCH_ASSET_RULES = [
+      ['macosNativeArm64Dmg', 'YunMerch-macos-*.dmg'],
+      ['macosNativeArm64Zip', 'YunMerch-macos-*.zip'],
+      ['windowsX64Installer', 'YunMerch-windows-x86_64-setup.exe'],
+      ['windowsX64Zip', 'YunMerch-windows-x86_64.zip'],
+    ] as const
+
+    const MERCH_ASSET_FILES = [
+      ['YunMerch-macos-arm64.dmg', 'merch-dmg'],
+      ['YunMerch-macos-arm64.zip', 'merch-mac-zip'],
+      ['YunMerch-windows-x86_64-setup.exe', 'merch-win-setup'],
+      ['YunMerch-windows-x86_64.zip', 'merch-win-zip'],
+    ] as const
+
+    async function createMerchReleaseDir(tag: string, baseUrl?: string) {
+      const dir = mkdtempSync(join(tmpdir(), 'saier-merch-release-'))
+      tempDirs.push(dir)
+      for (const [name, content] of MERCH_ASSET_FILES)
+        writeFileSync(join(dir, name), content)
+      const { manifest, checksumsText } = await buildManifest({
+        assetsDir: dir,
+        tag,
+        repo: SAIER_RELEASE_REPO,
+        product: 'YunMerch',
+        homepage: 'https://www.yunle.fun/apps/yunmerch',
+        tagPrefix: 'merch-v',
+        manifestName: 'clients-latest.json',
+        baseUrl,
+        rules: MERCH_ASSET_RULES,
+        requireAllRules: true,
+        publishedAt: '2026-12-28T09:00:00Z',
+      })
+      const manifestPath = join(dir, 'clients-latest.json')
+      const checksumsPath = join(dir, 'SHA256SUMS.txt')
+      writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
+      writeFileSync(checksumsPath, checksumsText, 'utf8')
+      return { dir, manifest, manifestPath, checksumsPath }
+    }
+
+    it('parses merch-v SemVer tags accurately', () => {
+      expect(parseSemVer('merch-v0.1.0')).toMatchObject({ major: 0, minor: 1, patch: 0, prerelease: [], version: '0.1.0' })
+      expect(parseSemVer('merch-v0.1.0-beta.1')).toMatchObject({ prerelease: ['beta', '1'], version: '0.1.0-beta.1' })
+      expect(parseSemVer('merch-v0.1.0+build-1')).toMatchObject({ prerelease: [], build: 'build-1', version: '0.1.0' })
+      expect(isPrereleaseVersion('merch-v0.1.0', 'merch-v')).toBe(false)
+      expect(isPrereleaseVersion('merch-v0.1.0-beta.1', 'merch-v')).toBe(true)
+      expect(isPrereleaseVersion('merch-v0.1.0+build-1', 'merch-v')).toBe(false)
+    })
+
+    it('publishes YunMerch stable and prerelease pointers to R2 under yunmerch/', async () => {
+      const store = createMockR2Store()
+      const stable = await createMerchReleaseDir('merch-v0.1.0', 'https://dl.yunle.fun/yunmerch/merch-v0.1.0')
+      expect(stable.manifest.product).toBe('YunMerch')
+      expect(stable.manifest.homepage).toBe('https://www.yunle.fun/apps/yunmerch')
+      expect(stable.manifest.version).toBe('0.1.0')
+      expect(Object.keys(stable.manifest.assets)).toEqual([
+        'macosNativeArm64Dmg',
+        'macosNativeArm64Zip',
+        'windowsX64Installer',
+        'windowsX64Zip',
+      ])
+
+      const stableRes = await publishReleaseToS3({
+        assetsDir: stable.dir,
+        manifestPath: stable.manifestPath,
+        checksumsPath: stable.checksumsPath,
+        tag: 'merch-v0.1.0',
+        tagPrefix: 'merch-v',
+        manifestName: 'clients-latest.json',
+        prereleaseManifestName: 'clients-prerelease.json',
+        appPrefix: 'yunmerch',
+        publicBaseUrl: 'https://dl.yunle.fun',
+        s3: store.s3,
+        verifyPublic: false,
+      })
+      expect(stableRes.promoted).toBe(true)
+      expect(stableRes.pointerKey).toBe('yunmerch/clients-latest.json')
+      expect(store.objects.has('yunmerch/merch-v0.1.0/clients-latest.json')).toBe(true)
+      expect(store.objects.has('yunmerch/clients-latest.json')).toBe(true)
+
+      const pre = await createMerchReleaseDir('merch-v0.2.0-beta.1', 'https://dl.yunle.fun/yunmerch/merch-v0.2.0-beta.1')
+      const preRes = await publishReleaseToS3({
+        assetsDir: pre.dir,
+        manifestPath: pre.manifestPath,
+        checksumsPath: pre.checksumsPath,
+        tag: 'merch-v0.2.0-beta.1',
+        tagPrefix: 'merch-v',
+        manifestName: 'clients-latest.json',
+        prereleaseManifestName: 'clients-prerelease.json',
+        appPrefix: 'yunmerch',
+        publicBaseUrl: 'https://dl.yunle.fun',
+        s3: store.s3,
+        verifyPublic: false,
+      })
+      expect(preRes.promoted).toBe(true)
+      expect(preRes.pointerKey).toBe('yunmerch/clients-prerelease.json')
+      expect(store.objects.has('yunmerch/merch-v0.2.0-beta.1/clients-latest.json')).toBe(true)
+      expect(store.objects.has('yunmerch/clients-prerelease.json')).toBe(true)
+    })
+
+    it('isolates YunMerch release-meta updates under yunmerch/ without touching root studio-latest.json', async () => {
+      const workDir = mkdtempSync(join(tmpdir(), 'saier-merch-meta-'))
+      tempDirs.push(workDir)
+      writeFileSync(join(workDir, 'studio-latest.json'), '{"tag":"studio-v0.1.0"}\n', 'utf8')
+      writeFileSync(join(workDir, 'SHA256SUMS.txt'), 'studio-sums\n', 'utf8')
+
+      const merch = await createMerchReleaseDir('merch-v0.1.0')
+      const res = await updateReleaseMetaWorktree({
+        workDir,
+        subdir: 'yunmerch',
+        nextManifestPath: merch.manifestPath,
+        checksumsPath: merch.checksumsPath,
+        tagPrefix: 'merch-v',
+        manifestName: 'clients-latest.json',
+        prereleaseManifestName: 'clients-prerelease.json',
+      })
+      expect(res).toMatchObject({ updated: true, targetFile: 'clients-latest.json' })
+      expect(readFileSync(join(workDir, 'studio-latest.json'), 'utf8')).toBe('{"tag":"studio-v0.1.0"}\n')
+      expect(readFileSync(join(workDir, 'SHA256SUMS.txt'), 'utf8')).toBe('studio-sums\n')
+      expect(readFileSync(join(workDir, 'yunmerch', 'clients-latest.json'), 'utf8')).toBe(
+        readFileSync(merch.manifestPath, 'utf8'),
+      )
+      expect(readFileSync(join(workDir, 'yunmerch', 'SHA256SUMS.txt'), 'utf8')).toBe(
+        readFileSync(merch.checksumsPath, 'utf8'),
+      )
+
+      const probe = await validateR2Config({
+        tag: 'merch-v0.1.0',
+        tagPrefix: 'merch-v',
+        manifestName: 'clients-latest.json',
+        prereleaseManifestName: 'clients-prerelease.json',
+        appPrefix: 'yunmerch',
+        env: {},
+        fetchImpl: async () => new Response(null, { status: 404 }),
+      })
+      expect(probe.r2Enabled).toBe(false)
+      expect(probe.probeUrl).toBe('https://dl.yunle.fun/yunmerch/clients-latest.json')
+    })
   })
 })

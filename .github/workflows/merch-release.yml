@@ -1,0 +1,602 @@
+name: YunMerch Release
+
+permissions:
+  contents: read
+
+on:
+  push:
+    tags:
+      - 'merch-v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional version label for dry-run artifacts
+        required: false
+        default: 0.1.0
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release-version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      sign_windows: ${{ steps.signing.outputs.enabled }}
+    steps:
+      - name: Resolve and validate release version
+        id: ver
+        shell: bash
+        env:
+          EVENT_REF: ${{ github.ref }}
+          EVENT_REF_NAME: ${{ github.ref_name }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [[ "$EVENT_REF" == refs/tags/* ]]; then
+            RAW_TAG="$EVENT_REF_NAME"
+          else
+            RAW_TAG="${INPUT_RELEASE_TAG:-0.1.0}"
+          fi
+          CLEAN="${RAW_TAG#merch-v}"
+          CLEAN="${CLEAN#v}"
+          SEMVER_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if [[ "$CLEAN" == *$'\n'* || "$CLEAN" == *$'\r'* || ! "$CLEAN" =~ $SEMVER_RE ]]; then
+            echo "Error: invalid SemVer version resolved from release input: '$RAW_TAG'" >&2
+            exit 1
+          fi
+          printf 'version=%s\n' "$CLEAN" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve Windows signing policy
+        id: signing
+        env:
+          REQUIRED: ${{ vars.RELEASE_REQUIRE_WINDOWS_SIGNING }}
+          ORGANIZATION: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          PROJECT: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          POLICY: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          PUBLISHER: ${{ vars.SIGNPATH_PUBLISHER }}
+        run: |
+          if [[ "$REQUIRED" == true ]]; then
+            [[ -n "$ORGANIZATION" && -n "$PROJECT" && -n "$POLICY" && -n "$PUBLISHER" ]] || {
+              echo "::error::Windows signing is required but SignPath configuration is incomplete"
+              exit 1
+            }
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" != refs/heads/main ]]; then
+              echo "::error::Run signing rehearsals on main"
+              exit 1
+            fi
+            echo 'enabled=true' >> "$GITHUB_OUTPUT"
+          elif [[ -n "$REQUIRED" && "$REQUIRED" != false || -n "$ORGANIZATION$PROJECT$POLICY$PUBLISHER" ]]; then
+            echo "::error::Incomplete signing policy. Set RELEASE_REQUIRE_WINDOWS_SIGNING=true with SignPath configuration."
+            exit 1
+          else
+            echo 'enabled=false' >> "$GITHUB_OUTPUT"
+            echo 'Windows Authenticode is not configured. Windows files will be unsigned.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  macos-merch:
+    needs: release-version
+    runs-on: macos-latest
+    timeout-minutes: 45
+    outputs:
+      signed: ${{ steps.bundle.outputs.signed }}
+      notarized: ${{ steps.bundle.outputs.notarized }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Select Xcode with macOS 26 SDK if installed
+        run: |
+          for xcode in /Applications/Xcode_26*.app; do
+            if [ -d "$xcode" ]; then
+              sudo xcode-select -s "$xcode/Contents/Developer"
+              break
+            fi
+          done
+          xcodebuild -version
+
+      - name: Test YunMerch Rust core and FFI
+        run: |
+          cargo test -p saier-merch-core -p saier-merch-ffi
+
+      - name: Build YunMerch macOS binary (no signing secrets)
+        env:
+          RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
+        run: bash scripts/bundle-merch-macos.sh --release --build-only --version "$RELEASE_VERSION"
+
+      - name: Configure macOS Developer ID signing & notarization
+        id: signing
+        shell: bash
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          REQUIRE_MACOS_SIGNING: ${{ vars.RELEASE_REQUIRE_MACOS_SIGNING }}
+        run: bash scripts/ci-macos-keychain.sh setup
+
+      - name: Sign, notarize, and package YunMerch.app (.zip + .dmg)
+        id: bundle
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
+          CODESIGN_IDENTITY: ${{ steps.signing.outputs.identity }}
+          CODESIGN_KEYCHAIN: ${{ steps.signing.outputs.keychain }}
+          MACOS_NOTARIZE: ${{ steps.signing.outputs.notarized }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          SAIER_SIGNING_RESULT_OUT="$GITHUB_OUTPUT" \
+            bash scripts/bundle-merch-macos.sh --release --no-build --zip --dmg --canonical-name --version "$RELEASE_VERSION"
+
+      - name: Cleanup ephemeral macOS signing keychain
+        if: always()
+        shell: bash
+        env:
+          CODESIGN_KEYCHAIN: ${{ steps.signing.outputs.keychain }}
+          CODESIGN_SIGNING_DIR: ${{ steps.signing.outputs.signing_dir }}
+        run: bash scripts/ci-macos-keychain.sh cleanup
+
+      - name: Verify no Homebrew/local/FFI dylib links remain
+        run: |
+          BIN="target/bundle/YunMerch.app/Contents/MacOS/SaierMerchApp"
+          otool -L "$BIN"
+          BAD_DYLIBS="$(otool -L "$BIN" | tail -n +2 | awk '{print $1}' | grep -vE '^(/System/Library/|/usr/lib/|@executable_path/|@loader_path/|@rpath/)' || true)"
+          FFI_DYLIB="$(otool -L "$BIN" | tail -n +2 | awk '{print $1}' | grep -E 'libsaier_merch_ffi\.dylib' || true)"
+          if [[ -n "$BAD_DYLIBS" || -n "$FFI_DYLIB" ]]; then
+            echo "Unexpected unbundled or dynamic FFI library reference detected in SaierMerchApp:"
+            echo "$BAD_DYLIBS"
+            echo "$FFI_DYLIB"
+            exit 1
+          fi
+
+      - name: Record macOS YunMerch size metrics
+        shell: bash
+        env:
+          VERIFIED_SIGNED: ${{ steps.bundle.outputs.signed }}
+          VERIFIED_NOTARIZED: ${{ steps.bundle.outputs.notarized }}
+        run: |
+          {
+            echo '### macOS YunMerch (`YunMerch.app` · arm64) Size Metrics'
+            echo ''
+            printf -- '- Developer ID Signed: `%s` · Notarized: `%s`\n' "$VERIFIED_SIGNED" "$VERIFIED_NOTARIZED"
+            echo ''
+            echo '| Artifact | Size |'
+            echo '| :--- | ---: |'
+            for f in target/bundle/YunMerch.app/Contents/MacOS/SaierMerchApp dist/YunMerch-macos-*.dmg dist/YunMerch-macos-*.zip; do
+              [[ -f "$f" ]] || continue
+              sz="$(stat -f%z "$f")"
+              mb="$(awk "BEGIN { printf \"%.2f MB\", $sz / (1024*1024) }")"
+              printf '| `%s` | %s (%s bytes) |\n' "$(basename "$f")" "$mb" "$sz"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload macOS YunMerch bundles
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-merch
+          path: |
+            dist/YunMerch-macos-*.zip
+            dist/YunMerch-macos-*.dmg
+          if-no-files-found: error
+
+  windows-merch:
+    needs: release-version
+    permissions:
+      actions: read
+      contents: read
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Ensure NSIS (makensis) is available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command 'makensis.exe' -ErrorAction SilentlyContinue) -and
+              -not (Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe') -and
+              -not (Test-Path 'C:\Program Files\NSIS\makensis.exe')) {
+            choco install nsis -y --no-progress
+          }
+
+      - name: Check YunMerch Rust crates before packaging
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo fmt --check -p saier-merch-core -p saier-merch-render -p saier-merch-ffi -p saier-merch-mcp
+          cargo clippy -p saier-merch-core -p saier-merch-render -p saier-merch-ffi -p saier-merch-mcp --all-targets -- -D warnings
+          cargo test -p saier-merch-core -p saier-merch-render -p saier-merch-ffi -p saier-merch-mcp
+
+      - name: Build self-contained WinUI 3 YunMerch and export signing inputs
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
+        run: ./scripts/bundle-merch-windows.ps1 -Release -SelfContained -Installer -PrepareSigning -Version $env:RELEASE_VERSION
+
+      - name: Sign YunMerch-owned WinUI 3 binaries and uninstaller
+        if: needs.release-version.outputs.sign_windows == 'true'
+        uses: ./.github/actions/sign-windows
+        with:
+          batch: merch-desktop
+          files: dist/signing/merch-desktop/*
+          token: ${{ secrets.SIGNPATH_API_TOKEN }}
+
+      - name: Package the prepared self-contained Windows YunMerch bundles
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
+        run: ./scripts/bundle-merch-windows.ps1 -Release -NoBuild -SelfContained -Zip -Installer -UsePreparedBinaries -Version $env:RELEASE_VERSION
+
+      - name: Sign the final NSIS installer
+        if: needs.release-version.outputs.sign_windows == 'true'
+        uses: ./.github/actions/sign-windows
+        with:
+          batch: merch-installer
+          files: dist/YunMerch-windows-x86_64-setup.exe
+          token: ${{ secrets.SIGNPATH_API_TOKEN }}
+
+      - name: Verify static bundle dependencies and assets
+        run: python scripts/verify-windows-bundle.py --app merch dist/YunMerch-windows-x86_64.zip
+
+      # The installer changes HKCU file associations. Only run on disposable hosted VMs.
+      - name: Install silently, run smoke test, verify .saiermerch association, and uninstall
+        if: runner.environment == 'github-hosted'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installDir = Join-Path $env:RUNNER_TEMP 'YunMerch-Install-Test'
+          $setup = (Resolve-Path 'dist/YunMerch-windows-x86_64-setup.exe').Path
+          $proc = Start-Process -FilePath $setup -ArgumentList "/S /D=$installDir" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "Silent NSIS install failed with exit code $($proc.ExitCode)" }
+
+          $exe = Join-Path $installDir 'SaierMerchWin.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Installed exe missing: $exe" }
+          $smoke = Start-Process -FilePath $exe -ArgumentList '--smoke-test' -Wait -PassThru
+          if ($smoke.ExitCode -ne 0) { throw "Installed --smoke-test failed with exit code $($smoke.ExitCode)" }
+
+          $assoc = (Get-ItemProperty -Path 'HKCU:\Software\Classes\.saiermerch' -ErrorAction Stop).'(default)'
+          if ($assoc -ne 'YunMerch.Project') { throw "Unexpected .saiermerch association: $assoc" }
+
+          $uninst = Join-Path $installDir 'Uninstall.exe'
+          $uproc = Start-Process -FilePath $uninst -ArgumentList '/S' -Wait -PassThru
+          if ($uproc.ExitCode -ne 0) { throw "Silent NSIS uninstall failed with exit code $($uproc.ExitCode)" }
+
+      - name: Record Windows YunMerch size metrics
+        shell: pwsh
+        run: |
+          $lines = @(
+            '### Windows YunMerch (`WinUI 3 + DX12` · x64) Size Metrics'
+            ''
+            '| Artifact | Size |'
+            '| :--- | ---: |'
+          )
+          foreach ($f in @('dist/YunMerch-windows-x86_64-setup.exe', 'dist/YunMerch-windows-x86_64.zip')) {
+            if (Test-Path -LiteralPath $f) {
+              $item = Get-Item -LiteralPath $f
+              $mb = [math]::Round($item.Length / 1MB, 2)
+              $lines += "| ``$($item.Name)`` | $mb MB ($($item.Length) bytes) |"
+            }
+          }
+          $lines -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Upload Windows YunMerch bundles
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-merch
+          path: |
+            dist/YunMerch-windows-x86_64.zip
+            dist/YunMerch-windows-x86_64-setup.exe
+          if-no-files-found: error
+
+  publish-release:
+    needs: [release-version, macos-merch, windows-merch]
+    if: github.event_name == 'push' && github.repository == 'YunYouJun/saier' && startsWith(github.ref, 'refs/tags/merch-v')
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    concurrency:
+      group: merch-release-publish
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: '{macos-merch,windows-merch}'
+          path: release-assets
+          merge-multiple: true
+
+      - name: Resolve prerelease channel flag
+        id: release_meta
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          IS_PRERELEASE="$(node scripts/publish-release-github.ts is-prerelease --tag "$TAG" --tag-prefix merch-v)"
+          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+
+      - name: Validate R2 / S3 release configuration (dl.yunle.fun/yunmerch/clients-latest.json)
+        if: steps.release_meta.outputs.is_prerelease != 'true'
+        id: r2_config
+        uses: YunLeFun/ylf/.github/actions/publish-release-r2@28aa41b93f44c8ef4564a76057d2f6fdb89b1531 # release-r2-v0.1.1
+        env:
+          RELEASE_S3_ENDPOINT: ${{ secrets.RELEASE_S3_ENDPOINT }}
+          RELEASE_S3_BUCKET: ${{ secrets.RELEASE_S3_BUCKET }}
+          RELEASE_S3_ACCESS_KEY_ID: ${{ secrets.RELEASE_S3_ACCESS_KEY_ID }}
+          RELEASE_S3_SECRET_ACCESS_KEY: ${{ secrets.RELEASE_S3_SECRET_ACCESS_KEY }}
+          RELEASE_REQUIRE_R2: ${{ vars.RELEASE_REQUIRE_R2 }}
+        with:
+          command: validate-r2-config
+          product: yunmerch
+          platform: windows
+          tag: windows-v${{ needs.release-version.outputs.version }}
+
+      - name: Resolve deterministic release timestamp
+        id: release_time
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          PUBLISHED_AT="$(TZ=UTC0 git show -s --date=format-local:'%Y-%m-%dT%H:%M:%SZ' --format=%cd "${TAG}^{commit}")"
+          if [[ -z "$PUBLISHED_AT" ]]; then
+            echo "Failed to resolve deterministic publishedAt for ${TAG}" >&2
+            exit 1
+          fi
+          echo "published_at=$PUBLISHED_AT" >> "$GITHUB_OUTPUT"
+
+      - name: Generate GitHub-backed SHA256SUMS.txt and merch-latest.json
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          PUBLISHED_AT: ${{ steps.release_time.outputs.published_at }}
+        run: |
+          node scripts/generate-release-manifest.ts \
+            --assets-dir release-assets \
+            --tag "$TAG" \
+            --repo "$REPO" \
+            --product "YunMerch" \
+            --homepage "https://www.yunle.fun/apps/yunmerch" \
+            --tag-prefix merch-v \
+            --manifest-name merch-latest.json \
+            --published-at "$PUBLISHED_AT" \
+            --asset-rule "macosNativeArm64Dmg=YunMerch-macos-*.dmg" \
+            --asset-rule "macosNativeArm64Zip=YunMerch-macos-*.zip" \
+            --asset-rule "windowsX64Installer=YunMerch-windows-x86_64-setup.exe" \
+            --asset-rule "windowsX64Zip=YunMerch-windows-x86_64.zip" \
+            --require-all-rules
+
+      - name: Attest the final packages before publishing
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: release-assets/SHA256SUMS.txt
+          create-storage-record: false
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          WINDOWS_SIGNED: ${{ needs.release-version.outputs.sign_windows }}
+          MACOS_NATIVE_NOTARIZED: ${{ needs.macos-merch.outputs.notarized }}
+          IS_PRERELEASE: ${{ steps.release_meta.outputs.is_prerelease }}
+        run: |
+          if [[ "$MACOS_NATIVE_NOTARIZED" == "true" ]]; then
+            MACOS_LAUNCH_NOTE='- **macOS Gatekeeper**: Signed with Apple Developer ID (Hardened Runtime) and notarized + stapled by Apple — opens directly without Gatekeeper warnings.'
+          else
+            MACOS_LAUNCH_NOTE='- **macOS Gatekeeper (Unnotarized build)**: Right-click `YunMerch.app` and choose Open on first launch after verifying `SHA256SUMS.txt`.'
+          fi
+          WINDOWS_NOTE='Windows executables are unsigned.'
+          if [[ "$WINDOWS_SIGNED" == true ]]; then
+            WINDOWS_NOTE='Windows application, installer and uninstaller have verified Authenticode signatures and timestamps.'
+          fi
+          NOTES="$(printf '%s\n' \
+            '### 云造 · YunMerch Native Desktop Downloads' \
+            '' \
+            '- **Official Homepage**: https://www.yunle.fun/apps/yunmerch' \
+            '- **Web Online Trial**: https://saier.yunle.fun/merch/' \
+            '- **macOS (`arm64`, SwiftUI + Metal)**: `YunMerch-macos-arm64.dmg` / `.zip` (`YunMerch.app`, macOS 15+)' \
+            '- **Windows (`x86_64`, WinUI 3 + DX12, Self-Contained)**: `YunMerch-windows-x86_64-setup.exe` (NSIS installer with `.saiermerch` association) & `YunMerch-windows-x86_64.zip` (portable self-contained `SaierMerchWin.exe` + `saier_merch_ffi.dll` — no separate .NET or VC++ runtime required)' \
+            "- **Release Manifest**: \`https://github.com/${REPO}/releases/download/${TAG}/merch-latest.json\` (attached below)" \
+            '' \
+            '### First-Launch Notes' \
+            '' \
+            "$MACOS_LAUNCH_NOTE" \
+            "- $WINDOWS_NOTE" \
+            '- **Windows**: Verify the download against `SHA256SUMS.txt`. For portable use, extract the entire archive and keep `SaierMerchWin.exe`, `saier_merch_ffi.dll`, and all runtime files in the same folder.')"
+          PRERELEASE_FLAG=()
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            PRERELEASE_FLAG+=(--prerelease)
+          fi
+          REMOTE_ASSETS_FILE="$(mktemp)"
+          UPLOAD_LIST_FILE="$(mktemp)"
+          DELETE_LIST_FILE="$(mktemp)"
+          trap 'rm -f "$REMOTE_ASSETS_FILE" "$UPLOAD_LIST_FILE" "$DELETE_LIST_FILE"' EXIT
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "$TAG" "${PRERELEASE_FLAG[@]}" --notes "$NOTES"
+            printf '[]\n' > "$REMOTE_ASSETS_FILE"
+          else
+            gh release edit "$TAG" --notes "$NOTES"
+            gh api "repos/$REPO/releases/tags/$TAG" --jq '.assets' > "$REMOTE_ASSETS_FILE"
+          fi
+          node scripts/publish-release-github.ts plan-github-assets \
+            --assets-dir release-assets \
+            --remote-assets-json "$REMOTE_ASSETS_FILE" \
+            --upload-list-out "$UPLOAD_LIST_FILE" \
+            --delete-ids-out "$DELETE_LIST_FILE"
+          mapfile -t TO_DELETE < "$DELETE_LIST_FILE"
+          for ASSET_ID in "${TO_DELETE[@]}"; do
+            [[ -n "$ASSET_ID" ]] || continue
+            gh api -X DELETE "repos/$REPO/releases/assets/${ASSET_ID}"
+          done
+          mapfile -t TO_UPLOAD < "$UPLOAD_LIST_FILE"
+          if [[ ${#TO_UPLOAD[@]} -gt 0 ]]; then
+            gh release upload "$TAG" "${TO_UPLOAD[@]}"
+          fi
+
+      - name: Publish merch-latest.json to release-meta branch (yunmerch/)
+        if: vars.RELEASE_DISABLE_GIT_META != 'true'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          WORK=$(mktemp -d)
+          trap 'rm -rf "$WORK"' EXIT
+          git clone --depth 1 --branch release-meta "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" "$WORK" 2>/dev/null || {
+            git init "$WORK"
+            git -C "$WORK" remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+            git -C "$WORK" checkout --orphan release-meta
+          }
+          node scripts/publish-release-github.ts update-release-meta \
+            --work-dir "$WORK" \
+            --subdir yunmerch \
+            --manifest release-assets/merch-latest.json \
+            --checksums release-assets/SHA256SUMS.txt \
+            --tag-prefix merch-v \
+            --manifest-name merch-latest.json \
+            --prerelease-manifest-name merch-prerelease.json
+          git -C "$WORK" config user.name "github-actions[bot]"
+          git -C "$WORK" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$WORK" add -A
+          if ! git -C "$WORK" diff --cached --quiet; then
+            git -C "$WORK" commit -m "chore(release-meta): update yunmerch manifest for $TAG"
+            git -C "$WORK" push origin release-meta
+          fi
+
+      - name: Stage per-platform assets for ClientReleaseManifest v1 (R2)
+        if: steps.release_meta.outputs.is_prerelease != 'true' && steps.r2_config.outputs.r2_enabled == 'true'
+        run: |
+          rm -rf r2-win-assets r2-mac-assets r2-win-meta r2-mac-meta
+          mkdir -p r2-win-assets r2-mac-assets
+          cp release-assets/YunMerch-windows-x86_64-setup.exe release-assets/YunMerch-windows-x86_64.zip r2-win-assets/
+          cp release-assets/YunMerch-macos-arm64.dmg release-assets/YunMerch-macos-arm64.zip r2-mac-assets/
+
+      - name: Generate Windows ClientReleaseManifest v1 snapshot (R2)
+        if: steps.release_meta.outputs.is_prerelease != 'true' && steps.r2_config.outputs.r2_enabled == 'true'
+        uses: YunLeFun/ylf/.github/actions/publish-release-r2@28aa41b93f44c8ef4564a76057d2f6fdb89b1531 # release-r2-v0.1.1
+        with:
+          command: generate-manifests
+          product: yunmerch
+          platform: windows
+          tag: windows-v${{ needs.release-version.outputs.version }}
+          version: ${{ needs.release-version.outputs.version }}
+          minimum-version: Windows 10 / 11 · x64
+          repo: ${{ github.repository }}
+          assets-dir: r2-win-assets
+          r2-meta-dir: r2-win-meta
+          assets-json: >-
+            [
+              {"id":"win-x64-installer","kind":"installer","arch":"x64","label":"下载安装版 (.exe)","fileName":"YunMerch-windows-x86_64-setup.exe"},
+              {"id":"win-x64-zip","kind":"portable","arch":"x64","label":"下载便携版 (.zip)","fileName":"YunMerch-windows-x86_64.zip"}
+            ]
+
+      - name: Generate macOS ClientReleaseManifest v1 snapshot (R2)
+        if: steps.release_meta.outputs.is_prerelease != 'true' && steps.r2_config.outputs.r2_enabled == 'true'
+        uses: YunLeFun/ylf/.github/actions/publish-release-r2@28aa41b93f44c8ef4564a76057d2f6fdb89b1531 # release-r2-v0.1.1
+        with:
+          command: generate-manifests
+          product: yunmerch
+          platform: macos
+          tag: macos-v${{ needs.release-version.outputs.version }}
+          version: ${{ needs.release-version.outputs.version }}
+          minimum-version: macOS 15+ · Apple Silicon
+          repo: ${{ github.repository }}
+          assets-dir: r2-mac-assets
+          r2-meta-dir: r2-mac-meta
+          assets-json: >-
+            [
+              {"id":"macos-arm64-dmg","kind":"dmg","arch":"arm64","label":"下载 Apple 芯片版 (.dmg)","fileName":"YunMerch-macos-arm64.dmg"},
+              {"id":"macos-arm64-zip","kind":"zip","arch":"arm64","label":"下载便携包 (.zip)","fileName":"YunMerch-macos-arm64.zip"}
+            ]
+
+      - name: Strip mismatched platform releaseUrl from R2 snapshots
+        if: steps.release_meta.outputs.is_prerelease != 'true' && steps.r2_config.outputs.r2_enabled == 'true'
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            for (const p of ['r2-win-meta/clients-windows.json', 'r2-mac-meta/clients-macos.json']) {
+              const data = JSON.parse(fs.readFileSync(p, 'utf8'));
+              if (data.release) delete data.release.releaseUrl;
+              fs.writeFileSync(p, JSON.stringify(data, null, 2) + '\n', 'utf8');
+            }
+          "
+
+      - name: Publish Windows artifacts & update clients-latest.json on R2
+        if: steps.release_meta.outputs.is_prerelease != 'true' && steps.r2_config.outputs.r2_enabled == 'true'
+        uses: YunLeFun/ylf/.github/actions/publish-release-r2@28aa41b93f44c8ef4564a76057d2f6fdb89b1531 # release-r2-v0.1.1
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.RELEASE_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.RELEASE_S3_SECRET_ACCESS_KEY }}
+          RELEASE_S3_ENDPOINT: ${{ secrets.RELEASE_S3_ENDPOINT }}
+          RELEASE_S3_BUCKET: ${{ secrets.RELEASE_S3_BUCKET }}
+        with:
+          command: publish-r2
+          product: yunmerch
+          platform: windows
+          tag: windows-v${{ needs.release-version.outputs.version }}
+          assets-dir: r2-win-assets
+          manifest: r2-win-meta/clients-windows.json
+          checksums: r2-win-meta/SHA256SUMS.txt
+          bucket: ${{ secrets.RELEASE_S3_BUCKET }}
+          endpoint: ${{ secrets.RELEASE_S3_ENDPOINT }}
+
+      - name: Publish macOS artifacts & update clients-latest.json on R2
+        if: steps.release_meta.outputs.is_prerelease != 'true' && steps.r2_config.outputs.r2_enabled == 'true'
+        uses: YunLeFun/ylf/.github/actions/publish-release-r2@28aa41b93f44c8ef4564a76057d2f6fdb89b1531 # release-r2-v0.1.1
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.RELEASE_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.RELEASE_S3_SECRET_ACCESS_KEY }}
+          RELEASE_S3_ENDPOINT: ${{ secrets.RELEASE_S3_ENDPOINT }}
+          RELEASE_S3_BUCKET: ${{ secrets.RELEASE_S3_BUCKET }}
+        with:
+          command: publish-r2
+          product: yunmerch
+          platform: macos
+          tag: macos-v${{ needs.release-version.outputs.version }}
+          assets-dir: r2-mac-assets
+          manifest: r2-mac-meta/clients-macos.json
+          checksums: r2-mac-meta/SHA256SUMS.txt
+          bucket: ${{ secrets.RELEASE_S3_BUCKET }}
+          endpoint: ${{ secrets.RELEASE_S3_ENDPOINT }}

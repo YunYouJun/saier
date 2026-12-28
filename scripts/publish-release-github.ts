@@ -19,6 +19,9 @@ import {
 
 export interface ValidateR2ConfigOptions {
   tag: string
+  tagPrefix?: string
+  manifestName?: string
+  prereleaseManifestName?: string
   env?: NodeJS.ProcessEnv | Record<string, string | undefined>
   fetchImpl?: typeof fetch
   publicBaseUrl?: string
@@ -27,7 +30,7 @@ export interface ValidateR2ConfigOptions {
 
 export interface ValidateR2ConfigResult {
   r2Enabled: boolean
-  pointerFile?: 'studio-latest.json' | 'studio-prerelease.json'
+  pointerFile?: string
   probeUrl?: string
   probeStatus?: number | null
 }
@@ -58,6 +61,10 @@ export interface UpdateReleaseMetaWorktreeOptions {
   workDir: string
   nextManifestPath: string
   checksumsPath?: string
+  tagPrefix?: string
+  manifestName?: string
+  prereleaseManifestName?: string
+  subdir?: string
 }
 
 export type UpdateReleaseMetaReason
@@ -69,11 +76,34 @@ export type UpdateReleaseMetaReason
 export interface UpdateReleaseMetaWorktreeResult {
   updated: boolean
   reason: UpdateReleaseMetaReason
-  targetFile: 'studio-latest.json' | 'studio-prerelease.json'
+  targetFile: string
   tag: string
   version: string
   currentTag?: string
   currentVersion?: string
+}
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code < 0x20 || code === 0x7F)
+      return true
+  }
+  return false
+}
+
+function validateSafeSubdir(subdir: string): string {
+  const trimmed = subdir.trim()
+  if (!trimmed)
+    return ''
+  if (trimmed.startsWith('/') || trimmed.startsWith('\\') || /^[a-z]:/i.test(trimmed))
+    throw new Error(`Invalid release-meta subdir '${subdir}': must be a relative path`)
+  const parts = trimmed.split(/[\\/]+/).filter(Boolean)
+  for (const part of parts) {
+    if (part === '.' || part === '..' || hasControlChar(part))
+      throw new Error(`Invalid release-meta subdir segment '${part}' in '${subdir}'`)
+  }
+  return parts.join('/')
 }
 
 interface ManifestMetaRecord {
@@ -97,6 +127,9 @@ export async function validateR2Config(
 ): Promise<ValidateR2ConfigResult> {
   const {
     tag,
+    tagPrefix = 'studio-v',
+    manifestName = 'studio-latest.json',
+    prereleaseManifestName = 'studio-prerelease.json',
     env = process.env,
     fetchImpl,
     publicBaseUrl = 'https://dl.yunle.fun',
@@ -130,9 +163,9 @@ export async function validateR2Config(
     assertSafeUrl(normalizedBaseUrl, 'publicBaseUrl')
     const normalizedPrefix = String(appPrefix).replace(/^\/+|\/+$/g, '')
 
-    const pointerFile = isPrereleaseVersion(tag)
-      ? 'studio-prerelease.json'
-      : 'studio-latest.json'
+    const pointerFile = isPrereleaseVersion(tag, tagPrefix)
+      ? prereleaseManifestName
+      : manifestName
     const probeUrl = normalizedPrefix
       ? `${normalizedBaseUrl}/${normalizedPrefix}/${pointerFile}`
       : `${normalizedBaseUrl}/${pointerFile}`
@@ -305,12 +338,19 @@ export async function updateReleaseMetaWorktree(
     workDir,
     nextManifestPath,
     checksumsPath,
+    tagPrefix = 'studio-v',
+    manifestName = 'studio-latest.json',
+    prereleaseManifestName = 'studio-prerelease.json',
+    subdir = '',
   } = options ?? {}
 
   if (!workDir)
     throw new Error('workDir is required')
   if (!nextManifestPath)
     throw new Error('nextManifestPath is required')
+
+  const safeSubdir = validateSafeSubdir(subdir)
+  const targetDir = safeSubdir ? join(workDir, safeSubdir) : workDir
 
   const nextManifest = JSON.parse(await readFile(nextManifestPath, 'utf8')) as ManifestMetaRecord
   if (
@@ -323,9 +363,9 @@ export async function updateReleaseMetaWorktree(
     throw new Error(`Invalid manifest at '${nextManifestPath}': tag and version are required`)
   }
 
-  const prerelease = isPrereleaseVersion(nextManifest.tag)
-  const targetFile = prerelease ? 'studio-prerelease.json' : 'studio-latest.json'
-  const targetPath = join(workDir, targetFile)
+  const prerelease = isPrereleaseVersion(nextManifest.tag, tagPrefix)
+  const targetFile = prerelease ? prereleaseManifestName : manifestName
+  const targetPath = join(targetDir, targetFile)
   const existed = existsSync(targetPath)
 
   if (existed) {
@@ -370,9 +410,9 @@ export async function updateReleaseMetaWorktree(
   if (!prerelease && !checksumsPath)
     throw new Error('checksumsPath is required for non-prerelease release-meta updates')
 
-  await mkdir(workDir, { recursive: true })
+  await mkdir(targetDir, { recursive: true })
   if (!prerelease && checksumsPath)
-    await copyFile(checksumsPath, join(workDir, 'SHA256SUMS.txt'))
+    await copyFile(checksumsPath, join(targetDir, 'SHA256SUMS.txt'))
   await copyFile(nextManifestPath, targetPath)
 
   return {
@@ -389,24 +429,32 @@ function printHelp(): void {
 
 Subcommands:
   validate-r2-config   Validate R2/S3 secrets and probe live R2 channel pointer
-    --tag <tag>                   Release Git tag (required)
-    --github-output <path>        Optional path to append r2_enabled=true|false
-    --public-base-url <url>       Public CDN base URL (default: https://dl.yunle.fun)
-    --app-prefix <prefix>         Channel key prefix (default: saier)
+    --tag <tag>                     Release Git tag (required)
+    --tag-prefix <prefix>           Tag prefix stripped before SemVer (default: studio-v)
+    --manifest-name <name>          Stable manifest filename (default: studio-latest.json)
+    --prerelease-manifest-name <n>  Prerelease manifest filename (default: studio-prerelease.json)
+    --github-output <path>          Optional path to append r2_enabled=true|false
+    --public-base-url <url>         Public CDN base URL (default: https://dl.yunle.fun)
+    --app-prefix <prefix>           Channel key prefix (default: saier)
 
   plan-github-assets   Verify existing GitHub Release assets and compute upload/delete lists
-    --assets-dir <dir>            Local release assets directory (required)
-    --remote-assets-json <path>   Path to JSON array from GitHub Release API (required)
-    --upload-list-out <path>      Output file path for asset paths to upload (required)
-    --delete-ids-out <path>       Output file path for incomplete asset IDs to delete (required)
+    --assets-dir <dir>              Local release assets directory (required)
+    --remote-assets-json <path>     Path to JSON array from GitHub Release API (required)
+    --upload-list-out <path>        Output file path for asset paths to upload (required)
+    --delete-ids-out <path>         Output file path for incomplete asset IDs to delete (required)
 
   update-release-meta  Update release-meta worktree with monotonic SemVer checks
-    --work-dir <dir>              Checked-out release-meta worktree directory (required)
-    --manifest <path>             Path to next studio-latest.json (required)
-    --checksums <path>            Path to SHA256SUMS.txt (required for stable releases)
+    --work-dir <dir>                Checked-out release-meta worktree directory (required)
+    --subdir <path>                 Optional relative subdirectory inside release-meta worktree
+    --manifest <path>               Path to next release manifest JSON (required)
+    --tag-prefix <prefix>           Tag prefix stripped before SemVer (default: studio-v)
+    --manifest-name <name>          Stable manifest filename (default: studio-latest.json)
+    --prerelease-manifest-name <n>  Prerelease manifest filename (default: studio-prerelease.json)
+    --checksums <path>              Path to SHA256SUMS.txt (required for stable releases)
 
   is-prerelease        Print 'true' or 'false' for a release tag
-    --tag <tag>                   Release Git tag (required)
+    --tag <tag>                     Release Git tag (required)
+    --tag-prefix <prefix>           Tag prefix stripped before SemVer (default: studio-v)
 
   -h, --help           Show help`)
 }
@@ -440,6 +488,9 @@ async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
   switch (subcommand) {
     case 'validate-r2-config': {
       let tag: string | undefined
+      let tagPrefix = 'studio-v'
+      let manifestName = 'studio-latest.json'
+      let prereleaseManifestName = 'studio-prerelease.json'
       let githubOutput: string | undefined
       let publicBaseUrl = 'https://dl.yunle.fun'
       let appPrefix = 'saier'
@@ -449,6 +500,15 @@ async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
         switch (arg) {
           case '--tag':
             tag = readFlagValue(rest, arg, ++i)
+            break
+          case '--tag-prefix':
+            tagPrefix = readFlagValue(rest, arg, ++i)
+            break
+          case '--manifest-name':
+            manifestName = readFlagValue(rest, arg, ++i)
+            break
+          case '--prerelease-manifest-name':
+            prereleaseManifestName = readFlagValue(rest, arg, ++i)
             break
           case '--github-output':
             githubOutput = readFlagValue(rest, arg, ++i)
@@ -469,6 +529,9 @@ async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
 
       const result = await validateR2Config({
         tag,
+        tagPrefix,
+        manifestName,
+        prereleaseManifestName,
         publicBaseUrl,
         appPrefix,
       })
@@ -541,8 +604,12 @@ async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
 
     case 'update-release-meta': {
       let workDir: string | undefined
+      let subdir = ''
       let manifestPath: string | undefined
       let checksumsPath: string | undefined
+      let tagPrefix = 'studio-v'
+      let manifestName = 'studio-latest.json'
+      let prereleaseManifestName = 'studio-prerelease.json'
 
       for (let i = 0; i < rest.length; i += 1) {
         const arg = rest[i]
@@ -550,8 +617,20 @@ async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
           case '--work-dir':
             workDir = readFlagValue(rest, arg, ++i)
             break
+          case '--subdir':
+            subdir = readFlagValue(rest, arg, ++i)
+            break
           case '--manifest':
             manifestPath = readFlagValue(rest, arg, ++i)
+            break
+          case '--tag-prefix':
+            tagPrefix = readFlagValue(rest, arg, ++i)
+            break
+          case '--manifest-name':
+            manifestName = readFlagValue(rest, arg, ++i)
+            break
+          case '--prerelease-manifest-name':
+            prereleaseManifestName = readFlagValue(rest, arg, ++i)
             break
           case '--checksums':
             checksumsPath = readFlagValue(rest, arg, ++i)
@@ -568,17 +647,25 @@ async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
         workDir: resolve(workDir),
         nextManifestPath: resolve(manifestPath),
         checksumsPath: checksumsPath ? resolve(checksumsPath) : undefined,
+        tagPrefix,
+        manifestName,
+        prereleaseManifestName,
+        subdir,
       })
       return 0
     }
 
     case 'is-prerelease': {
       let tag: string | undefined
+      let tagPrefix: string | undefined
       for (let i = 0; i < rest.length; i += 1) {
         const arg = rest[i]
         switch (arg) {
           case '--tag':
             tag = readFlagValue(rest, arg, ++i)
+            break
+          case '--tag-prefix':
+            tagPrefix = readFlagValue(rest, arg, ++i)
             break
           default:
             throw new Error(`Unknown argument for is-prerelease: ${String(arg)}`)
@@ -586,7 +673,7 @@ async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
       }
       if (!tag)
         throw new Error('is-prerelease requires --tag <tag>')
-      console.log(isPrereleaseVersion(tag) ? 'true' : 'false')
+      console.log(isPrereleaseVersion(tag, tagPrefix) ? 'true' : 'false')
       return 0
     }
 

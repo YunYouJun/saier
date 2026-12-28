@@ -243,6 +243,74 @@ class VerifyWindowsBundleTests(unittest.TestCase):
                 )
             self.assertEqual(MOD.verify_cli_zip(zp), [])
 
+    def _make_merch_bundle(
+        self,
+        root: Path,
+        *,
+        ffi_imports: tuple[str, ...] = ("kernel32.dll", "dxgi.dll"),
+        omit_files: tuple[str, ...] = (),
+        missing_cswinrt_types: tuple[str, ...] = (),
+    ) -> Path:
+        parts = [b"WinRT.SaierMerchWinVtableClasses\0"]
+        for t in MOD.APP_PROFILES["merch"]["cswinrt_types"]:
+            if t not in missing_cswinrt_types:
+                parts.append(f"SaierMerchWin_{t}WinRTTypeDetails\0".encode("ascii"))
+        files: dict[str, bytes] = {
+            "SaierMerchWin.exe": build_synthetic_pe64(
+                subsystem=2,
+                imports=("KERNEL32.dll", "SHELL32.dll"),
+                manifest=build_valid_manifest(
+                    "Microsoft.WindowsAppRuntime.dll", "Microsoft.ui.xaml.dll"
+                ),
+            ),
+            "SaierMerchWin.dll": build_synthetic_pe64(imports=("mscoree.dll",)) + b"".join(parts),
+            "SaierMerchWin.pri": b"pri-data",
+            "SaierMerchWin.deps.json": b'{"targets":{}}',
+            "App.xbf": b"XBF\0app",
+            "MainWindow.xbf": b"XBF\0main",
+            "saier_merch_ffi.dll": build_synthetic_pe64(imports=ffi_imports),
+            "AppIcon.ico": b"ico",
+            "AppLogo.png": b"png",
+            "README.txt": b"readme",
+            "coreclr.dll": build_synthetic_pe64(imports=("KERNEL32.dll",)),
+            "Microsoft.WindowsAppRuntime.dll": build_synthetic_pe64(imports=("KERNEL32.dll",)),
+            "Microsoft.ui.xaml.dll": build_synthetic_pe64(imports=("DWrite.dll", "d2d1.dll")),
+            "Assets/DemoArt/yun-alpha-compressed.webp": b"webp",
+            "Assets/DemoArt/yun-good-alpha-compressed.png": b"png",
+            "Assets/DemoArt/yun-good-with-bg.jpg": b"jpg",
+        }
+        for name in omit_files:
+            files.pop(name, None)
+        for rel, content in files.items():
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        return root
+
+    def test_merch_valid_bundle_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = self._make_merch_bundle(Path(tmp))
+            self.assertEqual(MOD.verify_bundle_dir(bundle, app="merch"), [])
+
+    def test_merch_rejects_missing_demo_art(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = self._make_merch_bundle(
+                Path(tmp), omit_files=("Assets/DemoArt/yun-alpha-compressed.webp",)
+            )
+            errors = MOD.verify_bundle_dir(bundle, app="merch")
+            self.assertTrue(any("yun-alpha-compressed.webp" in e for e in errors), errors)
+
+    def test_merch_rejects_missing_cswinrt_type_and_crt_import(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = self._make_merch_bundle(
+                Path(tmp),
+                ffi_imports=("kernel32.dll", "VCRUNTIME140.dll"),
+                missing_cswinrt_types=("TemplateSilhouetteBadge",),
+            )
+            errors = MOD.verify_bundle_dir(bundle, app="merch")
+            self.assertTrue(any("TemplateSilhouetteBadge" in e for e in errors), errors)
+            self.assertTrue(any("VCRUNTIME140.dll" in e for e in errors), errors)
+
 
 if __name__ == "__main__":
     unittest.main()

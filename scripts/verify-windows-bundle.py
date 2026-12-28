@@ -142,6 +142,49 @@ REQUIRED_CSWINRT_TYPES = (
     "LayerRowViewModel",
 )
 
+APP_PROFILES = {
+    "studio": {
+        "exe_name": "SaierWin.exe",
+        "dll_name": "SaierWin.dll",
+        "deps_name": "saierwin.deps.json",
+        "vtable_marker": b"WinRT.SaierWinVtableClasses",
+        "required_common": REQUIRED_COMMON_FILES,
+        "required_trimmed": REQUIRED_TRIMMED_ONLY_FILES,
+        "cswinrt_types": REQUIRED_CSWINRT_TYPES,
+    },
+    "merch": {
+        "exe_name": "SaierMerchWin.exe",
+        "dll_name": "SaierMerchWin.dll",
+        "deps_name": "saiermerchwin.deps.json",
+        "vtable_marker": b"WinRT.SaierMerchWinVtableClasses",
+        "required_common": (
+            "SaierMerchWin.exe",
+            "SaierMerchWin.pri",
+            "App.xbf",
+            "MainWindow.xbf",
+            "saier_merch_ffi.dll",
+            "AppIcon.ico",
+            "AppLogo.png",
+            "README.txt",
+            "Microsoft.WindowsAppRuntime.dll",
+            "Microsoft.ui.xaml.dll",
+            "Assets/DemoArt/yun-alpha-compressed.webp",
+            "Assets/DemoArt/yun-good-alpha-compressed.png",
+            "Assets/DemoArt/yun-good-with-bg.jpg",
+        ),
+        "required_trimmed": (
+            "SaierMerchWin.dll",
+            "coreclr.dll",
+        ),
+        "cswinrt_types": (
+            "App",
+            "MainWindow",
+            "TemplateSilhouetteBadge",
+            "MerchSession",
+        ),
+    },
+}
+
 _MANIFEST_RE = re.compile(rb"<assembly\b[\s\S]*?</assembly>")
 _MANIFEST_FILE_RE = re.compile(r'file\s+name="([^"]+)"')
 
@@ -273,15 +316,23 @@ def verify_bundle_entries(
     read_file,
     *,
     aot: bool = False,
+    app: str = "studio",
 ) -> list[str]:
     """Validate a WinUI 3 bundle from a normalized {rel_posix_path: byte_size} map."""
+    if app not in APP_PROFILES:
+        raise ValueError(f"Unknown app profile '{app}', expected one of: {', '.join(APP_PROFILES)}")
+    profile = APP_PROFILES[app]
+    exe_name = profile["exe_name"]
+    dll_name = profile["dll_name"]
+    deps_name = profile["deps_name"]
+
     errors: list[str] = []
     lower_map = {k.lower(): k for k in file_sizes}
     basenames_lower = {os.path.basename(k).lower() for k in file_sizes}
 
-    required = list(REQUIRED_COMMON_FILES)
+    required = list(profile["required_common"])
     if not aot:
-        required.extend(REQUIRED_TRIMMED_ONLY_FILES)
+        required.extend(profile["required_trimmed"])
 
     for req in required:
         key = lower_map.get(req.lower())
@@ -298,31 +349,31 @@ def verify_bundle_entries(
         if forbidden.lower() in lower_map:
             errors.append(f"Forbidden bloated/debug file present in bundle: {forbidden}")
 
-    deps_key = lower_map.get("saierwin.deps.json")
+    deps_key = lower_map.get(deps_name)
     if deps_key is not None:
         deps_text = read_file(deps_key).decode("utf-8", errors="replace")
         if "msquic.dll" in deps_text.lower():
             errors.append(f"Unexpected msquic.dll reference remained in {deps_key}")
 
-    exe_key = lower_map.get("saierwin.exe")
+    exe_key = lower_map.get(exe_name.lower())
     if exe_key is not None and file_sizes[exe_key] > 0:
         exe_data = read_file(exe_key)
         try:
             subsystem = parse_pe_subsystem(exe_data)
             if subsystem != 2:
                 errors.append(
-                    f"SaierWin.exe subsystem is {subsystem}, expected 2 (Windows GUI)"
+                    f"{exe_name} subsystem is {subsystem}, expected 2 (Windows GUI)"
                 )
         except ValueError as exc:
-            errors.append(f"SaierWin.exe: invalid PE header: {exc}")
+            errors.append(f"{exe_name}: invalid PE header: {exc}")
 
         manifest = extract_embedded_manifest(exe_data)
         if manifest is None:
-            errors.append("SaierWin.exe is missing an embedded XML application manifest")
+            errors.append(f"{exe_name} is missing an embedded XML application manifest")
         else:
             if "PerMonitorV2" not in manifest:
                 errors.append(
-                    "SaierWin.exe embedded manifest is missing PerMonitorV2 DPI awareness"
+                    f"{exe_name} embedded manifest is missing PerMonitorV2 DPI awareness"
                 )
             for ref in sorted(set(_MANIFEST_FILE_RE.findall(manifest))):
                 if ref.lower() not in basenames_lower:
@@ -335,25 +386,25 @@ def verify_bundle_entries(
             _check_pe_dependencies(rel_path, read_file(rel_path), basenames_lower, errors)
 
     if not aot:
-        dll_key = lower_map.get("saierwin.dll")
+        dll_key = lower_map.get(dll_name.lower())
         if dll_key is not None and file_sizes[dll_key] > 0:
             dll_data = read_file(dll_key)
-            if b"WinRT.SaierWinVtableClasses" not in dll_data:
+            if profile["vtable_marker"] not in dll_data:
                 errors.append(
-                    "SaierWin.dll is missing WinRT.SaierWinVtableClasses metadata"
+                    f"{dll_name} is missing {profile['vtable_marker'].decode('ascii')} metadata"
                 )
-            for type_name in REQUIRED_CSWINRT_TYPES:
+            for type_name in profile["cswinrt_types"]:
                 pattern = rb"[A-Za-z0-9_]+" + re.escape(type_name.encode("ascii")) + rb"WinRTTypeDetails"
                 if not re.search(pattern, dll_data):
                     errors.append(
-                        f"SaierWin.dll is missing CsWinRT vtable metadata for '{type_name}' "
+                        f"{dll_name} is missing CsWinRT vtable metadata for '{type_name}' "
                         f"(expected *{type_name}WinRTTypeDetails — ensure the class is marked partial)"
                     )
 
     return errors
 
 
-def verify_bundle_dir(bundle_dir: Path, *, aot: bool = False) -> list[str]:
+def verify_bundle_dir(bundle_dir: Path, *, aot: bool = False, app: str = "studio") -> list[str]:
     if not bundle_dir.is_dir():
         return [f"Bundle directory does not exist: {bundle_dir}"]
     file_sizes: dict[str, int] = {}
@@ -365,10 +416,11 @@ def verify_bundle_dir(bundle_dir: Path, *, aot: bool = False) -> list[str]:
         file_sizes,
         lambda rel: (bundle_dir / rel).read_bytes(),
         aot=aot,
+        app=app,
     )
 
 
-def verify_bundle_zip(zip_path: Path, *, aot: bool = False) -> list[str]:
+def verify_bundle_zip(zip_path: Path, *, aot: bool = False, app: str = "studio") -> list[str]:
     if not zip_path.is_file():
         return [f"Bundle zip does not exist: {zip_path}"]
     with zipfile.ZipFile(zip_path, "r") as zf:
@@ -381,6 +433,7 @@ def verify_bundle_zip(zip_path: Path, *, aot: bool = False) -> list[str]:
             file_sizes,
             lambda rel: zf.read(rel),
             aot=aot,
+            app=app,
         )
 
 
@@ -420,6 +473,7 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--cli-binary", type=Path, help="Verify a standalone saier-studio.exe CLI binary")
     mode.add_argument("--cli-zip", type=Path, help="Verify saier-studio.exe inside a CLI zip archive")
     parser.add_argument("target", nargs="?", type=Path, help="WinUI 3 bundle directory or zip archive")
+    parser.add_argument("--app", choices=tuple(APP_PROFILES), default="studio", help="Target app bundle profile")
     parser.add_argument("--aot", action="store_true", help="Verify an experimental NativeAOT bundle")
     args = parser.parse_args(argv)
 
@@ -431,9 +485,9 @@ def main(argv: list[str] | None = None) -> int:
         label = str(args.cli_zip)
     elif args.target is not None:
         if args.target.is_dir():
-            errors = verify_bundle_dir(args.target, aot=args.aot)
+            errors = verify_bundle_dir(args.target, aot=args.aot, app=args.app)
         else:
-            errors = verify_bundle_zip(args.target, aot=args.aot)
+            errors = verify_bundle_zip(args.target, aot=args.aot, app=args.app)
         label = str(args.target)
     else:
         parser.error("Provide a bundle directory/zip, --cli-binary, or --cli-zip")

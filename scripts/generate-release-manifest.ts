@@ -127,17 +127,21 @@ export function normalizeVersion(tag: string, tagPrefix = 'studio-v'): string {
   return tag
 }
 
+const APP_TAG_PREFIX_RE = /^[a-z][a-z0-9-]*-v(?=\d)/
+
 /**
- * Parse a SemVer 2.0.0 string (stripping optional `studio-v` / `v` prefix and `+build` metadata
+ * Parse a SemVer 2.0.0 string (stripping optional `<app>-v` / `v` prefix and `+build` metadata
  * before splitting `-prerelease` so build metadata like `+build-1` is never misread as prerelease).
  */
-export function parseSemVer(raw: string): ParsedSemVer {
+export function parseSemVer(raw: string, tagPrefix?: string): ParsedSemVer {
   if (typeof raw !== 'string')
     throw new TypeError(`Invalid SemVer version: ${String(raw)}`)
 
   let stripped = raw.trim()
-  if (stripped.startsWith('studio-v'))
-    stripped = stripped.slice('studio-v'.length)
+  if (tagPrefix && stripped.startsWith(tagPrefix))
+    stripped = stripped.slice(tagPrefix.length)
+  else if (APP_TAG_PREFIX_RE.test(stripped))
+    stripped = stripped.replace(APP_TAG_PREFIX_RE, '')
   else if (stripped.startsWith('v'))
     stripped = stripped.slice(1)
 
@@ -241,8 +245,8 @@ export function compareSemVer(a: string | ParsedSemVer, b: string | ParsedSemVer
 /**
  * Return true when a version or tag represents a SemVer pre-release.
  */
-export function isPrereleaseVersion(version: string): boolean {
-  return parseSemVer(version).prerelease.length > 0
+export function isPrereleaseVersion(version: string, tagPrefix?: string): boolean {
+  return parseSemVer(version, tagPrefix).prerelease.length > 0
 }
 
 /**

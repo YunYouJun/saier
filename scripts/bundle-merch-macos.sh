@@ -6,7 +6,7 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
-for tool in swift cargo sips iconutil plutil ditto otool vtool codesign; do
+for tool in swift cargo sips iconutil plutil ditto otool vtool codesign hdiutil; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "Error: required tool '$tool' was not found." >&2
     exit 1
@@ -17,8 +17,12 @@ PROFILE="debug"
 SWIFT_CONFIG="debug"
 CARGO_FLAGS=()
 DO_BUILD=1
+BUILD_ONLY=0
 DO_OPEN=0
 DO_ZIP=0
+DO_DMG=0
+CANONICAL_NAME=0
+VERSION_OVERRIDE=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -36,13 +40,37 @@ while [[ $# -gt 0 ]]; do
       DO_BUILD=0
       shift
       ;;
+    --build-only)
+      BUILD_ONLY=1
+      shift
+      ;;
     --zip)
       DO_ZIP=1
       shift
       ;;
+    --dmg)
+      DO_DMG=1
+      shift
+      ;;
+    --canonical-name)
+      CANONICAL_NAME=1
+      shift
+      ;;
+    --notarize)
+      MACOS_NOTARIZE=1
+      shift
+      ;;
+    --version)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "Error: --version requires a value" >&2
+        exit 2
+      fi
+      VERSION_OVERRIDE="$2"
+      shift 2
+      ;;
     *)
       echo "Unknown option: $1" >&2
-      echo "Usage: $0 [--release] [--open] [--no-build] [--zip]" >&2
+      echo "Usage: $0 [--release] [--open] [--no-build] [--build-only] [--zip] [--dmg] [--canonical-name] [--notarize] [--version <ver>]" >&2
       exit 2
       ;;
   esac
@@ -50,11 +78,18 @@ done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=scripts/lib-macos-codesign.sh
+source "$SCRIPT_DIR/lib-macos-codesign.sh"
 cd "$REPO_ROOT"
 
-VERSION="$(sed -nE 's/^version = "([^"]+)"/\1/p' "$REPO_ROOT/Cargo.toml" | head -n 1)"
-VERSION="${VERSION:-0.1.0}"
-SHORT_VERSION="$(echo "$VERSION" | sed -E 's/-.*$//')"
+if [[ -n "$VERSION_OVERRIDE" ]]; then
+  VERSION="$VERSION_OVERRIDE"
+else
+  VERSION="$(sed -nE 's/^version = "([^"]+)"/\1/p' "$REPO_ROOT/Cargo.toml" | head -n 1)"
+  VERSION="${VERSION:-0.1.0}"
+fi
+VERSION_STRIPPED="${VERSION#merch-v}"
+SHORT_VERSION="$(saier_derive_bundle_short_version "$VERSION_STRIPPED")"
 
 CARGO_TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 FFI_LIB_DIR="$CARGO_TARGET_ROOT/$PROFILE"
@@ -65,6 +100,11 @@ if [[ "$DO_BUILD" -eq 1 ]]; then
   cargo build -p saier-merch-ffi ${CARGO_FLAGS[@]+"${CARGO_FLAGS[@]}"}
   echo "==> Building SaierMerchApp ($SWIFT_CONFIG)"
   SAIER_MERCH_FFI_LIB_DIR="$FFI_LIB_DIR" swift build --package-path "$REPO_ROOT/apps/merch-apple" -c "$SWIFT_CONFIG"
+fi
+
+if [[ "$BUILD_ONLY" -eq 1 ]]; then
+  echo "Completed YunMerch macOS build (--build-only)."
+  exit 0
 fi
 
 SWIFT_BIN_DIR="$(SAIER_MERCH_FFI_LIB_DIR="$FFI_LIB_DIR" swift build --package-path "$REPO_ROOT/apps/merch-apple" -c "$SWIFT_CONFIG" --show-bin-path)"
@@ -115,16 +155,53 @@ cleanup() {
 }
 trap cleanup EXIT
 
-BASE_PNG="$REPO_ROOT/crates/saier-studio/assets/app-icon-512.png"
-if [[ -f "$BASE_PNG" ]]; then
-  ICONSET_DIR="$TMP_DIR/AppIcon.iconset"
-  mkdir -p "$ICONSET_DIR"
+ICON_BUNDLE="$REPO_ROOT/crates/saier-merch-core/assets/AppIcon.icon"
+BASE_PNG="$REPO_ROOT/crates/saier-merch-core/assets/app-icon-512.png"
+
+build_fallback_icns() {
+  if [[ ! -f "$BASE_PNG" ]]; then
+    return 0
+  fi
+  local iconset_dir="$TMP_DIR/AppIcon.iconset"
+  mkdir -p "$iconset_dir"
   for spec in "16:icon_16x16.png" "32:icon_16x16@2x.png" "32:icon_32x32.png" "64:icon_32x32@2x.png" "128:icon_128x128.png" "256:icon_128x128@2x.png" "256:icon_256x256.png" "512:icon_256x256@2x.png" "512:icon_512x512.png" "1024:icon_512x512@2x.png"; do
-    px="${spec%%:*}"
-    name="${spec##*:}"
-    sips -z "$px" "$px" "$BASE_PNG" --out "$ICONSET_DIR/$name" >/dev/null
+    local px="${spec%%:*}"
+    local name="${spec##*:}"
+    sips -z "$px" "$px" "$BASE_PNG" --out "$iconset_dir/$name" >/dev/null
   done
-  iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns"
+  iconutil -c icns "$iconset_dir" -o "$RESOURCES_DIR/AppIcon.icns"
+}
+
+HAS_ASSET_CATALOG=0
+if xcrun --find actool >/dev/null 2>&1 && [[ -d "$ICON_BUNDLE" ]]; then
+  if xcrun actool "$ICON_BUNDLE" \
+    --compile "$RESOURCES_DIR" \
+    --output-format human-readable-text \
+    --notices --warnings --errors \
+    --app-icon AppIcon \
+    --include-all-app-icons \
+    --enable-on-demand-resources NO \
+    --development-region en \
+    --target-device mac \
+    --minimum-deployment-target 15.0 \
+    --platform macosx \
+    --output-partial-info-plist "$TMP_DIR/assetcatalog-info.plist"; then
+    if [[ -f "$RESOURCES_DIR/Assets.car" ]]; then
+      HAS_ASSET_CATALOG=1
+    fi
+  else
+    echo "actool could not compile .icon bundle; falling back to AppIcon.icns"
+  fi
+  if [[ ! -f "$RESOURCES_DIR/AppIcon.icns" ]]; then
+    build_fallback_icns
+  fi
+else
+  build_fallback_icns
+fi
+
+ICON_NAME_PLIST=""
+if [[ "$HAS_ASSET_CATALOG" -eq 1 ]]; then
+  ICON_NAME_PLIST=$'  <key>CFBundleIconName</key>\n  <string>AppIcon</string>'
 fi
 
 cat > "$ZH_LPROJ_DIR/InfoPlist.strings" <<'EOF'
@@ -150,6 +227,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <string>SaierMerchApp</string>
   <key>CFBundleIconFile</key>
   <string>AppIcon</string>
+${ICON_NAME_PLIST}
   <key>CFBundleIdentifier</key>
   <string>fun.yunle.saier.merch</string>
   <key>CFBundleInfoDictionaryVersion</key>
@@ -213,16 +291,72 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
 EOF
 
 plutil -lint "$CONTENTS_DIR/Info.plist"
-codesign --force --deep --sign - "$APP_DIR"
-codesign --verify --deep --strict "$APP_DIR"
+plutil -lint "$ZH_LPROJ_DIR/InfoPlist.strings"
+plutil -lint "$EN_LPROJ_DIR/InfoPlist.strings"
 
-echo "==> Bundled $APP_DIR"
+CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+ENTITLEMENTS_PLIST="${ENTITLEMENTS_PLIST:-$SCRIPT_DIR/macos-entitlements.plist}"
+ARCHIVE_SUFFIX=""
+if [[ "$CODESIGN_IDENTITY" == "-" && "$CANONICAL_NAME" -eq 0 ]]; then
+  ARCHIVE_SUFFIX="-adhoc"
+fi
+
+saier_sign_app_bundle "$APP_DIR" "$CODESIGN_IDENTITY" "$ENTITLEMENTS_PLIST"
+
+IS_DEV_SIGNED=0
+if saier_is_developer_id_signing "$CODESIGN_IDENTITY"; then
+  IS_DEV_SIGNED=1
+fi
+
+DO_NOTARIZE=0
+if saier_should_notarize "$CODESIGN_IDENTITY"; then
+  DO_NOTARIZE=1
+  saier_notarize_and_staple_app "$APP_DIR" "$TMP_DIR"
+fi
+
+echo "==> Bundled $APP_DIR (signature: ${CODESIGN_IDENTITY}, notarized: ${DO_NOTARIZE})"
+
+ARCH="$(uname -m)"
+DIST_DIR="$REPO_ROOT/dist"
+if [[ "$DO_ZIP" -eq 1 || "$DO_DMG" -eq 1 ]]; then
+  mkdir -p "$DIST_DIR"
+fi
 
 if [[ "$DO_ZIP" -eq 1 ]]; then
-  ZIP_PATH="$CARGO_TARGET_ROOT/bundle/YunMerch-macos.zip"
-  rm -f "$ZIP_PATH"
-  ditto -c -k --keepParent "$APP_DIR" "$ZIP_PATH"
+  ZIP_PATH="$DIST_DIR/YunMerch-macos-${ARCH}${ARCHIVE_SUFFIX}.zip"
+  ZIP_STAGE="$TMP_DIR/zip-stage"
+  rm -rf "$ZIP_STAGE" "$ZIP_PATH"
+  mkdir -p "$ZIP_STAGE"
+  cp -R "$APP_DIR" "$ZIP_STAGE/YunMerch.app"
+  ditto -c -k --sequesterRsrc --keepParent "$ZIP_STAGE/YunMerch.app" "$ZIP_PATH"
+  if [[ "$IS_DEV_SIGNED" -eq 1 ]]; then
+    saier_verify_packaged_zip "$ZIP_PATH" "$TMP_DIR" "$DO_NOTARIZE"
+  fi
   echo "==> Packaged $ZIP_PATH"
+fi
+
+if [[ "$DO_DMG" -eq 1 ]]; then
+  DMG_PATH="$DIST_DIR/YunMerch-macos-${ARCH}${ARCHIVE_SUFFIX}.dmg"
+  DMG_STAGE="$TMP_DIR/dmg-stage"
+  rm -rf "$DMG_STAGE" "$DMG_PATH"
+  mkdir -p "$DMG_STAGE"
+  cp -R "$APP_DIR" "$DMG_STAGE/YunMerch.app"
+  ln -s /Applications "$DMG_STAGE/Applications"
+  hdiutil create -volname "YunMerch" -srcfolder "$DMG_STAGE" -ov -format ULFO "$DMG_PATH" >/dev/null
+  saier_sign_dmg "$DMG_PATH" "$CODESIGN_IDENTITY"
+  if [[ "$DO_NOTARIZE" -eq 1 ]]; then
+    saier_notarize_and_staple_dmg "$DMG_PATH" "$TMP_DIR"
+  fi
+  if [[ "$IS_DEV_SIGNED" -eq 1 ]]; then
+    saier_verify_packaged_dmg "$DMG_PATH" "$TMP_DIR" "$DO_NOTARIZE"
+  fi
+  echo "==> Packaged $DMG_PATH"
+fi
+
+saier_emit_verified_signing_status "$IS_DEV_SIGNED" "$DO_NOTARIZE"
+
+if [[ ( "$DO_ZIP" -eq 1 || "$DO_DMG" -eq 1 ) && "$CODESIGN_IDENTITY" == "-" ]]; then
+  echo "Note: ad-hoc signed archives are for local testing / unsigned MVP only; set CODESIGN_IDENTITY and Apple notary credentials for public distribution."
 fi
 
 if [[ "$DO_OPEN" -eq 1 ]]; then

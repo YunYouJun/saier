@@ -10,10 +10,11 @@ This document standardizes how multi-platform desktop builds, release tags, obje
 
 Separate npm library releases from desktop/native binary releases by tag namespace:
 
-| Track                | Tag pattern                       | Triggered workflow                     | Purpose                                                                 |
-| -------------------- | --------------------------------- | -------------------------------------- | ----------------------------------------------------------------------- |
-| Web / npm packages   | `v*` (e.g. `v0.1.6`)              | `.github/workflows/release.yml`        | Publishes `@saier/*` & `saier` to npm                                   |
-| Native desktop / CLI | `<app>-v*` (e.g. `studio-v0.1.0`) | `.github/workflows/studio-release.yml` | Builds macOS / Windows / CLI bundles, publishes to R2 + GitHub Releases |
+| Track                | Tag pattern                       | Triggered workflow                     | Purpose                                                                                        |
+| -------------------- | --------------------------------- | -------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| Web / npm packages   | `v*` (e.g. `v0.1.6`)              | `.github/workflows/release.yml`        | Publishes `@saier/*` & `saier` to npm                                                          |
+| Native desktop / CLI | `<app>-v*` (e.g. `studio-v0.1.0`) | `.github/workflows/studio-release.yml` | Builds macOS / Windows / CLI bundles, publishes to R2 + GitHub Releases                        |
+| YunMerch native apps | `merch-v*` (e.g. `merch-v0.1.0`)  | `.github/workflows/merch-release.yml`  | Builds YunMerch macOS / Windows bundles, publishes `dl.yunle.fun/yunmerch/clients-latest.json` |
 
 - **Workflow trigger isolation**: `.github/workflows/studio-release.yml` triggers only on `studio-v*` tags (never `v*`), and `publish-release` runs only on `push` to `refs/tags/studio-v*` in `YunYouJun/saier` (`workflow_dispatch` builds artifacts for verification without publishing production pointers).
 - **Job-level serialization**: `publish-release` uses `concurrency: { group: studio-release-publish, cancel-in-progress: false }` to prevent concurrent tag runs from racing on channel pointer updates or canceling an in-flight upload (avoid pushing more than two release tags back-to-back because GitHub Actions retains at most one pending job per concurrency group).

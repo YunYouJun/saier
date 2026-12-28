@@ -3,6 +3,7 @@ import { Buffer } from 'node:buffer'
 import { readFile } from 'node:fs/promises'
 import process from 'node:process'
 import { expect, test } from '@playwright/test'
+import { comparePng, exportPng, testArtwork } from './site-png'
 
 test.use({ baseURL: process.env.SAIER_SITE_E2E_URL ?? 'http://127.0.0.1:8090' })
 
@@ -36,6 +37,54 @@ async function togglePlugin(page: Page) {
   await page.getByRole('menuitemcheckbox', { name: '水印', exact: true }).click()
   await page.keyboard.press('Escape')
 }
+
+test('a quick stamp is one undoable layer and direct PNG export preserves the artwork and redo history', async ({ page }) => {
+  const errors: string[] = []
+  page.on('pageerror', error => errors.push(error.message))
+  await page.goto('/')
+  const original = await testArtwork(page, 480, 320)
+  const open = page.getByTitle('打开图片…', { exact: true })
+  await expect(open).toBeEnabled({ timeout: 20000 })
+  const picker = page.waitForEvent('filechooser')
+  await open.click()
+  await (await picker).setFiles({ name: 'art.png', mimeType: 'image/png', buffer: original })
+  await expect(page.locator('.site-workspace-tabs')).toContainText('art.png')
+  await togglePlugin(page)
+  const panel = page.getByRole('region', { name: '水印插件' })
+  const text = panel.getByLabel('水印文字', { exact: true })
+  const stamp = panel.getByRole('button', { name: '一键盖印水印图层' })
+  const direct = panel.getByRole('button', { name: '一键打水印并导出 PNG' })
+  const layer = page.getByRole('textbox', { name: '水印 · QA', exact: true })
+  const redo = page.getByRole('button', { name: '重做', exact: true })
+  await text.fill('   ')
+  await expect(stamp).toBeDisabled()
+  await expect(direct).toBeDisabled()
+  await text.fill('QA')
+  await panel.getByLabel('排布').selectOption('center')
+  await stamp.click()
+  await expect(layer).toBeVisible()
+  const stamped = await comparePng(page, original, await exportPng(page))
+  expect(stamped.changed).toBeGreaterThan(100)
+  expect(stamped.outsideCenter).toBe(0)
+
+  await page.getByRole('button', { name: '撤销', exact: true }).click()
+  await expect(layer).toHaveCount(0)
+  await expect(redo).toBeEnabled()
+  expect((await comparePng(page, original, await exportPng(page))).changed).toBe(0)
+
+  const event = page.waitForEvent('download')
+  await direct.click()
+  const download = await event
+  expect(download.suggestedFilename()).toBe('saier-watermarked.png')
+  const watermarked = await comparePng(page, original, download)
+  expect(watermarked.changed).toBeGreaterThan(100)
+  expect(watermarked.outsideCenter).toBe(0)
+  await expect(layer).toHaveCount(0)
+  expect((await comparePng(page, original, await exportPng(page))).changed).toBe(0)
+  await redo.click()
+  await expect(layer).toBeVisible()
+  expect(errors).toEqual([])
+})
 
 test('uses the main canvas, keeps documents when the panel closes, and exports edited layers', async ({ page }) => {
   const errors: string[] = []

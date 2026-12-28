@@ -492,7 +492,7 @@ pub struct VideoExportOutcome {
 /// Returns the app-managed binary directory where on-demand `ffmpeg` is installed.
 #[must_use]
 pub fn default_app_bin_dir() -> PathBuf {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         if let Ok(home) = std::env::var("HOME") {
             return PathBuf::from(home)
@@ -515,7 +515,7 @@ pub fn default_app_bin_dir() -> PathBuf {
                 .join("bin");
         }
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     {
         if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
             if !xdg.trim().is_empty() {
@@ -554,61 +554,69 @@ pub fn managed_ffmpeg_bin_dir() -> Option<PathBuf> {
 /// Searches for a working `ffmpeg` executable in app-managed, bundled, common OS paths, and `PATH`.
 #[must_use]
 pub fn find_ffmpeg(custom_bin_dir: Option<&Path>) -> Option<PathBuf> {
-    let exe_name = if cfg!(windows) {
-        "ffmpeg.exe"
-    } else {
-        "ffmpeg"
-    };
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(dir) = custom_bin_dir {
-        candidates.push(dir.join(exe_name));
+    #[cfg(target_os = "ios")]
+    {
+        let _ = custom_bin_dir;
+        None
     }
-    if let Some(managed) = managed_ffmpeg_bin_dir() {
-        candidates.push(managed.join(exe_name));
-    }
-    candidates.push(default_app_bin_dir().join(exe_name));
+    #[cfg(not(target_os = "ios"))]
+    {
+        let exe_name = if cfg!(windows) {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        };
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(dir) = custom_bin_dir {
+            candidates.push(dir.join(exe_name));
+        }
+        if let Some(managed) = managed_ffmpeg_bin_dir() {
+            candidates.push(managed.join(exe_name));
+        }
+        candidates.push(default_app_bin_dir().join(exe_name));
 
-    if let Ok(cur_exe) = std::env::current_exe() {
-        if let Some(parent) = cur_exe.parent() {
-            candidates.push(parent.join(exe_name));
-            if let Some(contents) = parent.parent() {
-                candidates.push(contents.join("Resources").join(exe_name));
+        if let Ok(cur_exe) = std::env::current_exe() {
+            if let Some(parent) = cur_exe.parent() {
+                candidates.push(parent.join(exe_name));
+                if let Some(contents) = parent.parent() {
+                    candidates.push(contents.join("Resources").join(exe_name));
+                }
             }
         }
-    }
 
-    #[cfg(unix)]
-    {
-        candidates.push(PathBuf::from("/opt/homebrew/bin/ffmpeg"));
-        candidates.push(PathBuf::from("/usr/local/bin/ffmpeg"));
-        candidates.push(PathBuf::from("/usr/bin/ffmpeg"));
-    }
-
-    #[cfg(windows)]
-    {
-        candidates.push(PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"));
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            candidates.push(
-                PathBuf::from(local)
-                    .join("Microsoft")
-                    .join("WinGet")
-                    .join("Links")
-                    .join("ffmpeg.exe"),
-            );
+        #[cfg(unix)]
+        {
+            candidates.push(PathBuf::from("/opt/homebrew/bin/ffmpeg"));
+            candidates.push(PathBuf::from("/usr/local/bin/ffmpeg"));
+            candidates.push(PathBuf::from("/usr/bin/ffmpeg"));
         }
-    }
 
-    for cand in candidates {
-        if cand.is_file() && verify_ffmpeg_executable(&cand) {
-            return Some(cand);
+        #[cfg(windows)]
+        {
+            candidates.push(PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"));
+            if let Ok(local) = std::env::var("LOCALAPPDATA") {
+                candidates.push(
+                    PathBuf::from(local)
+                        .join("Microsoft")
+                        .join("WinGet")
+                        .join("Links")
+                        .join("ffmpeg.exe"),
+                );
+            }
         }
-    }
 
-    if verify_ffmpeg_executable(Path::new(exe_name)) {
-        return Some(PathBuf::from(exe_name));
-    }
+        for cand in candidates {
+            if cand.is_file() && verify_ffmpeg_executable(&cand) {
+                return Some(cand);
+            }
+        }
 
-    None
+        if verify_ffmpeg_executable(Path::new(exe_name)) {
+            return Some(PathBuf::from(exe_name));
+        }
+
+        None
+    }
 }
 
 pub(crate) fn configure_silent_command(cmd: &mut Command) -> &mut Command {
@@ -1529,88 +1537,96 @@ fn make_full_atom(
 
 /// Installs standalone `ffmpeg` on demand into `target_dir.unwrap_or(&default_app_bin_dir())`.
 pub fn install_ffmpeg_on_demand(target_dir: Option<&Path>) -> Result<PathBuf, String> {
-    if let Some(existing) = find_ffmpeg(target_dir) {
-        return Ok(existing);
-    }
-
-    let bin_dir = target_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(default_app_bin_dir);
-    std::fs::create_dir_all(&bin_dir)
-        .map_err(|e| format!("create ffmpeg bin dir {} failed: {e}", bin_dir.display()))?;
-
-    #[cfg(target_os = "macos")]
+    #[cfg(target_os = "ios")]
     {
-        for brew in ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"] {
-            if Path::new(brew).is_file() {
-                if let Ok(st) = Command::new(brew).args(["install", "ffmpeg"]).status() {
-                    if st.success() {
-                        if let Some(found) = find_ffmpeg(Some(&bin_dir)) {
-                            return Ok(found);
+        let _ = target_dir;
+        Err("On-demand FFmpeg install is unsupported on iOS; use AVFoundation export.".to_owned())
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        if let Some(existing) = find_ffmpeg(target_dir) {
+            return Ok(existing);
+        }
+
+        let bin_dir = target_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(default_app_bin_dir);
+        std::fs::create_dir_all(&bin_dir)
+            .map_err(|e| format!("create ffmpeg bin dir {} failed: {e}", bin_dir.display()))?;
+
+        #[cfg(target_os = "macos")]
+        {
+            for brew in ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"] {
+                if Path::new(brew).is_file() {
+                    if let Ok(st) = Command::new(brew).args(["install", "ffmpeg"]).status() {
+                        if st.success() {
+                            if let Some(found) = find_ffmpeg(Some(&bin_dir)) {
+                                return Ok(found);
+                            }
                         }
                     }
                 }
             }
-        }
 
-        let tmp_dir = std::env::temp_dir().join(format!("saier-ffmpeg-dl-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("mkdir temp failed: {e}"))?;
-        let zip_path = tmp_dir.join("ffmpeg.zip");
-
-        let dl = Command::new("/usr/bin/curl")
-            .args([
-                "-fL",
-                "--retry",
-                "2",
-                "https://evermeet.cx/ffmpeg/getrelease/zip",
-                "-o",
-            ])
-            .arg(&zip_path)
-            .status()
-            .map_err(|e| format!("curl ffmpeg download failed: {e}"))?;
-        if !dl.success() {
+            let tmp_dir =
+                std::env::temp_dir().join(format!("saier-ffmpeg-dl-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&tmp_dir);
-            return Err(format!("ffmpeg download exited with status {dl}"));
-        }
+            std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("mkdir temp failed: {e}"))?;
+            let zip_path = tmp_dir.join("ffmpeg.zip");
 
-        let uz = Command::new("/usr/bin/unzip")
-            .arg("-o")
-            .arg(&zip_path)
-            .arg("-d")
-            .arg(&tmp_dir)
-            .status()
-            .map_err(|e| format!("unzip ffmpeg failed: {e}"))?;
-        if !uz.success() {
+            let dl = Command::new("/usr/bin/curl")
+                .args([
+                    "-fL",
+                    "--retry",
+                    "2",
+                    "https://evermeet.cx/ffmpeg/getrelease/zip",
+                    "-o",
+                ])
+                .arg(&zip_path)
+                .status()
+                .map_err(|e| format!("curl ffmpeg download failed: {e}"))?;
+            if !dl.success() {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(format!("ffmpeg download exited with status {dl}"));
+            }
+
+            let uz = Command::new("/usr/bin/unzip")
+                .arg("-o")
+                .arg(&zip_path)
+                .arg("-d")
+                .arg(&tmp_dir)
+                .status()
+                .map_err(|e| format!("unzip ffmpeg failed: {e}"))?;
+            if !uz.success() {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(format!("unzip ffmpeg exited with status {uz}"));
+            }
+
+            let extracted = tmp_dir.join("ffmpeg");
+            if !extracted.is_file() {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err("downloaded archive did not contain ffmpeg binary".to_owned());
+            }
+            let dest = bin_dir.join("ffmpeg");
+            std::fs::copy(&extracted, &dest).map_err(|e| format!("copy ffmpeg failed: {e}"))?;
             let _ = std::fs::remove_dir_all(&tmp_dir);
-            return Err(format!("unzip ffmpeg exited with status {uz}"));
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
+            }
+
+            if verify_ffmpeg_executable(&dest) {
+                return Ok(dest);
+            }
+            Err("installed ffmpeg failed -version verification".to_owned())
         }
 
-        let extracted = tmp_dir.join("ffmpeg");
-        if !extracted.is_file() {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            return Err("downloaded archive did not contain ffmpeg binary".to_owned());
-        }
-        let dest = bin_dir.join("ffmpeg");
-        std::fs::copy(&extracted, &dest).map_err(|e| format!("copy ffmpeg failed: {e}"))?;
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-
-        #[cfg(unix)]
+        #[cfg(target_os = "windows")]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
-        }
-
-        if verify_ffmpeg_executable(&dest) {
-            return Ok(dest);
-        }
-        Err("installed ffmpeg failed -version verification".to_owned())
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let dest = bin_dir.join("ffmpeg.exe");
-        let ps = "$ErrorActionPreference = 'Stop'; \
+            let dest = bin_dir.join("ffmpeg.exe");
+            let ps = "$ErrorActionPreference = 'Stop'; \
              $ProgressPreference = 'SilentlyContinue'; \
              try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}; \
              $tmp = Join-Path $env:TEMP ('saier-ffmpeg-' + $PID); \
@@ -1625,87 +1641,89 @@ pub fn install_ffmpeg_on_demand(target_dir: Option<&Path>) -> Result<PathBuf, St
              } finally { \
                  if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force } \
              }";
-        let mut cmd = Command::new("powershell");
-        let out = configure_silent_command(&mut cmd)
-            .env("SAIER_FFMPEG_DEST", &dest)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                ps,
-            ])
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("powershell ffmpeg install failed: {e}"))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-            return Err(if stderr.is_empty() {
-                format!("Windows ffmpeg installer exited with status {}", out.status)
-            } else {
-                format!(
-                    "Windows ffmpeg installer exited with status {}: {stderr}",
-                    out.status
-                )
-            });
+            let mut cmd = Command::new("powershell");
+            let out = configure_silent_command(&mut cmd)
+                .env("SAIER_FFMPEG_DEST", &dest)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    ps,
+                ])
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("powershell ffmpeg install failed: {e}"))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                return Err(if stderr.is_empty() {
+                    format!("Windows ffmpeg installer exited with status {}", out.status)
+                } else {
+                    format!(
+                        "Windows ffmpeg installer exited with status {}: {stderr}",
+                        out.status
+                    )
+                });
+            }
+            if verify_ffmpeg_executable(&dest) {
+                return Ok(dest);
+            }
+            Err("installed ffmpeg.exe failed verification".to_owned())
         }
-        if verify_ffmpeg_executable(&dest) {
-            return Ok(dest);
-        }
-        Err("installed ffmpeg.exe failed verification".to_owned())
-    }
 
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let arch = match std::env::consts::ARCH {
-            "aarch64" => "arm64",
-            _ => "amd64",
-        };
-        let url = format!(
-            "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-{arch}-static.tar.xz"
-        );
-        let tmp_dir = std::env::temp_dir().join(format!("saier-ffmpeg-dl-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("mkdir temp failed: {e}"))?;
-        let archive = tmp_dir.join("ffmpeg.tar.xz");
-        let dl = Command::new("curl")
-            .args(["-fL", "--retry", "2", &url, "-o"])
-            .arg(&archive)
-            .status()
-            .map_err(|e| format!("curl ffmpeg failed: {e}"))?;
-        if !dl.success() {
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        {
+            let arch = match std::env::consts::ARCH {
+                "aarch64" => "arm64",
+                _ => "amd64",
+            };
+            let url = format!(
+                "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-{arch}-static.tar.xz"
+            );
+            let tmp_dir =
+                std::env::temp_dir().join(format!("saier-ffmpeg-dl-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&tmp_dir);
-            return Err(format!(
+            std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("mkdir temp failed: {e}"))?;
+            let archive = tmp_dir.join("ffmpeg.tar.xz");
+            let dl = Command::new("curl")
+                .args(["-fL", "--retry", "2", &url, "-o"])
+                .arg(&archive)
+                .status()
+                .map_err(|e| format!("curl ffmpeg failed: {e}"))?;
+            if !dl.success() {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(format!(
                 "FFmpeg download failed ({dl}). Install via distro package manager (apt/dnf/pacman)."
             ));
-        }
-        let ex = Command::new("tar")
-            .arg("-xf")
-            .arg(&archive)
-            .arg("-C")
-            .arg(&tmp_dir)
-            .status()
-            .map_err(|e| format!("extract ffmpeg failed: {e}"))?;
-        if !ex.success() {
+            }
+            let ex = Command::new("tar")
+                .arg("-xf")
+                .arg(&archive)
+                .arg("-C")
+                .arg(&tmp_dir)
+                .status()
+                .map_err(|e| format!("extract ffmpeg failed: {e}"))?;
+            if !ex.success() {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return Err(format!("tar extraction exited with status {ex}"));
+            }
+            let found = find_file_named(&tmp_dir, "ffmpeg")
+                .ok_or_else(|| "ffmpeg binary missing in downloaded tar archive".to_owned())?;
+            let dest = bin_dir.join("ffmpeg");
+            std::fs::copy(&found, &dest).map_err(|e| format!("copy ffmpeg failed: {e}"))?;
             let _ = std::fs::remove_dir_all(&tmp_dir);
-            return Err(format!("tar extraction exited with status {ex}"));
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
+            if verify_ffmpeg_executable(&dest) {
+                return Ok(dest);
+            }
+            Err("installed ffmpeg failed -version verification".to_owned())
         }
-        let found = find_file_named(&tmp_dir, "ffmpeg")
-            .ok_or_else(|| "ffmpeg binary missing in downloaded tar archive".to_owned())?;
-        let dest = bin_dir.join("ffmpeg");
-        std::fs::copy(&found, &dest).map_err(|e| format!("copy ffmpeg failed: {e}"))?;
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
-        if verify_ffmpeg_executable(&dest) {
-            return Ok(dest);
-        }
-        Err("installed ffmpeg failed -version verification".to_owned())
     }
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(target_vendor = "apple")))]
 fn find_file_named(dir: &Path, name: &str) -> Option<PathBuf> {
     let entries = std::fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {

@@ -8,6 +8,7 @@ let defaultLibDir = packageDir
     .standardizedFileURL
     .path
 let ffiLibDir = ProcessInfo.processInfo.environment["SAIER_FFI_LIB_DIR"] ?? defaultLibDir
+let ffiStaticLib = "\(ffiLibDir)/libsaier_studio_ffi.a"
 
 let useRemoteYlf = ProcessInfo.processInfo.environment["SAIER_YLF_REMOTE"] == "1"
 let ylfPackagePath: String? = useRemoteYlf ? nil : {
@@ -54,7 +55,7 @@ let package = Package(
             ],
             path: "Sources/SaierMac",
             linkerSettings: [
-                .unsafeFlags(["-L\(ffiLibDir)", "-lsaier_studio_ffi"]),
+                .unsafeFlags([ffiStaticLib]),
                 .linkedFramework("Metal"),
                 .linkedFramework("QuartzCore"),
                 .linkedFramework("AppKit"),

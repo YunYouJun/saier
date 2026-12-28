@@ -33,6 +33,14 @@ bool saier_studio_attach_metal_layer(
     float logical_w,
     float logical_h);
 void saier_studio_detach_metal_layer(SaierStudioHandle *handle);
+bool saier_studio_attach_swapchain_panel(
+    SaierStudioHandle *handle,
+    void *swapchain_panel,
+    uint32_t pixel_w,
+    uint32_t pixel_h,
+    float logical_w,
+    float logical_h);
+void saier_studio_detach_surface(SaierStudioHandle *handle);
 void saier_studio_resize_viewport(
     SaierStudioHandle *handle,
     uint32_t pixel_w,

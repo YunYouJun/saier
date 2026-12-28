@@ -2873,8 +2873,8 @@ fn rename_with_transient_retry(
     }
 }
 
-#[cfg(target_os = "macos")]
-fn renamex_excl_macos(src: &Path, dest: &Path) -> Result<(), StorageError> {
+#[cfg(target_vendor = "apple")]
+fn renamex_excl_apple(src: &Path, dest: &Path) -> Result<(), StorageError> {
     use std::ffi::CString;
     use std::os::raw::{c_char, c_int, c_uint};
     use std::os::unix::ffi::OsStrExt as _;
@@ -2918,11 +2918,11 @@ fn publish_no_clobber(publish_src: &Path, canonical_dest: &Path) -> Result<(), S
         Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {}
         Err(err) => return Err(StorageError::Io(err)),
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
-        renamex_excl_macos(publish_src, canonical_dest)
+        renamex_excl_apple(publish_src, canonical_dest)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     {
         let _ = (publish_src, canonical_dest);
         Err(StorageError::Io(std::io::Error::new(
@@ -3116,7 +3116,7 @@ fn ensure_private_dir(path: &Path) -> Result<(), StorageError> {
 }
 
 fn local_cache_app_root() -> PathBuf {
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     {
         if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
             return PathBuf::from(home)
@@ -3131,7 +3131,7 @@ fn local_cache_app_root() -> PathBuf {
             return PathBuf::from(local).join("Saier");
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
     {
         if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
             return PathBuf::from(home).join(".cache").join("saier");

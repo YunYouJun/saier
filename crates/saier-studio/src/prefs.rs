@@ -1101,7 +1101,7 @@ pub fn app_data_dir() -> PathBuf {
             return p;
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     if let Some(home) = std::env::var_os("HOME") {
         return PathBuf::from(home)
             .join("Library")
@@ -1112,7 +1112,7 @@ pub fn app_data_dir() -> PathBuf {
     if let Some(appdata) = std::env::var_os("APPDATA") {
         return PathBuf::from(appdata).join("Saier");
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
     {
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
             return PathBuf::from(xdg).join("saier");

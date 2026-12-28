@@ -11,7 +11,7 @@ use saier_gpu::{
     AcrylicPrintMode, GpuEngine, PresentRenderer, PrintMockup3dFinish, PrintMockup3dParams,
     PrintMockup3dPreset, PrintMockup3dRenderer,
 };
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_vendor = "apple", target_os = "windows"))]
 use saier_gpu::{GpuConfig, SwapchainLatencyMode};
 use saier_scene::NodeId;
 use saier_studio::blender_runtime::BlenderMockupFoilSide;
@@ -89,6 +89,7 @@ impl SaierStudioHandle {
         );
         ctrl.set_external_chrome_host(true);
         ctrl.set_prefer_macos_native_update_asset(cfg!(target_os = "macos"));
+        #[cfg(not(target_os = "ios"))]
         ctrl.init_desktop_session_with_options(true);
         ctrl.refresh_layer_thumbnails();
         ctrl.refresh_navigator_thumbnail();
@@ -130,7 +131,7 @@ impl SaierStudioHandle {
         self.viewport_dirty = true;
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_vendor = "apple", target_os = "windows"))]
     fn attach_surface_with_instance(
         &mut self,
         instance: wgpu::Instance,
@@ -178,7 +179,7 @@ impl SaierStudioHandle {
         true
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_vendor = "apple")]
     fn attach_metal_layer(
         &mut self,
         ca_metal_layer: *mut c_void,
@@ -208,7 +209,7 @@ impl SaierStudioHandle {
         self.attach_surface_with_instance(instance, surface, pixel_w, pixel_h)
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(target_vendor = "apple"))]
     fn attach_metal_layer(
         &mut self,
         _ca_metal_layer: *mut c_void,
@@ -567,12 +568,12 @@ pub unsafe extern "C" fn saier_studio_destroy(handle: *mut SaierStudioHandle) {
     }
 }
 
-/// Binds a macOS `CAMetalLayer` pointer to the handle's `wgpu` surface and `PresentRenderer`.
+/// Binds a macOS / iPadOS `CAMetalLayer` pointer to the handle's `wgpu` surface and `PresentRenderer`.
 ///
 /// # Safety
 ///
 /// `handle` must be a valid pointer from [`saier_studio_create`], and `ca_metal_layer` must be
-/// a valid retained `CAMetalLayer*` whose backing `NSView` outlives this attachment.
+/// a valid retained `CAMetalLayer*` whose backing `NSView` / `UIView` outlives this attachment.
 #[no_mangle]
 pub unsafe extern "C" fn saier_studio_attach_metal_layer(
     handle: *mut SaierStudioHandle,
@@ -4529,5 +4530,88 @@ mod tests {
             assert!(run_cmd(handle, r#"{"type":"discard_owned_autosaves"}"#));
             saier_studio_destroy(handle);
         }
+    }
+
+    #[test]
+    fn ffi_headers_are_in_sync_and_cover_all_exports() {
+        use std::collections::BTreeSet;
+        use std::path::Path;
+
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let crate_header_path = manifest_dir.join("include/saier_studio_ffi.h");
+        let mac_header_path = manifest_dir
+            .join("../../apps/macos/Sources/CSaierStudioFFI/include/saier_studio_ffi.h");
+        let crate_header =
+            std::fs::read_to_string(&crate_header_path).expect("read crate saier_studio_ffi.h");
+        let mac_header =
+            std::fs::read_to_string(&mac_header_path).expect("read macOS saier_studio_ffi.h");
+        assert_eq!(
+            crate_header, mac_header,
+            "crates/saier-studio-ffi/include/saier_studio_ffi.h and apps/macos/Sources/CSaierStudioFFI/include/saier_studio_ffi.h must be byte-for-byte identical"
+        );
+
+        let lib_src =
+            std::fs::read_to_string(manifest_dir.join("src/lib.rs")).expect("read src/lib.rs");
+        let prod_src = lib_src.split("\n#[cfg(test)]\n").next().unwrap_or(&lib_src);
+
+        let mut rust_exports = BTreeSet::new();
+        for line in prod_src.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("pub unsafe extern \"C\" fn ") {
+                if let Some(name) = rest.split('(').next() {
+                    let name = name.trim();
+                    if name.starts_with("saier_studio_") {
+                        rust_exports.insert(name.to_owned());
+                    }
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("pub extern \"C\" fn ") {
+                if let Some(name) = rest.split('(').next() {
+                    let name = name.trim();
+                    if name.starts_with("saier_studio_") {
+                        rust_exports.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+
+        // Strip C block comments before scanning declarations to avoid matching doc mentions.
+        let mut clean_header = String::with_capacity(crate_header.len());
+        let mut chars = crate_header.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '/' && chars.peek() == Some(&'*') {
+                chars.next();
+                while let Some(inner) = chars.next() {
+                    if inner == '*' && chars.peek() == Some(&'/') {
+                        chars.next();
+                        break;
+                    }
+                }
+                clean_header.push(' ');
+            } else {
+                clean_header.push(c);
+            }
+        }
+
+        let mut header_decls = BTreeSet::new();
+        let needle = "saier_studio_";
+        let mut search = clean_header.as_str();
+        while let Some(pos) = search.find(needle) {
+            let rest = &search[pos..];
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(rest.len());
+            let name = &rest[..end];
+            if rest[end..].trim_start().starts_with('(') {
+                header_decls.insert(name.to_owned());
+            }
+            search = &rest[end..];
+        }
+
+        assert_eq!(
+            rust_exports, header_decls,
+            "Rust extern \"C\" exports and saier_studio_ffi.h declarations differ.\nOnly in Rust: {:?}\nOnly in header: {:?}",
+            rust_exports.difference(&header_decls).collect::<Vec<_>>(),
+            header_decls.difference(&rust_exports).collect::<Vec<_>>(),
+        );
     }
 }

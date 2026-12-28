@@ -56,7 +56,7 @@ const DESIGN_EN: DefaultTheme.NavItemWithLink[] = [
   { text: 'Overview', link: '/design/' },
   { text: 'Roadmap (P0–P16)', link: '/design/roadmap' },
   { text: 'Core Interfaces', link: '/design/interfaces' },
-  { text: 'Decisions (ADR D1–D20)', link: '/design/decisions' },
+  { text: 'Decisions (ADR D1–D22)', link: '/design/decisions' },
   { text: 'UI Design Guidelines', link: '/design/ui-guidelines' },
   { text: 'Brand & Color', link: '/design/brand' },
   { text: 'Testing & Determinism', link: '/design/testing' },
@@ -66,6 +66,8 @@ const DESIGN_EN: DefaultTheme.NavItemWithLink[] = [
   { text: 'Cloud Rooms', link: '/design/cloud-rooms' },
   { text: 'Native Engine (Rust + MCP)', link: '/design/native-engine' },
   { text: 'Windows Native Studio (WinUI 3)', link: '/design/windows-native' },
+  { text: 'iPadOS Native Studio (Metal)', link: '/design/ipad-native' },
+  { text: 'Merch Native Studio (Apple & Windows)', link: '/design/merch-native' },
   { text: 'Remote Headless Node (Linux)', link: '/design/remote-headless' },
   { text: 'Studio Pro Roadmap (M5–M13)', link: '/design/studio-pro-roadmap' },
   { text: '3D Reference & Blender Bridge', link: '/design/3d-reference-and-blender' },
@@ -84,6 +86,10 @@ const DESIGN_ZH: DefaultTheme.NavItemWithLink[] = DESIGN_EN.map((item) => {
     return { ...item, text: 'Studio 专业路线图 (M5–M13)' }
   if (item.link === '/design/yunlefun-account')
     return { ...item, text: '云乐坊统一账号与客户端登录' }
+  if (item.link === '/design/merch-native')
+    return { ...item, text: '制品工坊原生客户端 (Apple & Windows)' }
+  if (item.link === '/design/ipad-native')
+    return { ...item, text: 'iPadOS 原生工作室 (Metal)' }
   return item
 })
 

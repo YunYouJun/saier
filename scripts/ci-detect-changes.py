@@ -71,7 +71,10 @@ def _is_web_path(p: str) -> bool:
 
 
 def _is_macos_script(p: str) -> bool:
-    return p == "scripts/bundle-macos-native.sh" or p.startswith("scripts/macos-")
+    return p in {
+        "scripts/bundle-macos-native.sh",
+        "scripts/build-apple-ffi.sh",
+    } or p.startswith("scripts/macos-")
 
 
 def _is_windows_script(p: str) -> bool:
@@ -84,7 +87,7 @@ def _is_windows_script(p: str) -> bool:
 
 
 def _is_release_or_mobile_only(p: str) -> bool:
-    if p.startswith("apps/mobile/"):
+    if p.startswith(("apps/mobile/", "apps/ipad/")) or p == "scripts/build-ipad.sh":
         return True
     if p in {
         "scripts/ci-macos-keychain.sh",
@@ -135,7 +138,7 @@ def classify_changed_paths(paths: Iterable[str]) -> dict[str, bool]:
             out["windows_native"] = True
             continue
 
-        if p.startswith("apps/macos/") or _is_macos_script(p):
+        if p.startswith(("apps/macos/", "apps/apple-core/")) or _is_macos_script(p):
             out["macos_native"] = True
             continue
 

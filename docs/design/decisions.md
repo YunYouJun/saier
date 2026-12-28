@@ -385,3 +385,24 @@ export function usePainter(painter: Painter) {
 **非目标**：
 
 - 不做“远端光栅 + 每笔画面回传”的瘦客户端模式；后续如需工程常驻 Linux、多端实时编辑，将在 `saier.remote-headless.v1` 之上按增量脏瓦片（zstd）与单写锁/协作协议演进。
+
+## D22 — iPadOS 18+ 原生工作室、Apple 共享包分层与画廊存储模型 {#d22}
+
+> ✅ **已定（2026-12-28；经 Codex 架构审阅收口）**。详细设计与 M0–M4 里程碑见 [iPadOS Native Studio](./ipad-native)。
+
+**背景**：在 `apps/macos`（SwiftUI + AppKit + Metal）与 `apps/windows`（WinUI 3 + DX12）稳定运行同一套 Rust 引擎与 `saier-studio-ffi` 后，需要规划原生 iPadOS 客户端以获得 120Hz ProMotion、240Hz Apple Pencil 压感/倾斜/悬停/桶滚体验（而非 Web + Capacitor 的 `apps/mobile` 实验壳），并最大化复用现有 Rust 内核与约 3.1 万行 Swift 业务层。
+
+**决策**：
+
+1. **基线与路线**：锁定 **iPadOS 18.0+**，走 Rust + `wgpu`/Metal + SwiftUI/UIKit 原生路线，保留 `apps/mobile` 供 Capacitor 实验，互不耦合。
+2. **平级共享目录 + 应用层独立链接（优于单一巨型 `apps/apple/Package.swift`）**：
+   - 新增纯共享 Swift Package `apps/apple-core/`（`CSaierStudioFFI` 仅声明头文件与 modulemap，不带 `unsafeFlags`；拆分 `SaierEngine` / `SaierAppleCore` / `SaierCloud`）。
+   - 保留 `apps/macos/` 路径不动，显式链接 `libsaier_studio_ffi.a` 静态库并由 `otool -L` 白名单门禁保障；新增 `apps/ipad/`（XcodeGen 工程），直接链接双 slice 静态 `SaierStudioFFI.xcframework`（`aarch64-apple-ios` + `aarch64-apple-ios-sim`，关闭 Embed）。
+   - 通过可选 `.xcworkspace` 提供单窗口联调体验；发版周期各自独立（macOS `studio-v*` vs iPadOS Archive / TestFlight / App Store）。
+3. **Apple `cfg` 与单一头文件契约**：`wgpu` Metal 后端、`attach_metal_layer` 与 Apple 沙盒目录统一使用 `target_vendor = "apple"`；`crates/saier-studio-ffi/include/saier_studio_ffi.h` 与 `CSaierStudioFFI` 副本由自动化单元测试校验逐字节一致并覆盖全部 `extern "C"` 导出；iOS 禁用桌面会话探测、自动更新与 FFmpeg 子进程。
+4. **Procreate 式内置画廊与持久化**：不复用 `recent_artworks`（容量 16 且自动裁剪），以独立的 `Application Support/Saier/Gallery.sqlite` + `Artworks/<UUID>.saier` + `Recovery/` + `SyncQueue/` 与 `Caches/Saier/Thumbnails/` 维护文档身份；自动保存采用笔触提交后防抖 + `willResignActive` 强制落盘，Files 首版采用导入/导出副本。
+5. **实施顺序**：M1 先跑通 iPad 真机垂直闭环（Metal 首帧 → Pencil 压感绘画 → Gallery 保存 → 杀进程恢复 → Files 导出 → macOS 打开同一 `.saier`），再在 M2 大规模抽离 `apps/apple-core/` 与接入云双向同步。
+
+**非目标**：
+
+- 不使用 `DocumentGroup` 直接托管工程目录；不在共享 Swift Package 中声明 `.binaryTarget` 或 `unsafeFlags`；不在 iOS 上引入外部子进程（FFmpeg / Blender / 本地 CLI AI 清理）。

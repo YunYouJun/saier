@@ -80,6 +80,32 @@ class TestCiDetectChanges(unittest.TestCase):
             },
         )
 
+    def test_apple_core_runs_macos_native_without_web_tests(self):
+        self.assertEqual(
+            detector.classify_changed_paths(["apps/apple-core/Sources/SaierAppleCore/Studio.swift"]),
+            {
+                "web_lint": False,
+                "web_quality": False,
+                "web_test": False,
+                "rust_core": False,
+                "macos_native": True,
+                "windows_native": False,
+            },
+        )
+
+    def test_ipad_only_runs_web_lint_until_ipad_job_exists(self):
+        self.assertEqual(
+            detector.classify_changed_paths(["apps/ipad/project.yml"]),
+            {
+                "web_lint": True,
+                "web_quality": False,
+                "web_test": False,
+                "rust_core": False,
+                "macos_native": False,
+                "windows_native": False,
+            },
+        )
+
     def test_windows_only_runs_windows_native(self):
         self.assertEqual(
             detector.classify_changed_paths(["apps/windows/Dialogs/StudioSettingsDialog.cs"]),

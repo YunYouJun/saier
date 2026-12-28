@@ -153,6 +153,7 @@ saier-gpu ───────────┴───────────�
 - **后续演进**：M4 已覆盖核心引擎与原型桌面验证；引擎架构确立为 **Rust 核心内核（`saier-{scene,brush,command,gpu,mcp,storage,timelapse}` + `StudioController`）+ 多桌面薄壳并存**：
   - **macOS 原生旗舰壳（`crates/saier-studio-ffi` + `apps/macos`）**：SwiftUI + AppKit 原生壳（Unified Toolbar、`NSMenu`、`.inspector()`、CoreText、SF Symbols），画布 `NSView` 直接将 `CAMetalLayer` 绑定给 Rust `wgpu` 与 `CADisplayLink` 按需渲染，兼顾 240Hz 数位笔热路径与完整 Apple Pro Apps 体验（含 AI 提案对比栏、参考图浮窗、3D 人偶与 Blender 桥接浮窗、延时录制与回放、对称/尺规、图层蒙版与滤镜调色，通过 `pnpm studio:macos:native:app` / `studio:macos:native:release` 构建分发）。
   - **Windows 原生壳**由 `apps/windows` 通过 `saier-studio-ffi` 连接 WinUI 3 与 DX12 SwapChainPanel，详见 [Windows 原生架构](./windows-native)。
+  - **iPadOS 18+ 原生壳（规划中，M0 已定稿）**由 `apps/ipad`（XcodeGen）与共享 Swift Package `apps/apple-core/` 通过 `SaierStudioFFI.xcframework` 连接 UIKit + `CAMetalLayer`，详见 [iPadOS 原生工作室](./ipad-native)。
   - **Linux 无头节点**通过 `pnpm studio:serve` 提供工程快照、MCP、预览与提案审阅，详见 [远端工作节点](./remote-headless)。
 
 ### M5–M13 后续里程碑

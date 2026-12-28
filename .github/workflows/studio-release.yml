@@ -167,11 +167,16 @@ jobs:
           CODESIGN_SIGNING_DIR: ${{ steps.signing.outputs.signing_dir }}
         run: bash scripts/ci-macos-keychain.sh cleanup
 
-      - name: Verify no Homebrew/local dylib links remain
+      - name: Verify no Homebrew/local/FFI dylib links remain
         run: |
-          otool -L target/bundle/SaierNative.app/Contents/MacOS/SaierMac
-          if otool -L target/bundle/SaierNative.app/Contents/MacOS/SaierMac | grep -qE '(/opt/homebrew/|/usr/local/)'; then
-            echo "Unbundled Homebrew/local dylib reference detected in SaierMac"
+          BIN="target/bundle/SaierNative.app/Contents/MacOS/SaierMac"
+          otool -L "$BIN"
+          BAD_DYLIBS="$(otool -L "$BIN" | tail -n +2 | awk '{print $1}' | grep -vE '^(/System/Library/|/usr/lib/|@executable_path/|@loader_path/|@rpath/)' || true)"
+          FFI_DYLIB="$(otool -L "$BIN" | tail -n +2 | awk '{print $1}' | grep -E 'libsaier_studio_ffi\.dylib' || true)"
+          if [[ -n "$BAD_DYLIBS" || -n "$FFI_DYLIB" ]]; then
+            echo "Unexpected unbundled or dynamic FFI library reference detected in SaierMac:"
+            echo "$BAD_DYLIBS"
+            echo "$FFI_DYLIB"
             exit 1
           fi
 

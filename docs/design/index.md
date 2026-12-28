@@ -18,6 +18,8 @@ title: Design Overview
 > - 想知道**云端房间协作怎么做** → 看 [Cloud Rooms](./cloud-rooms)。
 > - 想知道**原生极致引擎（Rust + wgpu + MCP）怎么搭** → 看 [Native Engine](./native-engine)。
 > - 想知道 **Windows 原生极简壳（WinUI 3 + DX12 SwapChainPanel）怎么搭** → 看 [Windows Native Studio](./windows-native)。
+> - 想知道 **iPadOS 18+ 原生工作室（SwiftUI + UIKit + Metal）与 Apple 共享层怎么搭** → 看 [iPadOS Native Studio](./ipad-native)。
+> - 想知道 **制品工坊原生客户端（Rust 核心 + SwiftUI / WinUI 3）怎么搭** → 看 [Merch Native Studio](./merch-native)。
 > - 想知道 **Linux 无头远端节点（`saier-studio serve`）与 Mac/Win 接入怎么做** → 看 [Remote Headless Node](./remote-headless)。
 > - 想知道 **Blender 3D 联动与 3D 烫金印刷样机怎么做** → 看 [3D Reference & Blender Bridge](./3d-reference-and-blender)。
 > - 想知道 **Saier Studio M5–M13 专业深度打磨待办（SAI2 级手感/性能/生态）** → 看 [Studio Pro Roadmap (M5–M13)](./studio-pro-roadmap)。

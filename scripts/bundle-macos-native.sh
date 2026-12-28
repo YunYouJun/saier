@@ -135,6 +135,15 @@ mkdir -p "$MACOS_DIR" "$ZH_LPROJ_DIR" "$EN_LPROJ_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/SaierMac"
 chmod +x "$MACOS_DIR/SaierMac"
 
+# Verify SaierMac linked libsaier_studio_ffi statically and references no local/Homebrew dylibs.
+BAD_DYLIBS="$(otool -L "$MACOS_DIR/SaierMac" | tail -n +2 | awk '{print $1}' | grep -vE '^(/System/Library/|/usr/lib/|@executable_path/|@loader_path/|@rpath/)' || true)"
+FFI_DYLIB="$(otool -L "$MACOS_DIR/SaierMac" | tail -n +2 | awk '{print $1}' | grep -E 'libsaier_studio_ffi\.dylib' || true)"
+if [[ -n "$BAD_DYLIBS" || -n "$FFI_DYLIB" ]]; then
+  echo "Error: unexpected dynamic library reference(s) detected in $MACOS_DIR/SaierMac:" >&2
+  otool -L "$MACOS_DIR/SaierMac" >&2
+  exit 1
+fi
+
 TMP_DIR="$(mktemp -d)"
 cleanup() {
   rm -rf "$TMP_DIR"

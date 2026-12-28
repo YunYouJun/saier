@@ -57,14 +57,11 @@
                     ToolTipService.ToolTip="显示/隐藏模板侧栏 (Ctrl+B)">
                     <FontIcon Glyph="&#xE700;" FontSize="14" />
                 </Button>
-                <Border
-                    Width="22"
-                    Height="22"
-                    CornerRadius="4"
-                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                    BorderThickness="0.5">
-                    <Image x:Name="AppLogoImage" Stretch="UniformToFill" />
-                </Border>
+                <Image
+                    x:Name="AppLogoImage"
+                    Width="26"
+                    Height="26"
+                    Stretch="Uniform" />
                 <StackPanel VerticalAlignment="Center" Spacing="-1" MaxWidth="200">
                     <TextBlock Text="云造" FontWeight="SemiBold" FontSize="13.5" />
                     <TextBlock

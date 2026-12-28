@@ -20,7 +20,7 @@ try {
     & cargo @cargoArgs
     if ($LASTEXITCODE -ne 0) { throw "cargo build -p saier-merch-ffi failed ($LASTEXITCODE)" }
 
-    $publishDir = Join-Path $RepoRoot "target\bundle\SaierMerch-win-x64"
+    $publishDir = Join-Path $RepoRoot "target\bundle\YunMerch-win-x64"
     if (Test-Path $publishDir) { Remove-Item -Recurse -Force $publishDir }
 
     $dotnetArgs = @(
@@ -36,7 +36,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed ($LASTEXITCODE)" }
 
     if ($Zip) {
-        $zipPath = Join-Path $RepoRoot "target\bundle\SaierMerch-windows-x86_64.zip"
+        $zipPath = Join-Path $RepoRoot "target\bundle\YunMerch-windows-x86_64.zip"
         if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
         Compress-Archive -Path "$publishDir\*" -DestinationPath $zipPath
         Write-Host "Packaged $zipPath"

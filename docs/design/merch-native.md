@@ -1,11 +1,16 @@
 ---
-title: Merch Native Studio (Rust Core + SwiftUI / WinUI 3)
+title: YunMerch (云造) Native Studio (Rust Core + SwiftUI / WinUI 3)
 ---
 
-# 制品工坊原生客户端设计文档（Rust 共享核心 + SwiftUI / WinUI 3）
+# 云造（YunMerch）原生客户端设计文档（Rust 共享核心 + SwiftUI / WinUI 3）
 
-> 本文档定义**制品工坊**独立原生客户端（覆盖 **iOS / iPadOS / macOS / Windows**）的产品定位、Monorepo 分层边界、Rust 共享核心与 FFI 契约、各平台原生交互规格、`.saiermerch` 工程格式、跨端一致性验收集及 M0–M4 实施路线图。
+> 本文档定义**云造（YunMerch）**独立原生客户端（原称制品工坊，覆盖 **iOS / iPadOS / macOS / Windows**）的产品定位、Monorepo 分层边界、Rust 共享核心与 FFI 契约、各平台原生交互规格、`.saiermerch` 工程格式、跨端一致性验收集及 M0–M4 实施路线图。
 >
+> - **品牌与发布入口约定**：
+>   - 中文名：**云造**（与「云绘」形成品牌对仗）；副标题：`吧唧、立牌与同人周边印前 3D 工坊`
+>   - 英文名：**YunMerch**（海外同人圈零撞名，避免占用 `Craft` 通用大词）；副标题：`Print-Ready Merch & 3D Mockups`
+>   - 官网下载页（统一小写 URL）：`https://www.yunle.fun/apps/yunmerch`（保留 `/apps/merch` 301 跳转）；出海阶段规划独立多语营销落地页（如 `yunmerch.yunle.fun` / `yunmerch.app`）
+>   - 内部标识符保持稳定：Rust crate `saier-merch-*`、Bundle ID `fun.yunle.saier.merch*`、工程后缀 `.saiermerch`
 > - 既有 Web 独立站：`apps/merch/README.md`（线上地址 <https://saier.yunle.fun/merch/>）
 > - 跨端模板契约：`schemas/print-template.v1.json`
 > - 纯 TS 几何与印前参考实现：`packages/print`

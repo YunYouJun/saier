@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Cross-platform wgpu 31 unified stage renderer for Saier Merch Studio (Metal on Apple, DX12 on Windows, Vulkan/GLES on Linux)."
+description = "Cross-platform wgpu 31 unified stage renderer for YunMerch (云造) — Metal on Apple, DX12 on Windows, Vulkan/GLES on Linux."
 
 [dependencies]
 bytemuck.workspace = true

@@ -74,7 +74,7 @@ if [[ ! -x "$BIN_PATH" ]]; then
   exit 1
 fi
 
-APP_DIR="$CARGO_TARGET_ROOT/bundle/SaierMerch.app"
+APP_DIR="$CARGO_TARGET_ROOT/bundle/YunMerch.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
@@ -128,13 +128,13 @@ if [[ -f "$BASE_PNG" ]]; then
 fi
 
 cat > "$ZH_LPROJ_DIR/InfoPlist.strings" <<'EOF'
-CFBundleDisplayName = "制品工坊";
-CFBundleName = "制品工坊";
+CFBundleDisplayName = "云造";
+CFBundleName = "云造";
 EOF
 
 cat > "$EN_LPROJ_DIR/InfoPlist.strings" <<'EOF'
-CFBundleDisplayName = "Saier Merch";
-CFBundleName = "Saier Merch";
+CFBundleDisplayName = "YunMerch";
+CFBundleName = "YunMerch";
 EOF
 
 cat > "$CONTENTS_DIR/Info.plist" <<EOF
@@ -145,7 +145,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
   <key>CFBundleDisplayName</key>
-  <string>Saier Merch</string>
+  <string>YunMerch</string>
   <key>CFBundleExecutable</key>
   <string>SaierMerchApp</string>
   <key>CFBundleIconFile</key>
@@ -160,7 +160,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <string>en</string>
   </array>
   <key>CFBundleName</key>
-  <string>Saier Merch</string>
+  <string>YunMerch</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
@@ -177,7 +177,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <array>
     <dict>
       <key>CFBundleTypeName</key>
-      <string>Saier Merch Project</string>
+      <string>YunMerch Project</string>
       <key>CFBundleTypeRole</key>
       <string>Editor</string>
       <key>LSHandlerRank</key>
@@ -194,7 +194,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
       <key>UTTypeIdentifier</key>
       <string>fun.yunle.saier.merch</string>
       <key>UTTypeDescription</key>
-      <string>Saier Merch Project</string>
+      <string>YunMerch Project</string>
       <key>UTTypeConformsTo</key>
       <array>
         <string>public.zip-archive</string>
@@ -219,7 +219,7 @@ codesign --verify --deep --strict "$APP_DIR"
 echo "==> Bundled $APP_DIR"
 
 if [[ "$DO_ZIP" -eq 1 ]]; then
-  ZIP_PATH="$CARGO_TARGET_ROOT/bundle/SaierMerch-macos.zip"
+  ZIP_PATH="$CARGO_TARGET_ROOT/bundle/YunMerch-macos.zip"
   rm -f "$ZIP_PATH"
   ditto -c -k --keepParent "$APP_DIR" "$ZIP_PATH"
   echo "==> Packaged $ZIP_PATH"

@@ -1,4 +1,4 @@
-//! Headless stdio JSON-RPC 2.0 MCP server for **制品工坊 (Saier Merch)**.
+//! Headless stdio JSON-RPC 2.0 MCP server for **云造 (YunMerch)**.
 //!
 //! Strictly depends only on `saier-merch-{core,render,ffi}` so external AI agents can inspect
 //! templates, mutate merch designs, run preflight checks, export print sheets/3D mockups/SVG,
@@ -319,7 +319,7 @@ fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "merch_get_state",
-            "description": "Return the current Saier Merch state snapshot including template spec, craft styling, view mode, and preflight report.",
+            "description": "Return the current YunMerch (云造) state snapshot including template spec, craft styling, view mode, and preflight report.",
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({

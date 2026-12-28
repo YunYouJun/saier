@@ -1005,7 +1005,7 @@ public sealed partial class MainWindow : Window
     {
         byte[]? bytes = _session.SaveProjectBytes();
         if (bytes is null) return;
-        var file = await CreateSavePicker($"saier-{_session.State.Spec.Id}", "Saier Merch Project", ".saiermerch").PickSaveFileAsync();
+        var file = await CreateSavePicker($"saier-{_session.State.Spec.Id}", "YunMerch Project", ".saiermerch").PickSaveFileAsync();
         if (file is not null)
         {
             await FileIO.WriteBytesAsync(file, bytes);

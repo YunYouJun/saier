@@ -208,7 +208,7 @@ public struct MerchWorkspaceView: View {
         } detail: {
             stageContainer
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .navigationTitle("制品工坊")
+                .navigationTitle("云造")
                 #if os(macOS)
                 .navigationSubtitle("\(bridge.state.spec.name_zh) · \(Int(bridge.state.spec.trim_width_mm))×\(Int(bridge.state.spec.trim_height_mm)) mm · \(Int(bridge.state.spec.dpi)) DPI")
                 #endif
@@ -472,7 +472,7 @@ public struct MerchWorkspaceView: View {
                     .padding(.horizontal, MerchSpacing.md)
                     .padding(.bottom, MerchSpacing.sm)
             }
-            .navigationTitle("制品工坊")
+            .navigationTitle("云造")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif

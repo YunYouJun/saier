@@ -3,7 +3,7 @@
     x:Class="SaierMerchWin.MainWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    Title="制品工坊 · Saier">
+    Title="云造 · YunMerch">
     <Grid
         x:Name="RootGrid"
         Background="{ThemeResource MerchStageBg}"
@@ -57,7 +57,7 @@
                     Click="OnToggleSidebarClick"
                     ToolTipService.ToolTip="显示/隐藏模板侧栏 (Ctrl+B)" />
                 <StackPanel VerticalAlignment="Center" Spacing="0">
-                    <TextBlock Text="制品工坊" FontWeight="SemiBold" FontSize="13" />
+                    <TextBlock Text="云造" FontWeight="SemiBold" FontSize="13" />
                     <TextBlock x:Name="SpecSubtitleText" Text="58×58 mm · 350 DPI" Opacity="0.62" FontSize="10" />
                 </StackPanel>
             </StackPanel>

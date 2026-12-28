@@ -87,7 +87,7 @@ const DESIGN_ZH: DefaultTheme.NavItemWithLink[] = DESIGN_EN.map((item) => {
   if (item.link === '/design/yunlefun-account')
     return { ...item, text: '云乐坊统一账号与客户端登录' }
   if (item.link === '/design/merch-native')
-    return { ...item, text: '制品工坊原生客户端 (Apple & Windows)' }
+    return { ...item, text: '云造（YunMerch）原生客户端 (Apple & Windows)' }
   if (item.link === '/design/ipad-native')
     return { ...item, text: 'iPadOS 原生工作室 (Metal)' }
   return item

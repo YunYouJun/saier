@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Headless stdio JSON-RPC 2.0 MCP server exposing Saier Merch Studio to external AI agents."
+description = "Headless stdio JSON-RPC 2.0 MCP server exposing YunMerch (云造) to external AI agents."
 
 [dependencies]
 base64.workspace = true

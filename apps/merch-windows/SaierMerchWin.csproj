@@ -7,10 +7,10 @@
     <AssemblyName>SaierMerchWin</AssemblyName>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <Version Condition="'$(Version)' == ''">0.1.0</Version>
-    <Product>制品工坊 (Saier Merch)</Product>
+    <Product>云造 (YunMerch)</Product>
     <Company>YunLeFun</Company>
     <Authors>YunLeFun</Authors>
-    <Description>制品工坊 · Saier Merch (Windows Native WinUI 3 + DX12)</Description>
+    <Description>云造 · YunMerch (Windows Native WinUI 3 + DX12)</Description>
     <Copyright>Copyright (C) YunLeFun (MPL-2.0)</Copyright>
     <Platforms>x64</Platforms>
     <PlatformTarget>x64</PlatformTarget>

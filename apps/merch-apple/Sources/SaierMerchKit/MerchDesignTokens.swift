@@ -130,7 +130,7 @@ public struct RightScrollEdgeFadeModifier: ViewModifier {
     public func body(content: Content) -> some View {
         content
             .onScrollGeometryChange(for: Bool.self) { geo in
-                geo.contentSize.width - geo.containerSize.width - geo.contentOffset.x > 1.0
+                geo.contentSize.width + geo.contentInsets.trailing - geo.containerSize.width - geo.contentOffset.x > 1.0
             } action: { _, next in
                 canScrollRight = next
             }
@@ -155,6 +155,114 @@ public struct RightScrollEdgeFadeModifier: ViewModifier {
     }
 }
 
+/// Overflow state for vertical scroll edge alpha masks.
+public struct VerticalScrollEdgeFadeState: Equatable, Sendable {
+    public let canScrollUp: Bool
+    public let canScrollDown: Bool
+
+    public init(canScrollUp: Bool, canScrollDown: Bool) {
+        self.canScrollUp = canScrollUp
+        self.canScrollDown = canScrollDown
+    }
+
+    public static func compute(
+        contentOffsetY: CGFloat,
+        contentHeight: CGFloat,
+        containerHeight: CGFloat,
+        topInset: CGFloat = 0,
+        bottomInset: CGFloat = 0,
+        tolerance: CGFloat = 1.0
+    ) -> Self {
+        guard containerHeight > 0 else {
+            return Self(canScrollUp: false, canScrollDown: false)
+        }
+        let canUp = contentOffsetY + topInset > tolerance
+        let canDown = contentHeight + bottomInset - (contentOffsetY + containerHeight) > tolerance
+        return Self(canScrollUp: canUp, canScrollDown: canDown)
+    }
+
+    public static func compute(for geometry: ScrollGeometry, tolerance: CGFloat = 1.0) -> Self {
+        compute(
+            contentOffsetY: geometry.contentOffset.y,
+            contentHeight: geometry.contentSize.height,
+            containerHeight: geometry.containerSize.height,
+            topInset: geometry.contentInsets.top,
+            bottomInset: geometry.contentInsets.bottom,
+            tolerance: tolerance
+        )
+    }
+}
+
+/// Dynamic top/bottom alpha fade mask on vertical scroll views when hidden content exists in that direction.
+public struct VerticalScrollEdgeFadeModifier: ViewModifier {
+    public let topFadeHeight: CGFloat
+    public let bottomFadeHeight: CGFloat
+    @State private var edgeState = VerticalScrollEdgeFadeState(canScrollUp: false, canScrollDown: false)
+
+    public init(topFadeHeight: CGFloat = 16, bottomFadeHeight: CGFloat = 28) {
+        self.topFadeHeight = topFadeHeight
+        self.bottomFadeHeight = bottomFadeHeight
+    }
+
+    public static func gradientStops(
+        height: CGFloat,
+        state: VerticalScrollEdgeFadeState,
+        topFadeHeight: CGFloat,
+        bottomFadeHeight: CGFloat
+    ) -> [Gradient.Stop] {
+        guard height > 1, state.canScrollUp || state.canScrollDown else {
+            return [
+                .init(color: .black, location: 0.0),
+                .init(color: .black, location: 1.0),
+            ]
+        }
+
+        let effectiveTop = state.canScrollUp ? min(topFadeHeight, height * 0.35) : 0
+        let effectiveBottom = state.canScrollDown ? min(bottomFadeHeight, height * 0.35) : 0
+        let topStop = max(0.0, min(0.5, effectiveTop / height))
+        let bottomStop = max(topStop, min(1.0, 1.0 - effectiveBottom / height))
+
+        var stops: [Gradient.Stop] = effectiveTop > 0
+            ? [.init(color: .clear, location: 0.0), .init(color: .black, location: topStop)]
+            : [.init(color: .black, location: 0.0)]
+
+        if effectiveBottom > 0 {
+            stops.append(.init(color: .black, location: bottomStop))
+            stops.append(.init(color: .clear, location: 1.0))
+        } else {
+            stops.append(.init(color: .black, location: 1.0))
+        }
+        return stops
+    }
+
+    public func body(content: Content) -> some View {
+        content
+            .onScrollGeometryChange(for: VerticalScrollEdgeFadeState.self) { geo in
+                VerticalScrollEdgeFadeState.compute(for: geo)
+            } action: { _, next in
+                edgeState = next
+            }
+            .mask {
+                GeometryReader { proxy in
+                    if (edgeState.canScrollUp || edgeState.canScrollDown) && proxy.size.height > 1 {
+                        LinearGradient(
+                            stops: Self.gradientStops(
+                                height: proxy.size.height,
+                                state: edgeState,
+                                topFadeHeight: topFadeHeight,
+                                bottomFadeHeight: bottomFadeHeight
+                            ),
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    } else {
+                        Color.black
+                    }
+                }
+            }
+    }
+}
+
 public extension View {
     /// Applies macOS/iOS 26 Liquid Glass surface styling to floating chrome, with accessible fallbacks.
     func merchGlassSurface<S: InsettableShape>(in shape: S, interactive: Bool = false) -> some View {
@@ -164,5 +272,10 @@ public extension View {
     /// Adds a dynamic right-edge alpha fade mask to horizontal `ScrollView`s when overflowing right.
     func rightScrollEdgeFade(width: CGFloat = 32) -> some View {
         modifier(RightScrollEdgeFadeModifier(fadeWidth: width))
+    }
+
+    /// Adds dynamic top/bottom alpha fade masks to vertical `ScrollView`s when overflowing in that direction.
+    func verticalScrollEdgeFade(top: CGFloat = 16, bottom: CGFloat = 28) -> some View {
+        modifier(VerticalScrollEdgeFadeModifier(topFadeHeight: top, bottomFadeHeight: bottom))
     }
 }

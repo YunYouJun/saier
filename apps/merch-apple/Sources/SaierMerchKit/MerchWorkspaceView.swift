@@ -311,61 +311,76 @@ public struct MerchWorkspaceView: View {
             .padding(.bottom, 6)
 
             templateListView(selectionClosesSheet: false)
-        }
-        .safeAreaInset(edge: .bottom) {
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
             sidebarFooter
         }
     }
 
     private func templateListView(selectionClosesSheet: Bool) -> some View {
-        List {
-            ForEach(filteredTemplatesByCategory, id: \.0.id) { category, items in
-                Section {
-                    ForEach(items) { preset in
-                        let isSelected = bridge.state.spec.id == preset.id
-                        Button {
-                            bridge.selectTemplate(id: preset.id)
-                            if selectionClosesSheet {
-                                mobileSheetTab = .params
-                            }
-                        } label: {
-                            HStack(spacing: 10) {
-                                MerchTemplateSilhouetteView(spec: preset.spec, isSelected: isSelected)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(preset.spec.name_zh)
-                                        .font(.callout.weight(isSelected ? .semibold : .regular))
-                                        .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
-                                        .lineLimit(1)
-                                    Text("\(Int(preset.spec.trim_width_mm))×\(Int(preset.spec.trim_height_mm)) mm")
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer(minLength: 4)
-                                if isSelected {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(Color.accentColor)
-                                }
-                            }
-                            .padding(.vertical, 3)
+        ScrollView(.vertical) {
+            LazyVStack(alignment: .leading, spacing: 2) {
+                if filteredTemplatesByCategory.isEmpty {
+                    Text("未找到匹配的制品模板")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 24)
+                } else {
+                    ForEach(Array(filteredTemplatesByCategory.enumerated()), id: \.element.0.id) { index, group in
+                        let (category, items) = group
+                        Label(category.shortLabelZh, systemImage: categorySymbol(category))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
                             .padding(.horizontal, 6)
-                            .contentShape(Rectangle())
-                            .background(
-                                isSelected ? Color.accentColor.opacity(0.12) : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 8)
-                            )
+                            .padding(.top, index == 0 ? 4 : 12)
+                            .padding(.bottom, 4)
+
+                        ForEach(items) { preset in
+                            let isSelected = bridge.state.spec.id == preset.id
+                            Button {
+                                bridge.selectTemplate(id: preset.id)
+                                if selectionClosesSheet {
+                                    mobileSheetTab = .params
+                                }
+                            } label: {
+                                HStack(spacing: 10) {
+                                    MerchTemplateSilhouetteView(spec: preset.spec, isSelected: isSelected)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(preset.spec.name_zh)
+                                            .font(.callout.weight(isSelected ? .semibold : .regular))
+                                            .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                                            .lineLimit(1)
+                                        Text("\(Int(preset.spec.trim_width_mm))×\(Int(preset.spec.trim_height_mm)) mm")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer(minLength: 4)
+                                    if isSelected {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                }
+                                .padding(.vertical, 5)
+                                .padding(.horizontal, 8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(RoundedRectangle(cornerRadius: 8))
+                                .background(
+                                    isSelected ? Color.accentColor.opacity(0.12) : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 8)
+                                )
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
-                        .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
-                        .listRowSeparator(.hidden)
                     }
-                } header: {
-                    Label(category.shortLabelZh, systemImage: categorySymbol(category))
-                        .font(.caption.weight(.semibold))
                 }
             }
+            .padding(.horizontal, 12)
+            .padding(.top, 2)
+            .padding(.bottom, 12)
         }
-        .listStyle(.sidebar)
+        .verticalScrollEdgeFade(top: 16, bottom: 28)
     }
 
     private func categorySymbol(_ cat: MerchCategory) -> String {
@@ -378,66 +393,69 @@ public struct MerchWorkspaceView: View {
     }
 
     private var sidebarFooter: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 0) {
             Divider()
 
-            // Active Artwork Row
-            HStack(spacing: 8) {
-                Image(systemName: bridge.isDemoMode ? "wand.and.stars" : "photo")
-                    .font(.caption)
-                    .foregroundStyle(bridge.isDemoMode ? Color.accentColor : Color.secondary)
-                    .frame(width: 20)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(bridge.state.artworkName.isEmpty ? "未导入图稿" : bridge.state.artworkName)
-                        .font(.caption.weight(.medium))
-                        .lineLimit(1)
-                    Text(bridge.isDemoMode ? "小云示例模式" : "\(bridge.state.artworkSize[0])×\(bridge.state.artworkSize[1]) px")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 4)
-                compactImportTrigger
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: MerchRadius.sm))
-
-            // Interactive Preflight Health Card
-            Button {
-                showPreflight = true
-            } label: {
-                let count = bridge.state.preflight?.totalIssueCount ?? 0
-                let ppi = Int((bridge.state.preflight?.resolution.effectivePpi ?? 0).rounded())
-                let bleed = bridge.state.preflight?.bleed.mm ?? bridge.state.spec.bleed_mm
+            VStack(spacing: 8) {
+                // Active Artwork Row
                 HStack(spacing: 8) {
-                    Image(systemName: count == 0 ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
-                        .foregroundStyle(count == 0 ? Color.green : Color.orange)
+                    Image(systemName: bridge.isDemoMode ? "wand.and.stars" : "photo")
+                        .font(.caption)
+                        .foregroundStyle(bridge.isDemoMode ? Color.accentColor : Color.secondary)
+                        .frame(width: 20)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(count == 0 ? "印前体检通过" : "印前提醒 · \(count) 项")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.primary)
-                        Text(bridge.state.preflight == nil
-                            ? "点击查看完整检查项"
-                            : "\(ppi) PPI · 出血 \(String(format: "%.1f", bleed)) mm")
+                        Text(bridge.state.artworkName.isEmpty ? "未导入图稿" : bridge.state.artworkName)
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                        Text(bridge.isDemoMode ? "小云示例模式" : "\(bridge.state.artworkSize[0])×\(bridge.state.artworkSize[1]) px")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                    Spacer(minLength: 4)
+                    compactImportTrigger
                 }
                 .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(
-                    (count == 0 ? Color.green : Color.orange).opacity(0.10),
-                    in: RoundedRectangle(cornerRadius: MerchRadius.sm)
-                )
+                .padding(.vertical, 7)
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: MerchRadius.sm))
+
+                // Interactive Preflight Health Card
+                Button {
+                    showPreflight = true
+                } label: {
+                    let count = bridge.state.preflight?.totalIssueCount ?? 0
+                    let ppi = Int((bridge.state.preflight?.resolution.effectivePpi ?? 0).rounded())
+                    let bleed = bridge.state.preflight?.bleed.mm ?? bridge.state.spec.bleed_mm
+                    HStack(spacing: 8) {
+                        Image(systemName: count == 0 ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(count == 0 ? Color.green : Color.orange)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(count == 0 ? "印前体检通过" : "印前提醒 · \(count) 项")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text(bridge.state.preflight == nil
+                                ? "点击查看完整检查项"
+                                : "\(ppi) PPI · 出血 \(String(format: "%.1f", bleed)) mm")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(
+                        (count == 0 ? Color.green : Color.orange).opacity(0.10),
+                        in: RoundedRectangle(cornerRadius: MerchRadius.sm)
+                    )
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 10)
         }
-        .padding(.horizontal, 12)
-        .padding(.bottom, 10)
     }
 
     @ViewBuilder

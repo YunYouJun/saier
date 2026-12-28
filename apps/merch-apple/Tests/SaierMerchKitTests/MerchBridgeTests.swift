@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 @testable import SaierMerchKit
+import SwiftUI
 import Testing
 
 @MainActor
@@ -126,4 +127,98 @@ import Testing
 
     MerchAIAgent.undoLast(steps: userRecord.undoStepsCount, on: bridge)
     #expect(bridge.state.spec.id == "acrylic_standee_15cm")
+}
+
+@MainActor
+@Test func verticalScrollEdgeFadeTracksOverflowAndEdges() {
+    // Non-overflowing content: no fades on either edge, solid black mask.
+    let fits = VerticalScrollEdgeFadeState.compute(
+        contentOffsetY: 0,
+        contentHeight: 300,
+        containerHeight: 400
+    )
+    #expect(fits == VerticalScrollEdgeFadeState(canScrollUp: false, canScrollDown: false))
+    let fitStops = VerticalScrollEdgeFadeModifier.gradientStops(
+        height: 400,
+        state: fits,
+        topFadeHeight: 16,
+        bottomFadeHeight: 28
+    )
+    #expect(fitStops.count == 2)
+    #expect(fitStops[0] == .init(color: .black, location: 0.0))
+    #expect(fitStops[1] == .init(color: .black, location: 1.0))
+
+    // Overflowing content at top: only bottom fade is active.
+    let atTop = VerticalScrollEdgeFadeState.compute(
+        contentOffsetY: 0,
+        contentHeight: 1000,
+        containerHeight: 400
+    )
+    #expect(atTop == VerticalScrollEdgeFadeState(canScrollUp: false, canScrollDown: true))
+    let topStops = VerticalScrollEdgeFadeModifier.gradientStops(
+        height: 400,
+        state: atTop,
+        topFadeHeight: 16,
+        bottomFadeHeight: 28
+    )
+    #expect(topStops.first == .init(color: .black, location: 0.0))
+    #expect(topStops.last == .init(color: .clear, location: 1.0))
+
+    // Overflowing content in middle: both top and bottom fades active, monotonic locations.
+    let middle = VerticalScrollEdgeFadeState.compute(
+        contentOffsetY: 200,
+        contentHeight: 1000,
+        containerHeight: 400
+    )
+    #expect(middle == VerticalScrollEdgeFadeState(canScrollUp: true, canScrollDown: true))
+    let midStops = VerticalScrollEdgeFadeModifier.gradientStops(
+        height: 400,
+        state: middle,
+        topFadeHeight: 16,
+        bottomFadeHeight: 28
+    )
+    #expect(midStops.first == .init(color: .clear, location: 0.0))
+    #expect(midStops.last == .init(color: .clear, location: 1.0))
+    #expect(midStops.contains { $0.color == .black })
+    for idx in 1..<midStops.count {
+        #expect(midStops[idx].location >= midStops[idx - 1].location)
+        #expect(midStops[idx].location >= 0.0 && midStops[idx].location <= 1.0)
+    }
+
+    // Overflowing content at bottom (and within 1.0pt tolerance): only top fade active.
+    let atBottom = VerticalScrollEdgeFadeState.compute(
+        contentOffsetY: 599.2,
+        contentHeight: 1000,
+        containerHeight: 400
+    )
+    #expect(atBottom == VerticalScrollEdgeFadeState(canScrollUp: true, canScrollDown: false))
+    let bottomStops = VerticalScrollEdgeFadeModifier.gradientStops(
+        height: 400,
+        state: atBottom,
+        topFadeHeight: 16,
+        bottomFadeHeight: 28
+    )
+    #expect(bottomStops.first == .init(color: .clear, location: 0.0))
+    #expect(bottomStops.last == .init(color: .black, location: 1.0))
+
+    // Non-zero contentInsets: resting top and resting bottom report no false overflow.
+    let insetTop = VerticalScrollEdgeFadeState.compute(
+        for: ScrollGeometry(
+            contentOffset: CGPoint(x: 0, y: -16),
+            contentSize: CGSize(width: 240, height: 1000),
+            contentInsets: EdgeInsets(top: 16, leading: 0, bottom: 20, trailing: 0),
+            containerSize: CGSize(width: 240, height: 400)
+        )
+    )
+    #expect(insetTop == VerticalScrollEdgeFadeState(canScrollUp: false, canScrollDown: true))
+
+    let insetBottom = VerticalScrollEdgeFadeState.compute(
+        for: ScrollGeometry(
+            contentOffset: CGPoint(x: 0, y: 1000 + 20 - 400),
+            contentSize: CGSize(width: 240, height: 1000),
+            contentInsets: EdgeInsets(top: 16, leading: 0, bottom: 20, trailing: 0),
+            containerSize: CGSize(width: 240, height: 400)
+        )
+    )
+    #expect(insetBottom == VerticalScrollEdgeFadeState(canScrollUp: true, canScrollDown: false))
 }

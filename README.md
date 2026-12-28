@@ -19,7 +19,8 @@
 | ----------------------------- | --------------------------------------------------------------------------- |
 | 🏠 **Landing / Homepage**     | <https://www.yunle.fun/apps/saier>                                          |
 | 🖼️ **Web App / Preview**      | <https://saier.yunle.fun>                                                   |
-| 🎨 **Merch Workshop**         | <https://saier.yunle.fun/merch/>                                            |
+| 🎨 **YunMerch (云造)**        | <https://www.yunle.fun/apps/yunmerch>                                       |
+| ✨ **Merch Workshop (Trial)** | <https://saier.yunle.fun/merch/>                                            |
 | 💻 **Native Client Download** | <https://saier.yunle.fun/download>                                          |
 | 📦 **GitHub Releases**        | <https://github.com/YunYouJun/saier/releases>                               |
 | 📖 **Docs**                   | <https://docs.saier.yunle.fun/en/> (mirror: <https://saier-docs.pages.dev>) |
@@ -113,7 +114,9 @@ packages/
   vue/            # @saier/vue — Vue UI controls
   shodo/          # @saier/shodo — experimental calligraphy stroke engine
 crates/           # Rust native engine (saier-{scene,brush,command,gpu,mcp,storage,timelapse,studio,studio-ffi})
-apps/merch/       # Standalone Vue + Vite merch workshop
+apps/merch/         # Standalone Vue + Vite merch workshop (online trial)
+apps/merch-apple/   # Native iOS / iPadOS / macOS SwiftUI Liquid Glass + Metal client (YunMerch)
+apps/merch-windows/ # Native Windows WinUI 3 + Fluent 2 + DX12 client (YunMerch)
 apps/macos/     # Native macOS SwiftUI + AppKit + Metal desktop shell (links saier-studio-ffi)
 apps/windows/   # Native Windows WinUI 3 + Fluent 2 + DX12 desktop shell (links saier-studio-ffi)
 addons/           # Blender 5.2 LTS live bridge extension (addons/blender-saier-bridge)

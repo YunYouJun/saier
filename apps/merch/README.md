@@ -1,6 +1,8 @@
-# 制品工坊 · Saier
+# 制品工坊（云造 YunMerch 在线试玩）
 
-[制品工坊](https://saier.yunle.fun/merch/) 是独立的 Vue + Vite 单页应用，适合在电脑、平板和手机上把已有插画排成印刷稿。浏览器本地处理图片，使用时无需账号、Nuxt 服务或 PixiJS。页面刷新后不会保留设计，离开前请导出文件。
+[制品工坊在线试玩](https://saier.yunle.fun/merch/)（`canonical` 指向自身）是独立的 Vue + Vite 单页应用，适合在电脑、平板和手机上把已有插画排成印刷稿。浏览器本地处理图片，使用时无需账号、Nuxt 服务或 PixiJS。页面刷新后不会保留设计，离开前请导出文件。
+
+如需本地多工程（`.saiermerch`）、120Hz 原生渲染、`CoreHaptics` 触感、硬件 MP4 导出或 AI 操作，请前往独立原生客户端 **云造（YunMerch）** 官网下载页：<https://www.yunle.fun/apps/yunmerch>（旧短链 `/apps/merch` 301 跳转至此）。
 
 ## 开发与构建
 

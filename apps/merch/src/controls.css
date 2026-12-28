@@ -49,6 +49,12 @@ button:disabled {
   border: 1px solid var(--saier-color-border-control);
   box-shadow: var(--saier-shadow-control);
 }
+a.button {
+  color: inherit;
+  text-decoration: none;
+  border-radius: var(--saier-radius-control);
+  user-select: none;
+}
 .button.primary {
   background: linear-gradient(rgb(255 255 255 / 9%), transparent 85%), var(--saier-color-accent);
   border-color: var(--saier-color-accent);
@@ -70,7 +76,8 @@ button:disabled {
   :where(button:not(:disabled)):hover {
     background-color: var(--saier-color-hover);
   }
-  .button:hover:enabled {
+  .button:hover:enabled,
+  a.button:hover {
     background-color: var(--saier-color-panel);
     border-color: color-mix(in srgb, var(--saier-color-text-muted) 50%, transparent);
   }

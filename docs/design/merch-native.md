@@ -9,7 +9,10 @@ title: YunMerch (云造) Native Studio (Rust Core + SwiftUI / WinUI 3)
 > - **品牌与发布入口约定**：
 >   - 中文名：**云造**（与「云绘」形成品牌对仗）；副标题：`吧唧、立牌与同人周边印前 3D 工坊`
 >   - 英文名：**YunMerch**（海外同人圈零撞名，避免占用 `Craft` 通用大词）；副标题：`Print-Ready Merch & 3D Mockups`
->   - 官网下载页（统一小写 URL）：`https://www.yunle.fun/apps/yunmerch`（保留 `/apps/merch` 301 跳转）；出海阶段规划独立多语营销落地页（如 `yunmerch.yunle.fun` / `yunmerch.app`）
+>   - **URL 与发布策略**：
+>     - 官网 `canonical` 落地页、下载入口与 App Store / Microsoft Store 统一外链：<https://www.yunle.fun/apps/yunmerch>（保留 `/apps/merch` → `/apps/yunmerch` 301 兜底；不开设四级域名 `merch.saier.yunle.fun`）
+>     - 上架与发版分层（双层结合）：通过云乐坊后台（`admin.yunle.fun/apps`）发布官方记录（`marketShortName: yunmerch`，配置 `clients.releasePrefix: yunmerch` 自动读取 `dl.yunle.fun/yunmerch/clients-latest.json`，日常发版免重部署主站），同时在 `www.yunle.fun` 保留一方精选外壳（亮点、使用指南、`/changelog` 及后续专属交互 Showcase）
+>     - 在线试玩版：<https://saier.yunle.fun/merch/>（`canonical` 指向自身，与 `/apps/yunmerch` 双向导流）
 >   - 内部标识符保持稳定：Rust crate `saier-merch-*`、Bundle ID `fun.yunle.saier.merch*`、工程后缀 `.saiermerch`
 > - 既有 Web 独立站：`apps/merch/README.md`（线上地址 <https://saier.yunle.fun/merch/>）
 > - 跨端模板契约：`schemas/print-template.v1.json`

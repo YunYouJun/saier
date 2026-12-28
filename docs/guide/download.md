@@ -19,6 +19,10 @@ title: 客户端下载 (Saier Studio)
 本仓库同时发布 npm 库（tag `v*`）与原生桌面端（tag `studio-v*`），请通过上方的下载页、Release Manifest 或 `studio-v*` 标签页获取桌面安装包，避免直接使用 `/releases/latest` 被 npm 发版覆盖。
 :::
 
+::: info 云造（YunMerch）独立制品客户端
+面向同人周边与 3D 样机的独立客户端 **云造（YunMerch）** 使用独立官网下载页：<https://www.yunle.fun/apps/yunmerch>（网页在线试玩：<https://saier.yunle.fun/merch/>）。
+:::
+
 ## 安装包与配套组件说明
 
 在目标 `studio-v*` 版本的资产列表中，按系统选择下列安装包。macOS 仅发布旗舰原生版 `Saier.app`（Apple Silicon · macOS 15+）。

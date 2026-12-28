@@ -1,0 +1,4 @@
+module CSaierMerchFFI {
+    header "saier_merch_ffi.h"
+    export *
+}

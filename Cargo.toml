@@ -11,6 +11,10 @@ members = [
   "crates/saier-studio",
   "crates/saier-studio-ffi",
   "crates/saier-wasm",
+  "crates/saier-merch-core",
+  "crates/saier-merch-render",
+  "crates/saier-merch-ffi",
+  "crates/saier-merch-mcp",
 ]
 
 [workspace.package]
@@ -40,6 +44,8 @@ saier-gpu = { path = "crates/saier-gpu" }
 saier-mcp = { path = "crates/saier-mcp" }
 saier-storage = { path = "crates/saier-storage" }
 saier-timelapse = { path = "crates/saier-timelapse" }
+saier-merch-core = { path = "crates/saier-merch-core" }
+saier-merch-render = { path = "crates/saier-merch-render" }
 
 [profile.dev]
 opt-level = 1
@@ -54,6 +60,12 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.saier-wasm]
+opt-level = 3
+
+[profile.dev.package.saier-merch-core]
+opt-level = 3
+
+[profile.dev.package.saier-merch-render]
 opt-level = 3
 
 [profile.release]

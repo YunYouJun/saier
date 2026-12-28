@@ -966,6 +966,52 @@ dependencies = [
 ]
 
 [[package]]
+name = "saier-merch-core"
+version = "0.1.0"
+dependencies = [
+ "png",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "saier-merch-ffi"
+version = "0.1.0"
+dependencies = [
+ "png",
+ "saier-merch-core",
+ "saier-merch-render",
+ "serde",
+ "serde_json",
+ "wgpu",
+]
+
+[[package]]
+name = "saier-merch-mcp"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "saier-merch-core",
+ "saier-merch-ffi",
+ "saier-merch-render",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "saier-merch-render"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "pollster",
+ "saier-merch-core",
+ "serde",
+ "thiserror",
+ "wgpu",
+]
+
+[[package]]
 name = "saier-scene"
 version = "0.1.0"
 dependencies = [

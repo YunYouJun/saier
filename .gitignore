@@ -39,11 +39,16 @@ logs
 # Swift / macOS Native Shell
 /apps/macos/.build/
 /apps/macos/.swiftpm/
+/apps/merch-apple/.build/
+/apps/merch-apple/.swiftpm/
+/apps/merch-apple/SaierMerch.xcodeproj/
 *.provisionprofile
 
 # Windows Native Shell (WinUI 3)
 /apps/windows/bin/
 /apps/windows/obj/
+/apps/merch-windows/bin/
+/apps/merch-windows/obj/
 
 # Python cache
 __pycache__/

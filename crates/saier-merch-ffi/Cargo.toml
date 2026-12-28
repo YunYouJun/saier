@@ -1,0 +1,28 @@
+[package]
+name = "saier-merch-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Thin C-ABI bridge exposing saier-merch-core and saier-merch-render to native Apple (SwiftUI/Metal) and Windows (WinUI 3/DX12) shells."
+
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+png.workspace = true
+saier-merch-core.workspace = true
+saier-merch-render.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wgpu.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { workspace = true, features = ["dx12"] }
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+wgpu = { workspace = true, features = ["metal"] }
+
+[target.'cfg(all(unix, not(target_vendor = "apple")))'.dependencies]
+wgpu = { workspace = true, features = ["vulkan", "gles"] }

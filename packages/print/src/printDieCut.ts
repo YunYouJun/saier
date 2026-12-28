@@ -342,6 +342,14 @@ function bridgeDisconnectedIslands(
     }
   }
 
+  // Snapshot main-component solid cells before bridge lines mutate `solid` inside the dilated halo.
+  const mainCells = new Int32Array(Math.max(1, maxSolid))
+  let mainCount = 0
+  for (let i = 0; i < solid.length; i++) {
+    if (solid[i] && labels[i] === mainLabel)
+      mainCells[mainCount++] = i
+  }
+
   const mainBoundary = compBoundaries[mainLabel] ?? []
   const mainStride = Math.max(1, Math.floor(mainBoundary.length / 260))
 
@@ -372,12 +380,6 @@ function bridgeDisconnectedIslands(
     drawBridgeLine(solid, w, h, bestA[0], bestA[1], bestB[0], bestB[1], 1.1)
   }
 
-  const mainCells = new Int32Array(Math.max(1, maxSolid))
-  let mainCount = 0
-  for (let i = 0; i < solid.length; i++) {
-    if (solid[i] && labels[i] === mainLabel)
-      mainCells[mainCount++] = i
-  }
   return { mainCells, mainCount }
 }
 

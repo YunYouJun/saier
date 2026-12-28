@@ -1,0 +1,16 @@
+[package]
+name = "saier-merch-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Headless stdio JSON-RPC 2.0 MCP server exposing Saier Merch Studio to external AI agents."
+
+[dependencies]
+base64.workspace = true
+saier-merch-core.workspace = true
+saier-merch-ffi = { path = "../saier-merch-ffi" }
+saier-merch-render.workspace = true
+serde.workspace = true
+serde_json.workspace = true

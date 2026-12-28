@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Application
+    x:Class="SaierMerchWin.App"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.MergedDictionaries>
+                <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
+            </ResourceDictionary.MergedDictionaries>
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="MerchChromeBg" Color="#F2F2F3F6" />
+                    <SolidColorBrush x:Key="MerchPanelBg" Color="#FFF7F8FA" />
+                    <SolidColorBrush x:Key="MerchCardBg" Color="#0F181A20" />
+                    <SolidColorBrush x:Key="MerchFloatingHudBg" Color="#E6FFFFFF" />
+                    <SolidColorBrush x:Key="MerchBorderBrush" Color="#1F181A20" />
+                    <SolidColorBrush x:Key="MerchStageBg" Color="#FFE8EBF0" />
+                    <SolidColorBrush x:Key="MerchAccentSubtleBg" Color="#1E0067C0" />
+                    <SolidColorBrush x:Key="MerchSuccessSubtleBg" Color="#1A107C10" />
+                    <SolidColorBrush x:Key="MerchWarningSubtleBg" Color="#1EC26D00" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Dark">
+                    <SolidColorBrush x:Key="MerchChromeBg" Color="#F21E2026" />
+                    <SolidColorBrush x:Key="MerchPanelBg" Color="#FF17191E" />
+                    <SolidColorBrush x:Key="MerchCardBg" Color="#16FFFFFF" />
+                    <SolidColorBrush x:Key="MerchFloatingHudBg" Color="#DD24272F" />
+                    <SolidColorBrush x:Key="MerchBorderBrush" Color="#24FFFFFF" />
+                    <SolidColorBrush x:Key="MerchStageBg" Color="#FF111317" />
+                    <SolidColorBrush x:Key="MerchAccentSubtleBg" Color="#3360CDFF" />
+                    <SolidColorBrush x:Key="MerchSuccessSubtleBg" Color="#2654B054" />
+                    <SolidColorBrush x:Key="MerchWarningSubtleBg" Color="#2EF7B955" />
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+        </ResourceDictionary>
+    </Application.Resources>
+</Application>

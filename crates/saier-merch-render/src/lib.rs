@@ -854,13 +854,31 @@ impl MerchGpuRenderer {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        let _ = self.device.poll(wgpu::PollType::Wait {
-            submission_index: None,
-            timeout: Some(Duration::from_secs(5)),
-        });
-        rx.recv()
-            .map_err(|e| MerchRenderError::Readback(e.to_string()))?
-            .map_err(|e| MerchRenderError::Readback(e.to_string()))?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match rx.try_recv() {
+                Ok(res) => {
+                    res.map_err(|e| MerchRenderError::Readback(e.to_string()))?;
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err(MerchRenderError::Readback(
+                        "GPU readback channel disconnected".to_owned(),
+                    ));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(MerchRenderError::Readback(
+                            "GPU readback timed out after 30s".to_owned(),
+                        ));
+                    }
+                    let _ = self.device.poll(wgpu::PollType::Wait {
+                        submission_index: None,
+                        timeout: Some(Duration::from_secs(1)),
+                    });
+                }
+            }
+        }
 
         let mapped = slice
             .get_mapped_range()

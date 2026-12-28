@@ -1324,11 +1324,11 @@ const messages: Record<SiteLocale, SiteMessages> = {
       firstLaunchSubtitle: '当前测试版尚未启用商业代码签名，首次打开请按以下说明放行。',
       firstLaunchTitle: '首次启动说明',
       heroSubtitle: '轻量级纯 Rust 桌面引擎（macOS ~9.6 MB .dmg / Windows 自包含 WinUI 3 + DX12，零 Electron），内置 22 工具 MCP AI 协绘（saier-studio mcp-stdio）、wgpu GPU 瓦片计算、SQLite .saier 60 秒自动保存、纯净延时 MP4/MOV 导出与 Blender 5.2 实时桥接。',
-      heroTitle: '下载 云绘 Saier Studio',
+      heroTitle: '下载云绘桌面客户端',
       openWebPreview: '打开 Web 预览版',
       releaseNotesLink: '查看 GitHub Release 说明',
       sha256Label: 'SHA-256',
-      title: '客户端下载 · 云绘 Saier',
+      title: '客户端下载 · 云绘',
     },
     notices: {
       close: '关闭',

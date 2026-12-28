@@ -66,8 +66,8 @@ VIAddVersionKey "LegalCopyright" "Copyright (C) YunLeFun (MPL-2.0)"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
 
-LangString BrandName ${LANG_SIMPCHINESE} "云造 (YunMerch)"
-LangString BrandName ${LANG_ENGLISH} "YunMerch (云造)"
+LangString BrandName ${LANG_SIMPCHINESE} "云造"
+LangString BrandName ${LANG_ENGLISH} "YunMerch"
 
 LangString ShortcutName ${LANG_SIMPCHINESE} "云造"
 LangString ShortcutName ${LANG_ENGLISH} "YunMerch"

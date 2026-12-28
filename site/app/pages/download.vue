@@ -178,7 +178,7 @@ async function copySha256(sha: string): Promise<void> {
         <NuxtLink class="site-download-page__brand" to="/">
           <Logos :size="32" />
           <div class="site-download-page__brand-copy">
-            <strong>{{ text.appName }} · Saier Studio</strong>
+            <strong>{{ text.appName }}</strong>
             <span>{{ text.tagline }}</span>
           </div>
         </NuxtLink>

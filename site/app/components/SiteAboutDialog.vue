@@ -79,7 +79,7 @@ watch(
         {{ labels.title }}
       </p>
       <h2 class="site-about__title">
-        Saier <span v-if="appName !== 'Saier'">{{ appName }}</span>
+        {{ appName }}
       </h2>
       <p class="site-about__description">
         {{ labels.description }}

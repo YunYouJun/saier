@@ -312,7 +312,7 @@ onUnmounted(() => {
     <header class="topbar">
       <h1>
         <img :src="logo" width="36" height="36" alt="">
-        制品工坊 <span>Saier</span>
+        云造 <span>制品工坊</span>
       </h1>
       <nav class="scene-tabs" aria-label="工作场景">
         <button :aria-pressed="scene === 'day'" @click="chooseDesk('light')">
@@ -334,7 +334,7 @@ onUnmounted(() => {
           href="https://www.yunle.fun/apps/yunmerch"
           target="_blank"
           rel="noopener noreferrer"
-          title="查看云造（YunMerch）macOS / iOS / Windows 原生客户端"
+          title="查看云造 macOS / iOS / Windows 原生客户端"
         >
           <span class="i-ph-devices" /><span>下载原生版</span>
         </a>
@@ -503,10 +503,10 @@ onUnmounted(() => {
         <h3>选择导出格式</h3>
         <p>导出菜单会检查原图有效分辨率、出血、安全边距与刀线。点击「印前检查」可查看完整参考线。点击检查项返回编辑，或确认风险后继续导出。透明轮廓由采样估算，请自行核对文字、人脸和工厂要求。</p>
         <p>印刷稿保留出血和完整矩形画面，成品图去除出血。校对图保留当前参考线和遮罩。SVG 只含参考线，样机图可在 3D 模式中导出。</p>
-        <h3>云造（YunMerch）原生客户端</h3>
+        <h3>云造原生客户端</h3>
         <p>
           需要保存多个本地工程（<code>.saiermerch</code>）、体验 120Hz 原生渲染与 Apple <code>CoreHaptics</code> 触感、稳定硬件编码导出 6 秒 MP4 视频或使用 AI 指令操作，可前往
-          <a href="https://www.yunle.fun/apps/yunmerch" target="_blank" rel="noopener noreferrer">云造（YunMerch）官网下载页</a>
+          <a href="https://www.yunle.fun/apps/yunmerch" target="_blank" rel="noopener noreferrer">云造官网下载页</a>
           了解 macOS / iOS / Windows 原生版本。
         </p>
         <h3>示例插画</h3>

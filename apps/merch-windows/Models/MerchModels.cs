@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Text.Json.Serialization;
 
 namespace SaierMerchWin.Models;
@@ -20,6 +21,7 @@ internal sealed class MerchStandeeSlot
     public double HeightMm { get; set; }
 }
 
+[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties)]
 internal sealed class MerchTemplateSpec
 {
     [JsonPropertyName("schema")]
@@ -83,6 +85,7 @@ internal sealed class MerchTemplateSpec
     public double MaskOpacity { get; set; } = 0.42;
 }
 
+[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties)]
 internal sealed class MerchTemplatePreset
 {
     [JsonPropertyName("spec")]

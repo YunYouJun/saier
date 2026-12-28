@@ -169,6 +169,7 @@ pub struct MerchController {
     zoom: f32,
     artwork: Option<RawImage>,
     foil_mask: Option<RawImage>,
+    text_overlay: Option<RawImage>,
     text_overlay_size: [u32; 2],
     has_text_overlay: bool,
     cached_sample: Option<Vec<u8>>,
@@ -270,6 +271,7 @@ impl MerchController {
             zoom: 1.0,
             artwork: None,
             foil_mask: None,
+            text_overlay: None,
             text_overlay_size: [1, 1],
             has_text_overlay: false,
             cached_sample: None,
@@ -440,6 +442,9 @@ impl MerchController {
             if let Some(ref foil) = self.foil_mask {
                 r.set_foil_mask(foil.width, foil.height, foil.rgba.clone());
             }
+            if let Some(ref text) = self.text_overlay {
+                r.set_text_overlay(text.width, text.height, text.rgba.clone());
+            }
             self.renderer = Some(r);
             self.contour_dirty = true;
         }
@@ -470,6 +475,9 @@ impl MerchController {
         }
         if let Some(ref foil) = self.foil_mask {
             r.set_foil_mask(foil.width, foil.height, foil.rgba.clone());
+        }
+        if let Some(ref text) = self.text_overlay {
+            r.set_text_overlay(text.width, text.height, text.rgba.clone());
         }
         self.renderer = Some(r);
         self.contour_dirty = true;
@@ -517,6 +525,9 @@ impl MerchController {
         }
         if let Some(ref foil) = self.foil_mask {
             r.set_foil_mask(foil.width, foil.height, foil.rgba.clone());
+        }
+        if let Some(ref text) = self.text_overlay {
+            r.set_text_overlay(text.width, text.height, text.rgba.clone());
         }
         self.renderer = Some(r);
         self.contour_dirty = true;
@@ -663,9 +674,17 @@ impl MerchController {
         if width == 0 || height == 0 || rgba.len() != needed {
             return Err("Invalid text overlay RGBA buffer".to_owned());
         }
+        let owned = rgba.to_vec();
         if let Some(ref mut r) = self.renderer {
-            r.set_text_overlay(width, height, rgba.to_vec());
+            r.set_text_overlay(width, height, owned.clone());
         }
+        self.text_overlay = Some(RawImage {
+            width,
+            height,
+            rgba: owned,
+            name: "text-overlay".to_owned(),
+            has_transparency: true,
+        });
         self.text_overlay_size = [width, height];
         self.has_text_overlay = true;
         self.bump_revision();
@@ -673,6 +692,7 @@ impl MerchController {
     }
 
     pub fn clear_text_overlay(&mut self) {
+        self.text_overlay = None;
         self.has_text_overlay = false;
         self.text_overlay_size = [1, 1];
         if let Some(ref mut r) = self.renderer {

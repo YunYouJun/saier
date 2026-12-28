@@ -103,39 +103,42 @@ fn ffi_full_lifecycle_export_motion_and_project_round_trip() {
         assert!(png_bytes.windows(4).any(|w| w == b"pHYs"));
         merch_free_bytes(png_ptr, png_len);
 
-        // Offscreen motion frame render at t = 1.5s.
-        let mut frame_ptr: *mut u8 = ptr::null_mut();
-        let mut frame_len: usize = 0;
-        let mut events = SaierMerchFrameEvents::default();
-        assert!(merch_render_motion_frame_rgba(
-            handle,
-            1.5,
-            120,
-            160,
-            &mut frame_ptr,
-            &mut frame_len,
-            &mut events
-        ));
-        assert_eq!(frame_len, 120 * 160 * 4);
-        assert!(events.pose_amount > 0.0);
-        merch_free_bytes(frame_ptr, frame_len);
-
-        // Offscreen stage PNG exports (mockup3d and booth) + audio soundtrack synthesis.
-        for mode in ["mockup3d", "booth"] {
-            let mode_c = CString::new(mode).unwrap();
-            let mut sp: *mut u8 = ptr::null_mut();
-            let mut sl: usize = 0;
-            assert!(merch_export_stage_png(
+        // Offscreen motion frame render at t = 1.5s and stage PNG exports (requires GPU adapter).
+        let has_gpu = saier_merch_render::MerchGpuRenderer::new_headless().is_ok();
+        if has_gpu {
+            let mut frame_ptr: *mut u8 = ptr::null_mut();
+            let mut frame_len: usize = 0;
+            let mut events = SaierMerchFrameEvents::default();
+            assert!(merch_render_motion_frame_rgba(
                 handle,
-                mode_c.as_ptr(),
+                1.5,
+                120,
                 160,
-                200,
-                &mut sp,
-                &mut sl
+                &mut frame_ptr,
+                &mut frame_len,
+                &mut events
             ));
-            let sbytes = slice::from_raw_parts(sp, sl);
-            assert_eq!(&sbytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
-            merch_free_bytes(sp, sl);
+            assert_eq!(frame_len, 120 * 160 * 4);
+            assert!(events.pose_amount > 0.0);
+            merch_free_bytes(frame_ptr, frame_len);
+
+            // Offscreen stage PNG exports (mockup3d and booth).
+            for mode in ["mockup3d", "booth"] {
+                let mode_c = CString::new(mode).unwrap();
+                let mut sp: *mut u8 = ptr::null_mut();
+                let mut sl: usize = 0;
+                assert!(merch_export_stage_png(
+                    handle,
+                    mode_c.as_ptr(),
+                    160,
+                    200,
+                    &mut sp,
+                    &mut sl
+                ));
+                let sbytes = slice::from_raw_parts(sp, sl);
+                assert_eq!(&sbytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+                merch_free_bytes(sp, sl);
+            }
         }
 
         let mut pcm_ptr: *mut f32 = ptr::null_mut();

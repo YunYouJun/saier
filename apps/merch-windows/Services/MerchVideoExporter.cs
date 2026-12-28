@@ -37,12 +37,15 @@ internal static class MerchVideoExporter
         var frameDuration = TimeSpan.FromTicks(TimeSpan.TicksPerSecond / fps);
         var totalDuration = TimeSpan.FromTicks(frameDuration.Ticks * totalFrames);
 
+        using var exportSession = session.CreateHeadlessCloneForExport();
+        object exportLock = new();
+
         var videoProps = VideoEncodingProperties.CreateUncompressed(MediaEncodingSubtypes.Bgra8, width, height);
         videoProps.FrameRate.Numerator = (uint)fps;
         videoProps.FrameRate.Denominator = 1;
         var videoDescriptor = new VideoStreamDescriptor(videoProps);
 
-        float[] audioPcm = includeAudio ? session.SynthesizeSoundtrackPcm() : [];
+        float[] audioPcm = includeAudio ? exportSession.SynthesizeSoundtrackPcm() : [];
         int targetAudioSamples = Math.Min(audioPcm.Length, (int)Math.Round(durationSeconds * AudioSampleRate));
         bool hasAudio = targetAudioSamples > 0;
 
@@ -99,21 +102,35 @@ internal static class MerchVideoExporter
                 return;
             }
             double t = frameIndex / (double)fps;
-            byte[]? rgba = session.RenderMotionFrameRgba(t, width, height);
+            byte[]? rgba;
+            lock (exportLock)
+            {
+                rgba = exportSession.RenderMotionFrameRgba(t, width, height);
+            }
             if (rgba is null || rgba.Length != width * height * 4)
             {
                 args.Request.Sample = null;
                 return;
             }
 
-            // Swizzle straight RGBA8 -> BGRA8 for Media Foundation uncompressed input.
-            for (int i = 0; i < rgba.Length; i += 4)
+            // Swizzle straight RGBA8 -> BGRA8 and flip vertically for Media Foundation bottom-up DIB uncompressed input.
+            int stride = (int)width * 4;
+            var bgra = new byte[rgba.Length];
+            for (int y = 0; y < (int)height; y++)
             {
-                (rgba[i], rgba[i + 2]) = (rgba[i + 2], rgba[i]);
+                int srcRow = ((int)height - 1 - y) * stride;
+                int dstRow = y * stride;
+                for (int x = 0; x < stride; x += 4)
+                {
+                    bgra[dstRow + x] = rgba[srcRow + x + 2];
+                    bgra[dstRow + x + 1] = rgba[srcRow + x + 1];
+                    bgra[dstRow + x + 2] = rgba[srcRow + x];
+                    bgra[dstRow + x + 3] = rgba[srcRow + x + 3];
+                }
             }
 
             var vSample = MediaStreamSample.CreateFromBuffer(
-                rgba.AsBuffer(),
+                bgra.AsBuffer(),
                 TimeSpan.FromTicks(frameDuration.Ticks * frameIndex));
             vSample.Duration = frameDuration;
             vSample.KeyFrame = true;

@@ -8,28 +8,138 @@
             <ResourceDictionary.MergedDictionaries>
                 <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
             </ResourceDictionary.MergedDictionaries>
+
+            <!-- Physical craft swatch gradients (non-theme material representations) -->
+            <LinearGradientBrush x:Key="SwatchGlossBrush" StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#FFFFFFFF" Offset="0.0" />
+                <GradientStop Color="#FFDCEBFF" Offset="0.45" />
+                <GradientStop Color="#FF78B9FF" Offset="1.0" />
+            </LinearGradientBrush>
+            <LinearGradientBrush x:Key="SwatchMatteBrush" StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#FFF1F3F6" Offset="0.0" />
+                <GradientStop Color="#FFDADFE8" Offset="0.55" />
+                <GradientStop Color="#FFBCC5D3" Offset="1.0" />
+            </LinearGradientBrush>
+            <LinearGradientBrush x:Key="SwatchHoloBrush" StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#FFFF7AD9" Offset="0.0" />
+                <GradientStop Color="#FFFFE066" Offset="0.33" />
+                <GradientStop Color="#FF5CE1E6" Offset="0.67" />
+                <GradientStop Color="#FF8B7BFF" Offset="1.0" />
+            </LinearGradientBrush>
+            <LinearGradientBrush x:Key="SwatchFoilNoneBrush" StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#33808898" Offset="0.0" />
+                <GradientStop Color="#1A808898" Offset="1.0" />
+            </LinearGradientBrush>
+            <LinearGradientBrush x:Key="SwatchFoilGoldBrush" StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#FFFFF1B0" Offset="0.0" />
+                <GradientStop Color="#FFE5A924" Offset="0.52" />
+                <GradientStop Color="#FFB87B0E" Offset="1.0" />
+            </LinearGradientBrush>
+            <LinearGradientBrush x:Key="SwatchFoilSilverBrush" StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#FFFFFFFF" Offset="0.0" />
+                <GradientStop Color="#FFCBD5E1" Offset="0.52" />
+                <GradientStop Color="#FF7C8798" Offset="1.0" />
+            </LinearGradientBrush>
+            <LinearGradientBrush x:Key="SwatchFoilRoseBrush" StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#FFFFDCE6" Offset="0.0" />
+                <GradientStop Color="#FFE59A92" Offset="0.52" />
+                <GradientStop Color="#FFB8665E" Offset="1.0" />
+            </LinearGradientBrush>
+            <LinearGradientBrush x:Key="SwatchSakuraBrush" StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#FFFFD6E5" Offset="0.0" />
+                <GradientStop Color="#FFF59BB8" Offset="1.0" />
+            </LinearGradientBrush>
+            <LinearGradientBrush x:Key="SwatchSkyBrush" StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#FFD8F0FF" Offset="0.0" />
+                <GradientStop Color="#FF64B5F6" Offset="1.0" />
+            </LinearGradientBrush>
+            <LinearGradientBrush x:Key="SwatchOatBrush" StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#FFFAF0E1" Offset="0.0" />
+                <GradientStop Color="#FFD6B792" Offset="1.0" />
+            </LinearGradientBrush>
+
+            <!-- AI sparkle gradient icon accent -->
+            <LinearGradientBrush x:Key="MerchAiGradientBrush" StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#FF38BDF8" Offset="0.0" />
+                <GradientStop Color="#FF818CF8" Offset="0.52" />
+                <GradientStop Color="#FFF472B6" Offset="1.0" />
+            </LinearGradientBrush>
+
+            <!-- Print guide legend colors (matching DX12 canvas guides) -->
+            <SolidColorBrush x:Key="GuideBleedColor" Color="#FFEF4444" />
+            <SolidColorBrush x:Key="GuideTrimColor" Color="#FF06B6D4" />
+            <SolidColorBrush x:Key="GuideSafeColor" Color="#FF22C55E" />
+            <SolidColorBrush x:Key="GuideFoldColor" Color="#FFF59E0B" />
+            <SolidColorBrush x:Key="GuidePunchColor" Color="#FFA855F7" />
+            <SolidColorBrush x:Key="GuideSlotColor" Color="#FF3B82F6" />
+
+            <!-- Authentic WinUI 3 Fluent 2 subtle toolbar & card styles -->
+            <Style x:Key="FluentSubtleButtonStyle" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
+                <Setter Property="Background" Value="{ThemeResource SubtleFillColorTransparentBrush}" />
+                <Setter Property="BorderBrush" Value="Transparent" />
+                <Setter Property="BorderThickness" Value="0" />
+                <Setter Property="CornerRadius" Value="{ThemeResource ControlCornerRadius}" />
+                <Setter Property="Padding" Value="8,5" />
+                <Setter Property="MinHeight" Value="32" />
+            </Style>
+
+            <Style x:Key="FluentSubtleDropDownButtonStyle" TargetType="DropDownButton" BasedOn="{StaticResource DefaultButtonStyle}">
+                <Setter Property="Background" Value="{ThemeResource SubtleFillColorTransparentBrush}" />
+                <Setter Property="BorderBrush" Value="Transparent" />
+                <Setter Property="BorderThickness" Value="0" />
+                <Setter Property="CornerRadius" Value="{ThemeResource ControlCornerRadius}" />
+                <Setter Property="Padding" Value="8,5" />
+                <Setter Property="MinHeight" Value="32" />
+            </Style>
+
+            <Style x:Key="FluentCardStyle" TargetType="Border">
+                <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}" />
+                <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="CornerRadius" Value="{ThemeResource OverlayCornerRadius}" />
+                <Setter Property="Padding" Value="14,12" />
+            </Style>
+
+            <Style x:Key="FluentFloatingBarStyle" TargetType="Border">
+                <Setter Property="Background" Value="{ThemeResource SolidBackgroundFillColorSecondaryBrush}" />
+                <Setter Property="BorderBrush" Value="{ThemeResource SurfaceStrokeColorFlyoutBrush}" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="CornerRadius" Value="{ThemeResource OverlayCornerRadius}" />
+                <Setter Property="Padding" Value="6,4" />
+            </Style>
+
+            <Style x:Key="FluentSwatchTileStyle" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
+                <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}" />
+                <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="CornerRadius" Value="6" />
+                <Setter Property="Padding" Value="6,7" />
+                <Setter Property="HorizontalAlignment" Value="Stretch" />
+                <Setter Property="HorizontalContentAlignment" Value="Center" />
+            </Style>
+
             <ResourceDictionary.ThemeDictionaries>
                 <ResourceDictionary x:Key="Light">
-                    <SolidColorBrush x:Key="MerchChromeBg" Color="#F2F2F3F6" />
-                    <SolidColorBrush x:Key="MerchPanelBg" Color="#FFF7F8FA" />
-                    <SolidColorBrush x:Key="MerchCardBg" Color="#0F181A20" />
-                    <SolidColorBrush x:Key="MerchFloatingHudBg" Color="#E6FFFFFF" />
-                    <SolidColorBrush x:Key="MerchBorderBrush" Color="#1F181A20" />
-                    <SolidColorBrush x:Key="MerchStageBg" Color="#FFE8EBF0" />
-                    <SolidColorBrush x:Key="MerchAccentSubtleBg" Color="#1E0067C0" />
-                    <SolidColorBrush x:Key="MerchSuccessSubtleBg" Color="#1A107C10" />
-                    <SolidColorBrush x:Key="MerchWarningSubtleBg" Color="#1EC26D00" />
+                    <SolidColorBrush x:Key="MerchStageBg" Color="#FFF3F3F3" />
+                    <SolidColorBrush x:Key="MerchCatBadgeBrush" Color="#FFE85D88" />
+                    <SolidColorBrush x:Key="MerchCatAcrylicBrush" Color="#FF0EA5E9" />
+                    <SolidColorBrush x:Key="MerchCatPaperBrush" Color="#FFD97706" />
+                    <SolidColorBrush x:Key="MerchCatBookBrush" Color="#FF7C3AED" />
+                    <SolidColorBrush x:Key="MerchPreflightOkBg" Color="#FFDFF6DD" />
+                    <SolidColorBrush x:Key="MerchPreflightOkFg" Color="#FF0F7B0F" />
+                    <SolidColorBrush x:Key="MerchPreflightWarnBg" Color="#FFFFF4CE" />
+                    <SolidColorBrush x:Key="MerchPreflightWarnFg" Color="#FF9D5D00" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Dark">
-                    <SolidColorBrush x:Key="MerchChromeBg" Color="#F21E2026" />
-                    <SolidColorBrush x:Key="MerchPanelBg" Color="#FF17191E" />
-                    <SolidColorBrush x:Key="MerchCardBg" Color="#16FFFFFF" />
-                    <SolidColorBrush x:Key="MerchFloatingHudBg" Color="#DD24272F" />
-                    <SolidColorBrush x:Key="MerchBorderBrush" Color="#24FFFFFF" />
-                    <SolidColorBrush x:Key="MerchStageBg" Color="#FF111317" />
-                    <SolidColorBrush x:Key="MerchAccentSubtleBg" Color="#3360CDFF" />
-                    <SolidColorBrush x:Key="MerchSuccessSubtleBg" Color="#2654B054" />
-                    <SolidColorBrush x:Key="MerchWarningSubtleBg" Color="#2EF7B955" />
+                    <SolidColorBrush x:Key="MerchStageBg" Color="#FF1C1C1C" />
+                    <SolidColorBrush x:Key="MerchCatBadgeBrush" Color="#FFFF85AE" />
+                    <SolidColorBrush x:Key="MerchCatAcrylicBrush" Color="#FF56CCF2" />
+                    <SolidColorBrush x:Key="MerchCatPaperBrush" Color="#FFFBBF24" />
+                    <SolidColorBrush x:Key="MerchCatBookBrush" Color="#FFA78BFA" />
+                    <SolidColorBrush x:Key="MerchPreflightOkBg" Color="#FF393D1B" />
+                    <SolidColorBrush x:Key="MerchPreflightOkFg" Color="#FF6CCB5F" />
+                    <SolidColorBrush x:Key="MerchPreflightWarnBg" Color="#FF433519" />
+                    <SolidColorBrush x:Key="MerchPreflightWarnFg" Color="#FFFCE100" />
                 </ResourceDictionary>
             </ResourceDictionary.ThemeDictionaries>
         </ResourceDictionary>

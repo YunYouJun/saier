@@ -6,6 +6,7 @@
 pub mod mask;
 pub mod state;
 
+#[cfg(any(target_vendor = "apple", target_os = "windows"))]
 use std::ffi::c_void;
 use std::time::Duration;
 
@@ -221,6 +222,17 @@ fn acquire_adapter(
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface,
             force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+    {
+        return Ok(adapter);
+    }
+
+    if let Ok(adapter) =
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface,
+            force_fallback_adapter: true,
             apply_limit_buckets: false,
         }))
     {

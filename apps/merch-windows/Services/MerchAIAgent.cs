@@ -141,10 +141,10 @@ internal static class MerchAIAgent
         (["长色纸", "长条色纸"], "paper_shikishi_long"),
         (["色纸", "小色纸", "shikishi"], "paper_shikishi_small"),
         (["明信片", "postcard"], "paper_postcard"),
-        (["b5封面", "b5封", "b5展开"], "book_b5_cover_spread"),
-        (["b5黑白", "b5漫画", "600dpi"], "book_b5_manga_600"),
-        (["b5", "b5彩页"], "book_b5_color_page"),
-        (["a5封面", "a5封", "a5展开"], "book_a5_cover_spread"),
+        (["b5封面", "b5 封面", "b5封", "b5展开", "b5 展开"], "book_b5_cover_spread"),
+        (["b5黑白", "b5 漫画", "b5漫画", "600dpi"], "book_b5_manga_600"),
+        (["b5", "b5彩页", "b5 彩页"], "book_b5_color_page"),
+        (["a5封面", "a5 封面", "a5封", "a5展开", "a5 展开"], "book_a5_cover_spread"),
         (["a5", "同人本"], "book_a5_page"),
         (["a4", "画集", "artbook"], "book_a4_artbook"),
         (["16k", "16开"], "book_16k_page"),
@@ -167,7 +167,7 @@ internal static class MerchAIAgent
         if (lowered.Contains("一键") && (lowered.Contains("摊位") || lowered.Contains("海报") || lowered.Contains("宣传")))
         {
             actions.Add(new MerchAIAction("poster_scene", StringValue: "bag", Label: "帆布包"));
-            string palette = lowered.Contains("蓝") || lowered.Contains("sky") ? "sky"
+            string palette = lowered.Contains('蓝') || lowered.Contains("sky") ? "sky"
                 : lowered.Contains("燕麦") ? "oat" : "sakura";
             actions.Add(new MerchAIAction("poster_palette", StringValue: palette));
             actions.Add(new MerchAIAction("poster_shape", StringValue: "portrait"));
@@ -288,8 +288,8 @@ internal static class MerchAIAgent
 
             if (lc.Contains("痛包") || lc.Contains("帆布包") || lc.Contains("包包")) actions.Add(new MerchAIAction("poster_scene", StringValue: "bag", Label: "帆布包"));
             else if (lc.Contains("背卡") || lc.Contains("陈列") || lc.Contains("桌面")) actions.Add(new MerchAIAction("poster_scene", StringValue: "card", Label: "背卡陈列"));
-            if (lc.Contains("樱花") || lc.Contains("粉")) actions.Add(new MerchAIAction("poster_palette", StringValue: "sakura", Label: "樱花粉"));
-            else if (lc.Contains("星空") || lc.Contains("天蓝") || lc.Contains("蓝")) actions.Add(new MerchAIAction("poster_palette", StringValue: "sky", Label: "晴空蓝"));
+            if (lc.Contains("樱花") || lc.Contains('粉')) actions.Add(new MerchAIAction("poster_palette", StringValue: "sakura", Label: "樱花粉"));
+            else if (lc.Contains("星空") || lc.Contains("天蓝") || lc.Contains('蓝')) actions.Add(new MerchAIAction("poster_palette", StringValue: "sky", Label: "晴空蓝"));
             else if (lc.Contains("燕麦") || lc.Contains("奶茶")) actions.Add(new MerchAIAction("poster_palette", StringValue: "oat", Label: "燕麦杏"));
             if (lc.Contains("竖版") || lc.Contains("竖图")) actions.Add(new MerchAIAction("poster_shape", StringValue: "portrait", Label: "竖版"));
             else if (lc.Contains("方图") || lc.Contains("正方形")) actions.Add(new MerchAIAction("poster_shape", StringValue: "square", Label: "方图"));
@@ -736,9 +736,29 @@ internal static class MerchAIAgent
 
     private static MerchTemplatePreset? MatchTemplate(string clause, IReadOnlyList<MerchTemplatePreset> templates)
     {
+        // Guard against false-positive substring hits on bare numeric badge diameters (e.g. "58" inside "350" or "75%").
+        if (Regex.IsMatch(clause, @"(?<![\d.])75\s*(?:mm|毫米)?(?![\d.%])"))
+        {
+            var found75 = templates.FirstOrDefault(t => t.Spec.Id == "badge_75_circle");
+            if (found75 is not null) return found75;
+        }
+        if (Regex.IsMatch(clause, @"(?<![\d.])58\s*(?:mm|毫米)?(?![\d.%])"))
+        {
+            var found58 = templates.FirstOrDefault(t => t.Spec.Id == "badge_58_circle");
+            if (found58 is not null) return found58;
+        }
         foreach (var (keywords, id) in TemplateRules)
         {
-            if (keywords.Any(clause.Contains))
+            if (id is "badge_75_circle" or "badge_58_circle" && keywords.Length == 2 && keywords[1] is "75" or "58")
+            {
+                if (clause.Contains(keywords[0], StringComparison.Ordinal))
+                {
+                    var found = templates.FirstOrDefault(t => t.Spec.Id == id);
+                    if (found is not null) return found;
+                }
+                continue;
+            }
+            if (keywords.Any(kw => clause.Contains(kw, StringComparison.Ordinal)))
             {
                 var found = templates.FirstOrDefault(t => t.Spec.Id == id);
                 if (found is not null)
@@ -748,7 +768,7 @@ internal static class MerchAIAgent
             }
         }
         return templates.FirstOrDefault(t =>
-            clause.Contains(t.Spec.NameZh.ToLowerInvariant()) ||
-            clause.Contains(t.Spec.NameEn.ToLowerInvariant()));
+            clause.Contains(t.Spec.NameZh, StringComparison.OrdinalIgnoreCase) ||
+            clause.Contains(t.Spec.NameEn, StringComparison.OrdinalIgnoreCase));
     }
 }

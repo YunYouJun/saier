@@ -19,8 +19,11 @@
 # 开发启动（先构建 saier_merch_ffi.dll，再编译并运行 WinUI 3 客户端）
 pnpm merch:win:run
 
-# 发布打包（Release + Self-Contained + ZIP）
+# 发布便携包（Release + Self-Contained + ZIP）
 pnpm merch:win:bundle
+
+# 完整发布（Release + Self-Contained + ZIP + NSIS 安装包，含 .saiermerch 文件关联）
+pnpm merch:win:release
 ```
 
-> 说明：本仓库当前开发验证在 macOS 上完成，Windows 端的 `dotnet build` / DX12 `SwapChainPanel` 实机渲染 / Media Foundation H.264+AAC 导出需在 Windows 主机或 Windows CI 上完成最终联调验证。
+产物位于 `dist/YunMerch-windows-x86_64.zip` 与 `dist/YunMerch-windows-x86_64-setup.exe`，可通过 `python scripts/verify-windows-bundle.py --app merch dist/YunMerch-windows-x86_64.zip` 执行静态依赖与完整性校验。

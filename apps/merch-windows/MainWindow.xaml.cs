@@ -1,13 +1,16 @@
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Text;
+using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
+using Microsoft.UI.Xaml.Shapes;
 using SaierMerchWin.Models;
 using SaierMerchWin.Services;
+using System.Numerics;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Foundation;
 using Windows.Graphics;
@@ -15,6 +18,7 @@ using Windows.Storage;
 using Windows.Storage.Pickers;
 using Windows.System;
 using WinRT.Interop;
+using XamlPath = Microsoft.UI.Xaml.Shapes.Path;
 
 namespace SaierMerchWin;
 
@@ -22,7 +26,9 @@ public sealed partial class MainWindow : Window
 {
     private readonly MerchSession _session = new();
     private readonly DispatcherTimer _toastTimer = new() { Interval = TimeSpan.FromSeconds(3.5) };
-    private bool _syncingUi;
+    private readonly string? _initialFilePath;
+    private bool _syncingUi = true;
+    private bool _needsRedraw;
     private bool _isDragging;
     private Point _lastPointerPos;
     private long _lastTickTicks;
@@ -30,15 +36,32 @@ public sealed partial class MainWindow : Window
     private int _toastUndoSteps;
     private bool _isExportingVideo;
 
-    public MainWindow()
+    public MainWindow(string? initialFilePath = null)
     {
+        _initialFilePath = initialFilePath;
         InitializeComponent();
-        ExtendsContentIntoTitleBar = true;
+        AppWindow.TitleBar.ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);
-        AppWindow.Resize(new SizeInt32(1340, 840));
+        AppWindow.Resize(new SizeInt32(1380, 860));
+        TryApplyAppWindowIcon();
+        TryApplyMicaBackdrop();
+        LoadAppLogo();
+        SetupFloatingHudShadows();
+
+        // Also fix initial caption button contrast immediately at startup before first SyncUiFromState
+        AppTitleBar.SizeChanged += (_, _) => UpdateTitleBarRightInset();
+        UpdateTitleBarRightInset();
+        ApplyTitleBarTheme(false);
 
         _session.StateChanged += SyncUiFromState;
-        _session.NeedsRedraw += () => _ = _session.RenderFrame();
+        _session.NeedsRedraw += () =>
+        {
+            _needsRedraw = true;
+            if (_session.RenderFrame())
+            {
+                _needsRedraw = false;
+            }
+        };
         _toastTimer.Tick += (_, _) =>
         {
             _toastTimer.Stop();
@@ -50,15 +73,25 @@ public sealed partial class MainWindow : Window
         DxStagePanel.SizeChanged += OnStageSizeChanged;
         DxStagePanel.CompositionScaleChanged += OnStageScaleChanged;
         DxStagePanel.Unloaded += (_, _) => _session.DetachSurface();
+        Activated += (_, _) => _needsRedraw = true;
+        VisibilityChanged += (_, args) =>
+        {
+            if (args.Visible)
+            {
+                _needsRedraw = true;
+            }
+        };
         Closed += OnWindowClosed;
 
         CompositionTarget.Rendering += OnCompositionRendering;
 
         _syncingUi = true;
-        FinishBox.SelectedIndex = 0;
-        FoilBox.SelectedIndex = 0;
+        ModeSelectorBar.SelectedItem = ModeFlatItem;
+        CategorySelectorBar.SelectedItem = CatAllItem;
+        CraftHudSelector.SelectedItem = HudGlossItem;
+        BoothHudSelector.SelectedItem = HudSakuraItem;
+        CompareHudSelector.SelectedItem = HudTiltedItem;
         SceneBox.SelectedIndex = 0;
-        PaletteBox.SelectedIndex = 0;
         PosterShapeBox.SelectedIndex = 0;
         CompareRefBox.SelectedIndex = 0;
         CompareAngleBox.SelectedIndex = 1;
@@ -74,6 +107,11 @@ public sealed partial class MainWindow : Window
     private async Task InitializeDemoArtAsync()
     {
         await _session.LoadDemoSamplesAsync();
+        if (!string.IsNullOrWhiteSpace(_initialFilePath) && System.IO.File.Exists(_initialFilePath))
+        {
+            await OpenExternalFileAsync(_initialFilePath);
+            return;
+        }
         if (_session.IsDemoMode)
         {
             PosterTitleBox.Text = _session.State.Poster.Title;
@@ -83,11 +121,155 @@ public sealed partial class MainWindow : Window
         SyncUiFromState();
     }
 
+    public void BringToForeground()
+    {
+        if (AppWindow.Presenter is Microsoft.UI.Windowing.OverlappedPresenter presenter &&
+            presenter.State == Microsoft.UI.Windowing.OverlappedPresenterState.Minimized)
+        {
+            presenter.Restore();
+        }
+        Activate();
+    }
+
+    public async Task OpenExternalFileAsync(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || !System.IO.File.Exists(filePath))
+        {
+            return;
+        }
+
+        string ext = System.IO.Path.GetExtension(filePath);
+        if (string.Equals(ext, ".saiermerch", StringComparison.OrdinalIgnoreCase))
+        {
+            byte[] bytes = await System.IO.File.ReadAllBytesAsync(filePath);
+            if (_session.LoadProjectBytes(bytes))
+            {
+                PosterTitleBox.Text = _session.State.Poster.Title;
+                PosterAuthorBox.Text = _session.State.Poster.Author;
+                await UploadPosterTextOverlayAsync();
+                SyncUiFromState();
+                ShowToast($"已打开 {System.IO.Path.GetFileName(filePath)}");
+            }
+            return;
+        }
+
+        if (string.Equals(ext, ".png", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(ext, ".jpg", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(ext, ".jpeg", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(ext, ".webp", StringComparison.OrdinalIgnoreCase))
+        {
+            var file = await StorageFile.GetFileFromPathAsync(filePath);
+            if (await _session.ImportImageFileAsync(file))
+            {
+                ShowToast($"已导入 {file.Name}");
+            }
+        }
+    }
+
+    private void TryApplyAppWindowIcon()
+    {
+        try
+        {
+            string iconPath = System.IO.Path.Combine(AppContext.BaseDirectory, "AppIcon.ico");
+            if (System.IO.File.Exists(iconPath))
+            {
+                AppWindow.SetIcon(iconPath);
+            }
+        }
+        catch
+        {
+            // Ignore icon loading errors in dev environments.
+        }
+    }
+
     private void OnWindowClosed(object sender, WindowEventArgs args)
     {
         _toastTimer.Stop();
         CompositionTarget.Rendering -= OnCompositionRendering;
+        if (Application.Current is App app)
+        {
+            app.ShutdownSingleInstance();
+        }
         _session.Dispose();
+    }
+
+    private void TryApplyMicaBackdrop()
+    {
+        try
+        {
+            SystemBackdrop = new MicaBackdrop { Kind = MicaKind.BaseAlt };
+        }
+        catch
+        {
+            // Fallback gracefully on Windows 10 builds without Mica support.
+            if (Application.Current.Resources.TryGetValue("ApplicationPageBackgroundThemeBrush", out object? fallback) && fallback is Brush b)
+            {
+                RootGrid.Background = b;
+            }
+        }
+    }
+
+    private void LoadAppLogo()
+    {
+        try
+        {
+            string logoPath = System.IO.Path.Combine(AppContext.BaseDirectory, "AppLogo.png");
+            if (System.IO.File.Exists(logoPath))
+            {
+                AppLogoImage.Source = new BitmapImage(new Uri(logoPath));
+            }
+        }
+        catch
+        {
+            // Ignore missing logo in dev edge cases.
+        }
+    }
+
+    private void SetupFloatingHudShadows()
+    {
+        var shadow = new ThemeShadow();
+        shadow.Receivers.Add(StageHost);
+        foreach (var hud in new UIElement[] { ToastBanner, FlatHud, CraftHud, BoothHud, CompareHud, MotionBar })
+        {
+            hud.Shadow = shadow;
+            hud.Translation = new Vector3(0, 0, 24);
+        }
+    }
+
+    private void ApplyTitleBarTheme(bool dark)
+    {
+        var tb = AppWindow.TitleBar;
+        if (dark)
+        {
+            tb.ButtonBackgroundColor = Microsoft.UI.Colors.Transparent;
+            tb.ButtonInactiveBackgroundColor = Microsoft.UI.Colors.Transparent;
+            tb.ButtonForegroundColor = Microsoft.UI.ColorHelper.FromArgb(255, 232, 236, 244);
+            tb.ButtonInactiveForegroundColor = Microsoft.UI.ColorHelper.FromArgb(160, 232, 236, 244);
+            tb.ButtonHoverBackgroundColor = Microsoft.UI.ColorHelper.FromArgb(32, 255, 255, 255);
+            tb.ButtonHoverForegroundColor = Microsoft.UI.Colors.White;
+            tb.ButtonPressedBackgroundColor = Microsoft.UI.ColorHelper.FromArgb(52, 255, 255, 255);
+            tb.ButtonPressedForegroundColor = Microsoft.UI.Colors.White;
+        }
+        else
+        {
+            tb.ButtonBackgroundColor = Microsoft.UI.Colors.Transparent;
+            tb.ButtonInactiveBackgroundColor = Microsoft.UI.Colors.Transparent;
+            tb.ButtonForegroundColor = Microsoft.UI.ColorHelper.FromArgb(255, 28, 32, 40);
+            tb.ButtonInactiveForegroundColor = Microsoft.UI.ColorHelper.FromArgb(150, 28, 32, 40);
+            tb.ButtonHoverBackgroundColor = Microsoft.UI.ColorHelper.FromArgb(22, 0, 0, 0);
+            tb.ButtonHoverForegroundColor = Microsoft.UI.Colors.Black;
+            tb.ButtonPressedBackgroundColor = Microsoft.UI.ColorHelper.FromArgb(40, 0, 0, 0);
+            tb.ButtonPressedForegroundColor = Microsoft.UI.Colors.Black;
+        }
+    }
+
+    private void UpdateTitleBarRightInset()
+    {
+        double scale = Math.Max(1.0, DxStagePanel.CompositionScaleX);
+        double rightInsetLogical = AppWindow.TitleBar.RightInset > 0
+            ? Math.Ceiling(AppWindow.TitleBar.RightInset / scale) + 6
+            : 144;
+        TitleBarActionsPanel.Margin = new Thickness(0, 0, Math.Max(140, rightInsetLogical), 0);
     }
 
     private (uint PixelW, uint PixelH, float ScaleX, float ScaleY) ComputeStageMetrics()
@@ -99,27 +281,33 @@ public sealed partial class MainWindow : Window
         return (pw, ph, sx, sy);
     }
 
-    private void OnStageLoaded(object sender, RoutedEventArgs e)
+    private void EnsureStageAttached()
     {
         var (pw, ph, sx, sy) = ComputeStageMetrics();
-        if (pw > 1 && ph > 1)
+        if (pw <= 1 || ph <= 1)
         {
-            _session.AttachSwapChainPanel(DxStagePanel, pw, ph, sx, sy);
-            _ = UploadPosterTextOverlayAsync();
+            return;
+        }
+        if (!_session.IsAttached)
+        {
+            if (_session.AttachSwapChainPanel(DxStagePanel, pw, ph, sx, sy))
+            {
+                _needsRedraw = true;
+                _ = UploadPosterTextOverlayAsync();
+            }
+        }
+        else
+        {
+            _session.ResizeViewport(pw, ph, sx, sy);
+            _needsRedraw = true;
         }
     }
 
-    private void OnStageSizeChanged(object sender, SizeChangedEventArgs e)
-    {
-        var (pw, ph, sx, sy) = ComputeStageMetrics();
-        _session.ResizeViewport(pw, ph, sx, sy);
-    }
+    private void OnStageLoaded(object sender, RoutedEventArgs e) => EnsureStageAttached();
 
-    private void OnStageScaleChanged(SwapChainPanel sender, object args)
-    {
-        var (pw, ph, sx, sy) = ComputeStageMetrics();
-        _session.ResizeViewport(pw, ph, sx, sy);
-    }
+    private void OnStageSizeChanged(object sender, SizeChangedEventArgs e) => EnsureStageAttached();
+
+    private void OnStageScaleChanged(SwapChainPanel sender, object args) => EnsureStageAttached();
 
     private void OnCompositionRendering(object? sender, object e)
     {
@@ -132,6 +320,14 @@ public sealed partial class MainWindow : Window
         {
             _session.TickMotion(dt);
         }
+
+        if (_needsRedraw && _session.IsAttached)
+        {
+            if (_session.RenderFrame())
+            {
+                _needsRedraw = false;
+            }
+        }
     }
 
     private void SyncUiFromState()
@@ -140,25 +336,31 @@ public sealed partial class MainWindow : Window
         var st = _session.State;
 
         SpecSubtitleText.Text = $"{st.Spec.NameZh} · {(int)Math.Round(st.Spec.TrimWidthMm)}×{(int)Math.Round(st.Spec.TrimHeightMm)} mm · {(int)Math.Round(st.Spec.Dpi)} DPI";
-        ThemeBtn.Content = st.Theme == "dark" ? "雾白" : "夜间";
-        RootGrid.RequestedTheme = st.Theme == "dark" ? ElementTheme.Dark : ElementTheme.Light;
+        bool isDark = st.Theme == "dark";
+        ThemeLabel.Text = isDark ? "雾白" : "夜间";
+        ThemeIcon.Glyph = isDark ? "\uE706" : "\uE708";
+        RootGrid.RequestedTheme = isDark ? ElementTheme.Dark : ElementTheme.Light;
+        ApplyTitleBarTheme(isDark);
 
-        ModeFlatBtn.IsChecked = st.ViewMode == "flat";
-        ModeShowcaseBtn.IsChecked = st.ViewMode == "showcase";
-        ModeMockupBtn.IsChecked = st.ViewMode == "mockup3d";
-        ModeBoothBtn.IsChecked = st.ViewMode == "booth";
-        ModeCompareBtn.IsChecked = st.ViewMode == "compare";
-        ModeMotionBtn.IsChecked = st.ViewMode == "motion";
-
-        // Active mode inspector header & contextual panels
-        InspectorModeHeader.Text = st.ViewMode switch
+        ModeSelectorBar.SelectedItem = st.ViewMode switch
         {
-            "showcase" => "实物预览",
-            "mockup3d" => "3D 样机",
-            "booth" => "同人摊位",
-            "compare" => "尺寸对比",
-            "motion" => "互动试玩",
-            _ => "平面设计",
+            "showcase" => ModeShowcaseItem,
+            "mockup3d" => ModeMockupItem,
+            "booth" => ModeBoothItem,
+            "compare" => ModeCompareItem,
+            "motion" => ModeMotionItem,
+            _ => ModeFlatItem,
+        };
+
+        // Active mode inspector header & icon badge
+        (InspectorModeHeader.Text, InspectorModeIcon.Glyph) = st.ViewMode switch
+        {
+            "showcase" => ("实物预览", "\uEB9F"),
+            "mockup3d" => ("3D 样机", "\uF158"),
+            "booth" => ("同人摊位", "\uE719"),
+            "compare" => ("尺寸对比", "\uE8AB"),
+            "motion" => ("互动试玩", "\uE768"),
+            _ => ("平面设计", "\uE70F"),
         };
         FlatInspector.Visibility = st.ViewMode == "flat" ? Visibility.Visible : Visibility.Collapsed;
         CraftInspector.Visibility = st.ViewMode is "showcase" or "mockup3d" ? Visibility.Visible : Visibility.Collapsed;
@@ -186,9 +388,21 @@ public sealed partial class MainWindow : Window
         {
             PreflightSummaryLabel.Text = "点击查看完整检查报告";
         }
-        if (Application.Current.Resources.TryGetValue(issueCount == 0 ? "MerchSuccessSubtleBg" : "MerchWarningSubtleBg", out object bgObj) && bgObj is Brush bgBrush)
+        string pfBgKey = issueCount == 0 ? "MerchPreflightOkBg" : "MerchPreflightWarnBg";
+        string pfFgKey = issueCount == 0 ? "MerchPreflightOkFg" : "MerchPreflightWarnFg";
+        string themeDictKey = isDark ? "Dark" : "Light";
+        PreflightStatusIcon.Glyph = issueCount == 0 ? "\uE73E" : "\uE7BA";
+        if (Application.Current.Resources.ThemeDictionaries.TryGetValue(themeDictKey, out object? tdObj) &&
+            tdObj is ResourceDictionary td)
         {
-            PreflightCardBtn.Background = bgBrush;
+            if (td.TryGetValue(pfBgKey, out object? bgObj) && bgObj is Brush pfBgBrush)
+            {
+                PreflightCardBtn.Background = pfBgBrush;
+            }
+            if (td.TryGetValue(pfFgKey, out object? fgObj) && fgObj is Brush pfFgBrush)
+            {
+                PreflightStatusIcon.Foreground = pfFgBrush;
+            }
         }
 
         // Transform & Specs
@@ -229,19 +443,27 @@ public sealed partial class MainWindow : Window
         SoftProofCheck.IsChecked = st.SoftProof;
         CraftSoftProofCheck.IsChecked = st.SoftProof;
 
-        GuideBleedBtn.IsChecked = !st.HiddenGuides.Contains("bleed");
-        GuideTrimBtn.IsChecked = !st.HiddenGuides.Contains("trim");
-        GuideSafeBtn.IsChecked = !st.HiddenGuides.Contains("safe");
-        GuideFoldBtn.IsChecked = !st.HiddenGuides.Contains("fold");
-        GuidePunchBtn.IsChecked = !st.HiddenGuides.Contains("punch");
-        GuideSlotBtn.IsChecked = !st.HiddenGuides.Contains("slot");
+        GuideBleedCheck.IsChecked = !st.HiddenGuides.Contains("bleed");
+        GuideTrimCheck.IsChecked = !st.HiddenGuides.Contains("trim");
+        GuideSafeCheck.IsChecked = !st.HiddenGuides.Contains("safe");
+        GuideFoldCheck.IsChecked = !st.HiddenGuides.Contains("fold");
+        GuidePunchCheck.IsChecked = !st.HiddenGuides.Contains("punch");
+        GuideSlotCheck.IsChecked = !st.HiddenGuides.Contains("slot");
 
-        // Craft & Styling
-        SelectByTag(FinishBox, st.Styling.Finish);
-        SelectByTag(FoilBox, st.Styling.Foil);
-        HudGlossBtn.IsChecked = st.Styling.Finish == "gloss";
-        HudMatteBtn.IsChecked = st.Styling.Finish == "matte";
-        HudHoloBtn.IsChecked = st.Styling.Finish == "holo";
+        // Craft & Styling (native 2px accent-ring swatch tiles + SelectorBar HUD)
+        SetSwatchSelected(FinishGlossBtn, st.Styling.Finish == "gloss");
+        SetSwatchSelected(FinishMatteBtn, st.Styling.Finish == "matte");
+        SetSwatchSelected(FinishHoloBtn, st.Styling.Finish == "holo");
+        SetSwatchSelected(FoilNoneBtn, st.Styling.Foil == "none");
+        SetSwatchSelected(FoilGoldBtn, st.Styling.Foil == "gold");
+        SetSwatchSelected(FoilSilverBtn, st.Styling.Foil == "silver");
+        SetSwatchSelected(FoilRoseBtn, st.Styling.Foil == "rose");
+        CraftHudSelector.SelectedItem = st.Styling.Finish switch
+        {
+            "matte" => HudMatteItem,
+            "holo" => HudHoloItem,
+            _ => HudGlossItem,
+        };
         HudResetCamBtn.Visibility = st.ViewMode == "mockup3d" ? Visibility.Visible : Visibility.Collapsed;
         YawLabel.Text = $"{(int)Math.Round(st.Styling.Yaw)}°";
         YawSlider.Value = Math.Clamp(st.Styling.Yaw, -45, 45);
@@ -251,22 +473,30 @@ public sealed partial class MainWindow : Window
         RingCheck.IsChecked = st.Styling.Ring;
         ClearFoilBtn.Visibility = st.HasFoilMask ? Visibility.Visible : Visibility.Collapsed;
 
-        // Poster
+        // Poster (native 2px accent-ring palette tiles + SelectorBar HUD)
         SelectByTag(SceneBox, st.Poster.Scene);
-        SelectByTag(PaletteBox, st.Poster.Palette);
         SelectByTag(PosterShapeBox, st.Poster.Shape);
-        HudSakuraBtn.IsChecked = st.Poster.Palette == "sakura";
-        HudSkyBtn.IsChecked = st.Poster.Palette == "sky";
-        HudOatBtn.IsChecked = st.Poster.Palette == "oat";
+        SetSwatchSelected(PaletteSakuraBtn, st.Poster.Palette == "sakura");
+        SetSwatchSelected(PaletteSkyBtn, st.Poster.Palette == "sky");
+        SetSwatchSelected(PaletteOatBtn, st.Poster.Palette == "oat");
+        BoothHudSelector.SelectedItem = st.Poster.Palette switch
+        {
+            "sky" => HudSkyItem,
+            "oat" => HudOatItem,
+            _ => HudSakuraItem,
+        };
         SwitchKeychainShortcutBtn.Visibility = st.Poster.Scene == "bag" && st.Spec.Id != "acrylic_keychain_6cm"
             ? Visibility.Visible : Visibility.Collapsed;
 
         // Compare & Thickness
         SelectByTag(CompareRefBox, st.CompareRef);
         SelectByTag(CompareAngleBox, st.CompareAngle);
-        HudAngleFrontBtn.IsChecked = st.CompareAngle == "front";
-        HudAngleTiltedBtn.IsChecked = st.CompareAngle == "tilted";
-        HudAngleSideBtn.IsChecked = st.CompareAngle == "side";
+        CompareHudSelector.SelectedItem = st.CompareAngle switch
+        {
+            "front" => HudFrontItem,
+            "side" => HudSideItem,
+            _ => HudTiltedItem,
+        };
         string tiltText = $"{(int)Math.Round(st.CompareTiltDeg)}°";
         CompareTiltLabel.Text = tiltText;
         CompareHudTiltLabel.Text = tiltText;
@@ -310,10 +540,10 @@ public sealed partial class MainWindow : Window
             {
                 return true;
             }
-            return t.Spec.NameZh.ToLowerInvariant().Contains(q)
-                || t.Spec.NameEn.ToLowerInvariant().Contains(q)
-                || t.Spec.Id.ToLowerInvariant().Contains(q)
-                || $"{(int)Math.Round(t.Spec.TrimWidthMm)}x{(int)Math.Round(t.Spec.TrimHeightMm)}".Contains(q);
+            return t.Spec.NameZh.Contains(q, StringComparison.OrdinalIgnoreCase)
+                || t.Spec.NameEn.Contains(q, StringComparison.OrdinalIgnoreCase)
+                || t.Spec.Id.Contains(q, StringComparison.OrdinalIgnoreCase)
+                || $"{(int)Math.Round(t.Spec.TrimWidthMm)}x{(int)Math.Round(t.Spec.TrimHeightMm)}".Contains(q, StringComparison.OrdinalIgnoreCase);
         }).ToList();
 
         _syncingUi = true;
@@ -482,7 +712,7 @@ public sealed partial class MainWindow : Window
     {
         if (!e.DataView.Contains(StandardDataFormats.StorageItems)) return;
         var items = await e.DataView.GetStorageItemsAsync();
-        if (items.FirstOrDefault() is StorageFile file)
+        if (items.Count > 0 && items[0] is StorageFile file)
         {
             if (file.FileType.Equals(".saiermerch", StringComparison.OrdinalIgnoreCase))
             {
@@ -498,9 +728,29 @@ public sealed partial class MainWindow : Window
 
     // MARK: - Toolbar, Sidebar & Mode Handlers
 
-    private void OnModeClick(object sender, RoutedEventArgs e)
+    private static void SetSwatchSelected(Button btn, bool selected)
     {
-        if (_syncingUi || sender is not ToggleButton btn || btn.Tag is not string mode) return;
+        if (selected)
+        {
+            btn.BorderThickness = new Thickness(2);
+            if (Application.Current.Resources.TryGetValue("AccentFillColorDefaultBrush", out object? ab) && ab is Brush accentBrush)
+            {
+                btn.BorderBrush = accentBrush;
+            }
+        }
+        else
+        {
+            btn.BorderThickness = new Thickness(1);
+            if (Application.Current.Resources.TryGetValue("CardStrokeColorDefaultBrush", out object? cb) && cb is Brush cardStroke)
+            {
+                btn.BorderBrush = cardStroke;
+            }
+        }
+    }
+
+    private void OnModeSelectorChanged(SelectorBar sender, SelectorBarSelectionChangedEventArgs args)
+    {
+        if (_syncingUi || sender.SelectedItem?.Tag is not string mode) return;
         _session.SetViewMode(mode);
         if (mode == "booth")
         {
@@ -511,35 +761,28 @@ public sealed partial class MainWindow : Window
     private void OnToggleThemeClick(object sender, RoutedEventArgs e) =>
         _session.SetTheme(_session.State.Theme == "dark" ? "light" : "dark");
 
-    private void OnToggleSidebarClick(object sender, RoutedEventArgs e) => SetSidebarVisible(SidebarToggleBtn.IsChecked == true);
+    private void OnToggleSidebarClick(object sender, RoutedEventArgs e) => ToggleSidebar();
     private void ToggleSidebar() => SetSidebarVisible(SidebarPane.Visibility != Visibility.Visible);
     private void SetSidebarVisible(bool show)
     {
-        SidebarToggleBtn.IsChecked = show;
         SidebarPane.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
-        SidebarColumn.Width = new GridLength(show ? 256 : 0);
+        SidebarColumn.Width = new GridLength(show ? 280 : 0);
     }
 
-    private void OnToggleInspectorClick(object sender, RoutedEventArgs e) => SetInspectorVisible(InspectorToggleBtn.IsChecked == true);
+    private void OnToggleInspectorClick(object sender, RoutedEventArgs e) => ToggleInspector();
     private void ToggleInspector() => SetInspectorVisible(InspectorPane.Visibility != Visibility.Visible);
     private void SetInspectorVisible(bool show)
     {
-        InspectorToggleBtn.IsChecked = show;
         InspectorPane.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
-        InspectorColumn.Width = new GridLength(show ? 304 : 0);
+        InspectorColumn.Width = new GridLength(show ? 316 : 0);
     }
 
-    private void OnTemplateSearchChanged(object sender, TextChangedEventArgs e) => RefreshTemplateList();
+    private void OnTemplateSearchChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args) => RefreshTemplateList();
 
-    private void OnCategoryFilterClick(object sender, RoutedEventArgs e)
+    private void OnCategorySelectorChanged(SelectorBar sender, SelectorBarSelectionChangedEventArgs args)
     {
-        if (sender is not ToggleButton btn || btn.Tag is not string cat) return;
+        if (_syncingUi || sender.SelectedItem?.Tag is not string cat) return;
         _categoryFilter = cat;
-        CatAllBtn.IsChecked = cat == "all";
-        CatBadgeBtn.IsChecked = cat == "badge";
-        CatAcrylicBtn.IsChecked = cat == "acrylic";
-        CatPaperBtn.IsChecked = cat == "paper";
-        CatBookBtn.IsChecked = cat == "book";
         RefreshTemplateList();
     }
 
@@ -611,10 +854,15 @@ public sealed partial class MainWindow : Window
         else if (ReferenceEquals(cb, GuidesVisibleCheck)) _session.UpdateSpecBool("visible", cb.IsChecked == true);
     }
 
-    private void OnGuideToggleClick(object sender, RoutedEventArgs e)
+    private void OnGuideCheckChanged(object sender, RoutedEventArgs e)
     {
-        if (_syncingUi || sender is not ToggleButton btn || btn.Tag is not string role) return;
-        _session.ToggleGuide(role);
+        if (_syncingUi || sender is not CheckBox cb || cb.Tag is not string role) return;
+        bool currentlyVisible = !_session.State.HiddenGuides.Contains(role);
+        bool wantVisible = cb.IsChecked == true;
+        if (currentlyVisible != wantVisible)
+        {
+            _session.ToggleGuide(role);
+        }
     }
 
     private void OnDieCutChanged(object sender, RoutedEventArgs e)
@@ -629,20 +877,27 @@ public sealed partial class MainWindow : Window
         _session.SetSoftProof(cb.IsChecked == true);
     }
 
-    private void OnStylingChanged(object sender, SelectionChangedEventArgs e)
+    private void OnQuickFinishClick(object sender, RoutedEventArgs e)
     {
-        if (_syncingUi) return;
+        if (_syncingUi || sender is not Button btn || btn.Tag is not string finish) return;
         var st = _session.State.Styling;
-        st.Finish = SelectedTag(FinishBox) ?? st.Finish;
-        st.Foil = SelectedTag(FoilBox) ?? st.Foil;
+        st.Finish = finish;
         _session.SetStyling(st);
     }
 
-    private void OnQuickFinishClick(object sender, RoutedEventArgs e)
+    private void OnCraftHudSelectorChanged(SelectorBar sender, SelectorBarSelectionChangedEventArgs args)
     {
-        if (_syncingUi || sender is not ToggleButton btn || btn.Tag is not string finish) return;
+        if (_syncingUi || sender.SelectedItem?.Tag is not string finish) return;
         var st = _session.State.Styling;
         st.Finish = finish;
+        _session.SetStyling(st);
+    }
+
+    private void OnQuickFoilClick(object sender, RoutedEventArgs e)
+    {
+        if (_syncingUi || sender is not Button btn || btn.Tag is not string foil) return;
+        var st = _session.State.Styling;
+        st.Foil = foil;
         _session.SetStyling(st);
     }
 
@@ -672,14 +927,21 @@ public sealed partial class MainWindow : Window
         if (_syncingUi) return;
         var p = _session.State.Poster;
         p.Scene = SelectedTag(SceneBox) ?? p.Scene;
-        p.Palette = SelectedTag(PaletteBox) ?? p.Palette;
         p.Shape = SelectedTag(PosterShapeBox) ?? p.Shape;
         _session.SetPoster(p);
     }
 
     private void OnQuickPaletteClick(object sender, RoutedEventArgs e)
     {
-        if (_syncingUi || sender is not ToggleButton btn || btn.Tag is not string palette) return;
+        if (_syncingUi || sender is not Button btn || btn.Tag is not string palette) return;
+        var p = _session.State.Poster;
+        p.Palette = palette;
+        _session.SetPoster(p);
+    }
+
+    private void OnBoothHudSelectorChanged(SelectorBar sender, SelectorBarSelectionChangedEventArgs args)
+    {
+        if (_syncingUi || sender.SelectedItem?.Tag is not string palette) return;
         var p = _session.State.Poster;
         p.Palette = palette;
         _session.SetPoster(p);
@@ -710,12 +972,13 @@ public sealed partial class MainWindow : Window
 
         PosterTitleCapture.Text = title;
         PosterAuthorCapture.Text = author;
+        // Capture poster text while mounted on-screen briefly; render on transparent host and immediately clear opacity to 0.
         PosterTextCaptureHost.Opacity = 1.0;
         PosterTextCaptureHost.UpdateLayout();
 
         var rtb = new RenderTargetBitmap();
         await rtb.RenderAsync(PosterTextCaptureHost, 960, 240);
-        PosterTextCaptureHost.Opacity = 0.01;
+        PosterTextCaptureHost.Opacity = 0.0;
 
         var pixels = await rtb.GetPixelsAsync();
         byte[] bgra = pixels.ToArray();
@@ -747,9 +1010,9 @@ public sealed partial class MainWindow : Window
             SelectedTag(CompareAngleBox) ?? _session.State.CompareAngle);
     }
 
-    private void OnQuickCompareAngleClick(object sender, RoutedEventArgs e)
+    private void OnCompareHudSelectorChanged(SelectorBar sender, SelectorBarSelectionChangedEventArgs args)
     {
-        if (_syncingUi || sender is not ToggleButton btn || btn.Tag is not string angle) return;
+        if (_syncingUi || sender.SelectedItem?.Tag is not string angle) return;
         _session.SetCompare(_session.State.CompareRef, angle);
     }
 
@@ -816,12 +1079,13 @@ public sealed partial class MainWindow : Window
         var receiptPanel = new StackPanel { Spacing = 6 };
         var statusText = new TextBlock { FontSize = 12, Opacity = 0.72, Text = "支持离线组合解析，无需联网即可直接操作全部模板与工艺。" };
 
-        var quickWrap = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        var chipWrap = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
         var quickScroll = new ScrollViewer
         {
             HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
             VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            Content = quickWrap,
+            Padding = new Thickness(0, 0, 0, 10),
+            Content = chipWrap,
         };
 
         var apiKeyBox = new PasswordBox { PlaceholderText = "API Key (sk-...)", Password = config.ApiKey };
@@ -850,13 +1114,34 @@ public sealed partial class MainWindow : Window
         contentStack.Children.Add(receiptPanel);
         contentStack.Children.Add(cloudExpander);
 
+        var titleStack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var sparkle = new PathFigure { StartPoint = new Point(9, 0.75), IsClosed = true, IsFilled = true };
+        sparkle.Segments.Add(new LineSegment { Point = new Point(11.1, 6.9) });
+        sparkle.Segments.Add(new LineSegment { Point = new Point(17.25, 9) });
+        sparkle.Segments.Add(new LineSegment { Point = new Point(11.1, 11.1) });
+        sparkle.Segments.Add(new LineSegment { Point = new Point(9, 17.25) });
+        sparkle.Segments.Add(new LineSegment { Point = new Point(6.9, 11.1) });
+        sparkle.Segments.Add(new LineSegment { Point = new Point(0.75, 9) });
+        sparkle.Segments.Add(new LineSegment { Point = new Point(6.9, 6.9) });
+        var sparkleGeom = new PathGeometry();
+        sparkleGeom.Figures.Add(sparkle);
+        titleStack.Children.Add(new XamlPath
+        {
+            Width = 18,
+            Height = 18,
+            Fill = Application.Current.Resources["MerchAiGradientBrush"] as Brush,
+            Data = sparkleGeom,
+        });
+        titleStack.Children.Add(new TextBlock { Text = "AI 操作助手", FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
+
         var dialog = new ContentDialog
         {
-            Title = "✦ AI 操作助手",
+            Title = titleStack,
             Content = contentStack,
             PrimaryButtonText = "执行",
             CloseButtonText = "关闭",
             DefaultButton = ContentDialogButton.Primary,
+            RequestedTheme = RootGrid.RequestedTheme,
             XamlRoot = RootGrid.XamlRoot,
         };
 
@@ -894,7 +1179,7 @@ public sealed partial class MainWindow : Window
                 promptBox.Text = p;
                 ExecutePrompt(p);
             };
-            quickWrap.Children.Add(chip);
+            chipWrap.Children.Add(chip);
         }
 
         dialog.PrimaryButtonClick += async (_, args) =>
@@ -1016,8 +1301,10 @@ public sealed partial class MainWindow : Window
     private void OnExportPrintPngClick(object sender, RoutedEventArgs e) => _ = ExportPngAsync("print");
     private void OnExportTrimPngClick(object sender, RoutedEventArgs e) => _ = ExportPngAsync("trim");
     private void OnExportProofPngClick(object sender, RoutedEventArgs e) => _ = ExportPngAsync("proof");
+    private void OnExportShowcasePngClick(object sender, RoutedEventArgs e) => _ = ExportStagePngAsync("showcase", 1440, 1440, "showcase");
     private void OnExportMockupPngClick(object sender, RoutedEventArgs e) => _ = ExportStagePngAsync("mockup3d", 1440, 1440, "mockup");
     private void OnExportPosterPngClick(object sender, RoutedEventArgs e) => _ = ExportPosterPngAsync();
+    private void OnExportComparePngClick(object sender, RoutedEventArgs e) => _ = ExportStagePngAsync("compare", 1440, 1080, "compare");
     private void OnExportSvgClick(object sender, RoutedEventArgs e) => _ = ExportSvgAsync();
     private void OnExportMp4Click(object sender, RoutedEventArgs e) => _ = ExportMp4Async();
 
@@ -1033,6 +1320,7 @@ public sealed partial class MainWindow : Window
                 PrimaryButtonText = "仍要导出印刷稿",
                 SecondaryButtonText = "查看报告",
                 CloseButtonText = "取消",
+                RequestedTheme = RootGrid.RequestedTheme,
                 XamlRoot = RootGrid.XamlRoot,
             };
             var res = await gate.ShowAsync();
@@ -1136,6 +1424,7 @@ public sealed partial class MainWindow : Window
             Title = "印前检查报告",
             Content = body,
             CloseButtonText = "关闭",
+            RequestedTheme = RootGrid.RequestedTheme,
             XamlRoot = RootGrid.XamlRoot,
         };
         await dialog.ShowAsync();

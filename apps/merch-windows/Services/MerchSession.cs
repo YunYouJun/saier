@@ -14,7 +14,7 @@ namespace SaierMerchWin.Services;
 /// Stateful zero-reflection bridge owning a single <c>SaierMerchHandle*</c> for WinUI 3.
 /// Achieves 100% parity with <c>MerchEngineBridge.swift</c> on Apple platforms.
 /// </summary>
-internal sealed class MerchSession : IDisposable
+internal sealed partial class MerchSession : IDisposable
 {
     private readonly struct DecodedSample
     {
@@ -32,6 +32,7 @@ internal sealed class MerchSession : IDisposable
     }
 
     private nint _handle;
+    private readonly object _handleLock = new();
     private SwapChainPanelDpiProxy? _dpiProxy;
     private bool _attached;
     private readonly Dictionary<SampleKind, DecodedSample> _demoSamples = [];
@@ -39,6 +40,7 @@ internal sealed class MerchSession : IDisposable
     public IReadOnlyList<MerchTemplatePreset> Templates { get; }
     public MerchStateSnapshot State { get; private set; }
     public bool IsDemoMode { get; private set; }
+    public bool IsAttached => _attached && _handle != 0;
     public bool FeedbackEnabled { get; set; }
     public string LastError { get; private set; } = "";
 
@@ -215,48 +217,81 @@ internal sealed class MerchSession : IDisposable
 
     public bool AttachSwapChainPanel(SwapChainPanel panel, uint pixelW, uint pixelH, float scaleX, float scaleY)
     {
-        if (_handle == 0)
+        lock (_handleLock)
         {
-            return false;
+            if (_handle == 0)
+            {
+                return false;
+            }
+            DetachSurface();
+            _attached = MerchFfi.AttachSwapChainPanel(_handle, panel, pixelW, pixelH, scaleX, scaleY, out _dpiProxy);
+            if (_attached)
+            {
+                _ = RenderFrame();
+            }
+            return _attached;
         }
-        DetachSurface();
-        _attached = MerchFfi.AttachSwapChainPanel(_handle, panel, pixelW, pixelH, scaleX, scaleY, out _dpiProxy);
-        if (_attached)
-        {
-            _ = RenderFrame();
-        }
-        return _attached;
     }
 
     public void ResizeViewport(uint pixelW, uint pixelH, float scaleX, float scaleY)
     {
-        if (_handle == 0 || !_attached)
+        lock (_handleLock)
         {
-            return;
+            if (_handle == 0 || !_attached)
+            {
+                return;
+            }
+            _dpiProxy?.UpdateScale(scaleX, scaleY);
+            MerchFfi.merch_resize_viewport(_handle, pixelW, pixelH);
+            _ = RenderFrame();
         }
-        _dpiProxy?.UpdateScale(scaleX, scaleY);
-        MerchFfi.merch_resize_viewport(_handle, pixelW, pixelH);
-        _ = RenderFrame();
     }
 
     public void DetachSurface()
     {
-        if (_handle != 0 && _attached)
+        lock (_handleLock)
         {
-            _attached = false;
-            _dpiProxy?.ReleaseSwapChain();
-            _dpiProxy = null;
-            MerchFfi.merch_detach_surface(_handle);
+            if (_handle != 0 && _attached)
+            {
+                _attached = false;
+                _dpiProxy?.ReleaseSwapChain();
+                _dpiProxy = null;
+                MerchFfi.merch_detach_surface(_handle);
+            }
         }
     }
 
     public bool RenderFrame()
     {
-        if (_handle == 0 || !_attached)
+        lock (_handleLock)
         {
-            return false;
+            if (_handle == 0 || !_attached)
+            {
+                return false;
+            }
+            return MerchFfi.merch_render_frame(_handle);
         }
-        return MerchFfi.merch_render_frame(_handle);
+    }
+
+    public ulong PresentedFrames
+    {
+        get
+        {
+            lock (_handleLock)
+            {
+                return _handle == 0 ? 0 : MerchFfi.merch_get_presented_frames(_handle);
+            }
+        }
+    }
+
+    public void TickMotion(double dtSecs)
+    {
+        lock (_handleLock)
+        {
+            if (_handle == 0) return;
+            _ = MerchFfi.merch_motion_tick(_handle, dtSecs);
+        }
+        NeedsRedraw?.Invoke();
     }
 
     public bool DispatchRawCommandJson(string cmdJson)
@@ -536,13 +571,6 @@ internal sealed class MerchSession : IDisposable
         NeedsRedraw?.Invoke();
     }
 
-    public void TickMotion(double dtSecs)
-    {
-        if (_handle == 0) return;
-        _ = MerchFfi.merch_motion_tick(_handle, dtSecs);
-        NeedsRedraw?.Invoke();
-    }
-
     private unsafe bool SetArtworkRgbaInternal(byte[] rgba, uint width, uint height, string name, bool markUserImport)
     {
         if (_handle == 0 || rgba.Length != checked((int)(width * height * 4)))
@@ -607,28 +635,37 @@ internal sealed class MerchSession : IDisposable
         }
     }
 
-    public unsafe bool SetTextOverlayRgba(byte[] rgba, uint width, uint height)
+    public bool SetTextOverlayRgba(byte[] rgba, uint width, uint height)
     {
-        if (_handle == 0 || rgba.Length != checked((int)(width * height * 4)))
+        lock (_handleLock)
         {
-            return false;
+            if (_handle == 0 || rgba.Length != checked((int)(width * height * 4)))
+            {
+                return false;
+            }
+            bool ok;
+            unsafe
+            {
+                fixed (byte* ptr = rgba)
+                {
+                    ok = MerchFfi.merch_set_text_overlay_rgba(_handle, ptr, width, height);
+                }
+            }
+            if (ok)
+            {
+                NeedsRedraw?.Invoke();
+            }
+            return ok;
         }
-        bool ok;
-        fixed (byte* ptr = rgba)
-        {
-            ok = MerchFfi.merch_set_text_overlay_rgba(_handle, ptr, width, height);
-        }
-        if (ok)
-        {
-            NeedsRedraw?.Invoke();
-        }
-        return ok;
     }
 
     public void ClearTextOverlay()
     {
-        if (_handle == 0) return;
-        MerchFfi.merch_clear_text_overlay(_handle);
+        lock (_handleLock)
+        {
+            if (_handle == 0) return;
+            MerchFfi.merch_clear_text_overlay(_handle);
+        }
         NeedsRedraw?.Invoke();
     }
 
@@ -686,31 +723,37 @@ internal sealed class MerchSession : IDisposable
 
     public float[] SynthesizeSoundtrackPcm()
     {
-        if (_handle == 0) return [];
-        if (!MerchFfi.merch_synthesize_soundtrack_pcm(_handle, out nint ptr, out nuint len) || ptr == 0 || len == 0)
+        lock (_handleLock)
         {
-            return [];
-        }
-        try
-        {
-            var result = new float[(int)len];
-            Marshal.Copy(ptr, result, 0, result.Length);
-            return result;
-        }
-        finally
-        {
-            MerchFfi.merch_free_f32(ptr, len);
+            if (_handle == 0) return [];
+            if (!MerchFfi.merch_synthesize_soundtrack_pcm(_handle, out nint ptr, out nuint len) || ptr == 0 || len == 0)
+            {
+                return [];
+            }
+            try
+            {
+                var result = new float[(int)len];
+                Marshal.Copy(ptr, result, 0, result.Length);
+                return result;
+            }
+            finally
+            {
+                MerchFfi.merch_free_f32(ptr, len);
+            }
         }
     }
 
     public byte[]? RenderMotionFrameRgba(double timeSecs, uint width, uint height)
     {
-        if (_handle == 0) return null;
-        if (!MerchFfi.merch_render_motion_frame_rgba(_handle, timeSecs, width, height, out nint ptr, out nuint len, out _))
+        lock (_handleLock)
         {
-            return null;
+            if (_handle == 0) return null;
+            if (!MerchFfi.merch_render_motion_frame_rgba(_handle, timeSecs, width, height, out nint ptr, out nuint len, out _))
+            {
+                return null;
+            }
+            return MerchFfi.TakeOwnedBytes(ptr, len);
         }
-        return MerchFfi.TakeOwnedBytes(ptr, len);
     }
 
     public byte[]? SaveProjectBytes()
@@ -778,13 +821,43 @@ internal sealed class MerchSession : IDisposable
         _ = SetArtworkRgbaInternal(rgba, w, h, "saier-demo.png", markUserImport: false);
     }
 
+    public MerchSession CreateHeadlessCloneForExport()
+    {
+        lock (_handleLock)
+        {
+            byte[]? projectBytes = SaveProjectBytes();
+            string theme = State.Theme;
+            bool softProof = State.SoftProof;
+            var motion = new MerchMotionPrefs
+            {
+                Action = State.Motion.Action,
+                Cutout = State.Motion.Cutout,
+                VideoShape = State.Motion.VideoShape,
+            };
+            var clone = new MerchSession();
+            if (projectBytes is not null && projectBytes.Length > 0)
+            {
+                _ = clone.LoadProjectBytes(projectBytes);
+            }
+            clone.SetTheme(theme);
+            clone.SetSoftProof(softProof);
+            clone.SetMotion(motion);
+            return clone;
+        }
+    }
+    public int LoadedDemoSampleCount => _demoSamples.Count;
+    public IReadOnlyList<string> LoadedDemoSampleNames => [.. _demoSamples.Values.Select(s => s.Name)];
+
     public void Dispose()
     {
-        DetachSurface();
-        if (_handle != 0)
+        lock (_handleLock)
         {
-            MerchFfi.merch_engine_destroy(_handle);
-            _handle = 0;
+            DetachSurface();
+            if (_handle != 0)
+            {
+                MerchFfi.merch_engine_destroy(_handle);
+                _handle = 0;
+            }
         }
     }
 }

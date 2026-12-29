@@ -124,7 +124,7 @@ if ($needsExtract) {
             }
         }
         if (-not $downloaded) {
-            throw "Failed to download DXC $DxcVersion from $DxcUrl: $lastErr"
+            throw "Failed to download DXC $DxcVersion from ${DxcUrl}: $lastErr"
         }
         $actualHash = (Get-FileHash -LiteralPath $tmpZip -Algorithm SHA256).Hash.ToUpperInvariant()
         if ($actualHash -ne $DxcSha256) {

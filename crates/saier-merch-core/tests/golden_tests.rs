@@ -903,3 +903,64 @@ fn sticker_physical_margins_preserve_mm_on_large_and_wide_sheets() {
         pf.cut.issues
     );
 }
+
+#[test]
+fn undo_stack_coalesces_live_gestures_and_skips_noops() {
+    let spec = find_builtin_template("badge_58_circle").unwrap();
+    let initial = MerchDesignSnapshot {
+        spec: spec.clone(),
+        transform: PrintArtworkTransform::default(),
+        hidden_guides: Vec::new(),
+        die_cut_enabled: true,
+        bleed_fill: BleedFillMode::None,
+        artwork_id: Some("art".to_owned()),
+    };
+    let mut stack = MerchUndoStack::new(initial.clone(), DEFAULT_UNDO_LIMIT);
+
+    // Drag across several frames, then return to start: commit_from must not push a no-op step.
+    let mut moved = initial.clone();
+    moved.transform.offset_x = 0.25;
+    stack.replace_current(moved);
+    assert_eq!(stack.past_len(), 0);
+    stack.replace_current(initial.clone());
+    stack.commit_from(initial.clone());
+    assert_eq!(stack.past_len(), 0);
+    assert!(!stack.can_undo());
+
+    // Push a baseline commit so we have redo history to confirm commit_from clears future.
+    let mut step1 = initial.clone();
+    step1.transform.offset_x = 0.1;
+    stack.commit(step1.clone());
+    assert_eq!(stack.past_len(), 1);
+    stack.undo();
+    assert!(stack.can_redo());
+
+    // Live drag ending at a new position commits as exactly one undo step and clears redo.
+    let start = stack.current().clone();
+    let mut live = start.clone();
+    for i in 1..=5 {
+        live.transform.offset_x = 0.05 * f64::from(i);
+        stack.replace_current(live.clone());
+    }
+    assert_eq!(stack.past_len(), 0);
+    stack.commit_from(start);
+    assert_eq!(stack.past_len(), 1);
+    assert!(!stack.can_redo());
+    assert_eq!(stack.current().transform.offset_x, 0.25);
+
+    let restored = stack.undo().unwrap();
+    assert_eq!(restored.transform.offset_x, 0.0);
+    assert!(!stack.can_undo());
+    assert!(stack.can_redo());
+
+    // Floating-point drift (0.1 + 0.2 - 0.3 = 5.55e-17) must not clear redo or push an undo step.
+    let drift_start = stack.current().clone();
+    let mut drifted = drift_start.clone();
+    drifted.transform.offset_x = 0.0 + 0.1 + 0.2 - 0.3;
+    assert_ne!(drifted.transform.offset_x, 0.0);
+    stack.replace_current(drifted);
+    stack.commit_from(drift_start);
+    assert_eq!(stack.past_len(), 0);
+    assert!(stack.can_redo());
+    assert_eq!(stack.current().transform.offset_x, 0.0);
+}

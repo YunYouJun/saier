@@ -54,6 +54,7 @@ function createWorkshop() {
   const notice = ref('')
   const busy = ref(false)
   const exporting = ref(false)
+  const interacting = ref(false)
   const samples = shallowRef<{ avatar: Artwork, chibi: Artwork, portrait: Artwork }>()
   // A material estimate is shared by both physical views, separate from print history.
   const thicknesses = reactive<Record<string, number>>({})
@@ -72,6 +73,7 @@ function createWorkshop() {
 
   // Only immutable parameters and image references enter history, never canvas snapshots.
   function finish(): void {
+    interacting.value = false
     if (!start)
       return
     if (start !== design.value) {
@@ -82,6 +84,8 @@ function createWorkshop() {
   }
 
   function edit(patch: Partial<Design>, live = false): void {
+    if (live)
+      interacting.value = true
     start ??= design.value
     design.value = { ...design.value, ...patch }
     if (!live)
@@ -188,6 +192,7 @@ function createWorkshop() {
 
   function installArt(artwork: Artwork, options?: { fit?: 'cover' | 'contain', bleedFill?: BleedFillMode }): void {
     // Start a new history on import so old full-resolution images can be released.
+    interacting.value = false
     start = undefined
     past.value = []
     future.value = []
@@ -275,6 +280,7 @@ function createWorkshop() {
     notice,
     busy,
     exporting,
+    interacting,
     thumbnail,
     canUndo: computed(() => past.value.length > 0),
     canRedo: computed(() => future.value.length > 0),

@@ -25,7 +25,7 @@ function draw(): void {
     return
   const { width: w, height: h } = bounds.value
   const ratio = Math.min(window.devicePixelRatio || 1, 2560 / Math.max(w, h))
-  renderSheet(canvas.value, ws.design, 'preview', [w * ratio, h * ratio], ratio)
+  renderSheet(canvas.value, ws.design, 'preview', [w * ratio, h * ratio], ratio, ws.interacting)
 }
 
 function schedule(): void {
@@ -125,7 +125,7 @@ function nudge(e: KeyboardEvent): void {
   ws.transform({ offsetX: t.offsetX + vector[0] * step / ws.pixels[0], offsetY: t.offsetY + vector[1] * step / ws.pixels[1] })
 }
 
-watch([bounds, () => ws.design], schedule)
+watch([bounds, () => ws.design, () => ws.interacting], schedule)
 watch([() => ws.spec.id, () => ws.artwork], fitViewport)
 onMounted(() => {
   resize = new ResizeObserver(([entry]) => {
@@ -146,7 +146,7 @@ onUnmounted(() => {
     ref="viewport" class="viewport" tabindex="0" aria-label="图片位置，可拖动或使用方向键微调"
     :class="{ panning }"
     @pointerdown="down" @pointermove="move" @lostpointercapture="up"
-    @pointerup="up" @pointercancel="up" @keydown="nudge"
+    @pointerup="up" @pointercancel="up" @keydown="nudge" @dblclick="fitViewport"
     @wheel.prevent="zoom($event.deltaY > 0 ? -0.1 : 0.1)"
   >
     <canvas

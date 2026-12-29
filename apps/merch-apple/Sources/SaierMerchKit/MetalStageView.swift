@@ -203,14 +203,42 @@ public final class MerchMetalNSView: NSView {
     // MARK: - Pointer & Trackpad Gestures
 
     public override func mouseDown(with event: NSEvent) {
-        isDragging = true
-        notifiedInteractionThisDrag = false
         yawVelocity = 0
         pitchVelocity = 0
         if let bridge {
             bridge.cancelCameraTransition()
             if bridge.state.viewMode == .mockup3d && bridge.liveTurntablePlaying {
                 bridge.setTurntablePlaying(false)
+            }
+            if event.clickCount == 2 {
+                switch bridge.state.viewMode {
+                case .mockup3d:
+                    bridge.notifyStageInteraction()
+                    bridge.animateCameraTo(
+                        yawRad: -0.45,
+                        pitchRad: 0.18,
+                        zoom: 1.0,
+                        animated: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                    )
+                    isDragging = false
+                    lastDragPoint = nil
+                    return
+                case .showcase, .booth:
+                    bridge.notifyStageInteraction()
+                    bridge.setStylingYawLive(0.0)
+                    bridge.commitLiveStageInteraction()
+                    isDragging = false
+                    lastDragPoint = nil
+                    return
+                case .motion:
+                    bridge.notifyStageInteraction()
+                    bridge.resetMotion()
+                    isDragging = false
+                    lastDragPoint = nil
+                    return
+                case .flat, .compare:
+                    break
+                }
             }
             if bridge.state.viewMode == .motion {
                 bridge.setMotionDragging(true)
@@ -220,6 +248,8 @@ public final class MerchMetalNSView: NSView {
             motionDragAngle = bridge.liveMotionAngle
             motionDragSide = bridge.liveMotionSide
         }
+        isDragging = true
+        notifiedInteractionThisDrag = false
         let pt = convert(event.locationInWindow, from: nil)
         let w = max(1.0, Double(bounds.width))
         let h = max(1.0, Double(bounds.height))
@@ -363,23 +393,109 @@ public final class MerchMetalNSView: NSView {
 
     public override func scrollWheel(with event: NSEvent) {
         guard let bridge else { return }
-        bridge.notifyStageInteraction()
         let factor = exp(Double(event.scrollingDeltaY) * 0.01)
-        if bridge.state.viewMode == .flat {
+        let isDiscreteWheel = event.phase == [] && event.momentumPhase == []
+        let isPhaseEnd = event.phase == .ended || event.phase == .cancelled
+        let isMomentumEnd = event.momentumPhase == .ended || event.momentumPhase == .cancelled
+        let shouldCommit = isDiscreteWheel || isPhaseEnd || isMomentumEnd
+        switch bridge.state.viewMode {
+        case .flat:
+            bridge.notifyStageInteraction()
             bridge.zoomArtwork(factor: factor)
-            if event.phase == .ended || event.momentumPhase == .ended || event.phase == [] {
+            if shouldCommit {
                 bridge.commitGesture()
             }
-        } else {
+        case .mockup3d:
+            yawVelocity = 0
+            pitchVelocity = 0
+            bridge.cancelCameraTransition()
+            if bridge.liveTurntablePlaying {
+                bridge.setTurntablePlaying(false)
+            }
+            bridge.notifyStageInteraction()
             bridge.setCamera(
                 yawRad: bridge.liveCameraYaw,
                 pitchRad: bridge.liveCameraPitch,
                 zoom: bridge.liveZoom * Float(factor),
-                live: event.phase != .ended && event.phase != []
+                live: !shouldCommit
             )
-            if event.phase == .ended || event.phase == [] {
+            if shouldCommit {
                 bridge.commitLiveStageInteraction()
             }
+        case .showcase, .booth:
+            bridge.notifyStageInteraction()
+            bridge.setCamera(
+                yawRad: bridge.liveCameraYaw,
+                pitchRad: bridge.liveCameraPitch,
+                zoom: bridge.liveZoom * Float(factor),
+                live: !shouldCommit
+            )
+            if shouldCommit {
+                bridge.commitLiveStageInteraction()
+            }
+        case .compare, .motion:
+            return
+        }
+    }
+
+    public override func magnify(with event: NSEvent) {
+        guard let bridge else { return }
+        let factor = max(0.5, min(2.0, 1.0 + Double(event.magnification)))
+        let isEnded = event.phase == .ended || event.phase == .cancelled
+        switch bridge.state.viewMode {
+        case .flat:
+            if event.phase == .began {
+                bridge.notifyStageInteraction()
+            }
+            bridge.zoomArtwork(factor: factor)
+            if isEnded {
+                bridge.commitGesture()
+            }
+        case .mockup3d:
+            if event.phase == .began || bridge.hasActiveCameraTransition || bridge.liveTurntablePlaying {
+                yawVelocity = 0
+                pitchVelocity = 0
+                bridge.cancelCameraTransition()
+                if bridge.liveTurntablePlaying {
+                    bridge.setTurntablePlaying(false)
+                }
+                bridge.notifyStageInteraction()
+            }
+            bridge.setCamera(
+                yawRad: bridge.liveCameraYaw,
+                pitchRad: bridge.liveCameraPitch,
+                zoom: bridge.liveZoom * Float(factor),
+                live: !isEnded
+            )
+            if isEnded {
+                bridge.commitLiveStageInteraction()
+            }
+        case .showcase, .booth:
+            if event.phase == .began {
+                bridge.notifyStageInteraction()
+            }
+            bridge.setCamera(
+                yawRad: bridge.liveCameraYaw,
+                pitchRad: bridge.liveCameraPitch,
+                zoom: bridge.liveZoom * Float(factor),
+                live: !isEnded
+            )
+            if isEnded {
+                bridge.commitLiveStageInteraction()
+            }
+        case .compare, .motion:
+            return
+        }
+    }
+
+    public override func rotate(with event: NSEvent) {
+        guard let bridge, bridge.state.viewMode == .flat else { return }
+        if event.phase == .began {
+            bridge.notifyStageInteraction()
+        }
+        bridge.rotateArtwork(deltaDeg: -Double(event.rotation))
+        if event.phase == .ended || event.phase == .cancelled {
+            bridge.commitGesture()
         }
     }
 }

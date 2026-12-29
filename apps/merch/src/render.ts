@@ -1,5 +1,5 @@
 import type { DieCutContourResult, PrintDeliveryKind, PrintGuideRole, PrintSize } from '@saier/print'
-import type { Design } from './workshop'
+import type { Artwork, Design } from './workshop'
 import {
   applyBleedExtensionRgba,
   buildDieCutSvgPath,
@@ -41,24 +41,93 @@ function draw(ctx: CanvasRenderingContext2D, design: Design, size: PrintSize): v
     drawPrintArtwork(ctx, art.image, art.size, size, design.transform)
 }
 
+const SAMPLE_SIDE = 192
+const MAX_SVG_CACHE = 32
+let sampleCanvas: HTMLCanvasElement | undefined
+const sampleCache = new WeakMap<Design, ImageData>()
+const contourCache = new WeakMap<Design, DieCutContourResult | null | undefined>()
+const svgDataCache = new Map<string, ReturnType<typeof buildPrintTemplateSvgData>>()
+const checkerTileCache = new Map<number, HTMLCanvasElement>()
+const lastPreviewDieByArtwork = new WeakMap<Artwork, { specId: string, path: string | null }>()
+
+function getTemplateSvgData(spec: Design['spec'], size: [number, number]): ReturnType<typeof buildPrintTemplateSvgData> {
+  const key = JSON.stringify([
+    spec.id,
+    spec.category,
+    spec.shape,
+    spec.trim_width_mm,
+    spec.trim_height_mm,
+    spec.bleed_mm,
+    spec.safe_margin_mm,
+    spec.safe_margin_bottom_mm ?? null,
+    spec.corner_radius_mm,
+    spec.spine_width_mm ?? null,
+    spec.punch_hole_mm ?? null,
+    spec.standee_slot_mm ?? null,
+    spec.dpi,
+    size[0],
+    size[1],
+  ])
+  const cached = svgDataCache.get(key)
+  if (cached)
+    return cached
+  const built = buildPrintTemplateSvgData(spec, size)
+  if (svgDataCache.size >= MAX_SVG_CACHE) {
+    const oldestKey = svgDataCache.keys().next().value
+    if (oldestKey !== undefined)
+      svgDataCache.delete(oldestKey)
+  }
+  svgDataCache.set(key, built)
+  return built
+}
+
+function getCheckerTile(side: number): HTMLCanvasElement {
+  const cached = checkerTileCache.get(side)
+  if (cached)
+    return cached
+  const tile = document.createElement('canvas')
+  tile.width = tile.height = side * 2
+  const pattern = context(tile)
+  pattern.fillStyle = '#fff'
+  pattern.fillRect(0, 0, side * 2, side * 2)
+  pattern.fillStyle = '#e7eaf0'
+  pattern.fillRect(0, 0, side, side)
+  pattern.fillRect(side, side, side, side)
+  checkerTileCache.set(side, tile)
+  return tile
+}
+
 /** Sample just the placed artwork in normalized sheet coordinates, even for large exports. */
 export function sampleArtwork(design: Design): ImageData {
+  const cached = sampleCache.get(design)
+  if (cached)
+    return cached
   const size = printTemplatePixelSize(design.spec)
-  const scratch = document.createElement('canvas')
-  const side = 192
-  scratch.width = scratch.height = side
-  const ctx = context(scratch)
-  ctx.scale(side / size[0], side / size[1])
+  if (!sampleCanvas) {
+    sampleCanvas = document.createElement('canvas')
+    sampleCanvas.width = sampleCanvas.height = SAMPLE_SIDE
+  }
+  const ctx = context(sampleCanvas)
+  ctx.setTransform(1, 0, 0, 1, 0, 0)
+  ctx.clearRect(0, 0, SAMPLE_SIDE, SAMPLE_SIDE)
+  ctx.scale(SAMPLE_SIDE / size[0], SAMPLE_SIDE / size[1])
   draw(ctx, design, size)
-  return ctx.getImageData(0, 0, side, side)
+  const data = ctx.getImageData(0, 0, SAMPLE_SIDE, SAMPLE_SIDE)
+  sampleCache.set(design, data)
+  return data
 }
 
 /** Keep the exact same contour for preflight, preview and vector output. */
 export function sheetContour(design: Design, sample?: ImageData): DieCutContourResult | null | undefined {
   if (!specAllowsAlphaDieCut(design.spec) || !design.dieCut || !design.artwork)
     return undefined
+  if (!sample && contourCache.has(design))
+    return contourCache.get(design)
   const { data, width, height } = sample ?? sampleArtwork(design)
-  return extractDieCutContour(data, width, height, printTemplateDieCutOptions(design.spec, 'sheet'))
+  const result = extractDieCutContour(data, width, height, printTemplateDieCutOptions(design.spec, 'sheet'))
+  if (!sample)
+    contourCache.set(design, result)
+  return result
 }
 
 function contour(design: Design, size: [number, number]): string | null {
@@ -70,7 +139,7 @@ function contour(design: Design, size: [number, number]): string | null {
 export function guideSvg(design: Design): string {
   const { spec } = design
   const size = printTemplatePixelSize(spec)
-  const { guides: lines } = buildPrintTemplateSvgData(spec, size)
+  const { guides: lines } = getTemplateSvgData(spec, size)
   const die = contour(design, size)
   const paths = lines.map(({ d, role }) => `<path data-role="${role}" stroke="${guides[role].color}" d="${d}"/>`)
   if (die)
@@ -95,6 +164,7 @@ export function renderSheet(
   kind: SheetKind,
   target: PrintSize = outputSize(design, kind),
   dpr = 1,
+  skipLiveContour = false,
 ): void {
   const { spec } = design
   const size = printTemplatePixelSize(spec)
@@ -106,10 +176,22 @@ export function renderSheet(
   ctx.scale(canvas.width / outW, canvas.height / outH)
   ctx.translate((outW - w) / 2, (outH - h) / 2)
   ctx.imageSmoothingQuality = 'high'
-  const { guides: lines, maskPath } = buildPrintTemplateSvgData(spec, size)
+  const { guides: lines, maskPath } = getTemplateSvgData(spec, size)
   const bleed = lines.find(g => g.role === 'bleed')!.d
   const trim = lines.find(g => g.role === 'trim')!.d
-  const die = kind === 'print' || kind === 'texture' ? null : contour(design, size)
+  let die: string | null
+  if (kind === 'print' || kind === 'texture' || !specAllowsAlphaDieCut(spec) || !design.dieCut || !design.artwork) {
+    die = null
+  }
+  else if (kind === 'preview' && skipLiveContour) {
+    const cached = lastPreviewDieByArtwork.get(design.artwork)
+    die = cached?.specId === spec.id ? cached.path : contour(design, size)
+  }
+  else {
+    die = contour(design, size)
+  }
+  if (kind === 'preview' && !skipLiveContour && design.artwork)
+    lastPreviewDieByArtwork.set(design.artwork, { specId: spec.id, path: die })
   if (kind === 'preview')
     ctx.clip(new Path2D(bleed))
   if (kind === 'trim' || kind === 'comparison') {
@@ -137,16 +219,8 @@ export function renderSheet(
     // Keep the checker tile in screen pixels even for oversized print specs.
     ctx.save()
     ctx.resetTransform()
-    const tile = document.createElement('canvas')
     const side = Math.max(1, Math.round(9 * dpr))
-    tile.width = tile.height = side * 2
-    const pattern = context(tile)
-    pattern.fillStyle = '#fff'
-    pattern.fillRect(0, 0, side * 2, side * 2)
-    pattern.fillStyle = '#e7eaf0'
-    pattern.fillRect(0, 0, side, side)
-    pattern.fillRect(side, side, side, side)
-    ctx.fillStyle = ctx.createPattern(tile, 'repeat')!
+    ctx.fillStyle = ctx.createPattern(getCheckerTile(side), 'repeat')!
     ctx.fillRect(0, 0, canvas.width, canvas.height)
     ctx.restore()
   }
@@ -218,7 +292,7 @@ export function renderGuidesOnlyCanvas(design: Design): HTMLCanvasElement {
   canvas.width = w
   canvas.height = h
   const ctx = context(canvas)
-  const { guides: lines } = buildPrintTemplateSvgData(spec, size)
+  const { guides: lines } = getTemplateSvgData(spec, size)
   const die = contour(design, size)
   const unit = spec.dpi / 254
   for (const line of lines) {

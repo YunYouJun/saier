@@ -778,6 +778,7 @@ impl MerchController {
             bleed_fill: self.undo.current().bleed_fill,
             artwork_id: Some("artwork".to_owned()),
         }));
+        self.gesture_start = None;
         self.invalidate_geometry_cache();
         self.run_preflight();
         self.bump_revision();
@@ -866,13 +867,14 @@ impl MerchController {
         }
         let mut next = self.undo.current().clone();
         mutate(&mut next);
-        self.undo.commit(next);
+        self.undo.replace_current(next);
         self.invalidate_transform_cache(true);
         self.bump_revision();
     }
 
-    pub fn commit_gesture(&mut self) {
-        if self.gesture_start.take().is_some() {
+    fn finalize_pending_gesture(&mut self) {
+        if let Some(start) = self.gesture_start.take() {
+            self.undo.commit_from(start);
             let cur = self.undo.current();
             if spec_allows_alpha_die_cut(&cur.spec) && cur.die_cut_enabled && self.artwork.is_some()
             {
@@ -884,6 +886,10 @@ impl MerchController {
             self.run_preflight();
             self.bump_revision();
         }
+    }
+
+    pub fn commit_gesture(&mut self) {
+        self.finalize_pending_gesture();
     }
 
     pub fn pan_artwork(&mut self, dx_frac: f64, dy_frac: f64) {
@@ -910,7 +916,11 @@ impl MerchController {
             return;
         }
         self.edit_design_live(|s| {
-            s.transform.rotation = (s.transform.rotation + delta_deg).rem_euclid(360.0);
+            let mut rot = (s.transform.rotation + delta_deg + 180.0).rem_euclid(360.0) - 180.0;
+            if rot <= -180.0 {
+                rot = 180.0;
+            }
+            s.transform.rotation = rot;
         });
     }
 
@@ -1162,7 +1172,6 @@ impl MerchController {
 
     pub fn dispatch_command(&mut self, command_json: &str) -> Result<String, String> {
         let cmd: MerchCommand = serde_json::from_str(command_json).map_err(|e| e.to_string())?;
-        self.gesture_start = None;
         match cmd {
             MerchCommand::SelectTemplate { id } => {
                 if self.undo.current().spec.id == id {
@@ -1171,6 +1180,7 @@ impl MerchController {
                 }
                 let spec = find_builtin_template(&id)
                     .ok_or_else(|| format!("Unknown template id: {id}"))?;
+                self.finalize_pending_gesture();
                 let mut next = self.undo.current().clone();
                 if spec.transparent_background
                     || spec.bleed_mm <= 0.0
@@ -1198,68 +1208,97 @@ impl MerchController {
                 }
                 let updated: PrintTemplateSpec =
                     serde_json::from_value(val).map_err(|e| e.to_string())?;
-                let mut next = self.undo.current().clone();
-                next.spec = sanitize_print_template_spec(&updated);
-                self.undo.commit(next);
-                self.invalidate_geometry_cache();
-                self.run_preflight();
-            }
-            MerchCommand::ResetSpec => {
-                let cur_id = self.undo.current().spec.id.clone();
-                if let Some(preset) = find_builtin_template(&cur_id) {
+                let sanitized = sanitize_print_template_spec(&updated);
+                if sanitized != self.undo.current().spec {
+                    self.finalize_pending_gesture();
                     let mut next = self.undo.current().clone();
-                    next.spec = preset;
+                    next.spec = sanitized;
                     self.undo.commit(next);
                     self.invalidate_geometry_cache();
                     self.run_preflight();
                 }
             }
-            MerchCommand::SetTransform { transform, live } => {
-                if self.undo.current().transform != transform {
-                    let mut next = self.undo.current().clone();
-                    next.transform = transform;
-                    self.undo.commit(next);
+            MerchCommand::ResetSpec => {
+                let cur_id = self.undo.current().spec.id.clone();
+                if let Some(preset) = find_builtin_template(&cur_id) {
+                    if preset != self.undo.current().spec {
+                        self.finalize_pending_gesture();
+                        let mut next = self.undo.current().clone();
+                        next.spec = preset;
+                        self.undo.commit(next);
+                        self.invalidate_geometry_cache();
+                        self.run_preflight();
+                    }
                 }
-                self.invalidate_transform_cache(live);
-                if !live {
+            }
+            MerchCommand::SetTransform { transform, live } => {
+                if live {
+                    if self.gesture_start.is_none() {
+                        self.gesture_start = Some(self.undo.current().clone());
+                    }
+                    if self.undo.current().transform != transform {
+                        let mut next = self.undo.current().clone();
+                        next.transform = transform;
+                        self.undo.replace_current(next);
+                    }
+                    self.invalidate_transform_cache(true);
+                } else {
+                    if let Some(start) = self.gesture_start.take() {
+                        if self.undo.current().transform != transform {
+                            let mut next = self.undo.current().clone();
+                            next.transform = transform;
+                            self.undo.replace_current(next);
+                        }
+                        self.undo.commit_from(start);
+                    } else if self.undo.current().transform != transform {
+                        let mut next = self.undo.current().clone();
+                        next.transform = transform;
+                        self.undo.commit(next);
+                    }
+                    self.invalidate_transform_cache(false);
                     self.run_preflight();
                 }
             }
             MerchCommand::FitArtwork { mode } => {
                 if let Some(ref art) = self.artwork {
-                    let mut next = self.undo.current().clone();
-                    match mode.as_str() {
+                    let cur = self.undo.current();
+                    let target_transform = match mode.as_str() {
                         "center" => {
-                            next.transform.offset_x = 0.0;
-                            next.transform.offset_y = 0.0;
+                            let mut t = cur.transform;
+                            t.offset_x = 0.0;
+                            t.offset_y = 0.0;
+                            t
                         }
-                        "reset" => {
-                            next.transform = PrintArtworkTransform::default();
-                        }
+                        "reset" => PrintArtworkTransform::default(),
                         "contain" | "cover" => {
                             let fit_mode = if mode == "contain" {
                                 FitMode::Contain
                             } else {
                                 FitMode::Cover
                             };
-                            let sheet = print_template_pixel_size(&next.spec);
-                            let fit = fit_print_artwork(
+                            let sheet = print_template_pixel_size(&cur.spec);
+                            fit_print_artwork(
                                 [sheet[0] as f64, sheet[1] as f64],
                                 [art.width as f64, art.height as f64],
                                 fit_mode,
-                                next.transform.rotation,
+                                cur.transform.rotation,
                             )
-                            .map_err(|e| e.to_string())?;
-                            next.transform = fit;
+                            .map_err(|e| e.to_string())?
                         }
                         other => return Err(format!("Unknown fit mode: {other}")),
+                    };
+                    if target_transform != cur.transform {
+                        self.finalize_pending_gesture();
+                        let mut next = self.undo.current().clone();
+                        next.transform = target_transform;
+                        self.undo.commit(next);
+                        self.invalidate_geometry_cache();
+                        self.run_preflight();
                     }
-                    self.undo.commit(next);
-                    self.invalidate_geometry_cache();
-                    self.run_preflight();
                 }
             }
             MerchCommand::ToggleGuide { role } => {
+                self.finalize_pending_gesture();
                 let mut next = self.undo.current().clone();
                 if let Some(pos) = next.hidden_guides.iter().position(|&r| r == role) {
                     next.hidden_guides.remove(pos);
@@ -1269,32 +1308,42 @@ impl MerchController {
                 self.undo.commit(next);
             }
             MerchCommand::SetDieCut { enabled } => {
-                let mut next = self.undo.current().clone();
-                next.die_cut_enabled = enabled;
-                self.undo.commit(next);
-                self.invalidate_geometry_cache();
-                self.run_preflight();
+                if enabled != self.undo.current().die_cut_enabled {
+                    self.finalize_pending_gesture();
+                    let mut next = self.undo.current().clone();
+                    next.die_cut_enabled = enabled;
+                    self.undo.commit(next);
+                    self.invalidate_geometry_cache();
+                    self.run_preflight();
+                }
             }
             MerchCommand::SetBleedFill { mode } => {
-                let mut next = self.undo.current().clone();
-                next.bleed_fill = if next.spec.transparent_background
-                    || next.spec.bleed_mm <= 0.0
-                    || spec_allows_alpha_die_cut(&next.spec)
+                let cur = self.undo.current();
+                let effective_mode = if cur.spec.transparent_background
+                    || cur.spec.bleed_mm <= 0.0
+                    || spec_allows_alpha_die_cut(&cur.spec)
                 {
                     BleedFillMode::None
                 } else {
                     mode
                 };
-                self.undo.commit(next);
-                self.run_preflight();
+                if effective_mode != cur.bleed_fill {
+                    self.finalize_pending_gesture();
+                    let mut next = self.undo.current().clone();
+                    next.bleed_fill = effective_mode;
+                    self.undo.commit(next);
+                    self.run_preflight();
+                }
             }
             MerchCommand::Undo => {
+                self.finalize_pending_gesture();
                 if self.undo.undo().is_some() {
                     self.invalidate_geometry_cache();
                     self.run_preflight();
                 }
             }
             MerchCommand::Redo => {
+                self.finalize_pending_gesture();
                 if self.undo.redo().is_some() {
                     self.invalidate_geometry_cache();
                     self.run_preflight();
@@ -1420,6 +1469,10 @@ impl MerchController {
     #[must_use]
     pub fn state_json(&self) -> String {
         let cur = self.undo.current();
+        let has_pending_change = self
+            .gesture_start
+            .as_ref()
+            .is_some_and(|start| !start.approx_eq(cur));
         let snap = MerchStateSnapshot {
             state_revision: self.state_revision,
             spec: cur.spec.clone(),
@@ -1428,8 +1481,8 @@ impl MerchController {
             hidden_guides: cur.hidden_guides.clone(),
             die_cut_enabled: cur.die_cut_enabled,
             bleed_fill: cur.bleed_fill,
-            can_undo: self.undo.can_undo(),
-            can_redo: self.undo.can_redo(),
+            can_undo: self.undo.can_undo() || has_pending_change,
+            can_redo: !has_pending_change && self.undo.can_redo(),
             has_artwork: self.artwork.is_some(),
             artwork_name: self
                 .artwork
@@ -1835,6 +1888,7 @@ impl MerchController {
             bleed_fill: m.bleed_fill,
             artwork_id: self.artwork.as_ref().map(|_| "artwork".to_owned()),
         }));
+        self.gesture_start = None;
         self.invalidate_geometry_cache();
         self.run_preflight();
         self.bump_revision();

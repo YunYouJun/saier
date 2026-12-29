@@ -1196,6 +1196,27 @@ public sealed partial class MainWindow : Window
 
     // MARK: - Pointer, Wheel & Keyboard Gestures
 
+    private void OnStageDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
+    {
+        switch (_session.State.ViewMode)
+        {
+            case "mockup3d":
+                DismissStageGuide(markLearned: true);
+                AnimateCameraTo(-0.45f, 0.18f, 1.0f);
+                break;
+            case "showcase":
+            case "booth":
+                DismissStageGuide(markLearned: true);
+                _session.SetStylingYawLive(0.0);
+                _session.CommitLiveUiSync();
+                break;
+            case "motion":
+                DismissStageGuide(markLearned: true);
+                _session.ResetMotion();
+                break;
+        }
+    }
+
     private void OnStagePointerPressed(object sender, PointerRoutedEventArgs e)
     {
         _isDragging = true;
@@ -1397,6 +1418,15 @@ public sealed partial class MainWindow : Window
     // MARK: - Keyboard Accelerators
 
     private void OnAccelAI(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args) { args.Handled = true; _ = ShowAIAssistantDialogAsync(); }
+    private void OnAccelSearchTemplates(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
+    {
+        args.Handled = true;
+        if (SidebarPane.Visibility != Visibility.Visible)
+        {
+            SetSidebarVisible(true);
+        }
+        TemplateSearchBox.Focus(FocusState.Programmatic);
+    }
     private void OnAccelToggleSidebar(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args) { args.Handled = true; ToggleSidebar(); }
     private void OnAccelToggleInspector(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args) { args.Handled = true; ToggleInspector(); }
     private void OnAccelUndo(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args) { args.Handled = true; _session.Undo(); }
@@ -1730,6 +1760,13 @@ public sealed partial class MainWindow : Window
         if (_session.State.TurntablePlaying)
         {
             _session.SetTurntablePlaying(false);
+        }
+        if (!_uiSettings.AnimationsEnabled)
+        {
+            _camTransActive = false;
+            _session.SetCamera(yawRad, Math.Clamp(pitchRad, -1.4f, 1.4f), Math.Clamp(zoom, 0.25f, 4.0f));
+            _session.CommitLiveUiSync();
+            return;
         }
         _camStartYaw = _session.State.CameraYaw;
         _camStartPitch = _session.State.CameraPitch;

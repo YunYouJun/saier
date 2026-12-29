@@ -9,7 +9,7 @@ import {
   printTemplatePixelSize,
   searchPrintTemplates,
 } from '@saier/print'
-import { computed, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onUnmounted, reactive, ref, useTemplateRef, watch } from 'vue'
 import { useWorkshop } from '../workshop'
 
 const emit = defineEmits<{
@@ -20,6 +20,7 @@ const emit = defineEmits<{
 const ws = useWorkshop()
 const open = ref<PrintTemplateCategory | null>(ws.spec.category)
 const query = ref('')
+const searchInput = useTemplateRef('searchInput')
 const expandedFamilyId = ref<string | null>(getPrintTemplateCatalog(ws.spec.id)?.family_id ?? null)
 const lastVariantByFamily = reactive<Record<string, string>>({})
 const compact = matchMedia('(max-width: 960px)')
@@ -32,12 +33,40 @@ function showActiveGroup(): void {
 compact.addEventListener('change', showActiveGroup)
 onUnmounted(() => compact.removeEventListener('change', showActiveGroup))
 
+const previewGeomCache = new WeakMap<PrintTemplateSpec, { spec: PrintTemplateSpec, w: number, h: number, path: string }>()
+
 function previewGeom(spec: PrintTemplateSpec) {
+  const cached = previewGeomCache.get(spec)
+  if (cached)
+    return cached
   const size = printTemplatePixelSize(spec)
   const [w, h] = size
   const path = buildPrintTemplateSvgData(spec, size).guides.find(g => g.role === 'trim')!.d
-  return { spec, w, h, path }
+  const geom = { spec, w, h, path }
+  previewGeomCache.set(spec, geom)
+  return geom
 }
+
+function focusSearch(): void {
+  ws.panel = 'templates'
+  void nextTick(() => {
+    searchInput.value?.focus()
+    searchInput.value?.select()
+  })
+}
+
+function onSearchEscape(e: KeyboardEvent): void {
+  if (e.isComposing)
+    return
+  e.preventDefault()
+  e.stopPropagation()
+  if (query.value)
+    query.value = ''
+  else
+    searchInput.value?.blur()
+}
+
+defineExpose({ focusSearch })
 
 const groups = [
   { id: 'badge', title: '吧唧徽章', icon: 'i-ph-circle' },
@@ -136,10 +165,12 @@ watch(() => ws.spec.id, (newId) => {
     <div class="library-search">
       <span class="i-ph-magnifying-glass" aria-hidden="true" />
       <input
+        ref="searchInput"
         v-model="query"
         type="search"
         :placeholder="`搜索 ${BUILTIN_PRINT_TEMPLATES.length} 款模板 / 钥匙扣 / 尺寸`"
         aria-label="搜索模板"
+        @keydown.escape="onSearchEscape"
       >
       <button v-if="query" class="search-clear" type="button" aria-label="清除搜索" @click="query = ''">
         <span class="i-ph-x-circle-fill" />

@@ -400,7 +400,10 @@ impl StageUniforms {
             camera_craft: [
                 yaw_rad,
                 params.camera_pitch,
-                params.zoom.clamp(0.25, 4.0),
+                match params.view_mode {
+                    StageViewMode::Compare | StageViewMode::Motion => 1.0,
+                    _ => params.zoom.clamp(0.25, 4.0),
+                },
                 (params.styling.gloss as f32 / 100.0).clamp(0.0, 1.0),
             ],
             toggles: [

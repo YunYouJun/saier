@@ -486,6 +486,23 @@ pub struct MerchDesignSnapshot {
     pub artwork_id: Option<String>,
 }
 
+impl MerchDesignSnapshot {
+    /// Equality check treating sub-nanometer floating-point transform drift as unchanged.
+    #[must_use]
+    pub fn approx_eq(&self, other: &Self) -> bool {
+        const EPS: f64 = 1e-9;
+        self.spec == other.spec
+            && self.hidden_guides == other.hidden_guides
+            && self.die_cut_enabled == other.die_cut_enabled
+            && self.bleed_fill == other.bleed_fill
+            && self.artwork_id == other.artwork_id
+            && (self.transform.offset_x - other.transform.offset_x).abs() <= EPS
+            && (self.transform.offset_y - other.transform.offset_y).abs() <= EPS
+            && (self.transform.scale - other.transform.scale).abs() <= EPS
+            && (self.transform.rotation - other.transform.rotation).abs() <= EPS
+    }
+}
+
 /// Bounded undo/redo stack holding only lightweight immutable design snapshots.
 #[derive(Clone, Debug)]
 pub struct MerchUndoStack {
@@ -533,6 +550,25 @@ impl MerchUndoStack {
         }
         let prev = std::mem::replace(&mut self.current, next);
         self.past.push(prev);
+        if self.past.len() > self.max_steps {
+            let overflow = self.past.len() - self.max_steps;
+            self.past.drain(0..overflow);
+        }
+        self.future.clear();
+    }
+
+    /// Replace the current snapshot in place without pushing an undo step (live gestures).
+    pub fn replace_current(&mut self, next: MerchDesignSnapshot) {
+        self.current = next;
+    }
+
+    /// Commit an active live gesture by pushing `previous` once if state actually changed.
+    pub fn commit_from(&mut self, previous: MerchDesignSnapshot) {
+        if previous.approx_eq(&self.current) {
+            self.current = previous;
+            return;
+        }
+        self.past.push(previous);
         if self.past.len() > self.max_steps {
             let overflow = self.past.len() - self.max_steps;
             self.past.drain(0..overflow);

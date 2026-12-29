@@ -624,3 +624,176 @@ fn ffi_die_cut_sticker_exports_contour_without_white_ink_and_clear_card_stays_fi
         merch_engine_destroy(handle);
     }
 }
+
+#[test]
+fn ffi_live_gestures_coalesce_into_single_undo_step() {
+    use saier_merch_ffi::{merch_commit_gesture, merch_pan_artwork};
+    unsafe {
+        let handle = merch_engine_create();
+        let art = vec![200u8; 32 * 32 * 4];
+        let name = CString::new("gesture.png").unwrap();
+        assert!(merch_set_artwork_rgba(
+            handle,
+            art.as_ptr(),
+            32,
+            32,
+            name.as_ptr()
+        ));
+
+        let initial: serde_json::Value =
+            serde_json::from_str(&take_string(merch_copy_state_json(handle))).unwrap();
+        let init_ox = initial["transform"]["offsetX"].as_f64().unwrap();
+        assert_eq!(initial["canUndo"], false);
+
+        // 10 live pan ticks + commit_gesture must yield exactly 1 undo step.
+        for _ in 0..10 {
+            merch_pan_artwork(handle, 0.01, 0.0);
+        }
+        merch_commit_gesture(handle);
+
+        let after_pan: serde_json::Value =
+            serde_json::from_str(&take_string(merch_copy_state_json(handle))).unwrap();
+        assert_eq!(after_pan["canUndo"], true);
+        assert!(
+            (after_pan["transform"]["offsetX"].as_f64().unwrap() - (init_ox + 0.1)).abs() < 1e-6
+        );
+
+        let cmd_undo = CString::new(r#"{"cmd":"undo"}"#).unwrap();
+        let undone_pan: serde_json::Value = serde_json::from_str(&take_string(
+            merch_dispatch_command_json(handle, cmd_undo.as_ptr()),
+        ))
+        .unwrap();
+        assert!((undone_pan["transform"]["offsetX"].as_f64().unwrap() - init_ox).abs() < 1e-9);
+        assert_eq!(undone_pan["canUndo"], false);
+
+        // 5 live set_transform calls + 1 non-live set_transform must yield exactly 1 undo step.
+        for i in 1..=5 {
+            let cmd = CString::new(format!(
+                r#"{{"cmd":"set_transform","transform":{{"offsetX":{},"offsetY":0.0,"scale":1.0,"rotation":0.0}},"live":true}}"#,
+                f64::from(i) * 0.02
+            ))
+            .unwrap();
+            let _ = take_string(merch_dispatch_command_json(handle, cmd.as_ptr()));
+        }
+        let cmd_commit = CString::new(
+            r#"{"cmd":"set_transform","transform":{"offsetX":0.12,"offsetY":0.0,"scale":1.0,"rotation":0.0},"live":false}"#,
+        )
+        .unwrap();
+        let after_tx: serde_json::Value = serde_json::from_str(&take_string(
+            merch_dispatch_command_json(handle, cmd_commit.as_ptr()),
+        ))
+        .unwrap();
+        assert_eq!(after_tx["canUndo"], true);
+        assert!((after_tx["transform"]["offsetX"].as_f64().unwrap() - 0.12).abs() < 1e-9);
+
+        let undone_tx: serde_json::Value = serde_json::from_str(&take_string(
+            merch_dispatch_command_json(handle, cmd_undo.as_ptr()),
+        ))
+        .unwrap();
+        assert!((undone_tx["transform"]["offsetX"].as_f64().unwrap() - init_ox).abs() < 1e-9);
+        assert_eq!(undone_tx["canUndo"], false);
+        assert_eq!(undone_tx["canRedo"], true);
+
+        // Live edit after undo immediately flips canUndo/canRedo, and returning to start restores them.
+        let cmd_live_diff = CString::new(format!(
+            r#"{{"cmd":"set_transform","transform":{{"offsetX":{},"offsetY":0.0,"scale":1.0,"rotation":0.0}},"live":true}}"#,
+            init_ox + 0.05
+        ))
+        .unwrap();
+        let live_diff: serde_json::Value = serde_json::from_str(&take_string(
+            merch_dispatch_command_json(handle, cmd_live_diff.as_ptr()),
+        ))
+        .unwrap();
+        assert_eq!(live_diff["canUndo"], true);
+        assert_eq!(live_diff["canRedo"], false);
+
+        let cmd_live_back = CString::new(format!(
+            r#"{{"cmd":"set_transform","transform":{{"offsetX":{init_ox},"offsetY":0.0,"scale":1.0,"rotation":0.0}},"live":true}}"#
+        ))
+        .unwrap();
+        let live_back: serde_json::Value = serde_json::from_str(&take_string(
+            merch_dispatch_command_json(handle, cmd_live_back.as_ptr()),
+        ))
+        .unwrap();
+        assert_eq!(live_back["canUndo"], false);
+        assert_eq!(live_back["canRedo"], true);
+        merch_commit_gesture(handle);
+
+        // Trackpad rotation stays within the signed (-180, 180] inspector slider range.
+        saier_merch_ffi::merch_rotate_artwork(handle, -15.0);
+        merch_commit_gesture(handle);
+        let rot_neg: serde_json::Value =
+            serde_json::from_str(&take_string(merch_copy_state_json(handle))).unwrap();
+        assert!((rot_neg["transform"]["rotation"].as_f64().unwrap() - (-15.0)).abs() < 1e-9);
+
+        saier_merch_ffi::merch_rotate_artwork(handle, 15.0);
+        saier_merch_ffi::merch_rotate_artwork(handle, 200.0);
+        merch_commit_gesture(handle);
+        let rot_wrap: serde_json::Value =
+            serde_json::from_str(&take_string(merch_copy_state_json(handle))).unwrap();
+        assert!((rot_wrap["transform"]["rotation"].as_f64().unwrap() - (-160.0)).abs() < 1e-9);
+
+        // Reset to clean undo=false, redo=true state, then apply canceling FP pan deltas.
+        let cmd_reset_rot = CString::new(
+            r#"{"cmd":"set_transform","transform":{"offsetX":0.0,"offsetY":0.0,"scale":1.0,"rotation":0.0},"live":false}"#,
+        )
+        .unwrap();
+        let _ = take_string(merch_dispatch_command_json(handle, cmd_reset_rot.as_ptr()));
+        let cmd_push = CString::new(
+            r#"{"cmd":"set_transform","transform":{"offsetX":0.5,"offsetY":0.0,"scale":1.0,"rotation":0.0},"live":false}"#,
+        )
+        .unwrap();
+        let _ = take_string(merch_dispatch_command_json(handle, cmd_push.as_ptr()));
+        let _ = take_string(merch_dispatch_command_json(handle, cmd_undo.as_ptr()));
+        let base: serde_json::Value =
+            serde_json::from_str(&take_string(merch_copy_state_json(handle))).unwrap();
+        let base_ox = base["transform"]["offsetX"].as_f64().unwrap();
+        assert_eq!(base["canRedo"], true);
+
+        merch_pan_artwork(handle, 0.1, 0.0);
+        merch_pan_artwork(handle, 0.2, 0.0);
+        merch_pan_artwork(handle, -0.3, 0.0);
+        let drifted: serde_json::Value =
+            serde_json::from_str(&take_string(merch_copy_state_json(handle))).unwrap();
+        assert_eq!(drifted["canRedo"], true);
+        merch_commit_gesture(handle);
+        let after_drift: serde_json::Value =
+            serde_json::from_str(&take_string(merch_copy_state_json(handle))).unwrap();
+        assert_eq!(
+            after_drift["transform"]["offsetX"].as_f64().unwrap(),
+            base_ox
+        );
+        assert_eq!(after_drift["canRedo"], true);
+
+        // No-op, invalid, and preflight commands mid-gesture must not split the undo step.
+        let cur_tpl = after_drift["spec"]["id"].as_str().unwrap().to_owned();
+        let cmd_live_01 = CString::new(
+            r#"{"cmd":"set_transform","transform":{"offsetX":0.1,"offsetY":0.0,"scale":1.0,"rotation":0.0},"live":true}"#,
+        )
+        .unwrap();
+        let _ = take_string(merch_dispatch_command_json(handle, cmd_live_01.as_ptr()));
+        let cmd_same =
+            CString::new(format!(r#"{{"cmd":"select_template","id":"{cur_tpl}"}}"#)).unwrap();
+        let _ = take_string(merch_dispatch_command_json(handle, cmd_same.as_ptr()));
+        let cmd_bad = CString::new(r#"{"cmd":"select_template","id":"missing_id"}"#).unwrap();
+        let bad_resp: serde_json::Value = serde_json::from_str(&take_string(
+            merch_dispatch_command_json(handle, cmd_bad.as_ptr()),
+        ))
+        .unwrap();
+        assert!(bad_resp.get("error").is_some());
+        let cmd_pf = CString::new(r#"{"cmd":"run_preflight"}"#).unwrap();
+        let _ = take_string(merch_dispatch_command_json(handle, cmd_pf.as_ptr()));
+        let cmd_live_02 = CString::new(
+            r#"{"cmd":"set_transform","transform":{"offsetX":0.2,"offsetY":0.0,"scale":1.0,"rotation":0.0},"live":false}"#,
+        )
+        .unwrap();
+        let _ = take_string(merch_dispatch_command_json(handle, cmd_live_02.as_ptr()));
+        let undone_split: serde_json::Value = serde_json::from_str(&take_string(
+            merch_dispatch_command_json(handle, cmd_undo.as_ptr()),
+        ))
+        .unwrap();
+        assert!((undone_split["transform"]["offsetX"].as_f64().unwrap() - base_ox).abs() < 1e-9);
+
+        merch_engine_destroy(handle);
+    }
+}

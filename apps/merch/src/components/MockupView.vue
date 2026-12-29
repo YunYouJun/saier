@@ -414,6 +414,7 @@ onBeforeUnmount(() => {
     <canvas
       ref="preview" class="mockup" aria-label="3D 样机，拖动旋转"
       @pointerdown="start" @pointermove="move" @pointerup="release" @pointercancel="release" @lostpointercapture="release"
+      @dblclick="selectCamera('斜侧')"
     />
     <div v-if="saved" class="mockup-saved acrylic" role="status">
       <span><span class="i-ph-check-circle-fill" />已生成 {{ saved.file.type === 'video/mp4' ? 'MP4' : 'WebM' }}</span>

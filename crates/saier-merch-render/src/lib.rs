@@ -32,6 +32,9 @@ pub use state::{
 };
 
 const MSAA_SAMPLE_COUNT: u32 = 4;
+/// Cap retained offscreen readback staging buffer to 32 MiB (~2896×2896 RGBA8) so
+/// one-off 8K MCP exports do not pin 256 MiB for the rest of the session.
+const MAX_RETAINED_OFFSCREEN_READBACK_BYTES: u64 = 32 * 1024 * 1024;
 
 // shader.wgsl uses 17 vec4s (including the cut kind in style_extra.w), then the bead array.
 const _: () = assert!(std::mem::offset_of!(StageUniforms, shaker_beads) == 17 * 16);
@@ -124,6 +127,8 @@ pub struct MerchGpuRenderer {
     pending_contour: Option<(u32, u32, Vec<u8>)>,
     pending_ref: Option<(CompareReference, u32, u32, Vec<u8>)>,
     offscreen_tex: Option<(u32, u32, wgpu::Texture)>,
+    offscreen_view: Option<wgpu::TextureView>,
+    offscreen_readback: Option<(u64, wgpu::Buffer)>,
 }
 
 fn create_rgba_texture(
@@ -798,6 +803,8 @@ impl MerchGpuRenderer {
             pending_contour: None,
             pending_ref: None,
             offscreen_tex: None,
+            offscreen_view: None,
+            offscreen_readback: None,
         })
     }
 
@@ -1384,7 +1391,9 @@ impl MerchGpuRenderer {
                 view_formats: &[],
                 texture_binding_view_dimension: None,
             });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
             self.offscreen_tex = Some((width, height, tex));
+            self.offscreen_view = Some(view);
         }
 
         if params.view_mode == StageViewMode::Compare {
@@ -1397,15 +1406,26 @@ impl MerchGpuRenderer {
         let padded_bpr = unpadded_bpr.div_ceil(align) * align;
         let buffer_size = u64::from(padded_bpr) * u64::from(height);
 
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("merch_offscreen_readback"),
-            size: buffer_size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
+        let (readback_cap, readback) = match self.offscreen_readback.take() {
+            Some((cap, buf))
+                if cap >= buffer_size
+                    && cap <= buffer_size.saturating_mul(4).max(16 * 1024 * 1024) =>
+            {
+                (cap, buf)
+            }
+            _ => (
+                buffer_size,
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("merch_offscreen_readback"),
+                    size: buffer_size,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                }),
+            ),
+        };
 
         let target_tex = self.offscreen_tex.as_ref().unwrap().2.clone();
-        let view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let view = self.offscreen_view.as_ref().unwrap().clone();
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1435,7 +1455,7 @@ impl MerchGpuRenderer {
         );
         self.queue.submit(Some(encoder.finish()));
 
-        let slice = readback.slice(..);
+        let slice = readback.slice(0..buffer_size);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
@@ -1487,12 +1507,17 @@ impl MerchGpuRenderer {
         }
         drop(mapped);
         readback.unmap();
+        if readback_cap <= MAX_RETAINED_OFFSCREEN_READBACK_BYTES {
+            self.offscreen_readback = Some((readback_cap, readback));
+        }
         Ok(out)
     }
 }
 
 impl Drop for MerchGpuRenderer {
     fn drop(&mut self) {
+        self.offscreen_view = None;
+        self.offscreen_readback = None;
         self.detach_surface();
     }
 }

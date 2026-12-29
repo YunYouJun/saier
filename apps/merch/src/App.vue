@@ -45,6 +45,7 @@ const comparisonButton = useTemplateRef('comparisonButton')
 const exportArea = useTemplateRef('exportArea')
 const exportButton = useTemplateRef('exportButton')
 const mockup = useTemplateRef('mockup')
+const library = useTemplateRef('library')
 const inspector = useTemplateRef('inspector')
 const menu = shallowRef<'settings' | 'export' | null>(null)
 const review = shallowRef<'print' | 'svg' | null>(null)
@@ -300,6 +301,16 @@ function outside(e: Event): void {
     menu.value = null
 }
 
+function openTemplateSearch(): void {
+  if (focused.value)
+    focused.value = false
+  if (showing.value)
+    tray.value = 'templates'
+  else
+    ws.panel = 'templates'
+  library.value?.focusSearch()
+}
+
 function shortcuts(e: KeyboardEvent): void {
   if (helpTab.value || review.value)
     return
@@ -307,8 +318,18 @@ function shortcuts(e: KeyboardEvent): void {
     closeMenu()
     return
   }
-  if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement || e.isComposing)
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k' && !e.altKey) {
+    e.preventDefault()
+    openTemplateSearch()
     return
+  }
+  if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement || e.target instanceof HTMLTextAreaElement || e.isComposing)
+    return
+  if (e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey && !presenting.value) {
+    e.preventDefault()
+    openTemplateSearch()
+    return
+  }
   if (e.key === 'Escape') {
     if (focused.value) {
       toggleFocus()
@@ -489,7 +510,7 @@ onUnmounted(() => {
         </div>
       </div>
     </header>
-    <TemplateLibrary @help="helpTab = 'docs'" @selected="handleTemplateSelected" @motion-hint="handleMotionHint" />
+    <TemplateLibrary ref="library" @help="helpTab = 'docs'" @selected="handleTemplateSelected" @motion-hint="handleMotionHint" />
     <main class="stage" :data-view="presenting ? scene : view" :aria-label="motion ? `互动试玩，印刷模板 ${templateName}` : undefined">
       <div class="stage-tools">
         <div v-if="motion" class="motion-heading">

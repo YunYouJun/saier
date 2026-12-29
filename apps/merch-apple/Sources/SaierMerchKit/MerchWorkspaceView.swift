@@ -45,6 +45,7 @@ public struct MerchWorkspaceView: View {
     @State private var helpGuidePlaying = true
     @State private var showAIAssistant = false
     @State private var templateSearch = ""
+    @FocusState private var isSearchFocused: Bool
     @State private var expandedFamilyIds: Set<String> = []
     @State private var lastVariantByFamily: [String: String] = [:]
     @State private var selectedPhotoItem: PhotosPickerItem?
@@ -374,6 +375,24 @@ public struct MerchWorkspaceView: View {
                     }
                 }
         }
+        .background {
+            Button {
+                if !isCompact && columnVisibility == .detailOnly {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        columnVisibility = .all
+                    }
+                }
+                DispatchQueue.main.async {
+                    isSearchFocused = true
+                }
+            } label: {
+                EmptyView()
+            }
+            .keyboardShortcut("f", modifiers: .command)
+            .opacity(0)
+            .frame(width: 0, height: 0)
+            .accessibilityHidden(true)
+        }
         #if os(macOS)
         return splitView.containerBackground(stageBackdropColor, for: .window)
         #else
@@ -447,6 +466,7 @@ public struct MerchWorkspaceView: View {
                 TextField(templateSearchPlaceholder, text: $templateSearch)
                     .textFieldStyle(.plain)
                     .font(.callout)
+                    .focused($isSearchFocused)
                 if !templateSearch.isEmpty {
                     Button {
                         templateSearch = ""

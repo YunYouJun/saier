@@ -11,6 +11,7 @@
         KeyDown="OnRootKeyDown">
         <Grid.KeyboardAccelerators>
             <KeyboardAccelerator Key="K" Modifiers="Control" Invoked="OnAccelAI" />
+            <KeyboardAccelerator Key="F" Modifiers="Control" Invoked="OnAccelSearchTemplates" />
             <KeyboardAccelerator Key="B" Modifiers="Control" Invoked="OnAccelToggleSidebar" />
             <KeyboardAccelerator Key="I" Modifiers="Control" Invoked="OnAccelToggleInspector" />
             <KeyboardAccelerator Key="Z" Modifiers="Control" Invoked="OnAccelUndo" />
@@ -367,7 +368,8 @@
                 PointerPressed="OnStagePointerPressed"
                 PointerMoved="OnStagePointerMoved"
                 PointerReleased="OnStagePointerReleased"
-                PointerWheelChanged="OnStagePointerWheelChanged">
+                PointerWheelChanged="OnStagePointerWheelChanged"
+                DoubleTapped="OnStageDoubleTapped">
                 <SwapChainPanel x:Name="DxStagePanel" />
 
                 <!-- Offscreen DirectWrite CJK rasterization host for booth poster title/author -->

@@ -6,6 +6,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Xaml.Shapes;
 using SaierMerchWin.Models;
@@ -17,6 +18,8 @@ using Windows.Graphics;
 using Windows.Storage;
 using Windows.Storage.Pickers;
 using Windows.System;
+using Windows.UI.Core;
+using Windows.UI.ViewManagement;
 using WinRT.Interop;
 using XamlPath = Microsoft.UI.Xaml.Shapes.Path;
 
@@ -25,12 +28,36 @@ namespace SaierMerchWin;
 public sealed partial class MainWindow : Window
 {
     private readonly MerchSession _session = new();
+    private readonly MerchPreferencesStore _prefs = MerchPreferencesStore.Load();
+    private readonly UISettings _uiSettings = new();
     private readonly DispatcherTimer _toastTimer = new() { Interval = TimeSpan.FromSeconds(3.5) };
+    private readonly DispatcherTimer _guideTimer = new() { Interval = TimeSpan.FromSeconds(5.5) };
+    private readonly HashSet<string> _learnedGuideKeys = new(StringComparer.Ordinal);
+    private string? _lastGuideKey;
+    private bool _isSettingsDialogOpen;
+    private Storyboard? _guideStoryboard;
     private readonly string? _initialFilePath;
     private bool _syncingUi = true;
     private bool _needsRedraw;
     private bool _isDragging;
     private Point _lastPointerPos;
+    private long _lastPointerMoveTicks;
+    private float _yawVelocity;
+    private float _pitchVelocity;
+    private double _motionGrabCardX;
+    private double _motionGrabCardY;
+    private bool _motionDirLocked;
+    private double _motionDragAngle = 0.72;
+    private double _motionDragSide = 1.0;
+    private bool _camTransActive;
+    private float _camStartYaw;
+    private float _camStartPitch;
+    private float _camStartZoom = 1f;
+    private float _camTargetYaw;
+    private float _camTargetPitch;
+    private float _camTargetZoom = 1f;
+    private double _camTransElapsed;
+    private const double CamTransDuration = 0.38;
     private long _lastTickTicks;
     private string _categoryFilter = "all";
     private int _toastUndoSteps;
@@ -51,16 +78,19 @@ public sealed partial class MainWindow : Window
         // Also fix initial caption button contrast immediately at startup before first SyncUiFromState
         AppTitleBar.SizeChanged += (_, _) => UpdateTitleBarRightInset();
         UpdateTitleBarRightInset();
-        ApplyTitleBarTheme(false);
+        _session.FeedbackEnabled = _prefs.SoundFeedbackEnabled;
+        foreach (string key in _prefs.LearnedGuideKeys)
+        {
+            _learnedGuideKeys.Add(key);
+        }
+        _uiSettings.ColorValuesChanged += OnSystemColorValuesChanged;
+        ApplyAppearanceFromPreferences();
 
         _session.StateChanged += SyncUiFromState;
         _session.NeedsRedraw += () =>
         {
+            // Coalesce all high-rate pointer updates into exactly one DX12 frame per DWM VSync.
             _needsRedraw = true;
-            if (_session.RenderFrame())
-            {
-                _needsRedraw = false;
-            }
         };
         _toastTimer.Tick += (_, _) =>
         {
@@ -68,6 +98,7 @@ public sealed partial class MainWindow : Window
             ToastBanner.Visibility = Visibility.Collapsed;
             _toastUndoSteps = 0;
         };
+        _guideTimer.Tick += (_, _) => DismissStageGuide(markLearned: false);
 
         DxStagePanel.Loaded += OnStageLoaded;
         DxStagePanel.SizeChanged += OnStageSizeChanged;
@@ -97,6 +128,8 @@ public sealed partial class MainWindow : Window
         CompareAngleBox.SelectedIndex = 1;
         MotionActionBox.SelectedIndex = 0;
         VideoShapeBox.SelectedIndex = 0;
+        TurntableSpeedBox.SelectedIndex = 1;
+        TurntableVideoShapeBox.SelectedIndex = 0;
         _syncingUi = false;
 
         RefreshTemplateList();
@@ -161,6 +194,7 @@ public sealed partial class MainWindow : Window
             var file = await StorageFile.GetFileFromPathAsync(filePath);
             if (await _session.ImportImageFileAsync(file))
             {
+                ApplyImportDefaultsToArtwork();
                 ShowToast($"已导入 {file.Name}");
             }
         }
@@ -185,12 +219,60 @@ public sealed partial class MainWindow : Window
     private void OnWindowClosed(object sender, WindowEventArgs args)
     {
         _toastTimer.Stop();
+        _uiSettings.ColorValuesChanged -= OnSystemColorValuesChanged;
         CompositionTarget.Rendering -= OnCompositionRendering;
         if (Application.Current is App app)
         {
             app.ShutdownSingleInstance();
         }
         _session.Dispose();
+    }
+
+    private string ResolveTheme(string mode)
+    {
+        if (mode is "light" or "dark") return mode;
+        try
+        {
+            var bg = _uiSettings.GetColorValue(UIColorType.Background);
+            int luma = (bg.R * 299 + bg.G * 587 + bg.B * 114) / 1000;
+            return luma < 128 ? "dark" : "light";
+        }
+        catch
+        {
+            return "light";
+        }
+    }
+
+    private ElementTheme ApplyAppearanceFromPreferences()
+    {
+        string resolved = ResolveTheme(_prefs.AppearanceMode);
+        bool isDark = resolved == "dark";
+        if (_session.State.Theme != resolved)
+        {
+            _session.SetTheme(resolved);
+        }
+        var elementTheme = isDark ? ElementTheme.Dark : ElementTheme.Light;
+        RootGrid.RequestedTheme = elementTheme;
+        ApplyTitleBarTheme(isDark);
+        return elementTheme;
+    }
+
+    private void OnSystemColorValuesChanged(UISettings sender, object args)
+    {
+        if (_prefs.AppearanceMode != "system") return;
+        DispatcherQueue.TryEnqueue(() => ApplyAppearanceFromPreferences());
+    }
+
+    private void ApplyImportDefaultsToArtwork()
+    {
+        if (_prefs.DefaultImportFitMode == "contain")
+        {
+            _session.FitArtwork("contain");
+        }
+        if (_prefs.DefaultBleedFillMode != "none")
+        {
+            _session.SetBleedFill(_prefs.DefaultBleedFillMode);
+        }
     }
 
     private void TryApplyMicaBackdrop()
@@ -229,7 +311,7 @@ public sealed partial class MainWindow : Window
     {
         var shadow = new ThemeShadow();
         shadow.Receivers.Add(StageHost);
-        foreach (var hud in new UIElement[] { ToastBanner, FlatHud, CraftHud, BoothHud, CompareHud, MotionBar })
+        foreach (var hud in new UIElement[] { ToastBanner, StageGuideBanner, FlatHud, CraftHud, BoothHud, CompareHud, MotionBar })
         {
             hud.Shadow = shadow;
             hud.Translation = new Vector3(0, 0, 24);
@@ -316,9 +398,49 @@ public sealed partial class MainWindow : Window
         _lastTickTicks = now;
 
         if (_session.State.ViewMode == "motion" &&
-            (_session.State.MotionPlaying || _session.State.Motion.Action == "swing"))
+            (_session.State.MotionPlaying || _session.IsMotionActive))
         {
             _session.TickMotion(dt);
+        }
+
+        if (_session.State.ViewMode == "mockup3d")
+        {
+            if (_camTransActive)
+            {
+                _camTransElapsed += dt;
+                double rawT = Math.Min(1.0, _camTransElapsed / CamTransDuration);
+                float eased = (float)(1.0 - Math.Pow(1.0 - rawT, 3.0));
+                float deltaYaw = MathF.Atan2(MathF.Sin(_camTargetYaw - _camStartYaw), MathF.Cos(_camTargetYaw - _camStartYaw));
+                float nextYaw = _camStartYaw + deltaYaw * eased;
+                float nextPitch = _camStartPitch + (_camTargetPitch - _camStartPitch) * eased;
+                float nextZoom = _camStartZoom + (_camTargetZoom - _camStartZoom) * eased;
+                _session.SetCamera(nextYaw, nextPitch, nextZoom);
+                if (rawT >= 1.0)
+                {
+                    _camTransActive = false;
+                    _session.CommitLiveUiSync();
+                }
+            }
+            else if (!_isDragging && _session.State.TurntablePlaying)
+            {
+                _session.TickTurntable(dt);
+            }
+            else if (!_isDragging && (MathF.Abs(_yawVelocity) > 0.025f || MathF.Abs(_pitchVelocity) > 0.025f))
+            {
+                float decay = MathF.Exp((float)(-dt * 7.5));
+                float nextYaw = _session.State.CameraYaw + _yawVelocity * (float)dt;
+                float nextPitch = _session.State.CameraPitch + _pitchVelocity * (float)dt;
+                _yawVelocity *= decay;
+                _pitchVelocity *= decay;
+                if (MathF.Abs(nextPitch) >= 1.399f) _pitchVelocity = 0;
+                _session.SetCamera(nextYaw, nextPitch, _session.State.Zoom);
+                if (MathF.Abs(_yawVelocity) <= 0.025f && MathF.Abs(_pitchVelocity) <= 0.025f)
+                {
+                    _yawVelocity = 0;
+                    _pitchVelocity = 0;
+                    _session.CommitLiveUiSync();
+                }
+            }
         }
 
         if (_needsRedraw && _session.IsAttached)
@@ -337,8 +459,6 @@ public sealed partial class MainWindow : Window
 
         SpecSubtitleText.Text = $"{st.Spec.NameZh} · {(int)Math.Round(st.Spec.TrimWidthMm)}×{(int)Math.Round(st.Spec.TrimHeightMm)} mm · {(int)Math.Round(st.Spec.Dpi)} DPI";
         bool isDark = st.Theme == "dark";
-        ThemeLabel.Text = isDark ? "雾白" : "夜间";
-        ThemeIcon.Glyph = isDark ? "\uE706" : "\uE708";
         RootGrid.RequestedTheme = isDark ? ElementTheme.Dark : ElementTheme.Light;
         ApplyTitleBarTheme(isDark);
 
@@ -438,6 +558,13 @@ public sealed partial class MainWindow : Window
         DpiSlider.Value = Math.Clamp(st.Spec.Dpi, 72, 600);
         TransparentBgCheck.IsChecked = st.Spec.TransparentBackground;
         DieCutCheck.IsChecked = st.DieCutEnabled;
+        BleedFillCombo.SelectedIndex = st.BleedFill switch
+        {
+            "mirror" => 1,
+            "edge" => 2,
+            _ => 0,
+        };
+        BleedFillCombo.IsEnabled = st.Spec.BleedMm > 0 && !st.Spec.TransparentBackground;
         TrimMaskCheck.IsChecked = st.Spec.ShowTrimMask;
         GuidesVisibleCheck.IsChecked = st.Spec.Visible;
         SoftProofCheck.IsChecked = st.SoftProof;
@@ -464,7 +591,18 @@ public sealed partial class MainWindow : Window
             "holo" => HudHoloItem,
             _ => HudGlossItem,
         };
-        HudResetCamBtn.Visibility = st.ViewMode == "mockup3d" ? Visibility.Visible : Visibility.Collapsed;
+        HudCamPresetPanel.Visibility = st.ViewMode == "mockup3d" ? Visibility.Visible : Visibility.Collapsed;
+        Mockup3dTurntableCard.Visibility = st.ViewMode == "mockup3d" ? Visibility.Visible : Visibility.Collapsed;
+        HudTurntablePlayIcon.Glyph = st.TurntablePlaying ? "\uE769" : "\uE768";
+        TurntablePlayBtn.Content = st.TurntablePlaying ? "暂停旋转" : "开始自动旋转";
+        TurntableDurationLabel.Text = $"{(int)Math.Round(MerchVideoExporter.ResolveTurntableDuration(st.Turntable.Speed))} 秒无缝循环";
+        SetSwatchSelected(PresetTurntableBtn, st.Turntable.Preset == "turntable");
+        SetSwatchSelected(PresetShimmerBtn, st.Turntable.Preset == "shimmer");
+        SetSwatchSelected(PresetFlipBtn, st.Turntable.Preset == "flip");
+        SetSwatchSelected(PresetOrbitBtn, st.Turntable.Preset == "orbit");
+        SelectByTag(TurntableSpeedBox, st.Turntable.Speed);
+        SelectByTag(TurntableVideoShapeBox, st.Turntable.VideoShape);
+        ShowStageGuideIfNeeded(st);
         YawLabel.Text = $"{(int)Math.Round(st.Styling.Yaw)}°";
         YawSlider.Value = Math.Clamp(st.Styling.Yaw, -45, 45);
         GlossLabel.Text = $"{(int)Math.Round(st.Styling.Gloss)}%";
@@ -520,7 +658,7 @@ public sealed partial class MainWindow : Window
         MotionCutoutCheck.IsChecked = st.Motion.Cutout;
         FeedbackCheck.IsChecked = _session.FeedbackEnabled;
         MotionPlayBtn.Content = st.MotionPlaying ? "暂停" : "播放";
-        MotionScrubber.Value = st.Motion.Action == "swing"
+        MotionScrubber.Value = (st.Motion.Action is "swing" or "shaker")
             ? (st.MotionPose.Amount + 1.0) * 0.5
             : Math.Clamp(st.MotionPose.Amount, 0, 1);
 
@@ -569,12 +707,91 @@ public sealed partial class MainWindow : Window
 
     private void ShowToast(string message, int undoSteps = 0)
     {
+        DismissStageGuide(markLearned: false);
         _toastTimer.Stop();
         ToastText.Text = message;
         _toastUndoSteps = undoSteps;
         ToastUndoBtn.Visibility = undoSteps > 0 ? Visibility.Visible : Visibility.Collapsed;
         ToastBanner.Visibility = Visibility.Visible;
         _toastTimer.Start();
+    }
+
+    private string CurrentGuideKey(MerchStateSnapshot st) =>
+        st.ViewMode == "motion" ? $"motion:{st.Motion.Action}" : st.ViewMode;
+
+    private void ShowStageGuideIfNeeded(MerchStateSnapshot st)
+    {
+        string key = CurrentGuideKey(st);
+        if (key == _lastGuideKey) return;
+        _lastGuideKey = key;
+
+        if (!_prefs.ShowGestureGuides || _learnedGuideKeys.Contains(key) || ToastBanner.Visibility == Visibility.Visible)
+        {
+            DismissStageGuide(markLearned: false);
+            return;
+        }
+
+        (string text, string glyph, string prop, double from, double to, double ms) = key switch
+        {
+            "flat" => ("拖动排版 · 滚轮缩放 · 方向键微调", "\uE7C2", "TranslateX", -5, 5, 1100),
+            "showcase" => ("左右拖动查看反光角度", "\uE8AB", "TranslateX", -6, 6, 1000),
+            "mockup3d" => ("拖动 360° 旋转 · 点下方播放自动转盘", "\uF158", "TranslateX", -5, 5, 1200),
+            "booth" => ("左右拖动微调光影 · 右侧可改宣图文案", "\uE8AB", "TranslateX", -5, 5, 1100),
+            "compare" => ("上下拖动切换倾角，对比实测厚度", "\uE7AD", "TranslateY", -4, 4, 950),
+            "motion:peel" => ("从边角向内拖动揭开贴纸 · 点下方播放演示", "\uE8AB", "TranslateX", -6, 6, 950),
+            "motion:open" => ("左右拖动拆开封装袋 · 点下方播放演示", "\uE8AB", "TranslateX", -6, 6, 950),
+            "motion:tear" => ("左右拖动沿虚线撕开 · 点下方播放演示", "\uE8AB", "TranslateX", -6, 6, 950),
+            "motion:swing" => ("左右拖动晃动挂件，松手自然回摆", "\uE72C", "Rotation", -16, 16, 900),
+            "motion:shaker" => ("左右晃动摇摇乐，看胶囊星星碰撞 · 点下方播放导出", "\uE72C", "Rotation", -14, 14, 850),
+            _ => ("拖动舞台预览效果", "\uE7C2", "TranslateX", -4, 4, 1000),
+        };
+
+        _guideStoryboard?.Stop();
+        StageGuideIconTransform.TranslateX = 0;
+        StageGuideIconTransform.TranslateY = 0;
+        StageGuideIconTransform.Rotation = 0;
+
+        StageGuideText.Text = text;
+        StageGuideIcon.Glyph = glyph;
+        StageGuideBanner.Visibility = Visibility.Visible;
+
+        var anim = new DoubleAnimation
+        {
+            From = from,
+            To = to,
+            Duration = new Duration(TimeSpan.FromMilliseconds(ms)),
+            AutoReverse = true,
+            RepeatBehavior = RepeatBehavior.Forever,
+            EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut },
+        };
+        Storyboard.SetTarget(anim, StageGuideIconTransform);
+        Storyboard.SetTargetProperty(anim, prop);
+        var sb = new Storyboard();
+        sb.Children.Add(anim);
+        _guideStoryboard = sb;
+        sb.Begin();
+
+        _guideTimer.Stop();
+        _guideTimer.Start();
+    }
+
+    private void DismissStageGuide(bool markLearned)
+    {
+        _guideTimer.Stop();
+        _guideStoryboard?.Stop();
+        _guideStoryboard = null;
+        if (markLearned && !string.IsNullOrEmpty(_lastGuideKey))
+        {
+            if (_learnedGuideKeys.Add(_lastGuideKey))
+            {
+                _prefs.LearnedGuideKeys.Add(_lastGuideKey);
+                _prefs.Save();
+            }
+        }
+        if (StageGuideBanner.Visibility != Visibility.Collapsed)
+        {
+            StageGuideBanner.Visibility = Visibility.Collapsed;
+        }
     }
 
     private void OnToastUndoClick(object sender, RoutedEventArgs e)
@@ -590,17 +807,46 @@ public sealed partial class MainWindow : Window
     private void OnStagePointerPressed(object sender, PointerRoutedEventArgs e)
     {
         _isDragging = true;
-        _lastPointerPos = e.GetCurrentPoint(StageHost).Position;
+        _yawVelocity = 0;
+        _pitchVelocity = 0;
+        _camTransActive = false;
+        if (_session.State.ViewMode == "mockup3d" && _session.State.TurntablePlaying)
+        {
+            _session.SetTurntablePlaying(false);
+        }
+        if (_session.State.ViewMode == "motion")
+        {
+            _session.SetMotionDragging(true);
+        }
+        Point pt = e.GetCurrentPoint(StageHost).Position;
+        double w = Math.Max(1.0, StageHost.ActualWidth);
+        double h = Math.Max(1.0, StageHost.ActualHeight);
+        double minDim = Math.Max(1.0, Math.Min(w, h));
+        double gx = (pt.X - w * 0.5) / minDim;
+        double gy = (pt.Y - h * 0.5) / minDim;
+        double c = Math.Cos(-0.05);
+        double s = Math.Sin(-0.05);
+        _motionGrabCardX = gx * c - gy * s;
+        _motionGrabCardY = gx * s + gy * c;
+        _motionDirLocked = false;
+        _motionDragAngle = _session.State.MotionPose.Angle;
+        _motionDragSide = _session.State.MotionPose.Side;
+        _lastPointerPos = pt;
+        _lastPointerMoveTicks = Environment.TickCount64;
         StageHost.CapturePointer(e.Pointer);
     }
 
     private void OnStagePointerMoved(object sender, PointerRoutedEventArgs e)
     {
         if (!_isDragging) return;
+        DismissStageGuide(markLearned: true);
         Point cur = e.GetCurrentPoint(StageHost).Position;
         double dx = cur.X - _lastPointerPos.X;
         double dy = cur.Y - _lastPointerPos.Y;
+        long now = Environment.TickCount64;
+        double dt = Math.Clamp((now - _lastPointerMoveTicks) / 1000.0, 1.0 / 240.0, 0.1);
         _lastPointerPos = cur;
+        _lastPointerMoveTicks = now;
 
         double w = Math.Max(1.0, StageHost.ActualWidth);
         double h = Math.Max(1.0, StageHost.ActualHeight);
@@ -612,25 +858,71 @@ public sealed partial class MainWindow : Window
                 _session.PanArtwork(dx / w * 1.4, dy / h * 1.4);
                 break;
             case "mockup3d":
-                _session.SetCamera(
-                    st.CameraYaw + (float)(dx / w * 3.2),
-                    st.CameraPitch + (float)(dy / h * 2.2),
-                    st.Zoom);
+                float dYaw = (float)(dx / w * 3.4);
+                float dPitch = (float)(dy / h * 2.4);
+                _yawVelocity = _yawVelocity * 0.45f + (dYaw / (float)dt) * 0.55f;
+                _pitchVelocity = _pitchVelocity * 0.45f + (dPitch / (float)dt) * 0.55f;
+                _session.SetCamera(st.CameraYaw + dYaw, st.CameraPitch + dPitch, st.Zoom);
                 break;
             case "showcase":
             case "booth":
-                st.Styling.Yaw = Math.Clamp(st.Styling.Yaw + dx / w * 90.0, -45, 45);
-                _session.SetStyling(st.Styling);
+                _session.SetStylingYawLive(st.Styling.Yaw + dx / w * 90.0);
                 break;
             case "compare":
-                _session.SetCompareTilt(st.CompareTiltDeg + dy / h * 110.0);
+                _session.SetCompareTiltLive(st.CompareTiltDeg + dy / h * 110.0);
                 break;
             case "motion":
-                double delta = dx / w * 1.6;
-                double next = st.Motion.Action == "swing"
-                    ? Math.Clamp(st.MotionPose.Amount + delta, -1, 1)
-                    : Math.Clamp(st.MotionPose.Amount + delta, 0, 1);
-                _session.ScrubMotion(next);
+                double minDim = Math.Max(1.0, Math.Min(w, h));
+                switch (st.Motion.Action)
+                {
+                    case "peel":
+                    {
+                        double c = Math.Cos(-0.05);
+                        double s = Math.Sin(-0.05);
+                        double dxC = (dx * c - dy * s) / minDim;
+                        double dyC = (dx * s + dy * c) / minDim;
+                        if (!_motionDirLocked && (Math.Abs(dxC) > 0.0005 || Math.Abs(dyC) > 0.0005))
+                        {
+                            if (st.MotionPose.Amount < 0.12)
+                            {
+                                _motionDragAngle = Math.Sqrt(_motionGrabCardX * _motionGrabCardX + _motionGrabCardY * _motionGrabCardY) >= 0.08
+                                    ? Math.Atan2(_motionGrabCardY, _motionGrabCardX)
+                                    : Math.Atan2(-dyC, -dxC);
+                                _motionDragSide = 1.0;
+                            }
+                            _motionDirLocked = true;
+                        }
+                        double delta = (-dxC * Math.Cos(_motionDragAngle) * _motionDragSide - dyC * Math.Sin(_motionDragAngle)) * 2.2;
+                        _session.ScrubMotion(Math.Clamp(st.MotionPose.Amount + delta, 0, 1), _motionDragAngle, _motionDragSide);
+                        break;
+                    }
+                    case "open":
+                    {
+                        double delta = st.MotionPose.Amount < 0.50
+                            ? (dx / minDim * 1.8 + dy / minDim * 0.3)
+                            : (dx / minDim * 0.5 + dy / minDim * 1.8);
+                        _session.ScrubMotion(Math.Clamp(st.MotionPose.Amount + delta, 0, 1));
+                        break;
+                    }
+                    case "tear":
+                    {
+                        double delta = dx / minDim * 1.6 + dy / minDim * 0.9;
+                        _session.ScrubMotion(Math.Clamp(st.MotionPose.Amount + delta, 0, 1));
+                        break;
+                    }
+                    case "shaker":
+                    {
+                        double delta = dx / minDim * 2.6;
+                        _session.ScrubMotion(Math.Clamp(st.MotionPose.Amount + delta, -1, 1));
+                        break;
+                    }
+                    default:
+                    {
+                        double delta = dx / minDim * 2.2;
+                        _session.ScrubMotion(Math.Clamp(st.MotionPose.Amount + delta, -1, 1));
+                        break;
+                    }
+                }
                 break;
         }
     }
@@ -643,11 +935,39 @@ public sealed partial class MainWindow : Window
         if (_session.State.ViewMode == "flat")
         {
             _session.CommitGesture();
+            return;
         }
+        if (_session.State.ViewMode == "mockup3d")
+        {
+            bool stale = (Environment.TickCount64 - _lastPointerMoveTicks) > 80;
+            if (stale || (MathF.Abs(_yawVelocity) < 0.12f && MathF.Abs(_pitchVelocity) < 0.12f))
+            {
+                _yawVelocity = 0;
+                _pitchVelocity = 0;
+                _session.CommitLiveUiSync();
+            }
+            else
+            {
+                _yawVelocity = Math.Clamp(_yawVelocity, -10f, 10f);
+                _pitchVelocity = Math.Clamp(_pitchVelocity, -6f, 6f);
+            }
+            return;
+        }
+        if (_session.State.ViewMode == "motion")
+        {
+            _session.SetMotionDragging(false);
+            if (!_session.IsMotionActive)
+            {
+                _session.CommitLiveUiSync();
+            }
+            return;
+        }
+        _session.CommitLiveUiSync();
     }
 
     private void OnStagePointerWheelChanged(object sender, PointerRoutedEventArgs e)
     {
+        DismissStageGuide(markLearned: true);
         int delta = e.GetCurrentPoint(StageHost).Properties.MouseWheelDelta;
         double factor = Math.Exp(delta * 0.0012);
         if (_session.State.ViewMode == "flat")
@@ -663,14 +983,22 @@ public sealed partial class MainWindow : Window
 
     private void OnRootKeyDown(object sender, KeyRoutedEventArgs e)
     {
+        bool ctrlDown = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control)
+            .HasFlag(CoreVirtualKeyStates.Down);
+        if (ctrlDown && (int)e.Key == 188)
+        {
+            e.Handled = true;
+            _ = ShowSettingsDialogAsync();
+            return;
+        }
         if (_session.State.ViewMode != "flat") return;
         double step = 0.01;
         switch (e.Key)
         {
-            case VirtualKey.Left: _session.PanArtwork(-step, 0); _session.CommitGesture(); e.Handled = true; break;
-            case VirtualKey.Right: _session.PanArtwork(step, 0); _session.CommitGesture(); e.Handled = true; break;
-            case VirtualKey.Up: _session.PanArtwork(0, -step); _session.CommitGesture(); e.Handled = true; break;
-            case VirtualKey.Down: _session.PanArtwork(0, step); _session.CommitGesture(); e.Handled = true; break;
+            case VirtualKey.Left: DismissStageGuide(markLearned: true); _session.PanArtwork(-step, 0); _session.CommitGesture(); e.Handled = true; break;
+            case VirtualKey.Right: DismissStageGuide(markLearned: true); _session.PanArtwork(step, 0); _session.CommitGesture(); e.Handled = true; break;
+            case VirtualKey.Up: DismissStageGuide(markLearned: true); _session.PanArtwork(0, -step); _session.CommitGesture(); e.Handled = true; break;
+            case VirtualKey.Down: DismissStageGuide(markLearned: true); _session.PanArtwork(0, step); _session.CommitGesture(); e.Handled = true; break;
         }
     }
 
@@ -721,7 +1049,11 @@ public sealed partial class MainWindow : Window
             }
             else
             {
-                if (await _session.ImportImageFileAsync(file)) ShowToast($"已导入 {file.Name}");
+                if (await _session.ImportImageFileAsync(file))
+                {
+                    ApplyImportDefaultsToArtwork();
+                    ShowToast($"已导入 {file.Name}");
+                }
             }
         }
     }
@@ -758,8 +1090,72 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void OnToggleThemeClick(object sender, RoutedEventArgs e) =>
-        _session.SetTheme(_session.State.Theme == "dark" ? "light" : "dark");
+    private void OnOpenSettingsClick(object sender, RoutedEventArgs e) => _ = ShowSettingsDialogAsync();
+
+    private async Task ShowSettingsDialogAsync(string initialTab = "general")
+    {
+        if (_isSettingsDialogOpen || RootGrid.XamlRoot is null) return;
+        _isSettingsDialogOpen = true;
+        bool openHelpAfterClose = false;
+        try
+        {
+            await MerchSettingsDialog.ShowAsync(
+                RootGrid.XamlRoot,
+                RootGrid.RequestedTheme,
+                _prefs,
+                onAppearanceChanged: mode =>
+                {
+                    _prefs.AppearanceMode = mode;
+                    return ApplyAppearanceFromPreferences();
+                },
+                onSoundFeedbackChanged: enabled =>
+                {
+                    _session.FeedbackEnabled = enabled;
+                    FeedbackCheck.IsChecked = enabled;
+                },
+                onShowGestureGuidesChanged: show =>
+                {
+                    if (!show)
+                    {
+                        DismissStageGuide(markLearned: false);
+                    }
+                    else
+                    {
+                        _lastGuideKey = null;
+                        ShowStageGuideIfNeeded(_session.State);
+                    }
+                },
+                onResetGuides: () =>
+                {
+                    _learnedGuideKeys.Clear();
+                    _prefs.LearnedGuideKeys.Clear();
+                    _prefs.ShowGestureGuides = true;
+                    _prefs.Save();
+                    _lastGuideKey = null;
+                    ShowStageGuideIfNeeded(_session.State);
+                },
+                onReplayHelpGuide: () => openHelpAfterClose = true,
+                onResetAllDefaults: () =>
+                {
+                    _prefs.ResetToDefaults();
+                    _learnedGuideKeys.Clear();
+                    _session.FeedbackEnabled = _prefs.SoundFeedbackEnabled;
+                    FeedbackCheck.IsChecked = _prefs.SoundFeedbackEnabled;
+                    _lastGuideKey = null;
+                    ApplyAppearanceFromPreferences();
+                },
+                initialTab: initialTab);
+        }
+        finally
+        {
+            _isSettingsDialogOpen = false;
+        }
+
+        if (openHelpAfterClose)
+        {
+            await ShowHelpGuideAsync();
+        }
+    }
 
     private void OnToggleSidebarClick(object sender, RoutedEventArgs e) => ToggleSidebar();
     private void ToggleSidebar() => SetSidebarVisible(SidebarPane.Visibility != Visibility.Visible);
@@ -920,7 +1316,54 @@ public sealed partial class MainWindow : Window
     }
 
     private void OnResetStylingClick(object sender, RoutedEventArgs e) => _session.ResetStyling();
-    private void OnResetCameraClick(object sender, RoutedEventArgs e) => _session.SetCamera(-0.45f, 0.18f, 1.0f);
+    private void AnimateCameraTo(float yawRad, float pitchRad, float zoom)
+    {
+        if (_session.State.TurntablePlaying)
+        {
+            _session.SetTurntablePlaying(false);
+        }
+        _camStartYaw = _session.State.CameraYaw;
+        _camStartPitch = _session.State.CameraPitch;
+        _camStartZoom = _session.State.Zoom;
+        _camTargetYaw = yawRad;
+        _camTargetPitch = Math.Clamp(pitchRad, -1.4f, 1.4f);
+        _camTargetZoom = Math.Clamp(zoom, 0.25f, 4.0f);
+        _camTransElapsed = 0;
+        _camTransActive = true;
+        _needsRedraw = true;
+    }
+
+    private void OnResetCameraClick(object sender, RoutedEventArgs e) => AnimateCameraTo(-0.45f, 0.18f, 1.0f);
+    private void OnCamFrontClick(object sender, RoutedEventArgs e) { DismissStageGuide(markLearned: true); AnimateCameraTo(0f, 0f, 1.0f); }
+    private void OnCamTiltedClick(object sender, RoutedEventArgs e) { DismissStageGuide(markLearned: true); AnimateCameraTo(-0.45f, 0.18f, 1.0f); }
+    private void OnCamSideClick(object sender, RoutedEventArgs e) { DismissStageGuide(markLearned: true); AnimateCameraTo(-1.24f, 0.10f, 1.0f); }
+    private void OnCamBackClick(object sender, RoutedEventArgs e) { DismissStageGuide(markLearned: true); AnimateCameraTo(MathF.PI - 0.25f, 0.08f, 1.0f); }
+
+    private void OnTurntablePlayClick(object sender, RoutedEventArgs e)
+    {
+        DismissStageGuide(markLearned: true);
+        _camTransActive = false;
+        _session.SetTurntablePlaying(!_session.State.TurntablePlaying);
+    }
+
+    private void OnTurntablePresetClick(object sender, RoutedEventArgs e)
+    {
+        if (_syncingUi || sender is not Button btn || btn.Tag is not string preset) return;
+        DismissStageGuide(markLearned: true);
+        _camTransActive = false;
+        var t = _session.State.Turntable;
+        t.Preset = preset;
+        _session.SetTurntable(t, autoplay: true);
+    }
+
+    private void OnTurntableOptionsChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_syncingUi) return;
+        var t = _session.State.Turntable;
+        t.Speed = SelectedTag(TurntableSpeedBox) ?? t.Speed;
+        t.VideoShape = SelectedTag(TurntableVideoShapeBox) ?? t.VideoShape;
+        _session.SetTurntable(t, autoplay: false);
+    }
 
     private void OnPosterChanged(object sender, SelectionChangedEventArgs e)
     {
@@ -1050,7 +1493,10 @@ public sealed partial class MainWindow : Window
     private void OnFeedbackChanged(object sender, RoutedEventArgs e)
     {
         if (_syncingUi) return;
-        _session.FeedbackEnabled = FeedbackCheck.IsChecked == true;
+        bool enabled = FeedbackCheck.IsChecked == true;
+        _session.FeedbackEnabled = enabled;
+        _prefs.SoundFeedbackEnabled = enabled;
+        _prefs.Save();
     }
 
     private void OnMotionPlayClick(object sender, RoutedEventArgs e) =>
@@ -1059,8 +1505,8 @@ public sealed partial class MainWindow : Window
     private void OnMotionScrubChanged(object sender, RangeBaseValueChangedEventArgs e)
     {
         if (_syncingUi) return;
-        double mapped = _session.State.Motion.Action == "swing" ? e.NewValue * 2.0 - 1.0 : e.NewValue;
-        _session.ScrubMotion(mapped);
+        double mapped = (_session.State.Motion.Action is "swing" or "shaker") ? e.NewValue * 2.0 - 1.0 : e.NewValue;
+        _session.ScrubMotion(mapped, _session.State.MotionPose.Angle, _session.State.MotionPose.Side);
     }
 
     private void OnMotionResetClick(object sender, RoutedEventArgs e) => _session.ResetMotion();
@@ -1088,31 +1534,53 @@ public sealed partial class MainWindow : Window
             Content = chipWrap,
         };
 
-        var apiKeyBox = new PasswordBox { PlaceholderText = "API Key (sk-...)", Password = config.ApiKey };
-        var baseUrlBox = new TextBox { Header = "Base URL", Text = config.BaseUrl };
-        var modelBox = new TextBox { Header = "Model", Text = config.Model };
-        var saveConfigBtn = new Button { Content = "保存云端配置" };
-        saveConfigBtn.Click += (_, _) =>
+        bool openSettingsAfterClose = false;
+        bool hasCloudKey = !string.IsNullOrWhiteSpace(config.ApiKey);
+        var aiStatusDot = new Ellipse
         {
-            config.ApiKey = apiKeyBox.Password;
-            config.BaseUrl = baseUrlBox.Text;
-            config.Model = modelBox.Text;
-            config.Save();
-            statusText.Text = string.IsNullOrWhiteSpace(config.ApiKey) ? "已清除云端 API Key" : "已保存云端模型配置";
+            Width = 7,
+            Height = 7,
+            VerticalAlignment = VerticalAlignment.Center,
+            Fill = new SolidColorBrush(hasCloudKey
+                ? Windows.UI.Color.FromArgb(255, 52, 199, 89)
+                : Windows.UI.Color.FromArgb(140, 142, 142, 147)),
         };
-        var cloudExpander = new Expander
+        var aiModeLabel = new TextBlock
         {
-            Header = "云端模型配置（可选 · DeepSeek / OpenAI 兼容）",
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            Content = new StackPanel { Spacing = 8, Children = { apiKeyBox, baseUrlBox, modelBox, saveConfigBtn } },
+            Text = hasCloudKey ? $"已配置云端模型（{config.Model}）" : "本地离线规则模式",
+            FontSize = 12,
+            Opacity = 0.72,
+            VerticalAlignment = VerticalAlignment.Center,
         };
+        var openSettingsBtn = new HyperlinkButton
+        {
+            Content = "前往设置配置…",
+            FontSize = 12,
+            Padding = new Thickness(4, 2, 4, 2),
+            HorizontalAlignment = HorizontalAlignment.Right,
+        };
+        var aiFooter = new Grid();
+        aiFooter.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        aiFooter.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var aiModeStack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+        aiModeStack.Children.Add(aiStatusDot);
+        aiModeStack.Children.Add(aiModeLabel);
+        Grid.SetColumn(aiModeStack, 0);
+        Grid.SetColumn(openSettingsBtn, 1);
+        aiFooter.Children.Add(aiModeStack);
+        aiFooter.Children.Add(openSettingsBtn);
 
         var contentStack = new StackPanel { Spacing = 10, MinWidth = 460 };
         contentStack.Children.Add(promptBox);
         contentStack.Children.Add(quickScroll);
         contentStack.Children.Add(statusText);
         contentStack.Children.Add(receiptPanel);
-        contentStack.Children.Add(cloudExpander);
+        contentStack.Children.Add(new Border
+        {
+            Height = 1,
+            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(36, 128, 128, 128)),
+        });
+        contentStack.Children.Add(aiFooter);
 
         var titleStack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         var sparkle = new PathFigure { StartPoint = new Point(9, 0.75), IsClosed = true, IsFilled = true };
@@ -1145,6 +1613,12 @@ public sealed partial class MainWindow : Window
             XamlRoot = RootGrid.XamlRoot,
         };
 
+        openSettingsBtn.Click += (_, _) =>
+        {
+            openSettingsAfterClose = true;
+            dialog.Hide();
+        };
+
         void ExecutePrompt(string text)
         {
             var actions = MerchAIAgent.PlanLocally(text, _session.State, _session.Templates);
@@ -1153,7 +1627,18 @@ public sealed partial class MainWindow : Window
                 actions,
                 _session,
                 onExport: kind => _ = HandleAIExportAsync(kind),
-                onOpenPreflight: () => _ = ShowPreflightDialogAsync());
+                onOpenPreflight: () => _ = ShowPreflightDialogAsync(),
+                onThemeChanged: mode =>
+                {
+                    _prefs.AppearanceMode = MerchPreferencesStore.NormalizeAppearanceMode(mode);
+                    _prefs.Save();
+                },
+                onFeedbackChanged: enabled =>
+                {
+                    _prefs.SoundFeedbackEnabled = enabled;
+                    _prefs.Save();
+                    FeedbackCheck.IsChecked = enabled;
+                });
             receiptPanel.Children.Clear();
             receiptPanel.Children.Add(new TextBlock { Text = record.Summary, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
             foreach (string step in record.Steps)
@@ -1204,7 +1689,16 @@ public sealed partial class MainWindow : Window
             try
             {
                 var (summary, commands) = await MerchAIAgent.PlanWithLlmAsync(p, _session, config);
-                var rec = MerchAIAgent.ExecuteValidatedCommands(p, summary, commands, _session);
+                var rec = MerchAIAgent.ExecuteValidatedCommands(
+                    p,
+                    summary,
+                    commands,
+                    _session,
+                    onThemeChanged: mode =>
+                    {
+                        _prefs.AppearanceMode = MerchPreferencesStore.NormalizeAppearanceMode(mode);
+                        _prefs.Save();
+                    });
                 receiptPanel.Children.Clear();
                 receiptPanel.Children.Add(new TextBlock { Text = rec.Summary, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
                 foreach (string s in rec.Steps)
@@ -1221,6 +1715,11 @@ public sealed partial class MainWindow : Window
         };
 
         await dialog.ShowAsync();
+
+        if (openSettingsAfterClose)
+        {
+            await ShowSettingsDialogAsync("ai");
+        }
     }
 
     private Task HandleAIExportAsync(string kind) => kind switch
@@ -1259,6 +1758,7 @@ public sealed partial class MainWindow : Window
         var file = await CreateOpenPicker(".png", ".jpg", ".jpeg", ".webp").PickSingleFileAsync();
         if (file is not null && await _session.ImportImageFileAsync(file))
         {
+            ApplyImportDefaultsToArtwork();
             ShowToast($"已导入 {file.Name}");
         }
     }
@@ -1299,6 +1799,11 @@ public sealed partial class MainWindow : Window
     }
 
     private void OnExportPrintPngClick(object sender, RoutedEventArgs e) => _ = ExportPngAsync("print");
+    private void OnExportBundleZipClick(object sender, RoutedEventArgs e) => _ = ExportBundleZipAsync();
+    private void OnExportPdfRgbClick(object sender, RoutedEventArgs e) => _ = ExportPdfAsync(false);
+    private void OnExportPdfCmykClick(object sender, RoutedEventArgs e) => _ = ExportPdfAsync(true);
+    private void OnExportPsdRgbClick(object sender, RoutedEventArgs e) => _ = ExportPsdAsync(false);
+    private void OnExportPsdCmykClick(object sender, RoutedEventArgs e) => _ = ExportPsdAsync(true);
     private void OnExportTrimPngClick(object sender, RoutedEventArgs e) => _ = ExportPngAsync("trim");
     private void OnExportProofPngClick(object sender, RoutedEventArgs e) => _ = ExportPngAsync("proof");
     private void OnExportShowcasePngClick(object sender, RoutedEventArgs e) => _ = ExportStagePngAsync("showcase", 1440, 1440, "showcase");
@@ -1307,10 +1812,60 @@ public sealed partial class MainWindow : Window
     private void OnExportComparePngClick(object sender, RoutedEventArgs e) => _ = ExportStagePngAsync("compare", 1440, 1080, "compare");
     private void OnExportSvgClick(object sender, RoutedEventArgs e) => _ = ExportSvgAsync();
     private void OnExportMp4Click(object sender, RoutedEventArgs e) => _ = ExportMp4Async();
+    private void OnExportTurntableMp4Click(object sender, RoutedEventArgs e) => _ = ExportTurntableMp4Async();
+    private void OnShowHelpGuideClick(object sender, RoutedEventArgs e) => _ = ShowHelpGuideAsync();
+
+    private void OnBleedFillChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressUiSync) return;
+        string mode = (BleedFillCombo.SelectedItem as ComboBoxItem)?.Tag as string ?? "none";
+        _session.SetBleedFill(mode);
+    }
+
+    private async Task ShowHelpGuideAsync()
+    {
+        var steps = new (string Title, string Desc)[]
+        {
+            ("1. 选模板", "先选制品（吧唧、亚克力、明信片或本子），画布按真实毫米与出血自动建好。"),
+            ("2. 导图调构图", "导入图片并缩放定位；原图没画出血时可开启「镜像 / 边缘」自动补出血。"),
+            ("3. 预览确认效果", "在实物预览、3D 样机或同人摊位确认反光、厚度和最终裁切范围。"),
+            ("4. 一键保存送印", "导出「印刷稿 PNG」或「送印打包 ZIP」，自动裁切为准确尺寸并写入 DPI。"),
+        };
+        int idx = 0;
+        var titleBlock = new TextBlock { FontSize = 18, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Text = steps[0].Title };
+        var descBlock = new TextBlock { FontSize = 13.5, TextWrapping = TextWrapping.Wrap, Opacity = 0.85, Text = steps[0].Desc };
+        var nextBtn = new Button { Content = "下一步" };
+        var prevBtn = new Button { Content = "上一步", IsEnabled = false };
+        void Refresh()
+        {
+            titleBlock.Text = steps[idx].Title;
+            descBlock.Text = steps[idx].Desc;
+            prevBtn.IsEnabled = idx > 0;
+            nextBtn.IsEnabled = idx < steps.Length - 1;
+        }
+        prevBtn.Click += (_, _) => { if (idx > 0) { idx--; Refresh(); } };
+        nextBtn.Click += (_, _) => { if (idx < steps.Length - 1) { idx++; Refresh(); } };
+        var navRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        navRow.Children.Add(prevBtn);
+        navRow.Children.Add(nextBtn);
+        var panel = new StackPanel { Spacing = 12, MinWidth = 380 };
+        panel.Children.Add(titleBlock);
+        panel.Children.Add(descBlock);
+        panel.Children.Add(navRow);
+        var dlg = new ContentDialog
+        {
+            Title = "30 秒送印引导",
+            Content = panel,
+            CloseButtonText = "开始使用",
+            RequestedTheme = RootGrid.RequestedTheme,
+            XamlRoot = RootGrid.XamlRoot,
+        };
+        await dlg.ShowAsync();
+    }
 
     private async Task ExportPngAsync(string kind)
     {
-        if (kind == "print" && (_session.State.Preflight?.TotalIssueCount ?? 0) > 0)
+        if (kind == "print" && _prefs.PreflightGateOnPrintExport && (_session.State.Preflight?.TotalIssueCount ?? 0) > 0)
         {
             int count = _session.State.Preflight!.TotalIssueCount;
             var gate = new ContentDialog
@@ -1337,11 +1892,53 @@ public sealed partial class MainWindow : Window
 
         byte[]? bytes = _session.ExportSheetPng(kind);
         if (bytes is null) return;
-        var file = await CreateSavePicker($"saier-{_session.State.Spec.Id}-{kind}", "PNG Image", ".png").PickSaveFileAsync();
+        string defaultName = Path.GetFileNameWithoutExtension(_session.GetDeliveryFilename(kind));
+        var file = await CreateSavePicker(defaultName, "PNG Image", ".png").PickSaveFileAsync();
         if (file is not null)
         {
             await FileIO.WriteBytesAsync(file, bytes);
             ShowToast($"已保存至 {file.Name}");
+        }
+    }
+
+    private async Task ExportBundleZipAsync()
+    {
+        byte[]? bytes = _session.ExportPrintBundleZip();
+        if (bytes is null) return;
+        string defaultName = Path.GetFileNameWithoutExtension(_session.GetDeliveryFilename("bundle"));
+        var file = await CreateSavePicker(defaultName, "ZIP Archive", ".zip").PickSaveFileAsync();
+        if (file is not null)
+        {
+            await FileIO.WriteBytesAsync(file, bytes);
+            ShowToast($"已保存送印包：{file.Name}");
+        }
+    }
+
+    private async Task ExportPdfAsync(bool cmyk)
+    {
+        byte[]? bytes = _session.ExportPrintPdf(cmyk);
+        if (bytes is null) return;
+        string kind = cmyk ? "pdf_cmyk" : "pdf";
+        string defaultName = Path.GetFileNameWithoutExtension(_session.GetDeliveryFilename(kind));
+        var file = await CreateSavePicker(defaultName, "PDF Document", ".pdf").PickSaveFileAsync();
+        if (file is not null)
+        {
+            await FileIO.WriteBytesAsync(file, bytes);
+            ShowToast($"已保存印厂 PDF：{file.Name}");
+        }
+    }
+
+    private async Task ExportPsdAsync(bool cmyk)
+    {
+        byte[]? bytes = _session.ExportPrintPsd(cmyk);
+        if (bytes is null) return;
+        string kind = cmyk ? "psd_cmyk" : "psd";
+        string defaultName = Path.GetFileNameWithoutExtension(_session.GetDeliveryFilename(kind));
+        var file = await CreateSavePicker(defaultName, "Photoshop PSD", ".psd").PickSaveFileAsync();
+        if (file is not null)
+        {
+            await FileIO.WriteBytesAsync(file, bytes);
+            ShowToast($"已保存分层 PSD：{file.Name}");
         }
     }
 
@@ -1366,7 +1963,8 @@ public sealed partial class MainWindow : Window
     private async Task ExportSvgAsync()
     {
         string svg = _session.ExportGuideSvg();
-        var file = await CreateSavePicker($"saier-{_session.State.Spec.Id}-guides", "SVG Vector", ".svg").PickSaveFileAsync();
+        string defaultName = Path.GetFileNameWithoutExtension(_session.GetDeliveryFilename("svg"));
+        var file = await CreateSavePicker(defaultName, "SVG Vector", ".svg").PickSaveFileAsync();
         if (file is not null)
         {
             await FileIO.WriteBytesAsync(file, Encoding.UTF8.GetBytes(svg));
@@ -1388,7 +1986,7 @@ public sealed partial class MainWindow : Window
                 _session,
                 file,
                 _session.State.Motion.VideoShape,
-                includeAudio: _session.FeedbackEnabled);
+                includeAudio: _prefs.IncludeAudioInVideoExport);
             ShowToast($"动态视频已导出：{file.Name}");
         }
         catch (Exception ex)
@@ -1400,6 +1998,42 @@ public sealed partial class MainWindow : Window
             _isExportingVideo = false;
             ExportMp4Btn.IsEnabled = true;
             ExportMp4Btn.Content = "导出 6 秒动态视频 MP4";
+        }
+    }
+
+    private async Task ExportTurntableMp4Async()
+    {
+        if (_isExportingVideo) return;
+        string preset = _session.State.Turntable.Preset;
+        var file = await CreateSavePicker($"saier-{_session.State.Spec.Id}-3d-{preset}", "MP4 Video", ".mp4").PickSaveFileAsync();
+        if (file is null) return;
+        if (_session.State.TurntablePlaying)
+        {
+            _session.SetTurntablePlaying(false);
+        }
+        _isExportingVideo = true;
+        Export3dMp4Btn.IsEnabled = false;
+        Export3dMp4Btn.Content = "正在导出 MP4…";
+        try
+        {
+            await MerchVideoExporter.ExportTurntableMp4Async(
+                _session,
+                file,
+                _session.State.Turntable.VideoShape,
+                _session.State.Turntable.Speed,
+                onProgress: p => DispatcherQueue.TryEnqueue(() =>
+                    Export3dMp4Btn.Content = $"正在导出 MP4… {(int)Math.Round(p * 100)}%"));
+            ShowToast($"3D 展示视频已导出：{file.Name}");
+        }
+        catch (Exception ex)
+        {
+            ShowToast($"视频导出失败：{ex.Message}");
+        }
+        finally
+        {
+            _isExportingVideo = false;
+            Export3dMp4Btn.IsEnabled = true;
+            Export3dMp4Btn.Content = "导出 3D 展示视频 MP4";
         }
     }
 

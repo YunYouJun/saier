@@ -6,13 +6,19 @@
 
 pub mod artwork;
 pub mod audio;
+pub mod cmyk;
+pub mod delivery;
 pub mod die_cut;
 pub mod export;
 pub mod motion;
+pub mod pdf;
 pub mod png_meta;
 pub mod preflight;
 pub mod project;
+pub mod psd;
+pub mod shaker;
 pub mod template;
+pub mod turntable;
 
 use thiserror::Error;
 

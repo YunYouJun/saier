@@ -53,7 +53,8 @@ const emit = defineEmits<{
   align-items: center;
   justify-content: center;
   gap: var(--motion-label-gap, 6px);
-  min-height: max(44px, var(--motion-cell, 90px));
+  /* Two square rows plus the slim featured row share the height of the former 2×2 grid. */
+  min-height: max(44px, calc(var(--motion-cell, 90px) * 0.78));
   border-radius: 9px;
   color: var(--saier-color-text);
   font-weight: 600;
@@ -74,6 +75,18 @@ const emit = defineEmits<{
 .motion-mode[data-action='swing'] {
   --motion-accent: var(--motion-swing);
   --glyph-tilt: 7deg;
+}
+/* The fifth, featured mode spans the full row as a compact horizontal ticket. */
+.motion-mode[data-action='shaker'] {
+  --motion-accent: var(--motion-shaker);
+  --glyph-tilt: -9deg;
+  grid-column: 1 / -1;
+  flex-direction: row;
+  gap: 10px;
+  min-height: max(44px, calc(var(--motion-cell, 90px) * 0.44));
+}
+.motion-mode[data-action='shaker'] .motion-glyph {
+  width: calc(var(--motion-symbol, 37px) * 0.86);
 }
 .motion-mode:nth-child(even)::before,
 .motion-mode:nth-child(n + 3)::after {
@@ -141,20 +154,33 @@ const emit = defineEmits<{
 }
 @container player (max-height: 262px) {
   .motion-modes {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
   }
   .motion-mode:nth-child(n + 3)::after {
     display: none;
   }
-  .motion-mode:nth-child(3)::before {
+  .motion-mode {
+    min-height: max(44px, var(--motion-cell, 90px));
+  }
+  .motion-mode:nth-child(n + 2)::before {
     content: '';
     position: absolute;
     inset: 6px auto 6px 0;
     border-left: var(--divider);
   }
+  .motion-mode[data-action='shaker'] {
+    grid-column: auto;
+    flex-direction: column;
+    gap: var(--motion-label-gap, 6px);
+    min-height: max(44px, var(--motion-cell, 90px));
+  }
+  .motion-mode[data-action='shaker'] .motion-glyph {
+    width: var(--motion-symbol, 37px);
+  }
 }
 @container player (max-height: 152px) {
-  .motion-mode {
+  .motion-mode,
+  .motion-mode[data-action='shaker'] {
     min-height: 44px;
   }
   .motion-glyph {

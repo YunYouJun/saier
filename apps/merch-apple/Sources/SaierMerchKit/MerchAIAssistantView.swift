@@ -6,15 +6,17 @@ public struct MerchAIAssistantView: View {
     @Bindable public var bridge: MerchEngineBridge
     public var onExport: ((String) -> Void)?
     public var onOpenPreflight: (() -> Void)?
+    public var onOpenSettings: (() -> Void)?
     public var onRecordExecuted: ((MerchAIExecutionRecord) -> Void)?
 
     @Environment(\.dismiss) private var dismiss
+    #if os(macOS)
+    @Environment(\.openSettings) private var openSettings
+    #endif
     @State private var promptText = ""
     @State private var records: [MerchAIExecutionRecord] = []
     @State private var isThinking = false
     @State private var errorMessage: String?
-    @State private var showCloudConfig = false
-    @State private var apiKey = ""
     @State private var baseURL = MerchAIKeychain.defaultBaseURL
     @State private var modelName = MerchAIKeychain.defaultModel
     @State private var hasStoredKey = false
@@ -23,11 +25,13 @@ public struct MerchAIAssistantView: View {
         bridge: MerchEngineBridge,
         onExport: ((String) -> Void)? = nil,
         onOpenPreflight: (() -> Void)? = nil,
+        onOpenSettings: (() -> Void)? = nil,
         onRecordExecuted: ((MerchAIExecutionRecord) -> Void)? = nil
     ) {
         self.bridge = bridge
         self.onExport = onExport
         self.onOpenPreflight = onOpenPreflight
+        self.onOpenSettings = onOpenSettings
         self.onRecordExecuted = onRecordExecuted
     }
 
@@ -41,11 +45,9 @@ public struct MerchAIAssistantView: View {
 
                 resultsArea
 
-                DisclosureGroup("云端模型配置（可选 · DeepSeek / OpenAI 兼容）", isExpanded: $showCloudConfig) {
-                    cloudConfigSection
-                        .padding(.top, MerchSpacing.xs)
-                }
-                .font(.caption.weight(.medium))
+                Divider()
+
+                aiSettingsFooter
             }
             .padding(MerchSpacing.lg)
             .navigationTitle("AI 操作助手")
@@ -61,10 +63,9 @@ public struct MerchAIAssistantView: View {
         #if os(macOS)
         .frame(minWidth: 500, idealWidth: 540, minHeight: 420, idealHeight: 500)
         #endif
-        .onAppear {
-            hasStoredKey = (MerchAIKeychain.read(account: "api_key") ?? "").isEmpty == false
-            baseURL = MerchAIKeychain.read(account: "base_url") ?? MerchAIKeychain.defaultBaseURL
-            modelName = MerchAIKeychain.read(account: "model") ?? MerchAIKeychain.defaultModel
+        .onAppear(perform: reloadAIConfig)
+        .onReceive(NotificationCenter.default.publisher(for: .merchAIConfigDidChange)) { _ in
+            reloadAIConfig()
         }
     }
 
@@ -225,41 +226,50 @@ public struct MerchAIAssistantView: View {
         .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: MerchRadius.md))
     }
 
-    private var cloudConfigSection: some View {
-        VStack(alignment: .leading, spacing: MerchSpacing.xs) {
-            SecureField(hasStoredKey ? "已保存到系统钥匙串（输入新 Key 可覆盖）" : "API Key (sk-...)", text: $apiKey)
-                .textFieldStyle(.roundedBorder)
-            TextField("Base URL", text: $baseURL)
-                .textFieldStyle(.roundedBorder)
-            TextField("Model", text: $modelName)
-                .textFieldStyle(.roundedBorder)
-            HStack {
-                Button("保存到钥匙串") {
-                    if !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        _ = MerchAIKeychain.save(account: "api_key", value: apiKey)
-                        apiKey = ""
-                    }
-                    _ = MerchAIKeychain.save(account: "base_url", value: baseURL)
-                    _ = MerchAIKeychain.save(account: "model", value: modelName)
-                    hasStoredKey = (MerchAIKeychain.read(account: "api_key") ?? "").isEmpty == false
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-
-                if hasStoredKey {
-                    Button("清除 Key", role: .destructive) {
-                        _ = MerchAIKeychain.remove(account: "api_key")
-                        hasStoredKey = false
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-                Spacer()
-                Text(hasStoredKey ? "已配置" : "未配置")
-                    .font(.caption2)
-                    .foregroundStyle(hasStoredKey ? .green : .secondary)
+    private var aiSettingsFooter: some View {
+        HStack(spacing: MerchSpacing.sm) {
+            Circle()
+                .fill(hasStoredKey ? Color.green : Color.secondary.opacity(0.45))
+                .frame(width: 7, height: 7)
+            Text(hasStoredKey ? "已配置云端模型（\(modelName)）" : "本地离线规则模式")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer()
+            Button {
+                openAISettings()
+            } label: {
+                Label("前往设置配置…", systemImage: "gearshape")
             }
+            #if os(macOS)
+            .buttonStyle(.link)
+            .help("在设置窗口的「AI 助手」标签中配置云端模型 (⌘,)")
+            #endif
+            .font(.caption)
         }
+    }
+
+    /// Deep-links to the AI tab of Settings.
+    /// - macOS: keeps this sheet (and the typed prompt) open and brings the Settings window to front;
+    ///   the footer refreshes via `.merchAIConfigDidChange` once credentials are saved.
+    /// - iOS: dismisses this sheet, then the workspace presents the Settings sheet scrolled to AI.
+    private func openAISettings() {
+        bridge.preferences.settingsTab = .ai
+        #if os(macOS)
+        openSettings()
+        #else
+        if let onOpenSettings {
+            onOpenSettings()
+        } else {
+            dismiss()
+        }
+        #endif
+    }
+
+    private func reloadAIConfig() {
+        hasStoredKey = (MerchAIKeychain.read(account: "api_key") ?? "").isEmpty == false
+        baseURL = MerchAIKeychain.read(account: "base_url") ?? MerchAIKeychain.defaultBaseURL
+        modelName = MerchAIKeychain.read(account: "model") ?? MerchAIKeychain.defaultModel
     }
 
     // MARK: - Execution

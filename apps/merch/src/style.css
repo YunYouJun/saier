@@ -122,15 +122,15 @@ svg {
   font-size: clamp(14px, 1vw, 16px);
 }
 
-.appearance {
+.settings-trigger {
   padding: 0 10px;
   color: var(--saier-color-text-muted);
 }
-.appearance[aria-expanded='true'] {
+.settings-trigger[aria-expanded='true'] {
   background: var(--saier-color-active);
   color: var(--saier-color-selected-text);
 }
-.appearance-area,
+.settings-area,
 .export-area {
   position: relative;
 }
@@ -199,6 +199,46 @@ svg {
 .format strong {
   font-weight: 600;
 }
+.format-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.format-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--saier-color-accent) 16%, transparent);
+  color: var(--saier-color-selected-text);
+  font-size: 11px;
+  font-weight: 600;
+}
+.export-more {
+  border-top: 1px solid var(--saier-color-border);
+  margin-top: 4px;
+  padding-top: 4px;
+}
+.export-more summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--saier-color-text-muted);
+  list-style: none;
+  border-radius: var(--saier-radius-control);
+}
+.export-more summary:hover {
+  background: var(--saier-color-active);
+  color: var(--saier-color-text);
+}
+.export-more summary::-webkit-details-marker {
+  display: none;
+}
+.format-sub {
+  padding-block: 8px;
+}
 .export-check {
   display: flex;
   gap: 8px;
@@ -220,6 +260,17 @@ svg {
   align-items: center;
   padding: 10px 12px;
   z-index: var(--saier-z-notice);
+}
+.toast-icon {
+  color: var(--saier-color-positive);
+  font-size: 18px;
+  flex-shrink: 0;
+}
+.export-print-cta {
+  width: 100%;
+  justify-content: center;
+  min-height: 38px;
+  margin-top: 8px;
 }
 
 .drop-target {
@@ -299,13 +350,13 @@ dialog::backdrop {
   .file-actions {
     gap: 6px;
   }
-  .file-actions :is(.button, .appearance) {
+  .file-actions :is(.button, .settings-trigger) {
     font-size: 14px;
     min-height: 38px;
     padding-inline: 9px;
     gap: 5px;
   }
-  .appearance-area {
+  .settings-area {
     position: static;
   }
   .library,
@@ -348,7 +399,7 @@ dialog::backdrop {
     gap: 4px;
     font-size: 13px;
   }
-  .file-actions :is(.button, .appearance) {
+  .file-actions :is(.button, .settings-trigger) {
     padding-inline: 6px;
   }
 }

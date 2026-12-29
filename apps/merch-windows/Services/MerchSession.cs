@@ -284,13 +284,51 @@ internal sealed partial class MerchSession : IDisposable
         }
     }
 
-    public void TickMotion(double dtSecs)
+    public void SetMotionDragging(bool dragging)
     {
         lock (_handleLock)
         {
             if (_handle == 0) return;
-            _ = MerchFfi.merch_motion_tick(_handle, dtSecs);
+            MerchFfi.merch_motion_set_dragging(_handle, dragging);
         }
+    }
+
+    public bool IsMotionActive
+    {
+        get
+        {
+            lock (_handleLock)
+            {
+                return _handle != 0 && MerchFfi.merch_motion_is_active(_handle);
+            }
+        }
+    }
+
+    public void TickMotion(double dtSecs)
+    {
+        SaierMerchFrameEvents ev;
+        lock (_handleLock)
+        {
+            if (_handle == 0) return;
+            ev = MerchFfi.merch_motion_tick(_handle, dtSecs);
+        }
+        State.MotionPose.Amount = ev.PoseAmount;
+        State.MotionPose.Velocity = ev.PoseVelocity;
+        NeedsRedraw?.Invoke();
+    }
+
+    public void TickTurntable(double dtSecs)
+    {
+        SaierMerchCameraPose pose;
+        lock (_handleLock)
+        {
+            if (_handle == 0) return;
+            pose = MerchFfi.merch_turntable_tick(_handle, dtSecs);
+        }
+        State.CameraYaw = pose.YawRad;
+        State.CameraPitch = pose.PitchRad;
+        State.Zoom = pose.Zoom;
+        State.TurntablePlaying = pose.Playing;
         NeedsRedraw?.Invoke();
     }
 
@@ -511,6 +549,23 @@ internal sealed partial class MerchSession : IDisposable
 
     public void ResetMotion() => DispatchJson(w => w.WriteString("cmd", "reset_motion"));
 
+    public void SetTurntable(MerchTurntablePrefs prefs, bool autoplay = false) => DispatchJson(w =>
+    {
+        w.WriteString("cmd", "set_turntable");
+        w.WriteStartObject("turntable");
+        w.WriteString("preset", prefs.Preset);
+        w.WriteString("speed", prefs.Speed);
+        w.WriteString("videoShape", prefs.VideoShape);
+        w.WriteEndObject();
+        w.WriteBoolean("autoplay", autoplay);
+    });
+
+    public void SetTurntablePlaying(bool playing) => DispatchJson(w =>
+    {
+        w.WriteString("cmd", "set_turntable_playing");
+        w.WriteBoolean("playing", playing);
+    });
+
     public void SetCompare(string reference, string angle) => DispatchJson(w =>
     {
         w.WriteString("cmd", "set_compare");
@@ -560,14 +615,50 @@ internal sealed partial class MerchSession : IDisposable
     public void SetCamera(float yawRad, float pitchRad, float zoom)
     {
         if (_handle == 0) return;
-        MerchFfi.merch_set_camera(_handle, yawRad, pitchRad, zoom);
+        float tau = MathF.PI * 2f;
+        float wrappedYaw = (((yawRad + MathF.PI) % tau) + tau) % tau - MathF.PI;
+        float clampedPitch = Math.Clamp(pitchRad, -1.4f, 1.4f);
+        float clampedZoom = Math.Clamp(zoom, 0.25f, 4.0f);
+        State.CameraYaw = wrappedYaw;
+        State.CameraPitch = clampedPitch;
+        State.Zoom = clampedZoom;
+        MerchFfi.merch_set_camera(_handle, wrappedYaw, clampedPitch, clampedZoom);
         NeedsRedraw?.Invoke();
     }
 
-    public void ScrubMotion(double amount)
+    public void SetStylingYawLive(double yawDeg)
     {
         if (_handle == 0) return;
-        _ = MerchFfi.merch_motion_scrub(_handle, amount, 0.72, 1.0);
+        double clamped = Math.Clamp(yawDeg, -45.0, 45.0);
+        State.Styling.Yaw = clamped;
+        MerchFfi.merch_set_styling_yaw(_handle, clamped);
+        NeedsRedraw?.Invoke();
+    }
+
+    public void SetCompareTiltLive(double degrees)
+    {
+        if (_handle == 0) return;
+        float clamped = (float)Math.Clamp(degrees, 0.0, 90.0);
+        State.CompareTiltDeg = clamped;
+        State.CompareAngle = clamped < 15f ? "front" : (clamped > 78f ? "side" : "tilted");
+        MerchFfi.merch_set_compare_tilt(_handle, clamped);
+        NeedsRedraw?.Invoke();
+    }
+
+    public void CommitLiveUiSync() => StateChanged?.Invoke();
+
+    public void ScrubMotion(double amount, double angle = 0.72, double side = 1.0)
+    {
+        if (_handle == 0) return;
+        double clamped = (State.Motion.Action is "swing" or "shaker")
+            ? Math.Clamp(amount, -1.0, 1.0)
+            : Math.Clamp(amount, 0.0, 1.0);
+        double safeAngle = double.IsFinite(angle) ? angle : State.MotionPose.Angle;
+        double safeSide = (double.IsFinite(side) && side != 0.0) ? Math.CopySign(1.0, side) : State.MotionPose.Side;
+        State.MotionPose.Amount = clamped;
+        State.MotionPose.Angle = safeAngle;
+        State.MotionPose.Side = safeSide;
+        _ = MerchFfi.merch_motion_scrub(_handle, clamped, safeAngle, safeSide);
         NeedsRedraw?.Invoke();
     }
 
@@ -721,6 +812,48 @@ internal sealed partial class MerchSession : IDisposable
         return MerchFfi.TakeOwnedString(MerchFfi.merch_export_guide_svg(_handle));
     }
 
+    public byte[]? ExportPrintBundleZip()
+    {
+        if (_handle == 0) return null;
+        if (!MerchFfi.merch_export_print_bundle_zip(_handle, out nint ptr, out nuint len))
+        {
+            LastError = "送印打包 ZIP 导出失败。";
+            return null;
+        }
+        return MerchFfi.TakeOwnedBytes(ptr, len);
+    }
+
+    public byte[]? ExportPrintPdf(bool cmyk)
+    {
+        if (_handle == 0) return null;
+        if (!MerchFfi.merch_export_print_pdf(_handle, cmyk, out nint ptr, out nuint len))
+        {
+            LastError = "PDF 导出失败。";
+            return null;
+        }
+        return MerchFfi.TakeOwnedBytes(ptr, len);
+    }
+
+    public byte[]? ExportPrintPsd(bool cmyk)
+    {
+        if (_handle == 0) return null;
+        if (!MerchFfi.merch_export_print_psd(_handle, cmyk, out nint ptr, out nuint len))
+        {
+            LastError = "PSD 导出失败。";
+            return null;
+        }
+        return MerchFfi.TakeOwnedBytes(ptr, len);
+    }
+
+    public string GetDeliveryFilename(string kind)
+    {
+        if (_handle == 0) return $"saier-{State.Spec.Id}-{kind}";
+        return MerchFfi.TakeOwnedString(MerchFfi.merch_copy_delivery_filename(_handle, kind));
+    }
+
+    public void SetBleedFill(string mode) =>
+        DispatchCommand(new { cmd = "set_bleed_fill", mode });
+
     public float[] SynthesizeSoundtrackPcm()
     {
         lock (_handleLock)
@@ -749,6 +882,19 @@ internal sealed partial class MerchSession : IDisposable
         {
             if (_handle == 0) return null;
             if (!MerchFfi.merch_render_motion_frame_rgba(_handle, timeSecs, width, height, out nint ptr, out nuint len, out _))
+            {
+                return null;
+            }
+            return MerchFfi.TakeOwnedBytes(ptr, len);
+        }
+    }
+
+    public byte[]? RenderTurntableFrameRgba(double phase, uint width, uint height)
+    {
+        lock (_handleLock)
+        {
+            if (_handle == 0) return null;
+            if (!MerchFfi.merch_render_turntable_frame_rgba(_handle, phase, width, height, out nint ptr, out nuint len))
             {
                 return null;
             }
@@ -834,6 +980,15 @@ internal sealed partial class MerchSession : IDisposable
                 Cutout = State.Motion.Cutout,
                 VideoShape = State.Motion.VideoShape,
             };
+            var turntable = new MerchTurntablePrefs
+            {
+                Preset = State.Turntable.Preset,
+                Speed = State.Turntable.Speed,
+                VideoShape = State.Turntable.VideoShape,
+            };
+            float yaw = State.CameraYaw;
+            float pitch = State.CameraPitch;
+            float zoom = State.Zoom;
             var clone = new MerchSession();
             if (projectBytes is not null && projectBytes.Length > 0)
             {
@@ -842,6 +997,8 @@ internal sealed partial class MerchSession : IDisposable
             clone.SetTheme(theme);
             clone.SetSoftProof(softProof);
             clone.SetMotion(motion);
+            clone.SetTurntable(turntable, autoplay: false);
+            clone.SetCamera(yaw, pitch, zoom);
             return clone;
         }
     }

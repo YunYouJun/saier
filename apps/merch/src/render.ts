@@ -1,10 +1,13 @@
-import type { DieCutContourResult, PrintGuideRole, PrintSize } from '@saier/print'
+import type { DieCutContourResult, PrintDeliveryKind, PrintGuideRole, PrintSize } from '@saier/print'
 import type { Design } from './workshop'
 import {
+  applyBleedExtensionRgba,
   buildDieCutSvgPath,
   buildPrintTemplateSvgData,
   drawPrintArtwork,
   extractDieCutContour,
+  generateWhiteInkRgba,
+  mmToPx,
   printTemplateDieCutOptions,
   printTemplatePixelSize,
   printTemplateTotalHeightMm,
@@ -21,8 +24,8 @@ export const guides = {
   contour: { label: '刀模边', color: '#ec4899', dash: [6, 3] },
 } satisfies Record<PrintGuideRole | 'contour', { label: string, color: string, dash: number[] }>
 
-export type OutputKind = 'print' | 'proof' | 'trim' | 'svg' | 'mockup'
-type SheetKind = 'preview' | 'texture' | 'comparison' | Exclude<OutputKind, 'svg' | 'mockup'>
+export type OutputKind = Exclude<PrintDeliveryKind, 'white_ink'>
+type SheetKind = 'preview' | 'texture' | 'comparison' | 'print' | 'proof' | 'trim'
 
 function context(canvas: HTMLCanvasElement): CanvasRenderingContext2D {
   const ctx = canvas.getContext('2d')
@@ -147,6 +150,22 @@ export function renderSheet(
     ctx.restore()
   }
   draw(ctx, design, size)
+  if (
+    design.bleedFill !== 'none'
+    && spec.bleed_mm > 0
+    && !spec.transparent_background
+    && (kind === 'print' || kind === 'preview' || kind === 'proof')
+  ) {
+    const scaleX = canvas.width / outW
+    const scaleY = canvas.height / outH
+    const bleedPxX = mmToPx(spec.bleed_mm, spec.dpi) * scaleX
+    const bleedPxY = mmToPx(spec.bleed_mm, spec.dpi) * scaleY
+    if (bleedPxX > 0 || bleedPxY > 0) {
+      const img = ctx.getImageData(0, 0, canvas.width, canvas.height)
+      applyBleedExtensionRgba(img.data, canvas.width, canvas.height, bleedPxX, bleedPxY, design.bleedFill)
+      ctx.putImageData(img, 0, 0)
+    }
+  }
   if (kind !== 'preview' && kind !== 'proof')
     return
 
@@ -170,4 +189,49 @@ export function renderSheet(
   }
   if (die)
     stroke('contour', die)
+}
+
+/** Render a choked spot white-ink mask canvas aligned to the full-bleed print sheet. */
+export function renderWhiteInkCanvas(design: Design): HTMLCanvasElement {
+  const [w, h] = outputSize(design, 'print')
+  const raw = document.createElement('canvas')
+  raw.width = w
+  raw.height = h
+  const ctx = context(raw)
+  ctx.imageSmoothingQuality = 'high'
+  draw(ctx, design, [w, h])
+  const src = ctx.getImageData(0, 0, w, h)
+  const chokePx = Math.max(1, Math.min(8, Math.round(mmToPx(0.15, design.spec.dpi))))
+  const mask = generateWhiteInkRgba(src.data, w, h, chokePx, 38)
+  ctx.putImageData(new ImageData(mask, w, h), 0, 0)
+  return raw
+}
+
+/** Render only guide lines and die-cut contour onto a transparent sheet canvas (for layered PSD). */
+export function renderGuidesOnlyCanvas(design: Design): HTMLCanvasElement {
+  const { spec } = design
+  const size = printTemplatePixelSize(spec)
+  const [w, h] = size
+  const canvas = document.createElement('canvas')
+  canvas.width = w
+  canvas.height = h
+  const ctx = context(canvas)
+  const { guides: lines } = buildPrintTemplateSvgData(spec, size)
+  const die = contour(design, size)
+  const unit = spec.dpi / 254
+  for (const line of lines) {
+    const { color, dash } = guides[line.role]
+    ctx.lineWidth = (line.role === 'bleed' ? 3 : 1.8) * unit
+    ctx.strokeStyle = color
+    ctx.setLineDash(dash.map(n => n * unit))
+    ctx.stroke(new Path2D(line.d))
+  }
+  if (die) {
+    const { color, dash } = guides.contour
+    ctx.lineWidth = 2 * unit
+    ctx.strokeStyle = color
+    ctx.setLineDash(dash.map(n => n * unit))
+    ctx.stroke(new Path2D(die))
+  }
+  return canvas
 }

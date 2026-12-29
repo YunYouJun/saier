@@ -5,9 +5,11 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::artwork::PrintArtworkTransform;
+use crate::delivery::BleedFillMode;
 use crate::motion::{MotionAction, VideoShape};
 use crate::png_meta::crc32;
 use crate::template::{PrintGuideRole, PrintTemplateSpec};
+use crate::turntable::TurntablePreferences;
 use crate::MerchCoreError;
 
 /// Current manifest schema identifier for `.saiermerch` project archives.
@@ -135,6 +137,8 @@ pub struct MerchProjectManifest {
     pub hidden_guides: Vec<PrintGuideRole>,
     #[serde(default = "default_true")]
     pub die_cut_enabled: bool,
+    #[serde(default)]
+    pub bleed_fill: BleedFillMode,
     /// Measured item thickness in millimeters remembered per template ID (outside print undo).
     #[serde(default)]
     pub thicknesses_mm: BTreeMap<String, f64>,
@@ -144,6 +148,8 @@ pub struct MerchProjectManifest {
     pub poster: PosterSettings,
     #[serde(default)]
     pub motion: MotionPreferences,
+    #[serde(default)]
+    pub turntable: TurntablePreferences,
     #[serde(default)]
     pub assets: MerchAssetRefs,
 }
@@ -190,9 +196,10 @@ fn validate_entry_path(name: &str) -> Result<(), MerchCoreError> {
     Ok(())
 }
 
-fn write_zip_store(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, MerchCoreError> {
+pub(crate) fn write_zip_store(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, MerchCoreError> {
     let mut out = Vec::new();
     let mut central = Vec::new();
+    const ZIP_UTF8_FLAG: u16 = 0x0800;
 
     for &(name, data) in entries {
         validate_entry_path(name)?;
@@ -208,7 +215,7 @@ fn write_zip_store(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, MerchCoreError>
         // Local file header
         out.extend_from_slice(&ZIP_LOCAL_SIG.to_le_bytes());
         out.extend_from_slice(&ZIP_VERSION.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&ZIP_UTF8_FLAG.to_le_bytes()); // UTF-8 filename flag
         out.extend_from_slice(&ZIP_METHOD_STORE.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // mod time
         out.extend_from_slice(&0u16.to_le_bytes()); // mod date
@@ -224,7 +231,7 @@ fn write_zip_store(entries: &[(&str, &[u8])]) -> Result<Vec<u8>, MerchCoreError>
         central.extend_from_slice(&ZIP_CENTRAL_SIG.to_le_bytes());
         central.extend_from_slice(&ZIP_VERSION.to_le_bytes());
         central.extend_from_slice(&ZIP_VERSION.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&ZIP_UTF8_FLAG.to_le_bytes());
         central.extend_from_slice(&ZIP_METHOD_STORE.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
@@ -474,6 +481,8 @@ pub struct MerchDesignSnapshot {
     pub transform: PrintArtworkTransform,
     pub hidden_guides: Vec<PrintGuideRole>,
     pub die_cut_enabled: bool,
+    #[serde(default)]
+    pub bleed_fill: BleedFillMode,
     pub artwork_id: Option<String>,
 }
 

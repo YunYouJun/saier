@@ -68,6 +68,9 @@ opt-level = 3
 [profile.dev.package.saier-merch-render]
 opt-level = 3
 
+[profile.dev.package.saier-merch-ffi]
+opt-level = 3
+
 [profile.release]
 lto = "fat"
 codegen-units = 1

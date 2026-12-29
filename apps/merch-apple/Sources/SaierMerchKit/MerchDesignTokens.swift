@@ -199,7 +199,7 @@ public struct VerticalScrollEdgeFadeModifier: ViewModifier {
     public let bottomFadeHeight: CGFloat
     @State private var edgeState = VerticalScrollEdgeFadeState(canScrollUp: false, canScrollDown: false)
 
-    public init(topFadeHeight: CGFloat = 16, bottomFadeHeight: CGFloat = 28) {
+    public init(topFadeHeight: CGFloat = 22, bottomFadeHeight: CGFloat = 48) {
         self.topFadeHeight = topFadeHeight
         self.bottomFadeHeight = bottomFadeHeight
     }
@@ -219,16 +219,34 @@ public struct VerticalScrollEdgeFadeModifier: ViewModifier {
 
         let effectiveTop = state.canScrollUp ? min(topFadeHeight, height * 0.35) : 0
         let effectiveBottom = state.canScrollDown ? min(bottomFadeHeight, height * 0.35) : 0
-        let topStop = max(0.0, min(0.5, effectiveTop / height))
-        let bottomStop = max(topStop, min(1.0, 1.0 - effectiveBottom / height))
+        let topEnd = max(0.0, min(0.5, effectiveTop / height))
 
-        var stops: [Gradient.Stop] = effectiveTop > 0
-            ? [.init(color: .clear, location: 0.0), .init(color: .black, location: topStop)]
-            : [.init(color: .black, location: 0.0)]
+        var stops: [Gradient.Stop]
+        if effectiveTop > 0 {
+            let ramp: [(CGFloat, Color)] = [
+                (0.00, .clear),
+                (0.12, .black.opacity(0.02)),
+                (0.35, .black.opacity(0.14)),
+                (0.65, .black.opacity(0.50)),
+                (1.00, .black),
+            ]
+            stops = ramp.map { t, color in
+                .init(color: color, location: topEnd * t)
+            }
+        } else {
+            stops = [.init(color: .black, location: 0.0)]
+        }
 
         if effectiveBottom > 0 {
-            stops.append(.init(color: .black, location: bottomStop))
-            stops.append(.init(color: .clear, location: 1.0))
+            let bottomStart = max(topEnd, min(1.0, 1.0 - effectiveBottom / height))
+            let span = 1.0 - bottomStart
+            stops.append(contentsOf: [
+                .init(color: .black, location: bottomStart),
+                .init(color: .black.opacity(0.50), location: bottomStart + span * 0.35),
+                .init(color: .black.opacity(0.14), location: bottomStart + span * 0.65),
+                .init(color: .black.opacity(0.02), location: bottomStart + span * 0.88),
+                .init(color: .clear, location: 1.0),
+            ])
         } else {
             stops.append(.init(color: .black, location: 1.0))
         }
@@ -275,7 +293,21 @@ public extension View {
     }
 
     /// Adds dynamic top/bottom alpha fade masks to vertical `ScrollView`s when overflowing in that direction.
-    func verticalScrollEdgeFade(top: CGFloat = 16, bottom: CGFloat = 28) -> some View {
+    func verticalScrollEdgeFade(top: CGFloat = 22, bottom: CGFloat = 48) -> some View {
         modifier(VerticalScrollEdgeFadeModifier(topFadeHeight: top, bottomFadeHeight: bottom))
+    }
+
+    /// Extends a solid/SwiftUI backdrop cleanly beneath macOS/iOS 26 floating Liquid Glass sidebars.
+    @ViewBuilder
+    func merchBackgroundExtension() -> some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, iOS 26.0, *) {
+            self.backgroundExtensionEffect()
+        } else {
+            self
+        }
+        #else
+        self
+        #endif
     }
 }

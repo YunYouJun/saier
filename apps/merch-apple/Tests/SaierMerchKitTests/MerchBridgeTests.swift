@@ -52,9 +52,98 @@ import Testing
     bridge.resetThickness()
     #expect(bridge.state.exampleThickness == true)
 
+    // 3D camera sync & motion scrub pose sync + live shadow commit.
+    bridge.setCamera(yawRad: 0.5, pitchRad: 0.25, zoom: 1.4)
+    #expect(abs(bridge.state.cameraYaw - 0.5) < 0.001)
+    #expect(abs(bridge.state.zoom - 1.4) < 0.001)
+    bridge.setCamera(yawRad: 1.1, pitchRad: -0.2, zoom: 1.6, live: true)
+    #expect(abs(bridge.liveCameraYaw - 1.1) < 0.001)
+    #expect(abs(bridge.state.cameraYaw - 0.5) < 0.001)
+    bridge.setStylingYawLive(22.5)
+    bridge.setCompareTiltLive(48.0)
+    bridge.commitLiveStageInteraction()
+    #expect(abs(bridge.state.cameraYaw - 1.1) < 0.001)
+    #expect(abs(bridge.state.styling.yaw - 22.5) < 0.1)
+    #expect(abs(Double(bridge.state.compareTiltDeg ?? 0) - 48.0) < 0.1)
+    bridge.scrubMotion(amount: 0.65)
+    #expect(abs(bridge.state.motionPose.amount - 0.65) < 0.001)
+    bridge.scrubMotion(amount: 0.4, angle: 2.35, side: 1.0, live: true)
+    #expect(abs(bridge.liveMotionAngle - 2.35) < 0.001)
+    #expect(abs(bridge.liveMotionSide - 1.0) < 0.001)
+    bridge.commitLiveStageInteraction()
+    #expect(abs(bridge.state.motionPose.amount - 0.4) < 0.001)
+    #expect(abs(bridge.state.motionPose.angle - 2.35) < 0.001)
+    #expect(abs(bridge.state.motionPose.side - 1.0) < 0.001)
+
+    // 3D turntable presets, smooth camera transition, and seamless loop frame check.
+    bridge.setViewMode(.mockup3d)
+    bridge.setTurntable(MerchTurntablePrefs(preset: .flip, speed: .fast, videoShape: .square), autoplay: true)
+    #expect(bridge.state.turntable.preset == .flip)
+    #expect(bridge.state.turntable.speed == .fast)
+    #expect(bridge.state.turntable.videoShape == .square)
+    #expect(bridge.state.turntablePlaying == true)
+    let yawBeforeTick = bridge.liveCameraYaw
+    bridge.tickTurntable(dtSecs: 0.08)
+    #expect(bridge.liveCameraYaw != yawBeforeTick || bridge.liveTurntablePlaying == true)
+    bridge.setTurntablePlaying(false)
+    #expect(bridge.state.turntablePlaying == false)
+
+    bridge.animateCameraTo(yawRad: 0.0, pitchRad: 0.0, zoom: 1.0, animated: true, duration: 0.2)
+    #expect(bridge.hasActiveCameraTransition == true)
+    bridge.stepCameraTransition(dtSecs: 0.1)
+    #expect(bridge.hasActiveCameraTransition == true)
+    bridge.stepCameraTransition(dtSecs: 0.2)
+    #expect(bridge.hasActiveCameraTransition == false)
+    #expect(abs(bridge.state.cameraYaw) < 0.001)
+
+    let tt0 = bridge.renderTurntableFrameRGBA(phase: 0.0, width: 120, height: 160)
+    let tt25 = bridge.renderTurntableFrameRGBA(phase: 0.25, width: 120, height: 160)
+    let tt100 = bridge.renderTurntableFrameRGBA(phase: 1.0, width: 120, height: 160)
+    #expect(tt0 != nil)
+    #expect(tt0 == tt100)
+    #expect(tt0 != tt25)
+
     // Procedural soundtrack synthesis (48 kHz * 6s).
     let pcm = bridge.synthesizeSoundtrackPCM()
     #expect(pcm.count == 48_000 * 6)
+
+    // 5th interactive motion action: 摇摇乐 (shaker) spring physics + bead clink soundtrack.
+    #expect(MerchMotionAction.allCases.count == 5)
+    #expect(MerchMotionAction.shaker.labelZh == "摇摇乐")
+    #expect(MerchMotionAction.shaker.isSpringPhysics == true)
+    #expect(MerchMotionAction.swing.isSpringPhysics == true)
+    #expect(MerchMotionAction.peel.isSpringPhysics == false)
+    bridge.setViewMode(.motion)
+    let originalMotionAction = bridge.state.motion.action
+    var shakerPrefs = bridge.state.motion
+    shakerPrefs.action = .shaker
+    bridge.setMotion(shakerPrefs)
+    #expect(bridge.state.motion.action == .shaker)
+    bridge.setMotionDragging(true)
+    bridge.scrubMotion(amount: 0.6, live: true)
+    #expect(bridge.isMotionActive == true)
+    bridge.tickMotion(dtSecs: 0.05)
+    #expect(abs(bridge.liveMotionAmount - 0.6) < 0.001)
+    bridge.setMotionDragging(false)
+    for _ in 0..<420 {
+        bridge.tickMotion(dtSecs: 1.0 / 60.0)
+    }
+    #expect(bridge.isMotionActive == false)
+    bridge.scrubMotion(amount: -0.5)
+    #expect(bridge.state.motionPose.amount.isFinite)
+    #expect(bridge.state.motionPose.amount >= -1.0 && bridge.state.motionPose.amount <= 1.0)
+    bridge.tickMotion(dtSecs: 0.05)
+    #expect(bridge.state.motionPose.amount.isFinite)
+    #expect(bridge.state.motionPose.velocity.isFinite)
+    let shakerPcm = bridge.synthesizeSoundtrackPCM()
+    #expect(shakerPcm.count == 48_000 * 6)
+    #expect(shakerPcm.contains { abs($0) > 1e-4 })
+    let shakerPlan = MerchAIAgent.planLocally(prompt: "切到摇摇乐", state: bridge.state, templates: bridge.templates)
+    #expect(shakerPlan.contains(.setMotionAction(.shaker)))
+    var restoredPrefs = bridge.state.motion
+    restoredPrefs.action = originalMotionAction
+    bridge.setMotion(restoredPrefs)
+    #expect(bridge.state.motion.action == originalMotionAction)
 
     // Round-trip .saiermerch project archive.
     let archive = bridge.saveProjectData()
@@ -65,6 +154,9 @@ import Testing
     #expect(bridge2.state.spec.id == "acrylic_keychain_6cm")
     #expect(bridge2.state.spec.dpi == 72.0)
     #expect(bridge2.state.poster.title == "小云的晴天")
+    #expect(bridge2.state.turntable.preset == .flip)
+    #expect(bridge2.state.turntable.speed == .fast)
+    #expect(bridge2.state.turntable.videoShape == .square)
 
     // Verify offscreen Metal frame rendering through the Swift -> Rust FFI bridge.
     let frame = bridge.renderMotionFrameRGBA(timeSecs: 1.5, width: 120, height: 160)
@@ -97,6 +189,32 @@ import Testing
     let audioTracks = try await asset.loadTracks(withMediaType: .audio)
     #expect(!videoTracks.isEmpty)
     #expect(!audioTracks.isEmpty)
+}
+
+@MainActor
+@Test func videoExporterProducesValid3DTurntableMP4() async throws {
+    let bridge = MerchEngineBridge()
+    bridge.setViewMode(.mockup3d)
+    bridge.setTurntable(MerchTurntablePrefs(preset: .orbit, speed: .fast, videoShape: .square), autoplay: false)
+    let tempURL = FileManager.default.temporaryDirectory
+        .appendingPathComponent("saier-merch-3d-test-\(UUID().uuidString).mp4")
+    defer { try? FileManager.default.removeItem(at: tempURL) }
+
+    try await MerchVideoExporter.exportTurntableMP4(
+        bridge: bridge,
+        to: tempURL,
+        shape: .square,
+        durationSeconds: 0.4,
+        fps: 10
+    )
+
+    let attrs = try FileManager.default.attributesOfItem(atPath: tempURL.path)
+    let fileSize = (attrs[.size] as? NSNumber)?.intValue ?? 0
+    #expect(fileSize > 1024)
+
+    let asset = AVURLAsset(url: tempURL)
+    let videoTracks = try await asset.loadTracks(withMediaType: .video)
+    #expect(!videoTracks.isEmpty)
 }
 
 @MainActor
@@ -161,8 +279,13 @@ import Testing
         topFadeHeight: 16,
         bottomFadeHeight: 28
     )
+    #expect(topStops.count == 6)
     #expect(topStops.first == .init(color: .black, location: 0.0))
     #expect(topStops.last == .init(color: .clear, location: 1.0))
+    for idx in 1..<topStops.count {
+        #expect(topStops[idx].location >= topStops[idx - 1].location)
+        #expect(topStops[idx].location >= 0.0 && topStops[idx].location <= 1.0)
+    }
 
     // Overflowing content in middle: both top and bottom fades active, monotonic locations.
     let middle = VerticalScrollEdgeFadeState.compute(
@@ -177,6 +300,7 @@ import Testing
         topFadeHeight: 16,
         bottomFadeHeight: 28
     )
+    #expect(midStops.count == 10)
     #expect(midStops.first == .init(color: .clear, location: 0.0))
     #expect(midStops.last == .init(color: .clear, location: 1.0))
     #expect(midStops.contains { $0.color == .black })
@@ -198,8 +322,28 @@ import Testing
         topFadeHeight: 16,
         bottomFadeHeight: 28
     )
+    #expect(bottomStops.count == 6)
     #expect(bottomStops.first == .init(color: .clear, location: 0.0))
     #expect(bottomStops.last == .init(color: .black, location: 1.0))
+    for idx in 1..<bottomStops.count {
+        #expect(bottomStops[idx].location >= bottomStops[idx - 1].location)
+        #expect(bottomStops[idx].location >= 0.0 && bottomStops[idx].location <= 1.0)
+    }
+
+    // Small container height edge case: fade heights capped cleanly without overlap/inversion.
+    let compactStops = VerticalScrollEdgeFadeModifier.gradientStops(
+        height: 30,
+        state: VerticalScrollEdgeFadeState(canScrollUp: true, canScrollDown: true),
+        topFadeHeight: 22,
+        bottomFadeHeight: 48
+    )
+    #expect(compactStops.count == 10)
+    #expect(compactStops.first == .init(color: .clear, location: 0.0))
+    #expect(compactStops.last == .init(color: .clear, location: 1.0))
+    for idx in 1..<compactStops.count {
+        #expect(compactStops[idx].location >= compactStops[idx - 1].location)
+        #expect(compactStops[idx].location >= 0.0 && compactStops[idx].location <= 1.0)
+    }
 
     // Non-zero contentInsets: resting top and resting bottom report no false overflow.
     let insetTop = VerticalScrollEdgeFadeState.compute(
@@ -221,4 +365,192 @@ import Testing
         )
     )
     #expect(insetBottom == VerticalScrollEdgeFadeState(canScrollUp: true, canScrollDown: false))
+}
+
+@MainActor
+@Test func appearanceModeDefaultsToSystemAndResolvesThemes() {
+    #expect(MerchEngineBridge.resolvedTheme(for: .system, systemTheme: .light) == .light)
+    #expect(MerchEngineBridge.resolvedTheme(for: .system, systemTheme: .dark) == .dark)
+    #expect(MerchEngineBridge.resolvedTheme(for: .light, systemTheme: .dark) == .light)
+    #expect(MerchEngineBridge.resolvedTheme(for: .dark, systemTheme: .light) == .dark)
+
+    #if os(macOS)
+    #expect(MerchEngineBridge.resolvedNSAppearance(for: .system) == nil)
+    #expect(MerchEngineBridge.resolvedNSAppearance(for: .light)?.name == .aqua)
+    #expect(MerchEngineBridge.resolvedNSAppearance(for: .dark)?.name == .darkAqua)
+    #endif
+
+    let suiteName = "fun.yunle.saier.merch.tests.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let bridge = MerchEngineBridge(preferences: MerchPreferencesStore(defaults: defaults))
+    #expect(bridge.appearanceMode == .system)
+    bridge.setAppearanceMode(.light)
+    #expect(bridge.appearanceMode == .light)
+    #expect(bridge.preferredColorScheme == .light)
+    #expect(bridge.state.theme == .light)
+
+    bridge.setAppearanceMode(.dark)
+    #expect(bridge.appearanceMode == .dark)
+    #expect(bridge.preferredColorScheme == .dark)
+    #expect(bridge.state.theme == .dark)
+
+    bridge.setAppearanceMode(.system)
+    #expect(bridge.appearanceMode == .system)
+    #expect(bridge.preferredColorScheme == nil)
+    bridge.syncSystemColorScheme(.dark)
+    #expect(bridge.state.theme == .dark)
+    bridge.syncSystemColorScheme(.light)
+    #expect(bridge.state.theme == .light)
+
+    bridge.setTheme(.dark)
+    #expect(bridge.state.theme == .dark)
+    #expect(bridge.appearanceMode == .dark)
+    bridge.setTheme(.light)
+    #expect(bridge.state.theme == .light)
+    #expect(bridge.appearanceMode == .light)
+
+    // AI `setTheme` persists like the Settings picker, so it survives relaunch.
+    bridge.setTheme(.dark)
+    #expect(MerchPreferencesStore(defaults: defaults).appearanceMode == .dark)
+}
+
+@MainActor
+@Test func appearanceModePersistsViaLegacyKeyAndResetsWithPreferences() {
+    let suiteName = "fun.yunle.saier.merch.tests.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    // Existing installs stored the mode under this key before MerchPreferencesStore owned it.
+    defaults.set("dark", forKey: "fun.yunle.saier.merch.appearanceMode")
+    let prefs = MerchPreferencesStore(defaults: defaults)
+    #expect(prefs.appearanceMode == .dark)
+    #expect(prefs.settingsTab == .general)
+
+    let bridge = MerchEngineBridge(preferences: prefs)
+    #expect(bridge.appearanceMode == .dark)
+    #expect(bridge.state.theme == .dark)
+
+    prefs.settingsTab = .ai
+    bridge.setSoundFeedbackEnabled(true)
+    bridge.setHapticsFeedbackEnabled(true)
+    prefs.markGuideLearned("mockup3d")
+    #expect(MerchPreferencesStore(defaults: defaults).settingsTab == .ai)
+
+    bridge.resetPreferencesToDefaults()
+    #expect(bridge.appearanceMode == .system)
+    #expect(bridge.sound.isEnabled == false)
+    #expect(bridge.haptics.isEnabled == false)
+    #expect(prefs.learnedGuideKeys.isEmpty)
+    // UI navigation state is not a preference and survives a reset.
+    #expect(prefs.settingsTab == .ai)
+
+    let reloaded = MerchPreferencesStore(defaults: defaults)
+    #expect(reloaded.appearanceMode == .system)
+    #expect(reloaded.soundFeedbackEnabled == false)
+}
+
+@MainActor
+@Test func requestExportRoutesThroughWorkspaceHandler() {
+    let suiteName = "fun.yunle.saier.merch.tests.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let bridge = MerchEngineBridge(preferences: MerchPreferencesStore(defaults: defaults))
+    #expect(bridge.requestExport(kind: "print") == false)
+
+    var routed: [String] = []
+    bridge.onRequestExport = { routed.append($0) }
+    #expect(bridge.requestExport(kind: "print") == true)
+    #expect(routed == ["print"])
+}
+
+@MainActor
+@Test func preferencesStorePersistsAndResetsCleanly() {
+    let suiteName = "fun.yunle.saier.merch.tests.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let store = MerchPreferencesStore(defaults: defaults)
+    #expect(store.soundFeedbackEnabled == false)
+    #expect(store.hapticsFeedbackEnabled == false)
+    #expect(store.showGestureGuides == true)
+    #expect(store.learnedGuideKeys.isEmpty)
+    #expect(store.preflightGateOnPrintExport == true)
+    #expect(store.defaultImportFitMode == .cover)
+    #expect(store.defaultBleedFillMode == .none)
+    #expect(store.includeAudioInVideoExport == true)
+
+    store.soundFeedbackEnabled = true
+    store.hapticsFeedbackEnabled = true
+    store.showGestureGuides = false
+    store.markGuideLearned("mockup3d")
+    store.markGuideLearned("motion:shaker")
+    store.preflightGateOnPrintExport = false
+    store.defaultImportFitMode = .contain
+    store.defaultBleedFillMode = .mirror
+    store.includeAudioInVideoExport = false
+
+    let reloaded = MerchPreferencesStore(defaults: defaults)
+    #expect(reloaded.soundFeedbackEnabled == true)
+    #expect(reloaded.hapticsFeedbackEnabled == true)
+    #expect(reloaded.showGestureGuides == false)
+    #expect(reloaded.learnedGuideKeys == Set(["mockup3d", "motion:shaker"]))
+    #expect(reloaded.preflightGateOnPrintExport == false)
+    #expect(reloaded.defaultImportFitMode == .contain)
+    #expect(reloaded.defaultBleedFillMode == .mirror)
+    #expect(reloaded.includeAudioInVideoExport == false)
+
+    reloaded.resetGuides()
+    #expect(reloaded.learnedGuideKeys.isEmpty)
+    #expect(reloaded.showGestureGuides == true)
+
+    reloaded.resetAllToDefaults()
+    let afterReset = MerchPreferencesStore(defaults: defaults)
+    #expect(afterReset.soundFeedbackEnabled == false)
+    #expect(afterReset.hapticsFeedbackEnabled == false)
+    #expect(afterReset.showGestureGuides == true)
+    #expect(afterReset.learnedGuideKeys.isEmpty)
+    #expect(afterReset.preflightGateOnPrintExport == true)
+    #expect(afterReset.defaultImportFitMode == .cover)
+    #expect(afterReset.defaultBleedFillMode == .none)
+    #expect(afterReset.includeAudioInVideoExport == true)
+}
+
+@MainActor
+@Test func bridgeSyncsFeedbackAndImportDefaultsFromPreferences() {
+    let suiteName = "fun.yunle.saier.merch.tests.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suiteName)!
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+
+    let prefs = MerchPreferencesStore(defaults: defaults)
+    prefs.soundFeedbackEnabled = true
+    prefs.hapticsFeedbackEnabled = false
+    prefs.defaultBleedFillMode = .mirror
+    prefs.defaultImportFitMode = .contain
+
+    let bridge = MerchEngineBridge(preferences: prefs)
+    #expect(bridge.sound.isEnabled == true)
+    #expect(bridge.haptics.isEnabled == false)
+    #expect(bridge.feedbackEnabled == true)
+    // Demo mode must stay untouched by user-import defaults.
+    #expect(bridge.isDemoMode == true)
+    #expect(bridge.state.bleedFill == "none")
+
+    bridge.setHapticsFeedbackEnabled(true)
+    #expect(bridge.haptics.isEnabled == true)
+    #expect(prefs.hapticsFeedbackEnabled == true)
+
+    bridge.feedbackEnabled = false
+    #expect(bridge.sound.isEnabled == false)
+    #expect(bridge.haptics.isEnabled == false)
+    #expect(prefs.soundFeedbackEnabled == false)
+    #expect(prefs.hapticsFeedbackEnabled == false)
+
+    // User import applies defaultBleedFillMode and defaultImportFitMode.
+    let pixels = [UInt8](repeating: 255, count: 64 * 32 * 4)
+    #expect(bridge.setArtworkRGBA(pixels, width: 64, height: 32, name: "user-import.png") == true)
+    #expect(bridge.isDemoMode == false)
+    #expect(bridge.state.bleedFill == "mirror")
 }

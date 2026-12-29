@@ -20,6 +20,7 @@
   --motion-open: #ffe68e;
   --motion-tear: #bcddff;
   --motion-swing: #d5c4ff;
+  --motion-shaker: #ffb0c8;
   --motion-card-glow: rgb(255 255 255 / 74%);
   --motion-cta-top: rgb(255 255 255 / 16%);
   --motion-cta-shadow: 0 4px 12px -3px rgb(68 55 112 / 36%), 0 1px 2px rgb(68 55 112 / 22%);
@@ -48,6 +49,7 @@
   --motion-open: #f2c96b;
   --motion-tear: #8bc4ff;
   --motion-swing: #b9a4ff;
+  --motion-shaker: #f58fae;
   --motion-card-glow: rgb(255 255 255 / 10%);
   --motion-cta-top: rgb(255 255 255 / 16%);
   --motion-cta-shadow: 0 5px 16px -4px rgb(10 8 24 / 60%), 0 1px 2px rgb(10 8 24 / 40%);

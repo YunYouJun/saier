@@ -79,6 +79,38 @@ public enum MerchTheme: String, Codable, CaseIterable, Identifiable, Sendable {
     public var labelZh: String { self == .light ? "雾白" : "夜间" }
 }
 
+public enum MerchAppearanceMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case system
+    case light
+    case dark
+
+    public var id: String { rawValue }
+
+    public var labelZh: String {
+        switch self {
+        case .system: "跟随系统"
+        case .light: "浅色（雾白）"
+        case .dark: "深色（夜间）"
+        }
+    }
+
+    public var shortLabelZh: String {
+        switch self {
+        case .system: "跟随系统"
+        case .light: "浅色"
+        case .dark: "深色"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .system: "circle.lefthalf.filled"
+        case .light: "sun.max"
+        case .dark: "moon"
+        }
+    }
+}
+
 public enum MerchFinish: String, Codable, CaseIterable, Identifiable, Sendable {
     case gloss
     case matte
@@ -147,6 +179,7 @@ public enum MerchMotionAction: String, Codable, CaseIterable, Identifiable, Send
     case open
     case tear
     case swing
+    case shaker
 
     public var id: String { rawValue }
     public var labelZh: String {
@@ -155,8 +188,24 @@ public enum MerchMotionAction: String, Codable, CaseIterable, Identifiable, Send
         case .open: "拆包装"
         case .tear: "撕卡片"
         case .swing: "摇挂件"
+        case .shaker: "摇摇乐"
         }
     }
+
+    /// SF Symbol shown on the motion action selector cards.
+    public var symbolName: String {
+        switch self {
+        case .peel: "hand.point.up.left"
+        case .open: "shippingbox"
+        case .tear: "scissors"
+        case .swing: "wind"
+        case .shaker: "sparkles"
+        }
+    }
+
+    /// Whether this action is driven by the live spring simulation (scrub range `[-1, 1]`,
+    /// continuous stage ticking) instead of a one-way `[0, 1]` progress timeline.
+    public var isSpringPhysics: Bool { self == .swing || self == .shaker }
 }
 
 public enum MerchVideoShape: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -180,6 +229,80 @@ public enum MerchVideoShape: String, Codable, CaseIterable, Identifiable, Sendab
         case .story: (1080, 1920)
         }
     }
+}
+
+public enum MerchTurntablePreset: String, Codable, CaseIterable, Identifiable, Sendable {
+    case turntable
+    case shimmer
+    case flip
+    case orbit
+
+    public var id: String { rawValue }
+
+    public var labelZh: String {
+        switch self {
+        case .turntable: "360° 转盘"
+        case .shimmer: "光影微摆"
+        case .flip: "正反翻面"
+        case .orbit: "立体环绕"
+        }
+    }
+
+    public var shortLabelZh: String {
+        switch self {
+        case .turntable: "转盘"
+        case .shimmer: "微摆"
+        case .flip: "翻面"
+        case .orbit: "环绕"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .turntable: "arrow.triangle.2.circlepath"
+        case .shimmer: "sparkles"
+        case .flip: "rectangle.portrait.rotate"
+        case .orbit: "rotate.3d"
+        }
+    }
+}
+
+public enum MerchTurntableSpeed: String, Codable, CaseIterable, Identifiable, Sendable {
+    case slow
+    case medium
+    case fast
+
+    public var id: String { rawValue }
+
+    public var labelZh: String {
+        switch self {
+        case .slow: "慢速 0.5×"
+        case .medium: "标准 1×"
+        case .fast: "快速 1.5×"
+        }
+    }
+
+    public var shortLabelZh: String {
+        switch self {
+        case .slow: "慢速"
+        case .medium: "标准"
+        case .fast: "快速"
+        }
+    }
+
+    public var durationSeconds: Double {
+        switch self {
+        case .slow: 12.0
+        case .medium: 6.0
+        case .fast: 4.0
+        }
+    }
+}
+
+public struct MerchTurntablePrefs: Codable, Equatable, Sendable {
+    public var preset: MerchTurntablePreset
+    public var speed: MerchTurntableSpeed
+    public var videoShape: MerchVideoShape
 }
 
 public enum MerchCompareReference: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -342,6 +465,7 @@ public struct MerchStateSnapshot: Codable, Equatable, Sendable {
     public var transform: MerchArtworkTransform
     public var hiddenGuides: [String]
     public var dieCutEnabled: Bool
+    public var bleedFill: String?
     public var canUndo: Bool
     public var canRedo: Bool
     public var hasArtwork: Bool
@@ -359,6 +483,9 @@ public struct MerchStateSnapshot: Codable, Equatable, Sendable {
     public var motion: MerchMotionPrefs
     public var motionPlaying: Bool
     public var motionPose: MerchMotionPose
+    public var turntable: MerchTurntablePrefs
+    public var turntablePlaying: Bool
+    public var turntablePhase: Double
     public var compareRef: MerchCompareReference
     public var compareAngle: MerchCompareAngle
     public var compareTiltDeg: Float?

@@ -51,6 +51,8 @@ struct SaierMerchApp: App {
                 .keyboardShortcut("s", modifiers: .command)
 
                 Button("导出印刷稿 PNG…") {
+                    // Route through the workspace so Settings → 印前保护 (preflight gate) applies.
+                    if bridge.requestExport(kind: "print") { return }
                     guard let data = bridge.exportSheetPNG(kind: "print") else { return }
                     let panel = NSSavePanel()
                     panel.nameFieldStringValue = "saier-\(bridge.state.spec.id)-print.png"
@@ -95,10 +97,11 @@ struct SaierMerchApp: App {
                     .keyboardShortcut("i", modifiers: [.command, .option])
                 Button("印前检查报告…") { bridge.openPreflight() }
                     .keyboardShortcut("p", modifiers: [.command, .shift])
-                Button(bridge.state.theme == .light ? "切换为夜间外观" : "切换为雾白外观") {
-                    bridge.setTheme(bridge.state.theme == .light ? .dark : .light)
-                }
             }
+        }
+
+        Settings {
+            MerchSettingsView(bridge: bridge)
         }
     }
 }

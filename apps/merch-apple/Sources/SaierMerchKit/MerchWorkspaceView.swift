@@ -36,6 +36,13 @@ public struct MerchWorkspaceView: View {
     @State private var mobileSheetTab: MobileSheetTab = .params
     @State private var showPreflight = false
     @State private var showPreflightGateAlert = false
+    @State private var showHelpGuide = false
+    @State private var showSettings = false
+    /// iOS can't present a sheet while another is dismissing; chain them via `onDismiss`.
+    @State private var openSettingsAfterAIDismiss = false
+    @State private var openHelpGuideAfterSettingsDismiss = false
+    @State private var helpGuideStep = 0
+    @State private var helpGuidePlaying = true
     @State private var showAIAssistant = false
     @State private var templateSearch = ""
     @State private var selectedPhotoItem: PhotosPickerItem?
@@ -44,10 +51,15 @@ public struct MerchWorkspaceView: View {
     @State private var toastMessage: String?
     @State private var toastUndoSteps = 0
     @State private var toastTask: Task<Void, Never>?
+    @State private var activeGuideKey: String?
+    @State private var guideDismissTask: Task<Void, Never>?
     @State private var isExportingVideo = false
+    @State private var videoExportProgress: Double = 0
     @State private var isDropTargeted = false
     @State private var showShareSheet = false
     @State private var shareURL: URL?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var systemColorScheme
 
     private static let sidebarCategoryOrder: [MerchCategory] = [.badge, .acrylic, .paper, .book]
 
@@ -75,11 +87,19 @@ public struct MerchWorkspaceView: View {
                 regularLayout
             }
         }
-        .preferredColorScheme(bridge.state.theme == .dark ? .dark : .light)
+        .preferredColorScheme(bridge.preferredColorScheme)
         .sheet(isPresented: $showPreflight) {
             preflightSheet
         }
-        .sheet(isPresented: $showAIAssistant) {
+        .sheet(isPresented: $showHelpGuide) {
+            helpGuideSheet
+        }
+        .sheet(isPresented: $showAIAssistant, onDismiss: {
+            if openSettingsAfterAIDismiss {
+                openSettingsAfterAIDismiss = false
+                showSettings = true
+            }
+        }) {
             MerchAIAssistantView(
                 bridge: bridge,
                 onExport: { kind in
@@ -94,12 +114,31 @@ public struct MerchWorkspaceView: View {
                         showPreflight = true
                     }
                 },
+                onOpenSettings: {
+                    // Only reached on iOS; macOS opens the Settings window directly.
+                    openSettingsAfterAIDismiss = true
+                    showAIAssistant = false
+                },
                 onRecordExecuted: { record in
                     showToast(record.summary, undoSteps: record.undoStepsCount)
                 }
             )
         }
         #if os(iOS)
+        .sheet(isPresented: $showSettings, onDismiss: {
+            if openHelpGuideAfterSettingsDismiss {
+                openHelpGuideAfterSettingsDismiss = false
+                openHelpGuide()
+            }
+        }) {
+            MerchSettingsView(
+                bridge: bridge,
+                onReplayHelpGuide: {
+                    openHelpGuideAfterSettingsDismiss = true
+                    showSettings = false
+                }
+            )
+        }
         .sheet(isPresented: $showShareSheet) {
             if let shareURL {
                 ActivityShareSheet(items: [shareURL])
@@ -131,6 +170,32 @@ public struct MerchWorkspaceView: View {
                 } else {
                     showPreflight = true
                 }
+            }
+            bridge.onOpenHelpGuide = {
+                openHelpGuide()
+            }
+            bridge.onRequestExport = { kind in
+                handleAIExport(kind: kind)
+            }
+            bridge.onStageInteraction = {
+                dismissGestureGuide(markLearned: true)
+            }
+            bridge.startAppearanceObservation()
+            bridge.syncSystemColorScheme(systemColorScheme)
+            showGestureGuideIfNeeded()
+        }
+        .onChange(of: systemColorScheme) { _, next in
+            bridge.syncSystemColorScheme(next)
+        }
+        .onChange(of: bridge.preferences.showGestureGuides) { _, _ in
+            showGestureGuideIfNeeded()
+        }
+        .onChange(of: bridge.state.viewMode) { _, _ in
+            showGestureGuideIfNeeded()
+        }
+        .onChange(of: bridge.state.motion.action) { _, _ in
+            if bridge.state.viewMode == .motion {
+                showGestureGuideIfNeeded()
             }
         }
         .onChange(of: selectedPhotoItem) { _, item in
@@ -197,20 +262,50 @@ public struct MerchWorkspaceView: View {
             }
             return .ignored
         }
+        .onKeyPress(.space) {
+            if bridge.state.viewMode == .mockup3d {
+                bridge.setTurntablePlaying(!bridge.state.turntablePlaying)
+                return .handled
+            }
+            return .ignored
+        }
     }
 
     // MARK: - 3-Column Desktop / iPadOS Layout
 
+    private var stageBackdropColor: Color {
+        let isDark = bridge.state.theme == .dark
+        if bridge.state.viewMode == .motion && bridge.state.motion.action == .shaker {
+            return isDark
+                ? Color(.sRGB, red: 14.0 / 255.0, green: 15.0 / 255.0, blue: 19.0 / 255.0, opacity: 1.0)
+                : Color(.sRGB, red: 0.962, green: 0.958, blue: 0.954, opacity: 1.0)
+        }
+        if isDark {
+            return Color(.sRGB, red: 16.0 / 255.0, green: 21.0 / 255.0, blue: 32.0 / 255.0, opacity: 1.0)
+        }
+        switch bridge.state.viewMode {
+        case .booth, .motion:
+            switch bridge.state.poster.palette {
+            case .sakura: return Color(.sRGB, red: 0.96, green: 0.92, blue: 0.95, opacity: 1.0)
+            case .sky: return Color(.sRGB, red: 0.90, green: 0.94, blue: 0.98, opacity: 1.0)
+            case .oat: return Color(.sRGB, red: 0.97, green: 0.93, blue: 0.87, opacity: 1.0)
+            }
+        default:
+            return Color(.sRGB, red: 220.0 / 255.0, green: 223.0 / 255.0, blue: 230.0 / 255.0, opacity: 1.0)
+        }
+    }
+
     private var regularLayout: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
+        let splitView = NavigationSplitView(columnVisibility: $columnVisibility) {
             templateLibrarySidebar
-                .navigationSplitViewColumnWidth(min: 228, ideal: 256, max: 300)
+                .navigationSplitViewColumnWidth(min: 236, ideal: 264, max: 312)
         } detail: {
             stageContainer
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .navigationTitle("云造")
                 #if os(macOS)
                 .navigationSubtitle("\(bridge.state.spec.name_zh) · \(Int(bridge.state.spec.trim_width_mm))×\(Int(bridge.state.spec.trim_height_mm)) mm · \(Int(bridge.state.spec.dpi)) DPI")
+                .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
                 #endif
                 .inspector(isPresented: $showInspector) {
                     focusedInspectorScroll
@@ -247,11 +342,22 @@ public struct MerchWorkspaceView: View {
                         exportMenu
 
                         Button {
-                            bridge.setTheme(bridge.state.theme == .light ? .dark : .light)
+                            openHelpGuide()
                         } label: {
-                            Label("外观", systemImage: bridge.state.theme == .light ? "moon" : "sun.max")
+                            Label("新手引导", systemImage: "play.circle")
                         }
-                        .help("切换外观")
+                        .help("30 秒看懂怎么送印")
+
+                        // macOS: Settings lives in the app menu (云造 → 设置… ⌘,) per HIG, keeping the
+                        // toolbar for document actions. iPadOS has no app menu, so keep a gear there.
+                        #if os(iOS)
+                        Button {
+                            showSettings = true
+                        } label: {
+                            Label("设置", systemImage: "gearshape")
+                        }
+                        .help("设置")
+                        #endif
 
                         Button {
                             withAnimation(.easeInOut(duration: 0.18)) {
@@ -264,6 +370,11 @@ public struct MerchWorkspaceView: View {
                     }
                 }
         }
+        #if os(macOS)
+        return splitView.containerBackground(stageBackdropColor, for: .window)
+        #else
+        return splitView
+        #endif
     }
 
     // MARK: - Left Template Library Sidebar
@@ -289,7 +400,7 @@ public struct MerchWorkspaceView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                TextField("搜索 21 套制品模板", text: $templateSearch)
+                TextField("搜索 \(bridge.templates.isEmpty ? 21 : bridge.templates.count) 套制品模板", text: $templateSearch)
                     .textFieldStyle(.plain)
                     .font(.callout)
                 if !templateSearch.isEmpty {
@@ -304,11 +415,16 @@ public struct MerchWorkspaceView: View {
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Color.secondary.opacity(0.10), in: Capsule())
-            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(Color.primary.opacity(0.06), in: Capsule())
+            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5))
+            .padding(.horizontal, 10)
+            #if os(macOS)
+            .padding(.top, 2)
+            #else
             .padding(.top, 10)
-            .padding(.bottom, 6)
+            #endif
+            .padding(.bottom, 4)
 
             templateListView(selectionClosesSheet: false)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -318,69 +434,61 @@ public struct MerchWorkspaceView: View {
     }
 
     private func templateListView(selectionClosesSheet: Bool) -> some View {
-        ScrollView(.vertical) {
-            LazyVStack(alignment: .leading, spacing: 2) {
-                if filteredTemplatesByCategory.isEmpty {
-                    Text("未找到匹配的制品模板")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 24)
-                } else {
-                    ForEach(Array(filteredTemplatesByCategory.enumerated()), id: \.element.0.id) { index, group in
-                        let (category, items) = group
-                        Label(category.shortLabelZh, systemImage: categorySymbol(category))
-                            .font(.caption.weight(.semibold))
+        ScrollViewReader { scrollProxy in
+            ScrollView(.vertical) {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    if filteredTemplatesByCategory.isEmpty {
+                        Text("未找到匹配的制品模板")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 6)
-                            .padding(.top, index == 0 ? 4 : 12)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 24)
+                    } else {
+                        ForEach(Array(filteredTemplatesByCategory.enumerated()), id: \.element.0.id) { index, group in
+                            let (category, items) = group
+                            HStack(spacing: 6) {
+                                Image(systemName: categorySymbol(category))
+                                    .font(.caption2.weight(.semibold))
+                                    .frame(width: 14, alignment: .center)
+                                Text(category.shortLabelZh)
+                                    .font(.caption.weight(.semibold))
+                                Spacer(minLength: 4)
+                                Text("\(items.count)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 8)
+                            .padding(.top, index == 0 ? 4 : 14)
                             .padding(.bottom, 4)
 
-                        ForEach(items) { preset in
-                            let isSelected = bridge.state.spec.id == preset.id
-                            Button {
-                                bridge.selectTemplate(id: preset.id)
-                                if selectionClosesSheet {
-                                    mobileSheetTab = .params
-                                }
-                            } label: {
-                                HStack(spacing: 10) {
-                                    MerchTemplateSilhouetteView(spec: preset.spec, isSelected: isSelected)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(preset.spec.name_zh)
-                                            .font(.callout.weight(isSelected ? .semibold : .regular))
-                                            .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
-                                            .lineLimit(1)
-                                        Text("\(Int(preset.spec.trim_width_mm))×\(Int(preset.spec.trim_height_mm)) mm")
-                                            .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer(minLength: 4)
-                                    if isSelected {
-                                        Image(systemName: "checkmark.circle.fill")
-                                            .font(.caption)
-                                            .foregroundStyle(Color.accentColor)
+                            ForEach(items) { preset in
+                                SidebarTemplateRow(
+                                    preset: preset,
+                                    isSelected: bridge.state.spec.id == preset.id
+                                ) {
+                                    bridge.selectTemplate(id: preset.id)
+                                    if selectionClosesSheet {
+                                        mobileSheetTab = .params
                                     }
                                 }
-                                .padding(.vertical, 5)
-                                .padding(.horizontal, 8)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .contentShape(RoundedRectangle(cornerRadius: 8))
-                                .background(
-                                    isSelected ? Color.accentColor.opacity(0.12) : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 8)
-                                )
+                                .id(preset.id)
                             }
-                            .buttonStyle(.plain)
                         }
                     }
                 }
+                .padding(.horizontal, 10)
+                .padding(.top, 2)
+                .padding(.bottom, 16)
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 2)
-            .padding(.bottom, 12)
+            .verticalScrollEdgeFade(top: 22, bottom: 48)
+            .onChange(of: bridge.state.spec.id) { _, newId in
+                guard templateSearch.isEmpty else { return }
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                    scrollProxy.scrollTo(newId)
+                }
+            }
         }
-        .verticalScrollEdgeFade(top: 16, bottom: 28)
     }
 
     private func categorySymbol(_ cat: MerchCategory) -> String {
@@ -393,69 +501,51 @@ public struct MerchWorkspaceView: View {
     }
 
     private var sidebarFooter: some View {
-        VStack(spacing: 0) {
-            Divider()
-
-            VStack(spacing: 8) {
-                // Active Artwork Row
-                HStack(spacing: 8) {
-                    Image(systemName: bridge.isDemoMode ? "wand.and.stars" : "photo")
-                        .font(.caption)
-                        .foregroundStyle(bridge.isDemoMode ? Color.accentColor : Color.secondary)
-                        .frame(width: 20)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(bridge.state.artworkName.isEmpty ? "未导入图稿" : bridge.state.artworkName)
-                            .font(.caption.weight(.medium))
-                            .lineLimit(1)
-                        Text(bridge.isDemoMode ? "小云示例模式" : "\(bridge.state.artworkSize[0])×\(bridge.state.artworkSize[1]) px")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 4)
-                    compactImportTrigger
+        let artworkDisplayName = bridge.state.artworkName.isEmpty ? "未导入图稿" : bridge.state.artworkName
+        let count = bridge.state.preflight?.totalIssueCount ?? 0
+        let ppi = Int((bridge.state.preflight?.resolution.effectivePpi ?? 0).rounded())
+        let bleed = bridge.state.preflight?.bleed.mm ?? bridge.state.spec.bleed_mm
+        return VStack(spacing: 8) {
+            // Active Artwork Row
+            HStack(spacing: 8) {
+                Image(systemName: bridge.isDemoMode ? "wand.and.stars" : "photo")
+                    .font(.caption)
+                    .foregroundStyle(bridge.isDemoMode ? Color.accentColor : Color.secondary)
+                    .frame(width: 20, alignment: .center)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(artworkDisplayName)
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(artworkDisplayName)
+                    Text(bridge.isDemoMode ? "小云示例模式" : "\(bridge.state.artworkSize[0])×\(bridge.state.artworkSize[1]) px")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: MerchRadius.sm))
-
-                // Interactive Preflight Health Card
-                Button {
-                    showPreflight = true
-                } label: {
-                    let count = bridge.state.preflight?.totalIssueCount ?? 0
-                    let ppi = Int((bridge.state.preflight?.resolution.effectivePpi ?? 0).rounded())
-                    let bleed = bridge.state.preflight?.bleed.mm ?? bridge.state.spec.bleed_mm
-                    HStack(spacing: 8) {
-                        Image(systemName: count == 0 ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
-                            .foregroundStyle(count == 0 ? Color.green : Color.orange)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(count == 0 ? "印前体检通过" : "印前提醒 · \(count) 项")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.primary)
-                            Text(bridge.state.preflight == nil
-                                ? "点击查看完整检查项"
-                                : "\(ppi) PPI · 出血 \(String(format: "%.1f", bleed)) mm")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(
-                        (count == 0 ? Color.green : Color.orange).opacity(0.10),
-                        in: RoundedRectangle(cornerRadius: MerchRadius.sm)
-                    )
-                }
-                .buttonStyle(.plain)
+                Spacer(minLength: 4)
+                compactImportTrigger
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 10)
-            .padding(.bottom, 10)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: MerchRadius.md))
+            .overlay(
+                RoundedRectangle(cornerRadius: MerchRadius.md)
+                    .strokeBorder(Color.primary.opacity(0.07), lineWidth: 0.5)
+            )
+
+            // Interactive Preflight Health Card
+            SidebarPreflightCard(
+                issueCount: count,
+                subtitle: bridge.state.preflight == nil
+                    ? "点击查看完整检查项"
+                    : "\(ppi) PPI · 出血 \(String(format: "%.1f", bleed)) mm"
+            ) {
+                showPreflight = true
+            }
         }
+        .padding(.horizontal, 10)
+        .padding(.top, 4)
+        .padding(.bottom, 10)
     }
 
     @ViewBuilder
@@ -511,10 +601,11 @@ public struct MerchWorkspaceView: View {
                         .accessibilityLabel("AI 操作助手")
 
                         Button {
-                            bridge.setTheme(bridge.state.theme == .light ? .dark : .light)
+                            showSettings = true
                         } label: {
-                            Image(systemName: bridge.state.theme == .light ? "moon" : "sun.max")
+                            Image(systemName: "gearshape")
                         }
+                        .accessibilityLabel("设置")
 
                         Button {
                             mobileSheetTab = .preflight
@@ -591,8 +682,18 @@ public struct MerchWorkspaceView: View {
 
     private var stageContainer: some View {
         ZStack {
+            stageBackdropColor
+                .ignoresSafeArea()
+                .merchBackgroundExtension()
+
+            #if os(macOS)
             MetalStageView(bridge: bridge)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .ignoresSafeArea(.container, edges: .top)
+            #else
+            MetalStageView(bridge: bridge)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            #endif
 
             if let toastMessage {
                 VStack {
@@ -618,6 +719,17 @@ public struct MerchWorkspaceView: View {
                     .padding(.top, MerchSpacing.md)
                     Spacer()
                 }
+                .transition(.move(edge: .top).combined(with: .opacity))
+            } else if activeGuideKey == currentGuideKey {
+                VStack {
+                    StageGestureGuidePill(
+                        mode: bridge.state.viewMode,
+                        motionAction: bridge.state.motion.action
+                    )
+                    .padding(.top, MerchSpacing.md)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
                 .transition(.move(edge: .top).combined(with: .opacity))
             }
 
@@ -714,15 +826,98 @@ public struct MerchWorkspaceView: View {
                 if bridge.state.viewMode == .mockup3d {
                     Divider()
                         .frame(height: 14)
-                    hudPillButton("重置视角") {
-                        bridge.setCamera(yawRad: -0.45, pitchRad: 0.18, zoom: 1.0)
+                    cameraPresetPill("正面", yaw: 0, pitch: 0)
+                    cameraPresetPill("斜侧", yaw: -0.45, pitch: 0.18)
+                    cameraPresetPill("侧面", yaw: -1.24, pitch: 0.10)
+                    cameraPresetPill("背面", yaw: Float.pi - 0.25, pitch: 0.08)
+                    Divider()
+                        .frame(height: 14)
+                    Button {
+                        bridge.setTurntablePlaying(!bridge.state.turntablePlaying)
+                        dismissGestureGuide(markLearned: true)
+                    } label: {
+                        Image(systemName: bridge.state.turntablePlaying ? "pause.fill" : "play.fill")
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 24, height: 22)
+                            .foregroundStyle(bridge.state.turntablePlaying ? Color.accentColor : Color.primary)
+                            .background(bridge.state.turntablePlaying ? Color.accentColor.opacity(0.18) : Color.clear, in: Capsule())
                     }
+                    .buttonStyle(.plain)
+                    .help(bridge.state.turntablePlaying ? "暂停自动旋转 (Space)" : "自动旋转 (Space)")
+                    .accessibilityLabel(bridge.state.turntablePlaying ? "暂停自动旋转" : "自动旋转")
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .merchGlassSurface(in: Capsule(), interactive: true)
         }
+    }
+
+    private func cameraPresetPill(_ title: String, yaw: Float, pitch: Float) -> some View {
+        let diff = abs(atan2(sin(bridge.state.cameraYaw - yaw), cos(bridge.state.cameraYaw - yaw)))
+        let active = !bridge.state.turntablePlaying && diff < 0.25
+        return Button(title) {
+            bridge.animateCameraTo(yawRad: yaw, pitchRad: pitch, zoom: 1.0, animated: !reduceMotion)
+            dismissGestureGuide(markLearned: true)
+        }
+        .font(.caption.weight(active ? .semibold : .medium))
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .foregroundStyle(active ? Color.accentColor : Color.primary)
+        .background(active ? Color.accentColor.opacity(0.16) : Color.clear, in: Capsule())
+        .contentShape(Capsule())
+        .buttonStyle(.plain)
+    }
+
+    private var currentGuideKey: String {
+        if bridge.state.viewMode == .motion {
+            return "motion:\(bridge.state.motion.action.rawValue)"
+        }
+        return bridge.state.viewMode.rawValue
+    }
+
+    private func showGestureGuideIfNeeded() {
+        let key = currentGuideKey
+        guard bridge.preferences.showGestureGuides,
+              !bridge.preferences.learnedGuideKeys.contains(key) else {
+            guideDismissTask?.cancel()
+            activeGuideKey = nil
+            return
+        }
+        guideDismissTask?.cancel()
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+            activeGuideKey = key
+        }
+        guideDismissTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(5.5))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.28)) {
+                if activeGuideKey == key {
+                    activeGuideKey = nil
+                }
+            }
+        }
+    }
+
+    private func dismissGestureGuide(markLearned: Bool) {
+        let key = currentGuideKey
+        let needsMark = markLearned && !bridge.preferences.learnedGuideKeys.contains(key)
+        guard activeGuideKey != nil || needsMark else { return }
+        guideDismissTask?.cancel()
+        guideDismissTask = nil
+        if needsMark {
+            bridge.preferences.markGuideLearned(key)
+        }
+        guard activeGuideKey != nil else { return }
+        withAnimation(.easeOut(duration: 0.22)) {
+            activeGuideKey = nil
+        }
+    }
+
+    private func openHelpGuide() {
+        helpGuideStep = 0
+        helpGuidePlaying = !reduceMotion
+        showHelpGuide = true
     }
 
     private var boothQuickPaletteHUD: some View {
@@ -869,21 +1064,11 @@ public struct MerchWorkspaceView: View {
                 .buttonStyle(.borderedProminent)
                 .clipShape(Circle())
 
-                Slider(
-                    value: Binding(
-                        get: {
-                            bridge.state.motion.action == .swing
-                                ? (bridge.state.motionPose.amount + 1.0) * 0.5
-                                : bridge.state.motionPose.amount
-                        },
-                        set: { v in
-                            let mapped = bridge.state.motion.action == .swing ? v * 2.0 - 1.0 : v
-                            bridge.scrubMotion(amount: mapped)
-                        }
-                    ),
-                    in: 0...1
+                MotionScrubSlider(
+                    bridge: bridge,
+                    isSpring: bridge.state.motion.action.isSpringPhysics,
+                    width: isCompact ? 136 : 180
                 )
-                .frame(width: isCompact ? 136 : 180)
 
                 Button {
                     bridge.resetMotion()
@@ -925,6 +1110,11 @@ public struct MerchWorkspaceView: View {
                 case .showcase, .mockup3d:
                     inspectorSectionHeader("工艺与材质", symbol: "sparkles")
                     craftSection
+                    if bridge.state.viewMode == .mockup3d {
+                        Divider()
+                        inspectorSectionHeader("3D 自动旋转与视频", symbol: "rotate.3d")
+                        turntableSection
+                    }
                     Divider()
                     inspectorSectionHeader("厚度与软打样", symbol: "square.stack.3d.up")
                     thicknessAndProofSection
@@ -1087,6 +1277,19 @@ public struct MerchWorkspaceView: View {
                 set: { bridge.updateSpec(["transparent_background": $0]) }
             ))
             .font(.caption)
+
+            if bridge.state.spec.bleed_mm > 0 && !bridge.state.spec.transparent_background {
+                Picker("自动补出血", selection: Binding(
+                    get: { bridge.state.bleedFill ?? "none" },
+                    set: { bridge.setBleedFill($0) }
+                )) {
+                    Text("关闭").tag("none")
+                    Text("镜像").tag("mirror")
+                    Text("边缘").tag("edge")
+                }
+                .pickerStyle(.segmented)
+                .font(.caption)
+            }
 
             Toggle("自动提取刀模线（亚克力）", isOn: Binding(
                 get: { bridge.state.dieCutEnabled },
@@ -1264,6 +1467,104 @@ public struct MerchWorkspaceView: View {
         }
     }
 
+    private var turntableSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Button {
+                    bridge.setTurntablePlaying(!bridge.state.turntablePlaying)
+                    dismissGestureGuide(markLearned: true)
+                } label: {
+                    Label(
+                        bridge.state.turntablePlaying ? "暂停旋转" : "开始自动旋转",
+                        systemImage: bridge.state.turntablePlaying ? "pause.fill" : "play.fill"
+                    )
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Text("\(Int(bridge.state.turntable.speed.durationSeconds)) 秒无缝循环")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+            }
+
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
+                ForEach(MerchTurntablePreset.allCases) { preset in
+                    let active = bridge.state.turntable.preset == preset
+                    Button {
+                        var t = bridge.state.turntable
+                        t.preset = preset
+                        bridge.setTurntable(t, autoplay: true)
+                        dismissGestureGuide(markLearned: true)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: preset.symbolName)
+                                .font(.caption)
+                            Text(preset.labelZh)
+                                .font(.caption.weight(active ? .semibold : .medium))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .padding(.horizontal, 6)
+                        .foregroundStyle(active ? Color.accentColor : Color.primary)
+                        .background(
+                            active ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.08),
+                            in: RoundedRectangle(cornerRadius: MerchRadius.md)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: MerchRadius.md)
+                                .strokeBorder(active ? Color.accentColor.opacity(0.45) : Color.clear, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Picker("速度", selection: Binding(
+                get: { bridge.state.turntable.speed },
+                set: { val in
+                    var t = bridge.state.turntable
+                    t.speed = val
+                    bridge.setTurntable(t, autoplay: false)
+                }
+            )) {
+                ForEach(MerchTurntableSpeed.allCases) { s in
+                    Text(s.labelZh).tag(s)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            Picker("视频画幅", selection: Binding(
+                get: { bridge.state.turntable.videoShape },
+                set: { val in
+                    var t = bridge.state.turntable
+                    t.videoShape = val
+                    bridge.setTurntable(t, autoplay: false)
+                }
+            )) {
+                ForEach(MerchVideoShape.allCases) { s in
+                    Text(s.labelZh).tag(s)
+                }
+            }
+
+            Button {
+                exportTurntableVideo()
+            } label: {
+                Label(
+                    isExportingVideo
+                        ? "正在导出 MP4… \(Int((videoExportProgress * 100).rounded()))%"
+                        : "导出 3D 展示视频 MP4",
+                    systemImage: "film"
+                )
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(isExportingVideo)
+        }
+    }
+
     private var thicknessAndProofSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
@@ -1407,19 +1708,58 @@ public struct MerchWorkspaceView: View {
         }
     }
 
+    private func motionActionCard(_ action: MerchMotionAction, prominent: Bool = false) -> some View {
+        let active = bridge.state.motion.action == action
+        return Button {
+            guard bridge.state.motion.action != action else { return }
+            var m = bridge.state.motion
+            m.action = action
+            bridge.setMotion(m)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: action.symbolName)
+                    .font(prominent ? Font.callout.weight(.semibold) : Font.caption)
+                    .symbolRenderingMode(prominent ? SymbolRenderingMode.multicolor : SymbolRenderingMode.monochrome)
+                Text(action.labelZh)
+                    .font(.caption.weight(active || prominent ? .semibold : .medium))
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, prominent ? 8 : 6)
+            .padding(.horizontal, 6)
+            .foregroundStyle(active ? Color.accentColor : Color.primary)
+            .background(
+                active
+                    ? Color.accentColor.opacity(0.14)
+                    : (prominent ? Color.pink.opacity(0.08) : Color.secondary.opacity(0.08)),
+                in: RoundedRectangle(cornerRadius: MerchRadius.md)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: MerchRadius.md)
+                    .strokeBorder(
+                        active
+                            ? Color.accentColor.opacity(0.45)
+                            : (prominent ? Color.pink.opacity(0.28) : Color.clear),
+                        lineWidth: 1
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: MerchRadius.md))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? AccessibilityTraits.isSelected : [])
+    }
+
     private var motionSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Picker("玩法", selection: Binding(
-                get: { bridge.state.motion.action },
-                set: { val in
-                    var m = bridge.state.motion
-                    m.action = val
-                    bridge.setMotion(m)
+            VStack(spacing: 6) {
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
+                    ForEach(MerchMotionAction.allCases.filter { $0 != .shaker }) { action in
+                        motionActionCard(action)
+                    }
                 }
-            )) {
-                ForEach(MerchMotionAction.allCases) { a in Text(a.labelZh).tag(a) }
+                motionActionCard(.shaker, prominent: true)
             }
-            .pickerStyle(.segmented)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("玩法")
 
             Toggle("随形轮廓（取消则按模板外框）", isOn: Binding(
                 get: { bridge.state.motion.cutout },
@@ -1442,7 +1782,7 @@ public struct MerchWorkspaceView: View {
                 ForEach(MerchVideoShape.allCases) { s in Text(s.labelZh).tag(s) }
             }
 
-            Toggle("音效与触感（同时写入导出视频）", isOn: Binding(
+            Toggle("互动音效与触感", isOn: Binding(
                 get: { bridge.feedbackEnabled },
                 set: { bridge.feedbackEnabled = $0 }
             ))
@@ -1486,6 +1826,7 @@ public struct MerchWorkspaceView: View {
         switch kind {
         case "print", "trim", "proof": exportPNG(kind: kind)
         case "mockup3d": exportMockupPNG()
+        case "turntable_video": exportTurntableVideo()
         case "poster": exportPosterPNG()
         case "svg": exportSVG()
         case "video": exportMotionVideo()
@@ -1528,12 +1869,23 @@ public struct MerchWorkspaceView: View {
 
     private var exportMenu: some View {
         Menu {
-            Button("印刷稿 PNG（含出血）") { exportPNG(kind: "print") }
+            Button("印刷稿 PNG（含出血·直接送印）") { exportPNG(kind: "print") }
+            Button("送印打包 ZIP（含说明/刀线/白墨）") { exportPrintBundleZIP() }
             Button("成品图 PNG（已裁切）") { exportPNG(kind: "trim") }
             Button("校对图 PNG（含遮罩）") { exportPNG(kind: "proof") }
             Button("模板线稿 SVG") { exportSVG() }
+            Menu("更多印厂格式") {
+                Button("印厂 PDF (RGB)") { exportPrintPDF(cmyk: false) }
+                Button("印厂 PDF (CMYK)") { exportPrintPDF(cmyk: true) }
+                Button("分层 PSD (RGB)") { exportPrintPSD(cmyk: false) }
+                Button("分层 PSD (CMYK)") { exportPrintPSD(cmyk: true) }
+            }
             Divider()
             Button("3D 样机图 PNG") { exportMockupPNG() }
+            Button(isExportingVideo ? "正在导出 MP4…" : "导出 3D 旋转展示视频 MP4") {
+                exportTurntableVideo()
+            }
+            .disabled(isExportingVideo)
             Button("同人摊位展示图 PNG") { exportPosterPNG() }
             Button(isExportingVideo ? "正在导出 MP4…" : "导出 6 秒动态视频 MP4") {
                 exportMotionVideo()
@@ -1630,11 +1982,69 @@ public struct MerchWorkspaceView: View {
     }
 
     private func exportPNG(kind: String) {
-        if kind == "print", (bridge.state.preflight?.totalIssueCount ?? 0) > 0 {
+        if kind == "print",
+           bridge.preferences.preflightGateOnPrintExport,
+           (bridge.state.preflight?.totalIssueCount ?? 0) > 0 {
             showPreflightGateAlert = true
             return
         }
         performExportPNG(kind: kind)
+    }
+
+    private var helpGuideSheet: some View {
+        let steps: [(title: String, desc: String, icon: String)] = [
+            ("1. 选模板", "先选制品（吧唧、亚克力、明信片或本子），画布会按真实毫米与出血自动建好。", "square.stack.3d.up"),
+            ("2. 导图调构图", "导入图片并缩放定位；原图没画出血时可开启「镜像 / 边缘」自动补出血。", "photo.badge.plus"),
+            ("3. 预览确认效果", "在实物预览、3D 样机或同人摊位确认反光、厚度和最终裁切范围。", "sparkles"),
+            ("4. 一键保存送印", "导出「印刷稿 PNG」或「送印打包 ZIP」，自动裁切为准确尺寸并写入 DPI。", "printer.fill"),
+        ]
+        let cur = steps[min(max(0, helpGuideStep), steps.count - 1)]
+        return NavigationStack {
+            VStack(spacing: 18) {
+                Image(systemName: cur.icon)
+                    .font(.system(size: 52, weight: .semibold))
+                    .foregroundStyle(.tint)
+                    .frame(height: 110)
+                    .frame(maxWidth: .infinity)
+                    .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 16))
+                    .symbolEffect(.pulse, isActive: helpGuidePlaying)
+                Text(cur.title).font(.title3.weight(.semibold))
+                Text(cur.desc).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                HStack(spacing: 12) {
+                    Button { helpGuideStep = (helpGuideStep + steps.count - 1) % steps.count } label: {
+                        Image(systemName: "chevron.left")
+                    }
+                    Button(helpGuidePlaying ? "暂停" : "播放") { helpGuidePlaying.toggle() }
+                    Button { helpGuideStep = (helpGuideStep + 1) % steps.count } label: {
+                        Image(systemName: "chevron.right")
+                    }
+                }
+                HStack(spacing: 6) {
+                    ForEach(0..<steps.count, id: \.self) { idx in
+                        Capsule()
+                            .fill(idx == helpGuideStep ? Color.accentColor : Color.secondary.opacity(0.3))
+                            .frame(width: idx == helpGuideStep ? 28 : 10, height: 5)
+                            .onTapGesture { helpGuideStep = idx }
+                    }
+                }
+            }
+            .padding(24)
+            .navigationTitle("30 秒送印引导")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("开始使用") { showHelpGuide = false }
+                }
+            }
+            .task(id: helpGuidePlaying) {
+                guard helpGuidePlaying else { return }
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(3.2))
+                    if Task.isCancelled || !helpGuidePlaying { break }
+                    helpGuideStep = (helpGuideStep + 1) % steps.count
+                }
+            }
+        }
+        .frame(minWidth: 420, minHeight: 360)
     }
 
     private func performExportPNG(kind: String) {
@@ -1642,7 +2052,33 @@ public struct MerchWorkspaceView: View {
             errorAlertMessage = bridge.lastError ?? "PNG 导出失败。"
             return
         }
-        saveFile(defaultName: "saier-\(bridge.state.spec.id)-\(kind).png", contentType: .png, data: data)
+        let name = bridge.deliveryFilename(kind: kind)
+        saveFile(defaultName: name, contentType: .png, data: data)
+    }
+
+    private func exportPrintBundleZIP() {
+        guard let data = bridge.exportPrintBundleZIP() else {
+            errorAlertMessage = bridge.lastError ?? "送印打包 ZIP 导出失败。"
+            return
+        }
+        saveFile(defaultName: bridge.deliveryFilename(kind: "bundle"), contentType: .zip, data: data)
+    }
+
+    private func exportPrintPDF(cmyk: Bool) {
+        guard let data = bridge.exportPrintPDF(cmyk: cmyk) else {
+            errorAlertMessage = bridge.lastError ?? "PDF 导出失败。"
+            return
+        }
+        saveFile(defaultName: bridge.deliveryFilename(kind: cmyk ? "pdf_cmyk" : "pdf"), contentType: .pdf, data: data)
+    }
+
+    private func exportPrintPSD(cmyk: Bool) {
+        guard let data = bridge.exportPrintPSD(cmyk: cmyk) else {
+            errorAlertMessage = bridge.lastError ?? "PSD 导出失败。"
+            return
+        }
+        let psdType = UTType(filenameExtension: "psd") ?? .data
+        saveFile(defaultName: bridge.deliveryFilename(kind: cmyk ? "psd_cmyk" : "psd"), contentType: psdType, data: data)
     }
 
     private func exportMockupPNG() {
@@ -1664,7 +2100,7 @@ public struct MerchWorkspaceView: View {
 
     private func exportSVG() {
         guard let svg = bridge.exportGuideSVG(), let data = svg.data(using: .utf8) else { return }
-        saveFile(defaultName: "saier-\(bridge.state.spec.id)-guides.svg", contentType: .svg, data: data)
+        saveFile(defaultName: bridge.deliveryFilename(kind: "svg"), contentType: .svg, data: data)
     }
 
     private func exportProject() {
@@ -1686,16 +2122,21 @@ public struct MerchWorkspaceView: View {
         let dest = FileManager.default.temporaryDirectory.appendingPathComponent(defaultName)
         #endif
         isExportingVideo = true
+        videoExportProgress = 0
         let shape = bridge.state.motion.videoShape
-        let includeAudio = bridge.feedbackEnabled
+        let includeAudio = bridge.preferences.includeAudioInVideoExport
         Task {
-            defer { isExportingVideo = false }
+            defer {
+                isExportingVideo = false
+                videoExportProgress = 0
+            }
             do {
                 try await MerchVideoExporter.exportMotionMP4(
                     bridge: bridge,
                     to: dest,
                     shape: shape,
-                    includeAudio: includeAudio
+                    includeAudio: includeAudio,
+                    onProgress: { p in videoExportProgress = p }
                 )
                 #if os(macOS)
                 showToast("动态视频已导出：\(dest.lastPathComponent)")
@@ -1705,6 +2146,231 @@ public struct MerchWorkspaceView: View {
                 #endif
             } catch {
                 errorAlertMessage = "视频导出失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func exportTurntableVideo() {
+        let preset = bridge.state.turntable.preset.rawValue
+        let defaultName = "saier-\(bridge.state.spec.id)-3d-\(preset).mp4"
+        #if os(macOS)
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = defaultName
+        panel.allowedContentTypes = [.mpeg4Movie]
+        guard panel.runModal() == .OK, let dest = panel.url else { return }
+        #else
+        let dest = FileManager.default.temporaryDirectory.appendingPathComponent(defaultName)
+        #endif
+        if bridge.state.turntablePlaying {
+            bridge.setTurntablePlaying(false)
+        }
+        isExportingVideo = true
+        videoExportProgress = 0
+        let shape = bridge.state.turntable.videoShape
+        let duration = bridge.state.turntable.speed.durationSeconds
+        Task {
+            defer {
+                isExportingVideo = false
+                videoExportProgress = 0
+            }
+            do {
+                try await MerchVideoExporter.exportTurntableMP4(
+                    bridge: bridge,
+                    to: dest,
+                    shape: shape,
+                    durationSeconds: duration,
+                    onProgress: { p in videoExportProgress = p }
+                )
+                #if os(macOS)
+                showToast("3D 展示视频已导出：\(dest.lastPathComponent)")
+                #else
+                shareURL = dest
+                showShareSheet = true
+                #endif
+            } catch {
+                errorAlertMessage = "视频导出失败：\(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+private struct MotionScrubSlider: View {
+    let bridge: MerchEngineBridge
+    let isSpring: Bool
+    let width: CGFloat
+
+    var body: some View {
+        Slider(
+            value: Binding(
+                get: {
+                    let amt = bridge.liveMotionProgress.amount
+                    return isSpring ? (amt + 1.0) * 0.5 : amt
+                },
+                set: { v in
+                    let mapped = isSpring ? v * 2.0 - 1.0 : v
+                    bridge.scrubMotion(amount: mapped, angle: bridge.liveMotionAngle, side: bridge.liveMotionSide)
+                }
+            ),
+            in: 0...1
+        )
+        .frame(width: width)
+    }
+}
+
+private struct SidebarTemplateRow: View {
+    let preset: MerchTemplatePreset
+    let isSelected: Bool
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        let sizeText = "\(Int(preset.spec.trim_width_mm))×\(Int(preset.spec.trim_height_mm)) mm"
+        Button(action: action) {
+            HStack(spacing: 10) {
+                MerchTemplateSilhouetteView(spec: preset.spec, isSelected: isSelected)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(preset.spec.name_zh)
+                        .font(.callout.weight(isSelected ? .semibold : .regular))
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Text(sizeText)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                if isSelected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+            .padding(.vertical, 5)
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(RoundedRectangle(cornerRadius: MerchRadius.md))
+            .background(
+                isSelected ? Color.accentColor.opacity(0.14) : (isHovered ? Color.primary.opacity(0.055) : Color.clear),
+                in: RoundedRectangle(cornerRadius: MerchRadius.md)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: MerchRadius.md)
+                    .strokeBorder(isSelected ? Color.accentColor.opacity(0.28) : Color.clear, lineWidth: 0.6)
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help("\(preset.spec.name_zh) · \(sizeText)")
+    }
+}
+
+private struct SidebarPreflightCard: View {
+    let issueCount: Int
+    let subtitle: String
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        let tint: Color = issueCount == 0 ? .green : .orange
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: issueCount == 0 ? "checkmark.shield.fill" : "exclamationmark.triangle.fill")
+                    .font(.callout)
+                    .foregroundStyle(tint)
+                    .frame(width: 20, alignment: .center)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(issueCount == 0 ? "印前体检通过" : "印前提醒 · \(issueCount) 项")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text(subtitle)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .contentShape(RoundedRectangle(cornerRadius: MerchRadius.md))
+            .background(
+                tint.opacity(isHovered ? 0.16 : 0.10),
+                in: RoundedRectangle(cornerRadius: MerchRadius.md)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: MerchRadius.md)
+                    .strokeBorder(tint.opacity(isHovered ? 0.36 : 0.22), lineWidth: 0.6)
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct StageGestureGuidePill: View {
+    let mode: MerchViewMode
+    let motionAction: MerchMotionAction
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var systemColorScheme
+    @State private var animate = false
+
+    private var guideSpec: (symbol: String, text: String, dx: CGFloat, dy: CGFloat, deg: Double, duration: Double) {
+        switch mode {
+        case .flat:
+            return ("hand.draw", "拖动排版 · 滚轮缩放 · 方向键微调", 5, 2, 0, 1.15)
+        case .showcase:
+            return ("arrow.left.and.right", "左右拖动查看反光角度", 5, 0, 0, 1.0)
+        case .mockup3d:
+            return ("rotate.3d", "拖动 360° 旋转 · 点下方播放自动转盘", 4, 0, 10, 1.25)
+        case .booth:
+            return ("arrow.left.and.right", "左右拖动微调光影 · 右侧可改宣图文案", 5, 0, 0, 1.1)
+        case .compare:
+            return ("arrow.up.and.down", "上下拖动切换倾角，对比实测厚度", 0, 4, 0, 0.95)
+        case .motion:
+            switch motionAction {
+            case .peel:
+                return ("hand.point.up.left", "从边角向内拖动揭开贴纸 · 点下方播放演示", 5, -3, -6, 0.95)
+            case .open:
+                return ("hand.draw", "左右拖动拆开封装袋 · 点下方播放演示", 5, 2, 0, 0.95)
+            case .tear:
+                return ("arrow.left.and.right", "左右拖动沿虚线撕开 · 点下方播放演示", 6, 0, 0, 0.95)
+            case .swing:
+                return ("arrow.left.and.right", "左右拖动晃动挂件，松手自然回摆", 0, 0, 16, 0.85)
+            case .shaker:
+                return ("sparkles", "左右晃动摇摇乐，看胶囊星星碰撞 · 点下方播放导出", 6, 0, 14, 0.85)
+            }
+        }
+    }
+
+    var body: some View {
+        let spec = guideSpec
+        let active = animate && !reduceMotion
+        HStack(spacing: 8) {
+            ZStack {
+                Circle()
+                    .fill(Color.accentColor.opacity(0.16))
+                    .frame(width: 24, height: 24)
+                Image(systemName: spec.symbol)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .offset(x: active ? spec.dx : -spec.dx * 0.5, y: active ? spec.dy : -spec.dy * 0.5)
+                    .rotationEffect(.degrees(active ? spec.deg : -spec.deg))
+            }
+            Text(spec.text)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.primary.opacity(0.9))
+        }
+        .padding(.leading, 7)
+        .padding(.trailing, 13)
+        .padding(.vertical, 6)
+        .merchGlassSurface(in: Capsule())
+        .task(id: "\(mode.rawValue):\(motionAction.rawValue)") {
+            animate = false
+            guard !reduceMotion else { return }
+            withAnimation(.easeInOut(duration: spec.duration).repeatForever(autoreverses: true)) {
+                animate = true
             }
         }
     }

@@ -1,7 +1,7 @@
 import type { Action, Pose } from './model'
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { Feedback } from './feedback'
-import { actions, clamp, perform, rest, seconds, smooth, swing } from './model'
+import { actions, clamp, isPendulum, perform, rest, seconds, smooth, swing } from './model'
 
 interface Drag {
   id: number
@@ -26,7 +26,7 @@ export function usePlayer(action: () => Action) {
   const timeline = shallowRef(false)
   const active = ref(false)
   const reduced = matchMedia('(prefers-reduced-motion: reduce)')
-  const pendulum = computed(() => action() === 'swing')
+  const pendulum = computed(() => isPendulum(action()))
   const info = computed(() => actions.find(item => item.id === action())!)
   const value = computed(() => Math.round(pose.value.amount * 100))
   const hint = computed(() => {
@@ -42,6 +42,26 @@ export function usePlayer(action: () => Action) {
   })
   let drag: Drag | undefined
   let frame = 0
+  // The hand-driven shaker keeps redrawing while its beads are still tumbling.
+  let live = 0
+  let lingering = 0
+  let applied = 0
+
+  function linger(): void {
+    if (action() !== 'shaker')
+      return
+    lingering = performance.now() + 2600
+    live ||= requestAnimationFrame(pulse)
+  }
+
+  function pulse(now: number): void {
+    live = 0
+    if (playing.value || timeline.value || now > lingering)
+      return
+    if (now - applied > 12)
+      apply({ ...pose.value })
+    live = requestAnimationFrame(pulse)
+  }
 
   function mute(): void {
     sound.value = !sound.value
@@ -55,6 +75,7 @@ export function usePlayer(action: () => Action) {
     if (sound.value)
       feedback.play(action(), pose.value, next, touch)
     pose.value = next
+    applied = performance.now()
   }
 
   function stop(): void {
@@ -67,13 +88,15 @@ export function usePlayer(action: () => Action) {
   function reset(): void {
     stop()
     timeline.value = false
-    pose.value = rest()
+    // The last film frame is the resting pile, so the shaker's beads snap back onto their seats.
+    pose.value = action() === 'shaker' ? { ...rest(), time: seconds } : rest()
   }
 
   function seek(percent: number): void {
     stop()
     timeline.value = false
     apply({ ...pose.value, amount: clamp(percent / 100, pendulum.value ? -1 : 0, 1), velocity: 0, time: 0 })
+    linger()
   }
 
   function scrub(time: number): void {
@@ -133,6 +156,7 @@ export function usePlayer(action: () => Action) {
       last = now
       if (Math.abs(next.amount) + Math.abs(next.velocity) < 0.005) {
         pose.value = rest()
+        linger()
         return
       }
       apply(next, touch)
@@ -199,6 +223,8 @@ export function usePlayer(action: () => Action) {
     }
     d.tick = e.timeStamp
     apply(next, d.touch)
+    if (pendulum.value)
+      linger()
   }
 
   function end(e: PointerEvent): void {
@@ -224,6 +250,7 @@ export function usePlayer(action: () => Action) {
       if (e.timeStamp - d.tick > 90)
         pose.value = { ...pose.value, velocity: 0 }
       releaseCharm(d.touch)
+      linger()
     }
     else if (action() === 'open' && t > 0.39 && t < 0.68) {
       settle(0.58, d.touch)
@@ -236,6 +263,7 @@ export function usePlayer(action: () => Action) {
   watch(action, reset)
   onBeforeUnmount(() => {
     stop()
+    cancelAnimationFrame(live)
     feedback.close()
   })
   return { pose, sound, playing, active, value, timeline, pendulum, hint, info, start, move, end, play, seek, scrub, reset, mute }

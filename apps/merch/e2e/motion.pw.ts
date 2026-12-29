@@ -31,8 +31,8 @@ test('direct play distinguishes hand gestures from the linear movie timeline', a
   await open(page)
   const canvas = page.locator('.motion-frame canvas')
   const picker = page.getByRole('group', { name: '试玩动效' })
-  await expect(picker.getByRole('button')).toHaveText(['揭贴纸', '拆包装', '撕卡片', '摇挂件'])
-  await expect(picker.locator('svg')).toHaveCount(4)
+  await expect(picker.getByRole('button')).toHaveText(['揭贴纸', '拆包装', '撕卡片', '摇挂件', '摇摇乐'])
+  await expect(picker.locator('svg')).toHaveCount(5)
   await expect(page.locator('.motion-template')).toContainText('58 mm 圆形吧唧')
   await expect(page.locator('.motion-hint')).toContainText('轻点播放')
   await expect(button(page, '撤销')).toBeHidden()
@@ -73,7 +73,7 @@ test('four reversible interactions preserve the booth, poster controls and print
   await button(page, '互动试玩').click()
   await expect(page.getByLabel('视频署名')).toHaveValue('冬日摊位')
   const canvas = page.locator('.motion-frame canvas')
-  for (const mode of ['揭贴纸', '拆包装', '撕卡片', '摇挂件']) {
+  for (const mode of ['揭贴纸', '拆包装', '撕卡片', '摇挂件', '摇摇乐']) {
     await button(page, mode).click()
     await expect(canvas).toHaveAttribute('aria-valuenow', '0')
     const before = await image(page)
@@ -153,7 +153,7 @@ test('touch pulls start at either edge, with a two-stage opening and a bounded s
       await expect(canvas).toBeInViewport({ ratio: 0.99 })
       await expect.poll(async () => (await canvas.boundingBox())!.height).toBeGreaterThan(120)
       await expect(button(page, '全屏 9:16')).toBeInViewport({ ratio: 1 })
-      for (const label of ['揭贴纸', '拆包装', '撕卡片', '摇挂件']) {
+      for (const label of ['揭贴纸', '拆包装', '撕卡片', '摇挂件', '摇摇乐']) {
         const choice = button(page, label)
         await expect(choice).toBeInViewport({ ratio: 1 })
         await choice.tap({ trial: true })

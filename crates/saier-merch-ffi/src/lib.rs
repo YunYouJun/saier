@@ -8,6 +8,7 @@ use std::ptr;
 use std::slice;
 
 use saier_merch_core::audio::{synthesize_cue_pcm, AudioCue};
+use saier_merch_core::delivery::DeliveryKind;
 use saier_merch_core::export::ExportKind;
 use saier_merch_core::template::builtin_print_templates;
 use saier_merch_render::{MerchFrameEvents, StageViewMode};
@@ -30,6 +31,16 @@ pub struct SaierMerchFrameEvents {
     pub star_impact_triggered: bool,
     pub peel_delta: f64,
     pub audio_cue: i32,
+}
+
+/// C-ABI camera pose returned by [`merch_turntable_tick`].
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct SaierMerchCameraPose {
+    pub yaw_rad: f32,
+    pub pitch_rad: f32,
+    pub zoom: f32,
+    pub playing: bool,
 }
 
 impl SaierMerchFrameEvents {
@@ -351,6 +362,24 @@ pub unsafe extern "C" fn merch_set_camera(
 /// # Safety
 /// `handle` must be valid or null.
 #[no_mangle]
+pub unsafe extern "C" fn merch_set_styling_yaw(handle: *mut SaierMerchHandle, yaw_deg: f64) {
+    if let Some(h) = handle.as_mut() {
+        h.ctrl.set_styling_yaw(yaw_deg);
+    }
+}
+
+/// # Safety
+/// `handle` must be valid or null.
+#[no_mangle]
+pub unsafe extern "C" fn merch_set_compare_tilt(handle: *mut SaierMerchHandle, degrees: f32) {
+    if let Some(h) = handle.as_mut() {
+        h.ctrl.set_compare_tilt(degrees);
+    }
+}
+
+/// # Safety
+/// `handle` must be valid or null.
+#[no_mangle]
 pub unsafe extern "C" fn merch_motion_scrub(
     handle: *mut SaierMerchHandle,
     amount: f64,
@@ -379,6 +408,46 @@ pub unsafe extern "C" fn merch_motion_tick(
             SaierMerchFrameEvents::from_pair(ev, cue)
         }
         None => SaierMerchFrameEvents::default(),
+    }
+}
+
+/// # Safety
+/// `handle` must be valid or null.
+#[no_mangle]
+pub unsafe extern "C" fn merch_motion_set_dragging(handle: *mut SaierMerchHandle, dragging: bool) {
+    if let Some(h) = handle.as_mut() {
+        h.ctrl.set_motion_dragging(dragging);
+    }
+}
+
+/// # Safety
+/// `handle` must be valid or null.
+#[no_mangle]
+pub unsafe extern "C" fn merch_motion_is_active(handle: *const SaierMerchHandle) -> bool {
+    match handle.as_ref() {
+        Some(h) => h.ctrl.is_motion_active(),
+        None => false,
+    }
+}
+
+/// # Safety
+/// `handle` must be valid or null.
+#[no_mangle]
+pub unsafe extern "C" fn merch_turntable_tick(
+    handle: *mut SaierMerchHandle,
+    dt_secs: f64,
+) -> SaierMerchCameraPose {
+    match handle.as_mut() {
+        Some(h) => {
+            let (yaw_rad, pitch_rad, zoom, playing) = h.ctrl.turntable_tick(dt_secs);
+            SaierMerchCameraPose {
+                yaw_rad,
+                pitch_rad,
+                zoom,
+                playing,
+            }
+        }
+        None => SaierMerchCameraPose::default(),
     }
 }
 
@@ -418,6 +487,76 @@ pub unsafe extern "C" fn merch_export_guide_svg(handle: *mut SaierMerchHandle) -
 /// # Safety
 /// `handle`, `out_ptr`, and `out_len` must be valid pointers. Free output with [`merch_free_bytes`].
 #[no_mangle]
+pub unsafe extern "C" fn merch_export_print_bundle_zip(
+    handle: *mut SaierMerchHandle,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> bool {
+    let Some(h) = handle.as_mut() else {
+        return false;
+    };
+    match h.ctrl.export_print_bundle_zip() {
+        Ok(bytes) => write_owned_bytes(bytes, out_ptr, out_len),
+        Err(_) => false,
+    }
+}
+
+/// # Safety
+/// `handle`, `out_ptr`, and `out_len` must be valid pointers. Free output with [`merch_free_bytes`].
+#[no_mangle]
+pub unsafe extern "C" fn merch_export_print_pdf(
+    handle: *mut SaierMerchHandle,
+    cmyk: bool,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> bool {
+    let Some(h) = handle.as_mut() else {
+        return false;
+    };
+    match h.ctrl.export_print_pdf(cmyk) {
+        Ok(bytes) => write_owned_bytes(bytes, out_ptr, out_len),
+        Err(_) => false,
+    }
+}
+
+/// # Safety
+/// `handle`, `out_ptr`, and `out_len` must be valid pointers. Free output with [`merch_free_bytes`].
+#[no_mangle]
+pub unsafe extern "C" fn merch_export_print_psd(
+    handle: *mut SaierMerchHandle,
+    cmyk: bool,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> bool {
+    let Some(h) = handle.as_mut() else {
+        return false;
+    };
+    match h.ctrl.export_print_psd(cmyk) {
+        Ok(bytes) => write_owned_bytes(bytes, out_ptr, out_len),
+        Err(_) => false,
+    }
+}
+
+/// # Safety
+/// `handle` and `kind` must be valid pointers. Returned string must be freed with [`merch_free_string`].
+#[no_mangle]
+pub unsafe extern "C" fn merch_copy_delivery_filename(
+    handle: *const SaierMerchHandle,
+    kind: *const c_char,
+) -> *mut c_char {
+    let (Some(h), false) = (handle.as_ref(), kind.is_null()) else {
+        return ptr::null_mut();
+    };
+    let kind_str = CStr::from_ptr(kind).to_str().unwrap_or("print");
+    into_c_string(
+        h.ctrl
+            .delivery_filename(DeliveryKind::from_str_name(kind_str)),
+    )
+}
+
+/// # Safety
+/// `handle`, `out_ptr`, and `out_len` must be valid pointers. Free output with [`merch_free_bytes`].
+#[no_mangle]
 pub unsafe extern "C" fn merch_render_motion_frame_rgba(
     handle: *mut SaierMerchHandle,
     time_secs: f64,
@@ -437,6 +576,26 @@ pub unsafe extern "C" fn merch_render_motion_frame_rgba(
             }
             write_owned_bytes(rgba, out_ptr, out_len)
         }
+        Err(_) => false,
+    }
+}
+
+/// # Safety
+/// `handle`, `out_ptr`, and `out_len` must be valid pointers. Free output with [`merch_free_bytes`].
+#[no_mangle]
+pub unsafe extern "C" fn merch_render_turntable_frame_rgba(
+    handle: *mut SaierMerchHandle,
+    phase: f64,
+    width: u32,
+    height: u32,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> bool {
+    let Some(h) = handle.as_mut() else {
+        return false;
+    };
+    match h.ctrl.render_turntable_frame_rgba(phase, width, height) {
+        Ok(rgba) => write_owned_bytes(rgba, out_ptr, out_len),
         Err(_) => false,
     }
 }

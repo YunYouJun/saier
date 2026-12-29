@@ -10,6 +10,7 @@ use saier_merch_core::project::{
     MerchFinish, MerchFoil, MerchPalette, MotionPreferences, PosterScene, PosterSettings,
     ShowcaseStyling,
 };
+use saier_merch_core::shaker::{ShakerSim, SHAKER_BEAD_SLOTS};
 use saier_merch_core::template::{PrintGuideRole, PrintTemplateShape, PrintTemplateSpec};
 
 /// Active visual view mode in the native merch stage.
@@ -122,12 +123,17 @@ pub struct MerchStageParams {
     pub camera_yaw: f32,
     pub camera_pitch: f32,
     pub zoom: f32,
+    pub stage_time_secs: f32,
     pub soft_proof: bool,
     pub has_artwork: bool,
     pub artwork_size: [u32; 2],
     pub has_foil_mask: bool,
     pub has_text_overlay: bool,
     pub text_overlay_size: [u32; 2],
+    /// Packed crystal heart shaker beads (`[cx, cy, rot_rad, radius + kind + color * 10]`).
+    pub shaker_beads: [[f32; 4]; SHAKER_BEAD_SLOTS],
+    /// Decaying shaker bead impact intensity `0.0..=1.0`.
+    pub shaker_impact: f32,
 }
 
 impl MerchStageParams {
@@ -152,12 +158,15 @@ impl MerchStageParams {
             camera_yaw: -0.45,
             camera_pitch: 0.18,
             zoom: 1.0,
+            stage_time_secs: 0.0,
             soft_proof: false,
             has_artwork: false,
             artwork_size: [1, 1],
             has_foil_mask: false,
             has_text_overlay: false,
             text_overlay_size: [1, 1],
+            shaker_beads: ShakerSim::new().pack_beads(),
+            shaker_impact: 0.0,
         }
     }
 }
@@ -225,13 +234,28 @@ pub struct StageUniforms {
     pub tex_flags: [f32; 4],
     /// `[star_touching, text_aspect (w/h), hide_bleed_trim_safe_mask, trim_only_flag]`
     pub extra: [f32; 4],
+    /// `[output_is_srgb, category_id (0=badge,1=book,2=acrylic,3=paper), is_clear_card, has_die_cut]`
+    pub style_extra: [f32; 4],
+    /// Crystal heart shaker beads: `[cx, cy, rot_rad, radius + kind * 1 + color * 10]` in the
+    /// Y-down heart frame (see `saier_merch_core::shaker`). Slots `14..16` are zeroed.
+    pub shaker_beads: [[f32; 4]; SHAKER_BEAD_SLOTS],
 }
 
 impl StageUniforms {
     #[must_use]
     pub fn from_params(params: &MerchStageParams, viewport_w: f32, viewport_h: f32) -> Self {
+        Self::from_params_with_srgb(params, viewport_w, viewport_h, true)
+    }
+
+    #[must_use]
+    pub fn from_params_with_srgb(
+        params: &MerchStageParams,
+        viewport_w: f32,
+        viewport_h: f32,
+        output_is_srgb: bool,
+    ) -> Self {
         use saier_merch_core::template::{
-            print_template_total_height_mm, print_template_total_width_mm,
+            print_template_total_height_mm, print_template_total_width_mm, PrintTemplateCategory,
         };
 
         let s = &params.spec;
@@ -274,6 +298,7 @@ impl StageUniforms {
             MotionAction::Open => 1.0,
             MotionAction::Tear => 2.0,
             MotionAction::Swing => 3.0,
+            MotionAction::Shaker => 4.0,
         };
 
         let (punch_cy, punch_r, has_punch) = match s.punch_hole_mm {
@@ -328,6 +353,19 @@ impl StageUniforms {
         }
 
         let thick_ratio = (params.thickness_mm / total_w.min(total_h)).clamp(0.002, 0.25) as f32;
+
+        let category_id = match s.category {
+            PrintTemplateCategory::Badge => 0.0,
+            PrintTemplateCategory::Book => 1.0,
+            PrintTemplateCategory::Acrylic => 2.0,
+            PrintTemplateCategory::Paper => 3.0,
+        };
+        let is_clear_card = if s.id == "paper_clear_card" { 1.0 } else { 0.0 };
+        let has_die_cut = if params.die_cut_enabled && params.contour.is_some() {
+            1.0
+        } else {
+            0.0
+        };
 
         Self {
             viewport_sheet: [
@@ -406,7 +444,11 @@ impl StageUniforms {
                 params.motion_pose.angle as f32,
                 params.motion_pose.side as f32,
                 params.motion_pose.time as f32,
-                (drop.x / 100.0) as f32,
+                if params.motion.action == MotionAction::Shaker {
+                    params.shaker_impact.clamp(0.0, 1.0)
+                } else {
+                    (drop.x / 100.0) as f32
+                },
             ],
             tex_flags: [
                 if params.has_artwork { 1.0 } else { 0.0 },
@@ -419,6 +461,129 @@ impl StageUniforms {
                 text_aspect,
                 hidden_mask as f32,
                 if s.transparent_background { 1.0 } else { 0.0 },
+            ],
+            style_extra: [
+                if output_is_srgb { 1.0 } else { 0.0 },
+                category_id,
+                is_clear_card,
+                has_die_cut,
+            ],
+            shaker_beads: params.shaker_beads,
+        }
+    }
+}
+
+/// 16-byte-aligned GPU uniform buffer shared with `mockup3d.wgsl`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct Mockup3dUniforms {
+    /// Column-major 3×3 rotation matrix (xyz used, w = 0).
+    pub rot_col0: [f32; 4],
+    pub rot_col1: [f32; 4],
+    pub rot_col2: [f32; 4],
+    /// `[frame_x, frame_y, frame_z, floor_slope]`
+    pub frame_slope: [f32; 4],
+    /// `[shadow_cx, shadow_cy, shadow_rx, shadow_ry]`
+    pub shadow: [f32; 4],
+    /// `[0.0, punch_y, punch_radius, print_mode_id]`
+    pub punch_print: [f32; 4],
+    /// `[offset_x, offset_y, scale, rotation_rad]`
+    pub art_transform: [f32; 4],
+    /// `[sheet_aspect, art_aspect, bleed_x_norm, bleed_y_norm]`
+    pub sheet_bleed: [f32; 4],
+    /// `[finish_id, foil_id, gloss_0_1, soft_proof]`
+    pub craft_flags: [f32; 4],
+    /// `[is_dark, is_stand, output_is_srgb, acrylic_glare]`
+    pub scene_flags: [f32; 4],
+    /// `[has_artwork, has_foil_mask, is_badge_ring, show_shadow]`
+    pub tex_flags: [f32; 4],
+    /// `[time_sec, is_heart, 0.0, 0.0]`
+    pub time_extra: [f32; 4],
+}
+
+impl Mockup3dUniforms {
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn from_params(
+        params: &MerchStageParams,
+        rot: [[f32; 4]; 3],
+        frame_slope: [f32; 4],
+        shadow: [f32; 4],
+        is_stand: bool,
+        punch_y: f32,
+        punch_radius: f32,
+        is_badge_ring: bool,
+        is_heart: bool,
+        output_is_srgb: bool,
+    ) -> Self {
+        use saier_merch_core::template::{
+            print_template_total_height_mm, print_template_total_width_mm,
+        };
+
+        let s = &params.spec;
+        let total_w = print_template_total_width_mm(s).max(1.0);
+        let total_h = print_template_total_height_mm(s).max(1.0);
+        let sheet_aspect = (total_w / total_h) as f32;
+        let art_aspect =
+            params.artwork_size[0].max(1) as f32 / params.artwork_size[1].max(1) as f32;
+        let bleed_x = (s.bleed_mm / total_w) as f32;
+        let bleed_y = (s.bleed_mm / total_h) as f32;
+
+        // Map MerchFinish + MerchFoil onto Web's PBR finishes (0=gloss, 1=foil, 2=glitter/matte, 3=holo)
+        // while keeping `foil_id` independent for silver/rose/gold tinting.
+        let finish_id = match params.styling.finish {
+            MerchFinish::Gloss => 0.0,
+            MerchFinish::Matte => 1.0,
+            MerchFinish::Holo => 2.0,
+        };
+        let foil_id = match params.styling.foil {
+            MerchFoil::None => 0.0,
+            MerchFoil::Gold => 1.0,
+            MerchFoil::Silver => 2.0,
+            MerchFoil::Rose => 3.0,
+        };
+
+        Self {
+            rot_col0: rot[0],
+            rot_col1: rot[1],
+            rot_col2: rot[2],
+            frame_slope,
+            shadow,
+            punch_print: [0.0, punch_y, punch_radius, 0.0],
+            art_transform: [
+                params.transform.offset_x as f32,
+                params.transform.offset_y as f32,
+                params.transform.scale as f32,
+                (params.transform.rotation as f32).to_radians(),
+            ],
+            sheet_bleed: [sheet_aspect, art_aspect, bleed_x, bleed_y],
+            craft_flags: [
+                finish_id,
+                foil_id,
+                (params.styling.gloss as f32 / 100.0).clamp(0.0, 1.0),
+                if params.soft_proof { 1.0 } else { 0.0 },
+            ],
+            scene_flags: [
+                if params.theme == StageTheme::Dark {
+                    1.0
+                } else {
+                    0.0
+                },
+                if is_stand { 1.0 } else { 0.0 },
+                if output_is_srgb { 1.0 } else { 0.0 },
+                1.0, // acrylic_glare
+            ],
+            tex_flags: [
+                if params.has_artwork { 1.0 } else { 0.0 },
+                if params.has_foil_mask { 1.0 } else { 0.0 },
+                if is_badge_ring { 1.0 } else { 0.0 },
+                if params.styling.shadow { 1.0 } else { 0.0 },
+            ],
+            time_extra: [
+                params.stage_time_secs,
+                if is_heart { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
             ],
         }
     }

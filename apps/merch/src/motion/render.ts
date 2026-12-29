@@ -10,6 +10,7 @@ import { attachment, hanger, swingCharm } from './charm'
 import { seconds, smooth } from './model'
 import { cast, Paper, tabletop } from './paper'
 import { adhesive, createPeel, sticker } from './peel'
+import { createShaker, gallery } from './shaker'
 import { rip, wrapper } from './wrapper'
 
 export interface Composition {
@@ -160,7 +161,7 @@ export function createScene(input: Composition, density: number): MotionScene {
     paper.dispose()
   }
   try {
-    const desk = tabletop(paper)
+    const desk = input.action === 'shaker' ? gallery(paper) : tabletop(paper)
     const { width, height } = paper
     let render: MotionScene['draw']
     if (input.action === 'swing') {
@@ -169,6 +170,11 @@ export function createScene(input: Composition, density: number): MotionScene {
       g.translate(width / 2, height / 2)
       hanger(g, paper, input.styling.shadow)
       render = (target, pose) => swingCharm(target, product, input.styling, input.thickness, pin, pose, desk)
+    }
+    else if (input.action === 'shaker') {
+      const skin = sticker(paper, product, input.styling, input.thickness)
+      releaseProduct(product)
+      render = createShaker(paper, skin, input.styling)
     }
     else {
       const skin = sticker(paper, product, input.styling, input.thickness)

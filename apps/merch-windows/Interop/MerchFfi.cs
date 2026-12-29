@@ -22,6 +22,20 @@ internal struct SaierMerchFrameEvents
 }
 
 /// <summary>
+/// C-ABI mirror of <c>SaierMerchCameraPose</c> in <c>saier_merch_ffi.h</c>.
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct SaierMerchCameraPose
+{
+    public float YawRad;
+    public float PitchRad;
+    public float Zoom;
+    public byte PlayingRaw;
+
+    public readonly bool Playing => PlayingRaw != 0;
+}
+
+/// <summary>
 /// Zero-reflection <see cref="LibraryImportAttribute"/> P/Invoke bindings for <c>saier_merch_ffi.dll</c>.
 /// Matches every symbol in <c>crates/saier-merch-ffi/include/saier_merch_ffi.h</c>.
 /// </summary>
@@ -126,6 +140,12 @@ internal static partial class MerchFfi
     internal static partial void merch_set_camera(nint handle, float yawRad, float pitchRad, float zoom);
 
     [LibraryImport(LibName)]
+    internal static partial void merch_set_styling_yaw(nint handle, double yawDeg);
+
+    [LibraryImport(LibName)]
+    internal static partial void merch_set_compare_tilt(nint handle, float degrees);
+
+    [LibraryImport(LibName)]
     internal static partial SaierMerchFrameEvents merch_motion_scrub(
         nint handle,
         double amount,
@@ -134,6 +154,18 @@ internal static partial class MerchFfi
 
     [LibraryImport(LibName)]
     internal static partial SaierMerchFrameEvents merch_motion_tick(nint handle, double dtSecs);
+
+    [LibraryImport(LibName)]
+    internal static partial void merch_motion_set_dragging(
+        nint handle,
+        [MarshalAs(UnmanagedType.U1)] bool dragging);
+
+    [LibraryImport(LibName)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool merch_motion_is_active(nint handle);
+
+    [LibraryImport(LibName)]
+    internal static partial SaierMerchCameraPose merch_turntable_tick(nint handle, double dtSecs);
 
     [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
     [return: MarshalAs(UnmanagedType.U1)]
@@ -148,6 +180,32 @@ internal static partial class MerchFfi
 
     [LibraryImport(LibName)]
     [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool merch_export_print_bundle_zip(
+        nint handle,
+        out nint outPtr,
+        out nuint outLen);
+
+    [LibraryImport(LibName)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool merch_export_print_pdf(
+        nint handle,
+        [MarshalAs(UnmanagedType.U1)] bool cmyk,
+        out nint outPtr,
+        out nuint outLen);
+
+    [LibraryImport(LibName)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool merch_export_print_psd(
+        nint handle,
+        [MarshalAs(UnmanagedType.U1)] bool cmyk,
+        out nint outPtr,
+        out nuint outLen);
+
+    [LibraryImport(LibName, StringMarshalling = StringMarshalling.Utf8)]
+    internal static partial nint merch_copy_delivery_filename(nint handle, string kind);
+
+    [LibraryImport(LibName)]
+    [return: MarshalAs(UnmanagedType.U1)]
     internal static partial bool merch_render_motion_frame_rgba(
         nint handle,
         double timeSecs,
@@ -156,6 +214,16 @@ internal static partial class MerchFfi
         out nint outPtr,
         out nuint outLen,
         out SaierMerchFrameEvents outEvents);
+
+    [LibraryImport(LibName)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    internal static partial bool merch_render_turntable_frame_rgba(
+        nint handle,
+        double phase,
+        uint width,
+        uint height,
+        out nint outPtr,
+        out nuint outLen);
 
     [LibraryImport(LibName)]
     [return: MarshalAs(UnmanagedType.U1)]

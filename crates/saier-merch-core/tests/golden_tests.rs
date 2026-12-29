@@ -7,6 +7,7 @@ use saier_merch_core::artwork::{
     fit_print_artwork, print_artwork_scale, print_template_pixel_size, FitMode,
     PrintArtworkTransform,
 };
+use saier_merch_core::delivery::BleedFillMode;
 use saier_merch_core::die_cut::{
     extract_die_cut_contour, polygon_has_self_intersection, print_template_die_cut_options,
     triangulate_simple_polygon_2d, DieCutContourResult, DieCutTarget,
@@ -659,6 +660,7 @@ fn project_zip_round_trip_and_undo_stack() {
             },
             hidden_guides: vec![PrintGuideRole::Safe],
             die_cut_enabled: true,
+            bleed_fill: BleedFillMode::None,
             thicknesses_mm,
             styling: ShowcaseStyling {
                 finish: MerchFinish::Holo,
@@ -670,6 +672,7 @@ fn project_zip_round_trip_and_undo_stack() {
                 ..PosterSettings::default()
             },
             motion: MotionPreferences::default(),
+            turntable: saier_merch_core::turntable::TurntablePreferences::default(),
             assets: MerchAssetRefs {
                 artwork_path: Some("assets/art.png".to_owned()),
                 foil_mask_path: Some("assets/foil.png".to_owned()),
@@ -706,6 +709,7 @@ fn project_zip_round_trip_and_undo_stack() {
         transform: PrintArtworkTransform::default(),
         hidden_guides: Vec::new(),
         die_cut_enabled: true,
+        bleed_fill: BleedFillMode::None,
         artwork_id: Some("art-1".to_owned()),
     };
     let mut stack = MerchUndoStack::new(base.clone(), DEFAULT_UNDO_LIMIT);

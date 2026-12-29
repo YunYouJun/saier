@@ -24,16 +24,73 @@ internal static class MerchVideoExporter
         _ => (1080, 1440),
     };
 
-    public static async Task ExportMotionMp4Async(
+    public static double ResolveTurntableDuration(string speed) => speed switch
+    {
+        "slow" => 12.0,
+        "fast" => 4.0,
+        _ => 6.0,
+    };
+
+    public static Task ExportMotionMp4Async(
         MerchSession session,
         StorageFile destination,
         string videoShape,
         double durationSeconds = 6.0,
         int fps = 30,
-        bool includeAudio = false)
+        bool includeAudio = false,
+        Action<double>? onProgress = null)
     {
         var (width, height) = ResolveShapeSize(videoShape);
         int totalFrames = Math.Max(1, (int)Math.Round(durationSeconds * fps));
+        return ExportFramesMp4Async(
+            session,
+            destination,
+            width,
+            height,
+            totalFrames,
+            durationSeconds,
+            fps,
+            includeAudio,
+            (exportSession, idx) => exportSession.RenderMotionFrameRgba(idx / (double)fps, width, height),
+            onProgress);
+    }
+
+    public static Task ExportTurntableMp4Async(
+        MerchSession session,
+        StorageFile destination,
+        string videoShape,
+        string speed,
+        int fps = 30,
+        Action<double>? onProgress = null)
+    {
+        var (width, height) = ResolveShapeSize(videoShape);
+        double durationSeconds = ResolveTurntableDuration(speed);
+        int totalFrames = Math.Max(1, (int)Math.Round(durationSeconds * fps));
+        return ExportFramesMp4Async(
+            session,
+            destination,
+            width,
+            height,
+            totalFrames,
+            durationSeconds,
+            fps,
+            includeAudio: false,
+            (exportSession, idx) => exportSession.RenderTurntableFrameRgba(idx / (double)totalFrames, width, height),
+            onProgress);
+    }
+
+    private static async Task ExportFramesMp4Async(
+        MerchSession session,
+        StorageFile destination,
+        uint width,
+        uint height,
+        int totalFrames,
+        double durationSeconds,
+        int fps,
+        bool includeAudio,
+        Func<MerchSession, int, byte[]?> renderFrame,
+        Action<double>? onProgress)
+    {
         var frameDuration = TimeSpan.FromTicks(TimeSpan.TicksPerSecond / fps);
         var totalDuration = TimeSpan.FromTicks(frameDuration.Ticks * totalFrames);
 
@@ -101,11 +158,10 @@ internal static class MerchVideoExporter
                 args.Request.Sample = null;
                 return;
             }
-            double t = frameIndex / (double)fps;
             byte[]? rgba;
             lock (exportLock)
             {
-                rgba = exportSession.RenderMotionFrameRgba(t, width, height);
+                rgba = renderFrame(exportSession, frameIndex);
             }
             if (rgba is null || rgba.Length != width * height * 4)
             {
@@ -136,6 +192,7 @@ internal static class MerchVideoExporter
             vSample.KeyFrame = true;
             args.Request.Sample = vSample;
             frameIndex++;
+            onProgress?.Invoke(frameIndex / (double)totalFrames);
         };
 
         var profile = MediaEncodingProfile.CreateMp4(VideoEncodingQuality.HD1080p);

@@ -1506,6 +1506,7 @@ function pipeline(gl: WebGL2RenderingContext) {
   gl.uniform1i(loc('uFoilMaskTex'), 1)
   gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true)
   let mesh = new Mesh()
+  let boundsPoints: number[] = []
   let key = ''
   function render({
     preset,
@@ -1646,6 +1647,20 @@ function pipeline(gl: WebGL2RenderingContext) {
       gl.bindBuffer(gl.ARRAY_BUFFER, positions)
       gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(mesh.vertices), gl.STATIC_DRAW)
       gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(mesh.indices), gl.STATIC_DRAW)
+      // Sample a compact vertex hull once per geometry change for fast per-frame auto-framing.
+      const firstVertex = template && dieCutActive ? mesh.glassVertexStart : 0
+      const totalVerts = Math.floor(mesh.vertices.length / stride)
+      const count = Math.max(0, totalVerts - firstVertex)
+      const sampleStep = Math.max(1, Math.floor(count / 260))
+      boundsPoints = []
+      for (let vi = firstVertex; vi < totalVerts; vi += sampleStep) {
+        const base = vi * stride
+        boundsPoints.push(mesh.vertices[base]!, mesh.vertices[base + 1]!, mesh.vertices[base + 2]!)
+      }
+      if (count > 0 && (totalVerts - 1 - firstVertex) % sampleStep !== 0) {
+        const lastBase = (totalVerts - 1) * stride
+        boundsPoints.push(mesh.vertices[lastBase]!, mesh.vertices[lastBase + 1]!, mesh.vertices[lastBase + 2]!)
+      }
       key = shape
     }
     entry.textures.forEach((texture, i) => {
@@ -1662,26 +1677,24 @@ function pipeline(gl: WebGL2RenderingContext) {
     let bottom = Infinity
     let top = -Infinity
     let width = 0
-    const p = mesh.vertices
-    // The artwork quad has transparent corners outside the cut acrylic.
-    const firstVertex = template && dieCutActive ? mesh.glassVertexStart : 0
-    for (let i = firstVertex; i < p.length; i += stride) {
-      const px = p[i]!
-      const py = p[i + 1]!
-      const pz = p[i + 2]!
+    for (let i = 0; i < boundsPoints.length; i += 3) {
+      const px = boundsPoints[i]!
+      const py = boundsPoints[i + 1]!
+      const pz = boundsPoints[i + 2]!
       const z = cy * pz - sy * px
       const w = 1 - (cp * z + sp * py) / 6
       const y = (cp * py - sp * z) / w
+      const radial = Math.hypot(px, pz) / w
       bottom = Math.min(bottom, y)
       top = Math.max(top, y)
-      width = Math.max(width, Math.abs((cy * px + sy * pz) / w))
+      width = Math.max(width, Math.abs((cy * px + sy * pz) / w), radial)
     }
     let left = Infinity
     let right = -Infinity
-    for (let i = firstVertex; i < p.length; i += stride) {
-      const px = p[i]!
-      const py = p[i + 1]!
-      const pz = p[i + 2]!
+    for (let i = 0; i < boundsPoints.length; i += 3) {
+      const px = boundsPoints[i]!
+      const py = boundsPoints[i + 1]!
+      const pz = boundsPoints[i + 2]!
       const z = cy * pz - sy * px
       const w = 1 - (cp * z + sp * py) / 6
       if ((cp * py - sp * z) / w > bottom + 0.115)

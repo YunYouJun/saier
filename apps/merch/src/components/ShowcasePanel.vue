@@ -7,7 +7,7 @@ import { finishes, foils, palettes, useShowcase } from '../showcase/settings'
 import { useWorkshop } from '../workshop'
 
 defineProps<{ market: boolean, motion: boolean, report: Inspection }>()
-defineEmits<{ inspect: [], edit: [] }>()
+defineEmits<{ inspect: [], edit: [], exportPrint: [] }>()
 const ws = useWorkshop()
 const studio = useShowcase()
 const { styling, poster } = studio
@@ -167,6 +167,9 @@ function pickMask(): void {
           <small>{{ ws.pixels.join(' × ') }} px · {{ ws.spec.dpi }} DPI</small>
         </span>
         <span class="i-ph-caret-right" />
+      </button>
+      <button v-if="!motion" class="button primary export-print-cta" @click="$emit('exportPrint')">
+        <span class="i-ph-printer" />确认效果，导出送印稿
       </button>
       <button class="edit-link" @click="$emit('edit')"><span class="i-ph-pencil-simple" />返回平面设计</button>
     </section>

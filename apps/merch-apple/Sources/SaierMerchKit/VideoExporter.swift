@@ -14,14 +14,78 @@ public enum MerchVideoExporter {
         shape: MerchVideoShape,
         durationSeconds: Double = 6.0,
         fps: Int = 30,
-        includeAudio: Bool = false
+        includeAudio: Bool = false,
+        onProgress: ((Double) -> Void)? = nil
+    ) async throws {
+        let (width, height) = shape.dimensions
+        let totalFrames = max(1, Int((durationSeconds * Double(fps)).rounded()))
+        let audioSamples: [Float] = includeAudio ? bridge.synthesizeSoundtrackPCM() : []
+        try await exportFramesMP4(
+            to: url,
+            width: width,
+            height: height,
+            totalFrames: totalFrames,
+            durationSeconds: durationSeconds,
+            fps: fps,
+            audioSamples: audioSamples,
+            renderFrame: { frameIdx in
+                let t = Double(frameIdx) / Double(fps)
+                return bridge.renderMotionFrameRGBA(
+                    timeSecs: t,
+                    width: UInt32(width),
+                    height: UInt32(height)
+                )?.0
+            },
+            onProgress: onProgress
+        )
+    }
+
+    public static func exportTurntableMP4(
+        bridge: MerchEngineBridge,
+        to url: URL,
+        shape: MerchVideoShape,
+        durationSeconds: Double = 6.0,
+        fps: Int = 30,
+        onProgress: ((Double) -> Void)? = nil
+    ) async throws {
+        let (width, height) = shape.dimensions
+        let totalFrames = max(1, Int((durationSeconds * Double(fps)).rounded()))
+        try await exportFramesMP4(
+            to: url,
+            width: width,
+            height: height,
+            totalFrames: totalFrames,
+            durationSeconds: durationSeconds,
+            fps: fps,
+            audioSamples: [],
+            renderFrame: { frameIdx in
+                let phase = Double(frameIdx) / Double(totalFrames)
+                return bridge.renderTurntableFrameRGBA(
+                    phase: phase,
+                    width: UInt32(width),
+                    height: UInt32(height)
+                )
+            },
+            onProgress: onProgress
+        )
+    }
+
+    private static func exportFramesMP4(
+        to url: URL,
+        width: Int,
+        height: Int,
+        totalFrames: Int,
+        durationSeconds: Double,
+        fps: Int,
+        audioSamples: [Float],
+        renderFrame: @MainActor (Int) -> Data?,
+        onProgress: ((Double) -> Void)?
     ) async throws {
         let fm = FileManager.default
         if fm.fileExists(atPath: url.path) {
             try fm.removeItem(at: url)
         }
 
-        let (width, height) = shape.dimensions
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         let videoSettings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
@@ -42,9 +106,8 @@ public enum MerchVideoExporter {
         )
         writer.add(videoInput)
 
-        let audioSamples: [Float] = includeAudio ? bridge.synthesizeSoundtrackPCM() : []
         let audioInput: AVAssetWriterInput?
-        if includeAudio && !audioSamples.isEmpty {
+        if !audioSamples.isEmpty {
             let aSettings: [String: Any] = [
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
                 AVSampleRateKey: 48_000,
@@ -66,17 +129,11 @@ public enum MerchVideoExporter {
         writer.startWriting()
         writer.startSession(atSourceTime: .zero)
 
-        let totalFrames = max(1, Int((durationSeconds * Double(fps)).rounded()))
         for frameIdx in 0..<totalFrames {
             while !videoInput.isReadyForMoreMediaData {
                 try await Task.sleep(nanoseconds: 2_000_000)
             }
-            let t = Double(frameIdx) / Double(fps)
-            guard let (rgba, _) = bridge.renderMotionFrameRGBA(
-                timeSecs: t,
-                width: UInt32(width),
-                height: UInt32(height)
-            ) else {
+            guard let rgba = renderFrame(frameIdx) else {
                 throw NSError(domain: "SaierMerchVideo", code: 1, userInfo: [NSLocalizedDescriptionKey: "离屏帧渲染失败。"])
             }
 
@@ -116,6 +173,7 @@ public enum MerchVideoExporter {
 
             let pts = CMTime(value: Int64(frameIdx), timescale: Int32(fps))
             adaptor.append(pb, withPresentationTime: pts)
+            onProgress?(Double(frameIdx + 1) / Double(totalFrames))
         }
         videoInput.markAsFinished()
 

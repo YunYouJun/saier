@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { CheckRow, Inspection } from '../preflight'
 import type { Design } from '../workshop'
-import { printTemplatePixelSize } from '@saier/print'
+import { printDeliverySummary } from '@saier/print'
 import { computed, onBeforeUnmount, onMounted, useTemplateRef } from 'vue'
 import { formats } from '../output'
 import PreflightPreview from './PreflightPreview.vue'
@@ -15,9 +15,10 @@ const emit = defineEmits<{
   dismiss: []
   confirm: []
   revise: [row: CheckRow]
+  fixBleed: []
 }>()
 const sheet = useTemplateRef('sheet')
-const pixels = computed(() => printTemplatePixelSize(props.design.spec))
+const summary = computed(() => printDeliverySummary(props.design.spec))
 const panels = { image: '图片调整', spec: '制品规格', guides: '参考线' }
 onMounted(() => sheet.value?.showModal())
 onBeforeUnmount(() => sheet.value?.close())
@@ -35,7 +36,9 @@ onBeforeUnmount(() => sheet.value?.close())
             印前检查
             <span :class="{ caution: report.count }">{{ report.count ? `${report.count} 项需确认` : '未发现异常' }}</span>
           </h2>
-          <p id="check-desc">{{ design.spec.name_zh }} · {{ pixels.join(' × ') }} px · {{ design.spec.dpi }} DPI</p>
+          <p id="check-desc">
+            {{ design.spec.name_zh }} · 自动裁切为 {{ summary.totalLabel }}（成品 {{ summary.trimLabel }}）· {{ summary.pixelLabel }} · {{ summary.dpiLabel }}
+          </p>
         </div>
         <button class="icon-button" aria-label="关闭印前检查" @click="emit('dismiss')"><span class="i-ph-x" /></button>
       </header>
@@ -55,12 +58,18 @@ onBeforeUnmount(() => sheet.value?.close())
             </span>
             <span class="i-ph-caret-right" />
           </button>
+          <div v-if="report.canAutoFixBleed" class="auto-fix-bar">
+            <span>原图未铺满出血线？不用放大裁切主体：</span>
+            <button type="button" class="button small" @click="emit('fixBleed')">
+              <span class="i-ph-magic-wand" />一键开启镜像补出血
+            </button>
+          </div>
         </div>
       </div>
       <footer>
         <p>
           <strong>{{ formats[kind].label }}</strong>
-          <span>{{ kind === 'svg' ? '仅含参考线，不含图片' : '含出血，不含参考线' }}</span>
+          <span>{{ kind === 'svg' ? `仅含参考线 · ${summary.totalLabel}` : `已按模板裁切 · ${summary.bleedLabel} · ${summary.totalLabel}` }}</span>
         </p>
         <button class="button" autofocus @click="emit('dismiss')">返回调整</button>
         <button class="button primary" @click="emit('confirm')">
@@ -158,6 +167,19 @@ p {
 .caution,
 .caution b {
   color: var(--saier-color-caution);
+}
+.auto-fix-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: var(--saier-radius-control);
+  background: color-mix(in srgb, var(--saier-color-accent) 9%, transparent);
+  color: var(--saier-color-text);
+  font-size: 13px;
 }
 .check-row small {
   display: block;

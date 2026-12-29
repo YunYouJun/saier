@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::artwork::{print_artwork_scale, print_template_pixel_size, PrintArtworkTransform};
+use crate::delivery::BleedFillMode;
 use crate::die_cut::{polygon_has_self_intersection, DieCutContourResult};
 use crate::template::{
     build_print_template_geometry, find_builtin_template, print_template_total_height_mm,
@@ -338,6 +339,14 @@ fn has_transparent_edge(loop_pts: &[[f64; 2]], sample: &PrintSheetSample<'_>) ->
 
 /// Run full resolution, bleed, safe-zone, and cut-line preflight diagnostics.
 pub fn preflight_print(input: PrintPreflightInput<'_>) -> Result<PrintPreflight, MerchCoreError> {
+    preflight_print_with_bleed_fill(input, BleedFillMode::None)
+}
+
+/// Run full resolution, bleed, safe-zone, and cut-line preflight diagnostics with active auto-bleed.
+pub fn preflight_print_with_bleed_fill(
+    input: PrintPreflightInput<'_>,
+    bleed_fill: BleedFillMode,
+) -> Result<PrintPreflight, MerchCoreError> {
     let PrintPreflightInput {
         spec,
         source,
@@ -473,11 +482,23 @@ pub fn preflight_print(input: PrintPreflightInput<'_>) -> Result<PrintPreflight,
         }
     }
 
+    let auto_bleed_active =
+        bleed_fill != BleedFillMode::None && spec.bleed_mm > 0.0 && bleed.full_bleed;
+    let uncovered = if auto_bleed_active {
+        geom.trim_mask_loop_doc
+            .iter()
+            .any(|&[x, y]| !covers(x, y, 0.0))
+    } else {
+        bleed.full_bleed && boundary.iter().any(|&[x, y]| !covers(x, y, 0.0))
+    };
     if empty {
         bleed.issues.push(BleedIssue::Empty);
-    } else if bleed.full_bleed && boundary.iter().any(|&[x, y]| !covers(x, y, 0.0)) {
+    } else if uncovered {
         bleed.issues.push(BleedIssue::Uncovered);
-    } else if bleed.full_bleed && has_transparent_edge(&sample_points(boundary), &sample) {
+    } else if bleed.full_bleed
+        && !auto_bleed_active
+        && has_transparent_edge(&sample_points(boundary), &sample)
+    {
         bleed.issues.push(BleedIssue::TransparentEdge);
     }
 

@@ -33,6 +33,13 @@ typedef struct SaierMerchFrameEvents {
     int32_t audio_cue;
 } SaierMerchFrameEvents;
 
+typedef struct SaierMerchCameraPose {
+    float yaw_rad;
+    float pitch_rad;
+    float zoom;
+    bool playing;
+} SaierMerchCameraPose;
+
 SaierMerchHandle *merch_engine_create(void);
 void merch_engine_destroy(SaierMerchHandle *handle);
 
@@ -82,8 +89,13 @@ void merch_rotate_artwork(SaierMerchHandle *handle, double delta_deg);
 void merch_commit_gesture(SaierMerchHandle *handle);
 
 void merch_set_camera(SaierMerchHandle *handle, float yaw_rad, float pitch_rad, float zoom);
+void merch_set_styling_yaw(SaierMerchHandle *handle, double yaw_deg);
+void merch_set_compare_tilt(SaierMerchHandle *handle, float degrees);
 SaierMerchFrameEvents merch_motion_scrub(SaierMerchHandle *handle, double amount, double angle, double side);
 SaierMerchFrameEvents merch_motion_tick(SaierMerchHandle *handle, double dt_secs);
+void merch_motion_set_dragging(SaierMerchHandle *handle, bool dragging);
+bool merch_motion_is_active(const SaierMerchHandle *handle);
+SaierMerchCameraPose merch_turntable_tick(SaierMerchHandle *handle, double dt_secs);
 
 /* Exports (caller frees *out_ptr with merch_free_bytes / return value with merch_free_string). */
 bool merch_export_sheet_png(
@@ -92,6 +104,21 @@ bool merch_export_sheet_png(
     uint8_t **out_ptr,
     size_t *out_len);
 char *merch_export_guide_svg(SaierMerchHandle *handle);
+bool merch_export_print_bundle_zip(
+    SaierMerchHandle *handle,
+    uint8_t **out_ptr,
+    size_t *out_len);
+bool merch_export_print_pdf(
+    SaierMerchHandle *handle,
+    bool cmyk,
+    uint8_t **out_ptr,
+    size_t *out_len);
+bool merch_export_print_psd(
+    SaierMerchHandle *handle,
+    bool cmyk,
+    uint8_t **out_ptr,
+    size_t *out_len);
+char *merch_copy_delivery_filename(const SaierMerchHandle *handle, const char *kind);
 bool merch_render_motion_frame_rgba(
     SaierMerchHandle *handle,
     double time_secs,
@@ -100,6 +127,13 @@ bool merch_render_motion_frame_rgba(
     uint8_t **out_ptr,
     size_t *out_len,
     SaierMerchFrameEvents *out_events);
+bool merch_render_turntable_frame_rgba(
+    SaierMerchHandle *handle,
+    double phase,
+    uint32_t width,
+    uint32_t height,
+    uint8_t **out_ptr,
+    size_t *out_len);
 
 bool merch_export_stage_png(
     SaierMerchHandle *handle,

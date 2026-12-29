@@ -377,6 +377,8 @@ public enum MerchAIAgent {
                 actions.append(.setMotionAction(.open))
             } else if lc.contains("撕票") || lc.contains("tear") {
                 actions.append(.setMotionAction(.tear))
+            } else if lc.contains("摇摇乐") || lc.contains("流沙") || lc.contains("胶囊") || lc.contains("爱心摇") || lc.contains("shaker") {
+                actions.append(.setMotionAction(.shaker))
             } else if lc.contains("晃动") || lc.contains("摇晃") || lc.contains("swing") {
                 actions.append(.setMotionAction(.swing))
             }
@@ -708,7 +710,7 @@ public enum MerchAIAgent {
         - {"cmd":"set_styling","styling":{"finish":"gloss|matte|holo","foil":"none|gold|silver|rose","yaw":0,"gloss":50,"shadow":true,"ring":true}}
         - {"cmd":"reset_styling"}
         - {"cmd":"set_poster","poster":{"scene":"card|bag","palette":"sakura|sky|oat","shape":"square|portrait","title":"","author":""}}
-        - {"cmd":"set_motion","motion":{"action":"peel|open|tear|swing","cutout":true,"videoShape":"square|portrait|story"}}
+        - {"cmd":"set_motion","motion":{"action":"peel|open|tear|swing|shaker","cutout":true,"videoShape":"square|portrait|story"}}
         - {"cmd":"set_motion_playing","playing":true}
         - {"cmd":"reset_motion"}
         - {"cmd":"set_compare","reference":"coin2019|coin1999|bank_card","angle":"front|tilted|side"}

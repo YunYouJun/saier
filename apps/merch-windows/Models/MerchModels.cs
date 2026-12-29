@@ -178,6 +178,18 @@ internal sealed class MerchMotionPrefs
     public string VideoShape { get; set; } = "portrait";
 }
 
+internal sealed class MerchTurntablePrefs
+{
+    [JsonPropertyName("preset")]
+    public string Preset { get; set; } = "turntable";
+
+    [JsonPropertyName("speed")]
+    public string Speed { get; set; } = "medium";
+
+    [JsonPropertyName("videoShape")]
+    public string VideoShape { get; set; } = "portrait";
+}
+
 internal sealed class MerchMotionPose
 {
     [JsonPropertyName("amount")]
@@ -291,6 +303,9 @@ internal sealed class MerchStateSnapshot
     [JsonPropertyName("dieCutEnabled")]
     public bool DieCutEnabled { get; set; } = true;
 
+    [JsonPropertyName("bleedFill")]
+    public string BleedFill { get; set; } = "none";
+
     [JsonPropertyName("canUndo")]
     public bool CanUndo { get; set; }
 
@@ -341,6 +356,15 @@ internal sealed class MerchStateSnapshot
 
     [JsonPropertyName("motionPose")]
     public MerchMotionPose MotionPose { get; set; } = new();
+
+    [JsonPropertyName("turntable")]
+    public MerchTurntablePrefs Turntable { get; set; } = new();
+
+    [JsonPropertyName("turntablePlaying")]
+    public bool TurntablePlaying { get; set; }
+
+    [JsonPropertyName("turntablePhase")]
+    public double TurntablePhase { get; set; }
 
     [JsonPropertyName("compareRef")]
     public string CompareRef { get; set; } = "coin2019";

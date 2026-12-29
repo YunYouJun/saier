@@ -10,7 +10,7 @@ describe('merchandise motion', () => {
       for (let i = frames.length - 1; i >= 0; i -= 7) {
         const pose = perform(id, i / fps)
         expect(pose).toEqual(frames[i])
-        expect(pose.amount).toBeGreaterThanOrEqual(id === 'swing' ? -1 : 0)
+        expect(pose.amount).toBeGreaterThanOrEqual(id === 'swing' || id === 'shaker' ? -1 : 0)
         expect(pose.amount).toBeLessThanOrEqual(1)
       }
       expect(frames.at(-1)!.amount).toBeCloseTo(id === 'open' || id === 'tear' ? 1 : 0, 3)

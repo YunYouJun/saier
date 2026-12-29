@@ -3,14 +3,16 @@ import type { Action } from './motion/model'
 import type { CheckRow } from './preflight'
 import type { OutputKind } from './render'
 import type { MobilePanel } from './workshop'
+import { printDeliverySummary } from '@saier/print'
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, shallowRef, useId, useTemplateRef, watch } from 'vue'
 import logo from './assets/app-icon.png'
 import cloud from './assets/motion-cloud.svg'
-import AppearancePanel from './components/AppearancePanel.vue'
 import Artboard from './components/Artboard.vue'
 import ArtworkPanel from './components/ArtworkPanel.vue'
 import GuidePanel from './components/GuidePanel.vue'
+import HelpGuideDialog from './components/HelpGuideDialog.vue'
 import PreflightDialog from './components/PreflightDialog.vue'
+import SettingsPanel from './components/SettingsPanel.vue'
 import ShowcasePanel from './components/ShowcasePanel.vue'
 import ShowcaseView from './components/ShowcaseView.vue'
 import SizeComparison from './components/SizeComparison.vue'
@@ -20,7 +22,7 @@ import { actions, seconds } from './motion/model'
 import { downloadDesign, formats, sheetSizeWarning } from './output'
 import { inspectDesign } from './preflight'
 import { provideShowcase } from './showcase/settings'
-import { useAppearance } from './useAppearance'
+import { usePreferences } from './useAppearance'
 import { provideWorkshop } from './workshop'
 
 const MockupView = defineAsyncComponent(() => import('./components/MockupView.vue'))
@@ -34,19 +36,22 @@ const motionButton = useTemplateRef('motionButton')
 const player = useTemplateRef('player')
 const playerDock = useId()
 const sampleButton = useTemplateRef('sampleButton')
-const { theme, dark, acrylic, disabledReason } = useAppearance()
+const { theme, dark, acrylic, disabledReason, preflightGate, importFit, defaultBleedFill, resetDefaults: resetPreferences } = usePreferences()
 const fileInput = useTemplateRef('fileInput')
-const appearanceArea = useTemplateRef('appearanceArea')
-const appearanceButton = useTemplateRef('appearanceButton')
+const settingsArea = useTemplateRef('settingsArea')
+const settingsButton = useTemplateRef('settingsButton')
 const comparisonButton = useTemplateRef('comparisonButton')
 const exportArea = useTemplateRef('exportArea')
 const exportButton = useTemplateRef('exportButton')
-const help = useTemplateRef('help')
 const mockup = useTemplateRef('mockup')
 const inspector = useTemplateRef('inspector')
-const menu = shallowRef<'appearance' | 'export' | null>(null)
+const menu = shallowRef<'settings' | 'export' | null>(null)
 const review = shallowRef<'print' | 'svg' | null>(null)
+const helpTab = shallowRef<'walkthrough' | 'docs' | null>(null)
+const toast = ref('')
+let toastTimer: ReturnType<typeof setTimeout> | undefined
 const report = computed(() => inspectDesign(ws.design))
+const delivery = computed(() => printDeliverySummary(ws.spec))
 const dragging = ref(false)
 const mockupReady = ref(false)
 // Temporary physical views leave the previous zoom and 3D camera mounted.
@@ -131,10 +136,41 @@ function saveMotion(): void {
   void player.value?.save()
 }
 
+function saveMockupVideo(): void {
+  menu.value = null
+  void mockup.value?.saveVideo()
+}
+
 const availableFormats = computed<OutputKind[]>(() => {
-  const flat: OutputKind[] = ['print', 'trim', 'proof', 'svg']
+  const flat: OutputKind[] = ['print', 'bundle', 'trim', 'proof', 'svg']
   return !presenting.value && view.value === 'mockup' && mockupReady.value ? ['mockup', ...flat] : flat
 })
+const prepressFormats: OutputKind[] = ['pdf', 'pdf_cmyk', 'psd', 'psd_cmyk']
+
+function formatHint(kind: OutputKind): string {
+  const d = delivery.value
+  if (kind === 'print')
+    return `自动裁切送印 · ${d.bleedLabel} ${d.totalLabel} · ${d.pixelLabel} · ${d.dpiLabel}`
+  if (kind === 'bundle')
+    return d.isAcrylic ? '含印刷稿、成品图、白墨层、刀线 SVG 与说明' : '含印刷稿、成品图、刀线 SVG 与说明'
+  if (kind === 'trim')
+    return `去除出血 · ${d.trimLabel} · ${d.trimPixels.join(' × ')} px`
+  return formats[kind].hint
+}
+
+function showToast(message: string): void {
+  toast.value = message
+  if (toastTimer !== undefined)
+    clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => {
+    toast.value = ''
+    toastTimer = undefined
+  }, 5000)
+}
+
+function fixBleedInReview(): void {
+  ws.edit({ bleedFill: 'mirror' })
+}
 const tabs: { id: MobilePanel, label: string, icon: string }[] = [
   { id: 'templates', label: '模板', icon: 'i-ph-stack' },
   { id: 'spec', label: '规格', icon: 'i-ph-sliders-horizontal' },
@@ -153,7 +189,7 @@ function openPicker(): void {
 
 function load(file?: File): void {
   if (file && !review.value)
-    void ws.openFile(file)
+    void ws.openFile(file, { fit: importFit.value, bleedFill: defaultBleedFill.value })
 }
 
 function picked(e: Event): void {
@@ -170,12 +206,12 @@ function drop(e: DragEvent): void {
 function paste(e: ClipboardEvent): void {
   if (e.target instanceof HTMLInputElement && e.target.type === 'text')
     return
-  if (!help.value?.open)
+  if (!helpTab.value)
     load(e.clipboardData?.files[0])
 }
 
 function closeMenu(): void {
-  const trigger = menu.value === 'appearance' ? appearanceButton : exportButton
+  const trigger = menu.value === 'settings' ? settingsButton : exportButton
   menu.value = null
   trigger.value?.focus()
 }
@@ -185,7 +221,8 @@ function requestExport(kind: OutputKind, inspect = false): void {
   ws.notice = kind === 'print' && !inspect ? sheetSizeWarning(ws.design, kind) : ''
   if (ws.notice)
     return
-  if ((kind === 'print' && (inspect || report.value.count)) || (kind === 'svg' && report.value.confirmSvg)) {
+  const shouldReviewPrint = kind === 'print' && (inspect || (preflightGate.value && report.value.count))
+  if (shouldReviewPrint || (kind === 'svg' && report.value.confirmSvg)) {
     review.value = kind
     return
   }
@@ -215,7 +252,8 @@ async function save(kind: OutputKind): Promise<void> {
   ws.exporting = true
   ws.notice = ''
   try {
-    await downloadDesign(ws.design, kind, () => mockup.value?.capture() ?? null)
+    const receipt = await downloadDesign(ws.design, kind, () => mockup.value?.capture() ?? null)
+    showToast(receipt.message)
   }
   catch (error) {
     ws.notice = error instanceof Error ? error.message : '导出失败，请调整分辨率后重试。'
@@ -230,13 +268,13 @@ async function save(kind: OutputKind): Promise<void> {
 function outside(e: Event): void {
   if (!menu.value)
     return
-  const area = menu.value === 'appearance' ? appearanceArea : exportArea
+  const area = menu.value === 'settings' ? settingsArea : exportArea
   if (!area.value?.contains(e.target as Node))
     menu.value = null
 }
 
 function shortcuts(e: KeyboardEvent): void {
-  if (help.value?.open || review.value)
+  if (helpTab.value || review.value)
     return
   if (e.key === 'Escape' && menu.value) {
     closeMenu()
@@ -273,6 +311,9 @@ function shortcuts(e: KeyboardEvent): void {
   if (!(e.metaKey || e.ctrlKey))
     return
   switch (e.key.toLowerCase()) {
+    case ',':
+      menu.value = menu.value === 'settings' ? null : 'settings'
+      break
     case 'z':
       ws.travel(e.shiftKey)
       break
@@ -296,6 +337,8 @@ onMounted(() => {
   document.addEventListener('keydown', shortcuts)
 })
 onUnmounted(() => {
+  if (toastTimer !== undefined)
+    clearTimeout(toastTimer)
   window.removeEventListener('hashchange', followDemoLink)
   document.removeEventListener('paste', paste)
   document.removeEventListener('pointerdown', outside)
@@ -338,16 +381,28 @@ onUnmounted(() => {
         >
           <span class="i-ph-devices" /><span>下载原生版</span>
         </a>
-        <div ref="appearanceArea" class="appearance-area">
+        <button
+          class="settings-trigger icon-button" title="30 秒动画引导" aria-label="新手引导"
+          @click="helpTab = 'walkthrough'"
+        >
+          <span class="i-ph-play-circle" /><span class="desktop-only">引导</span>
+        </button>
+        <div ref="settingsArea" class="settings-area">
           <button
-            ref="appearanceButton" class="appearance icon-button" title="外观" aria-label="外观"
-            :aria-expanded="menu === 'appearance'" @click="menu = menu === 'appearance' ? null : 'appearance'"
+            ref="settingsButton" class="settings-trigger icon-button" title="设置 (⌘,)" aria-label="设置"
+            :aria-expanded="menu === 'settings'" @click="menu = menu === 'settings' ? null : 'settings'"
           >
-            <span class="i-ph-circle-half" /><span class="desktop-only">外观</span>
+            <span class="i-ph-gear" /><span class="desktop-only">设置</span>
           </button>
-          <AppearancePanel
-            v-if="menu === 'appearance'" v-model:theme="theme" v-model:acrylic="acrylic"
+          <SettingsPanel
+            v-if="menu === 'settings'"
+            v-model:theme="theme"
+            v-model:acrylic="acrylic"
+            v-model:preflight-gate="preflightGate"
+            v-model:import-fit="importFit"
+            v-model:default-bleed-fill="defaultBleedFill"
             :disabled-reason="disabledReason"
+            @reset="resetPreferences"
           />
         </div>
         <input ref="fileInput" type="file" hidden accept="image/png,image/jpeg,image/webp" aria-label="选择本地图片" @change="picked">
@@ -381,10 +436,24 @@ onUnmounted(() => {
               <span class="i-ph-storefront" />
               <span><strong>展示图 PNG</strong><small>当前摊位构图 · {{ studio.size.join(' × ') }} px</small></span>
             </button>
+            <button v-if="!presenting && view === 'mockup' && mockupReady" class="format" :disabled="ws.exporting" @click="saveMockupVideo">
+              <span class="i-ph-film-strip" />
+              <span><strong>3D 旋转展示视频</strong><small>无缝循环 · 优先 MP4</small></span>
+            </button>
             <button v-for="kind in availableFormats" :key="kind" class="format" @click="requestExport(kind)">
               <span :class="formats[kind].icon" />
-              <span><strong>{{ formats[kind].label }}</strong><small>{{ formats[kind].hint }}</small></span>
+              <span>
+                <span class="format-title"><strong>{{ formats[kind].label }}</strong><span v-if="kind === 'print'" class="format-badge">推荐</span></span>
+                <small>{{ formatHint(kind) }}</small>
+              </span>
             </button>
+            <details class="export-more">
+              <summary><span class="i-ph-sliders-horizontal" />更多印厂格式（PDF / PSD / CMYK）</summary>
+              <button v-for="kind in prepressFormats" :key="kind" class="format format-sub" @click="requestExport(kind)">
+                <span :class="formats[kind].icon" />
+                <span><strong>{{ formats[kind].label }}</strong><small>{{ formats[kind].hint }}</small></span>
+              </button>
+            </details>
             <label class="export-check">
               <input type="checkbox" :checked="ws.spec.transparent_background" @change="ws.changeSpec({ transparent_background: !ws.spec.transparent_background })">
               保留透明背景
@@ -393,7 +462,7 @@ onUnmounted(() => {
         </div>
       </div>
     </header>
-    <TemplateLibrary @help="help?.showModal()" />
+    <TemplateLibrary @help="helpTab = 'docs'" />
     <main class="stage" :data-view="presenting ? scene : view" :aria-label="motion ? `互动试玩，印刷模板 ${templateName}` : undefined">
       <div class="stage-tools">
         <div v-if="motion" class="motion-heading">
@@ -449,6 +518,11 @@ onUnmounted(() => {
         {{ ws.busy ? '正在载入图片…' : ws.notice }}
         <button v-if="!ws.busy" class="icon-button" aria-label="关闭提示" @click="ws.notice = ''"><span class="i-ph-x" /></button>
       </div>
+      <div v-else-if="toast" class="notice toast acrylic" role="status" aria-live="polite">
+        <span class="i-ph-check-circle-fill toast-icon" aria-hidden="true" />
+        <span>{{ toast }}</span>
+        <button class="icon-button" aria-label="关闭提示" @click="toast = ''"><span class="i-ph-x" /></button>
+      </div>
     </main>
     <div v-if="motion" :id="playerDock" class="motion-dock" />
     <nav v-if="showing" class="panel-tabs mobile-only showcase-tabs" aria-label="展示面板">
@@ -466,7 +540,10 @@ onUnmounted(() => {
       </button>
     </nav>
     <aside ref="inspector" class="inspector" aria-label="制品参数">
-      <ShowcasePanel v-if="showing" :market="market" :motion="motion" :report="report" @inspect="requestExport('print', true)" @edit="edit" />
+      <ShowcasePanel
+        v-if="showing" :market="market" :motion="motion" :report="report"
+        @inspect="requestExport('print', true)" @edit="edit" @export-print="requestExport('print')"
+      />
       <template v-else>
         <SpecPanel />
         <ArtworkPanel @import="openPicker" />
@@ -476,47 +553,12 @@ onUnmounted(() => {
     <div v-if="dragging" class="drop-target" @dragleave="dragging = false">松开以导入图片</div>
     <PreflightDialog
       v-if="review" :kind="review" :report="report" :design="ws.design"
-      @dismiss="dismissReview()" @revise="dismissReview" @confirm="save(review)"
+      @dismiss="dismissReview()" @revise="dismissReview" @fix-bleed="fixBleedInReview" @confirm="save(review)"
     />
-    <dialog ref="help" class="acrylic" aria-labelledby="help-title" @click.self="help?.close()">
-      <div class="help-content">
-        <div class="section-heading">
-          <h2 id="help-title">使用帮助</h2>
-          <button class="icon-button" aria-label="关闭帮助" @click="help?.close()"><span class="i-ph-x" /></button>
-        </div>
-        <h3>选择模板，导入图片</h3>
-        <p>支持 PNG、JPG 和 WebP，也可拖放或粘贴。图片只在本机处理。导入会开启新的撤销记录，离开前请导出作品。</p>
-        <h3>调整构图</h3>
-        <p>单指或鼠标拖动图片，双指缩放图片。选中画布后用方向键微调，按住 Shift 每次移动 10 像素。滚轮和底部倍率只改变视图，按住 Shift 拖动可平移画布。</p>
-        <h3>实物预览与同人摊位</h3>
-        <p>雾白工作台和夜间灯箱共用同一份稿件。在「实物」里左右拖动查看反光，按 F 专注预览。手机上点下方的工艺、灯光或版式可展开设置，再点一次收起。</p>
-        <p>进入「同人摊位」选择背卡或帆布包。选择 6 cm 挂件可查看扣环上包效果。标题和署名均可留空。点击「导出展示图」即可保存完整 PNG。</p>
-        <p>在「工艺」中选烫印色，默认沿轮廓描边。导入与原图同宽高比的透明 PNG 可指定局部烫印位置。工艺和光影仅为示意，不会生成生产用的烫印版。</p>
-        <h3>互动试玩和视频</h3>
-        <p>从任一边向内揭贴纸，沿封条撕开再向下抽袋，拖动票根撕开卡片，或左右摇晃挂件。轻点画面播放或暂停。手动试玩时滑块调节幅度，播放后可拖动滑块定位到某一帧。键盘可用空格、方向键和 Home。音效与触感默认关闭。</p>
-        <p>「随形」根据透明度生成轮廓，「按模板」沿用稿件裁切。未编辑的初始示例在随形时使用透明版小云。切换玩法不会改动稿件或增加挂孔。</p>
-        <p>在「版式」选择 3:4、1:1 或全屏 9:16。随时点「导出完整视频」都能从头生成 {{ seconds }} 秒的演示，无需先播放。优先保存 MP4，也可自动保存为 WebM。请留在当前页面，完成后可再次保存。浏览器支持时可直接分享并保留开启的音效。</p>
-        <h3>检查印刷范围</h3>
-        <p>让背景铺满红色出血线，沿青色裁切线预览成品，重要内容放在绿色安全线内。透明图片可生成亚克力刀模参考。样机只供预览，工艺与尺寸请和制作方确认。</p>
-        <h3>对比实物大小</h3>
-        <p>切换到「尺寸对比」，用一元硬币或银行卡对照去掉出血后的制品。上下拖动查看厚度，或选「侧面」对比边缘。厚度默认为示例值，可改成实测值，不含别针等配件。两者按相同比例缩放，不能直接在屏幕上量取实物尺寸。厚度也用于实物预览和摊位展示，不会写入印刷稿。按 Esc 返回之前的视图。</p>
-        <h3>选择导出格式</h3>
-        <p>导出菜单会检查原图有效分辨率、出血、安全边距与刀线。点击「印前检查」可查看完整参考线。点击检查项返回编辑，或确认风险后继续导出。透明轮廓由采样估算，请自行核对文字、人脸和工厂要求。</p>
-        <p>印刷稿保留出血和完整矩形画面，成品图去除出血。校对图保留当前参考线和遮罩。SVG 只含参考线，样机图可在 3D 模式中导出。</p>
-        <h3>云造原生客户端</h3>
-        <p>
-          需要保存多个本地工程（<code>.saiermerch</code>）、体验 120Hz 原生渲染与 Apple <code>CoreHaptics</code> 触感、稳定硬件编码导出 6 秒 MP4 视频或使用 AI 指令操作，可前往
-          <a href="https://www.yunle.fun/apps/yunmerch" target="_blank" rel="noopener noreferrer">云造官网下载页</a>
-          了解 macOS / iOS / Windows 原生版本。
-        </p>
-        <h3>示例插画</h3>
-        <p>
-          <a href="https://github.com/YunYouJun/yun" target="_blank" rel="noopener noreferrer">小云</a>
-          由云游君委托 Ai_Floverse 绘制，按
-          <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/deed.zh" target="_blank" rel="noopener noreferrer">CC BY-NC-SA 4.0</a>
-          许可使用。示例展示图和逐帧编码的视频会在文件信息中保留插画来源，自己的图片不会附加示例信息。商用制品请换用已获授权的图片。
-        </p>
-      </div>
-    </dialog>
+    <HelpGuideDialog
+      v-if="helpTab" :initial-tab="helpTab"
+      @close="helpTab = null"
+      @import-artwork="helpTab = null; openPicker()"
+    />
   </div>
 </template>

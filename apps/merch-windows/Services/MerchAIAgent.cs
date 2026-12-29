@@ -354,7 +354,9 @@ internal static class MerchAIAgent
         IReadOnlyList<MerchAIAction> actions,
         MerchSession session,
         Action<string>? onExport = null,
-        Action? onOpenPreflight = null)
+        Action? onOpenPreflight = null,
+        Action<string>? onThemeChanged = null,
+        Action<bool>? onFeedbackChanged = null)
     {
         var steps = new List<string>();
         int undoSteps = 0;
@@ -535,10 +537,12 @@ internal static class MerchAIAgent
                     break;
                 case "feedback":
                     session.FeedbackEnabled = a.BoolValue;
-                    steps.Add(a.BoolValue ? "开启音效与触感" : "关闭音效与触感");
+                    onFeedbackChanged?.Invoke(a.BoolValue);
+                    steps.Add(a.BoolValue ? "开启互动音效" : "关闭互动音效");
                     break;
                 case "theme":
                     session.SetTheme(a.StringValue);
+                    onThemeChanged?.Invoke(a.StringValue);
                     steps.Add($"外观切换为「{(a.StringValue == "dark" ? "夜间" : "雾白")}」");
                     break;
                 case "undo":
@@ -677,7 +681,8 @@ internal static class MerchAIAgent
         string prompt,
         string summary,
         IReadOnlyList<string> commandJsonList,
-        MerchSession session)
+        MerchSession session,
+        Action<string>? onThemeChanged = null)
     {
         var steps = new List<string>();
         int undoSteps = 0;
@@ -689,6 +694,14 @@ internal static class MerchAIAgent
             if (session.DispatchRawCommandJson(cmdJson))
             {
                 steps.Add(cmd);
+                if (cmd == "set_theme" && doc.RootElement.TryGetProperty("theme", out var themeEl) && themeEl.ValueKind == JsonValueKind.String)
+                {
+                    string? nextTheme = themeEl.GetString();
+                    if (nextTheme is "light" or "dark")
+                    {
+                        onThemeChanged?.Invoke(nextTheme);
+                    }
+                }
                 if (cmd is "select_template" or "fit_artwork" or "set_transform" or "update_spec" or "reset_spec" or "set_die_cut" or "toggle_guide")
                 {
                     undoSteps++;

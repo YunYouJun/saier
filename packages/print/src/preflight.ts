@@ -1,4 +1,5 @@
 import type { PrintArtworkTransform, PrintSize } from './artwork'
+import type { BleedFillMode } from './delivery'
 import type { DieCutContourResult } from './printDieCut'
 import type { PrintTemplateSpec } from './printTemplate'
 import { printArtworkScale, printTemplatePixelSize } from './artwork'
@@ -22,6 +23,8 @@ export interface PrintPreflightInput {
   sample: PrintSheetSample
   /** undefined for template cuts, null for an attempted automatic cut that fell back. */
   contour?: DieCutContourResult | null
+  /** Optional automatic bleed extension mode active during export. */
+  bleedFill?: BleedFillMode
 }
 
 export interface PrintResolution {
@@ -191,7 +194,7 @@ function hasTransparentEdge(loop: Point[], sample: PrintSheetSample): boolean {
  * Compare template settings with their original preset, and inspect the actual artwork.
  * Alpha is a conservative silhouette hint. Flattened lettering and faces need human review.
  */
-export function preflightPrint({ spec, source, transform, sample, contour }: PrintPreflightInput): PrintPreflight {
+export function preflightPrint({ spec, source, transform, sample, contour, bleedFill = 'none' }: PrintPreflightInput): PrintPreflight {
   const { width, height, data } = sample
   if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0 || data.length < width * height * 4)
     throw new RangeError('Invalid print sheet sample')
@@ -267,11 +270,14 @@ export function preflightPrint({ spec, source, transform, sample, contour }: Pri
         overlap = true
     }
   }
+  const autoBleedActive = bleedFill !== 'none' && spec.bleed_mm > 0 && bleed.fullBleed
   if (empty)
     bleed.issues.push('empty')
-  else if (bleed.fullBleed && boundary.some(([x, y]) => !covers(x, y)))
+  else if (autoBleedActive && trim.some(([x, y]) => !covers(x, y)))
     bleed.issues.push('uncovered')
-  else if (bleed.fullBleed && hasTransparentEdge(samplePoints(boundary), sample))
+  else if (bleed.fullBleed && !autoBleedActive && boundary.some(([x, y]) => !covers(x, y)))
+    bleed.issues.push('uncovered')
+  else if (bleed.fullBleed && !autoBleedActive && hasTransparentEdge(samplePoints(boundary), sample))
     bleed.issues.push('transparent-edge')
   safe.checkedSilhouette &&= !empty && zones.length > 0
   if (safe.checkedSilhouette && outside)

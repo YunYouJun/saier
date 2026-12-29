@@ -18,6 +18,7 @@ export interface Inspection {
   summary: string
   confirmSvg: boolean
   automatic: boolean
+  canAutoFixBleed: boolean
 }
 
 function describe({ resolution, bleed, safe, cut }: PrintPreflight, design: Design): Inspection {
@@ -73,7 +74,9 @@ function describe({ resolution, bleed, safe, cut }: PrintPreflight, design: Desi
       name: '出血',
       value: `${bleed.mm} mm`,
       advice: bleed.issues.map(code => bleedNotes[code]).join('')
-        || (bleed.fullBleed ? '背景已覆盖红色出血线。' : '按透明制品检查留边，允许背景留空。'),
+        || (design.bleedFill !== 'none' && bleed.fullBleed
+          ? `已开启${design.bleedFill === 'mirror' ? '镜像' : '边缘'}自动补出血，出血区将自动延展填满。`
+          : (bleed.fullBleed ? '背景已覆盖红色出血线。' : '按透明制品检查留边，允许背景留空。')),
       warning: !!bleed.issues.length,
       panel: adjustImage ? 'image' : 'spec',
       field: adjustCover ? '铺满' : adjustImage ? '缩放' : '出血',
@@ -100,6 +103,10 @@ function describe({ resolution, bleed, safe, cut }: PrintPreflight, design: Desi
   const warnings = rows.filter(item => item.warning)
   const first = warnings[0]
   const summary = first ? `${first.name} ${first.value}${warnings.length === 1 ? '' : ` · ${warnings.slice(1).map(i => i.name).join('、')}`}` : '分辨率、出血、安全边距与刀线'
+  const canAutoFixBleed = !spec.transparent_background
+    && spec.bleed_mm > 0
+    && design.bleedFill === 'none'
+    && (bleed.issues.includes('uncovered') || bleed.issues.includes('transparent-edge'))
   return {
     rows,
     count: warnings.length,
@@ -107,6 +114,7 @@ function describe({ resolution, bleed, safe, cut }: PrintPreflight, design: Desi
     summary,
     confirmSvg: !!(cut.issues.length || bleed.issues.includes('missing') || bleed.issues.includes('small')
       || safe.issues.some(i => i !== 'outside')),
+    canAutoFixBleed,
   }
 }
 
@@ -120,6 +128,7 @@ export function inspectDesign(design: Design): Inspection {
       source: design.artwork!.size,
       sample,
       contour: sheetContour(design, sample),
+      bleedFill: design.bleedFill,
     })
     return describe(report, design)
   }
@@ -131,6 +140,7 @@ export function inspectDesign(design: Design): Inspection {
       count: 1,
       automatic: false,
       confirmSvg: true,
+      canAutoFixBleed: false,
     }
   }
 }

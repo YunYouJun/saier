@@ -4,12 +4,21 @@ import CSaierMerchFFI
 import Foundation
 import ImageIO
 import Observation
+import SwiftUI
 
 #if os(macOS)
 import AppKit
 #else
 import UIKit
 #endif
+
+/// Isolated observable scalar so the tiny motion scrubber updates without invalidating the whole workspace.
+@MainActor
+@Observable
+public final class MerchLiveMotionProgress {
+    public var amount: Double = 0.0
+    public init() {}
+}
 
 /// Main-actor bridge owning a single `SaierMerchHandle*` backed by `saier-merch-core` & `saier-merch-render`.
 @MainActor
@@ -36,28 +45,120 @@ public final class MerchEngineBridge {
     private var demoSamples: [SampleKind: DecodedSample] = [:]
     public private(set) var isDemoMode: Bool = false
 
+    /// Single source of truth lives in `preferences` (persisted, injectable for tests).
+    public var appearanceMode: MerchAppearanceMode { preferences.appearanceMode }
+    @ObservationIgnored private var lastKnownSystemTheme: MerchTheme?
+    #if os(macOS)
+    @ObservationIgnored nonisolated(unsafe) private var appearanceObserver: NSKeyValueObservation?
+    #endif
+
     public private(set) var templates: [MerchTemplatePreset] = []
-    public private(set) var state: MerchStateSnapshot
+    public private(set) var state: MerchStateSnapshot {
+        didSet {
+            syncLiveShadowsFromState()
+        }
+    }
     public var lastError: String?
+
+    // Hot-path shadow scalars mutated at 120Hz+ during drag/inertia without invalidating SwiftUI.
+    @ObservationIgnored public private(set) var liveCameraYaw: Float = -0.45
+    @ObservationIgnored public private(set) var liveCameraPitch: Float = 0.18
+    @ObservationIgnored public private(set) var liveZoom: Float = 1.0
+    @ObservationIgnored public private(set) var liveStylingYaw: Double = -12.0
+    @ObservationIgnored public private(set) var liveCompareTiltDeg: Double = 60.0
+    @ObservationIgnored public private(set) var liveMotionAmount: Double = 0.0
+    @ObservationIgnored private var liveMotionVelocity: Double = 0.0
+    @ObservationIgnored public private(set) var liveMotionAngle: Double = 0.72
+    @ObservationIgnored public private(set) var liveMotionSide: Double = 1.0
+    @ObservationIgnored public private(set) var liveTurntablePlaying: Bool = false
+    @ObservationIgnored private var hasPendingLiveSync = false
+    public let liveMotionProgress = MerchLiveMotionProgress()
+
+    // Smooth camera preset transition state (0 SwiftUI invalidations per frame).
+    @ObservationIgnored private var camTransActive = false
+    @ObservationIgnored private var camTransStartYaw: Float = 0
+    @ObservationIgnored private var camTransStartPitch: Float = 0
+    @ObservationIgnored private var camTransStartZoom: Float = 1
+    @ObservationIgnored private var camTransTargetYaw: Float = 0
+    @ObservationIgnored private var camTransTargetPitch: Float = 0
+    @ObservationIgnored private var camTransTargetZoom: Float = 1
+    @ObservationIgnored private var camTransElapsed: Double = 0
+    @ObservationIgnored private var camTransDuration: Double = 0.38
+
+    public var hasActiveCameraTransition: Bool { camTransActive }
+
+    private func syncLiveShadowsFromState() {
+        liveCameraYaw = state.cameraYaw
+        liveCameraPitch = state.cameraPitch
+        liveZoom = state.zoom
+        liveStylingYaw = state.styling.yaw
+        liveCompareTiltDeg = Double(state.compareTiltDeg ?? 60)
+        liveMotionAmount = state.motionPose.amount
+        liveMotionVelocity = state.motionPose.velocity
+        liveMotionAngle = state.motionPose.angle
+        liveMotionSide = state.motionPose.side
+        if abs(liveMotionProgress.amount - state.motionPose.amount) > 1e-6 {
+            liveMotionProgress.amount = state.motionPose.amount
+        }
+        liveTurntablePlaying = state.turntablePlaying
+        hasPendingLiveSync = false
+    }
+    public let preferences: MerchPreferencesStore
     public let haptics = HapticsEngine()
     public let sound = SoundEngine()
 
+    public func setSoundFeedbackEnabled(_ enabled: Bool) {
+        sound.isEnabled = enabled
+        preferences.soundFeedbackEnabled = enabled
+    }
+
+    public func setHapticsFeedbackEnabled(_ enabled: Bool) {
+        haptics.isEnabled = enabled
+        preferences.hapticsFeedbackEnabled = enabled
+    }
+
     public var feedbackEnabled: Bool {
-        get { sound.isEnabled }
+        get { sound.isEnabled || haptics.isEnabled }
         set {
-            sound.isEnabled = newValue
-            haptics.isEnabled = newValue
+            setSoundFeedbackEnabled(newValue)
+            setHapticsFeedbackEnabled(newValue)
         }
+    }
+
+    /// Restores all global preferences (appearance, feedback, guides, export/import defaults)
+    /// and re-applies their live side effects to the sound/haptics engines and app appearance.
+    public func resetPreferencesToDefaults() {
+        preferences.resetAllToDefaults()
+        sound.isEnabled = preferences.soundFeedbackEnabled
+        haptics.isEnabled = preferences.hapticsFeedbackEnabled
+        applyCurrentAppearance()
     }
 
     public var needsRedraw: (() -> Void)?
     public var onOpenAIAssistant: (() -> Void)?
+    /// Workspace-provided export router (runs the preflight gate + save panel / share sheet).
+    public var onRequestExport: ((String) -> Void)?
     public var onToggleInspector: (() -> Void)?
     public var onToggleSidebar: (() -> Void)?
     public var onOpenPreflight: (() -> Void)?
+    public var onOpenHelpGuide: (() -> Void)?
+    public var onStageInteraction: (() -> Void)?
+
+    public func notifyStageInteraction() {
+        onStageInteraction?()
+    }
 
     public func openAIAssistant() {
         onOpenAIAssistant?()
+    }
+
+    /// Routes an export request (e.g. menu `⌘E`) through the workspace so user preferences such as
+    /// `preflightGateOnPrintExport` apply. Returns `false` when no workspace handler is attached.
+    @discardableResult
+    public func requestExport(kind: String) -> Bool {
+        guard let onRequestExport else { return false }
+        onRequestExport(kind)
+        return true
     }
 
     public func toggleInspector() {
@@ -72,16 +173,22 @@ public final class MerchEngineBridge {
         onOpenPreflight?()
     }
 
+    public func openHelpGuide() {
+        onOpenHelpGuide?()
+    }
+
     public func rawStateJSON() -> String? {
         guard let handle, let ptr = merch_copy_state_json(handle) else { return nil }
         defer { merch_free_string(ptr) }
         return String(cString: ptr)
     }
 
-    public init() {
+    public init(preferences: MerchPreferencesStore = MerchPreferencesStore()) {
+        self.preferences = preferences
         let raw = merch_engine_create()
         self.handleBits = raw.map { UInt(bitPattern: $0) } ?? 0
-        self.haptics.isEnabled = false
+        self.sound.isEnabled = preferences.soundFeedbackEnabled
+        self.haptics.isEnabled = preferences.hapticsFeedbackEnabled
 
         if let tplPtr = merch_copy_templates_json() {
             defer { merch_free_string(tplPtr) }
@@ -93,6 +200,9 @@ public final class MerchEngineBridge {
 
         self.state = MerchEngineBridge.readState(handle: OpaquePointer(bitPattern: handleBits), decoder: decoder)
             ?? MerchEngineBridge.fallbackState()
+        syncLiveShadowsFromState()
+
+        applyCurrentAppearance()
 
         loadBundledDemoSamples()
         if !demoSamples.isEmpty {
@@ -108,6 +218,10 @@ public final class MerchEngineBridge {
     }
 
     deinit {
+        #if os(macOS)
+        appearanceObserver?.invalidate()
+        appearanceObserver = nil
+        #endif
         if let raw = OpaquePointer(bitPattern: handleBits) {
             merch_detach_surface(raw)
             merch_engine_destroy(raw)
@@ -147,6 +261,7 @@ public final class MerchEngineBridge {
             transform: MerchArtworkTransform(offsetX: 0, offsetY: 0, scale: 1, rotation: 0),
             hiddenGuides: [],
             dieCutEnabled: true,
+            bleedFill: "none",
             canUndo: false,
             canRedo: false,
             hasArtwork: false,
@@ -164,6 +279,9 @@ public final class MerchEngineBridge {
             motion: MerchMotionPrefs(action: .peel, cutout: true, videoShape: .portrait),
             motionPlaying: false,
             motionPose: MerchMotionPose(amount: 0, velocity: 0, angle: 0.72, side: 1, time: 0),
+            turntable: MerchTurntablePrefs(preset: .turntable, speed: .medium, videoShape: .portrait),
+            turntablePlaying: false,
+            turntablePhase: 0,
             compareRef: .coin2019,
             compareAngle: .tilted,
             compareTiltDeg: 60,
@@ -398,6 +516,10 @@ public final class MerchEngineBridge {
         dispatch(["cmd": "set_die_cut", "enabled": enabled])
     }
 
+    public func setBleedFill(_ mode: String) {
+        dispatch(["cmd": "set_bleed_fill", "mode": mode])
+    }
+
     public func undo() {
         dispatch(["cmd": "undo"])
     }
@@ -413,8 +535,94 @@ public final class MerchEngineBridge {
         }
     }
 
+    public var preferredColorScheme: ColorScheme? {
+        switch appearanceMode {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+
+    public static func resolvedTheme(for mode: MerchAppearanceMode, systemTheme: MerchTheme) -> MerchTheme {
+        switch mode {
+        case .system: systemTheme
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+
+    #if os(macOS)
+    public static func resolvedNSAppearance(for mode: MerchAppearanceMode) -> NSAppearance? {
+        switch mode {
+        case .system: nil
+        case .light: NSAppearance(named: .aqua)
+        case .dark: NSAppearance(named: .darkAqua)
+        }
+    }
+
+    public static func systemThemeFromEffectiveAppearance() -> MerchTheme {
+        guard let app = NSApp else { return .light }
+        return app.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .dark : .light
+    }
+    #endif
+
+    /// Sets and persists the app-wide appearance mode (Settings → 通用 → 外观).
+    public func setAppearanceMode(_ mode: MerchAppearanceMode) {
+        if preferences.appearanceMode != mode {
+            preferences.appearanceMode = mode
+        }
+        applyCurrentAppearance()
+    }
+
+    public func syncSystemColorScheme(_ colorScheme: ColorScheme) {
+        lastKnownSystemTheme = (colorScheme == .dark ? .dark : .light)
+        if appearanceMode == .system {
+            applyResolvedTheme(Self.resolvedTheme(for: .system, systemTheme: lastKnownSystemTheme ?? state.theme))
+        }
+    }
+
+    public func startAppearanceObservation() {
+        applyCurrentAppearance()
+        #if os(macOS)
+        if NSApp != nil && appearanceObserver == nil {
+            appearanceObserver = NSApplication.shared.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.appearanceMode == .system else { return }
+                    self.applyResolvedTheme(Self.systemThemeFromEffectiveAppearance())
+                }
+            }
+        }
+        #endif
+    }
+
+    private func applyCurrentAppearance() {
+        #if os(macOS)
+        if let app = NSApp {
+            let target = Self.resolvedNSAppearance(for: appearanceMode)
+            if app.appearance?.name != target?.name {
+                app.appearance = target
+            }
+            for window in app.windows where window.appearance != nil {
+                window.appearance = nil
+            }
+        }
+        let systemTheme = NSApp != nil ? Self.systemThemeFromEffectiveAppearance() : (lastKnownSystemTheme ?? state.theme)
+        #else
+        let systemTheme = lastKnownSystemTheme ?? state.theme
+        #endif
+        applyResolvedTheme(Self.resolvedTheme(for: appearanceMode, systemTheme: systemTheme))
+    }
+
+    private func applyResolvedTheme(_ theme: MerchTheme) {
+        if state.theme != theme {
+            dispatch(["cmd": "set_theme", "theme": theme.rawValue])
+        }
+    }
+
+    /// Pins the appearance to an explicit light/dark theme (AI command / legacy callers).
+    /// Persists like the Settings picker so the choice survives relaunch.
     public func setTheme(_ theme: MerchTheme) {
-        dispatch(["cmd": "set_theme", "theme": theme.rawValue])
+        setAppearanceMode(theme == .dark ? .dark : .light)
     }
 
     public func setThickness(mm: Double) {
@@ -463,6 +671,77 @@ public final class MerchEngineBridge {
         dispatch(["cmd": "reset_motion"])
     }
 
+    public func setTurntable(_ prefs: MerchTurntablePrefs, autoplay: Bool = false) {
+        if autoplay {
+            cancelCameraTransition()
+        }
+        if let data = try? encoder.encode(prefs),
+           let obj = try? JSONSerialization.jsonObject(with: data) {
+            dispatch(["cmd": "set_turntable", "turntable": obj, "autoplay": autoplay])
+        }
+    }
+
+    public func setTurntablePlaying(_ playing: Bool) {
+        if playing {
+            cancelCameraTransition()
+        }
+        liveTurntablePlaying = playing
+        dispatch(["cmd": "set_turntable_playing", "playing": playing])
+    }
+
+    public func tickTurntable(dtSecs: Double) {
+        guard let handle else { return }
+        let pose = merch_turntable_tick(handle, dtSecs)
+        liveCameraYaw = pose.yaw_rad
+        liveCameraPitch = pose.pitch_rad
+        liveZoom = pose.zoom
+        liveTurntablePlaying = pose.playing
+        hasPendingLiveSync = true
+        needsRedraw?()
+    }
+
+    public func animateCameraTo(yawRad: Float, pitchRad: Float, zoom: Float = 1.0, animated: Bool = true, duration: Double = 0.38) {
+        if liveTurntablePlaying {
+            setTurntablePlaying(false)
+        }
+        if !animated || duration <= 0.001 {
+            cancelCameraTransition()
+            setCamera(yawRad: yawRad, pitchRad: pitchRad, zoom: zoom, live: false)
+            return
+        }
+        camTransStartYaw = liveCameraYaw
+        camTransStartPitch = liveCameraPitch
+        camTransStartZoom = liveZoom
+        camTransTargetYaw = yawRad
+        camTransTargetPitch = min(1.4, max(-1.4, pitchRad))
+        camTransTargetZoom = min(4.0, max(0.25, zoom))
+        camTransElapsed = 0
+        camTransDuration = duration
+        camTransActive = true
+        needsRedraw?()
+    }
+
+    public func cancelCameraTransition() {
+        camTransActive = false
+    }
+
+    public func stepCameraTransition(dtSecs: Double) {
+        guard camTransActive else { return }
+        camTransElapsed += max(0, dtSecs)
+        let rawT = min(1.0, camTransElapsed / max(0.001, camTransDuration))
+        let eased = Float(1.0 - pow(1.0 - rawT, 3.0))
+        let deltaYaw = atan2(sin(camTransTargetYaw - camTransStartYaw), cos(camTransTargetYaw - camTransStartYaw))
+        let nextYaw = camTransStartYaw + deltaYaw * eased
+        let nextPitch = camTransStartPitch + (camTransTargetPitch - camTransStartPitch) * eased
+        let nextZoom = camTransStartZoom + (camTransTargetZoom - camTransStartZoom) * eased
+        let finished = rawT >= 1.0
+        setCamera(yawRad: nextYaw, pitchRad: nextPitch, zoom: nextZoom, live: !finished)
+        if finished {
+            camTransActive = false
+            commitLiveStageInteraction()
+        }
+    }
+
     public func setCompare(reference: MerchCompareReference, angle: MerchCompareAngle) {
         dispatch(["cmd": "set_compare", "reference": reference.rawValue, "angle": angle.rawValue])
     }
@@ -507,33 +786,123 @@ public final class MerchEngineBridge {
         needsRedraw?()
     }
 
-    public func setCamera(yawRad: Float, pitchRad: Float, zoom: Float) {
+    public func setCamera(yawRad: Float, pitchRad: Float, zoom: Float, live: Bool = false) {
         guard let handle else { return }
-        merch_set_camera(handle, yawRad, pitchRad, zoom)
+        let tau = Float.pi * 2
+        let wrappedYaw = ((yawRad + Float.pi).truncatingRemainder(dividingBy: tau) + tau).truncatingRemainder(dividingBy: tau) - Float.pi
+        let clampedPitch = min(1.4, max(-1.4, pitchRad))
+        let clampedZoom = min(4.0, max(0.25, zoom))
+        liveCameraYaw = wrappedYaw
+        liveCameraPitch = clampedPitch
+        liveZoom = clampedZoom
+        merch_set_camera(handle, wrappedYaw, clampedPitch, clampedZoom)
+        if live {
+            hasPendingLiveSync = true
+        } else {
+            state.cameraYaw = wrappedYaw
+            state.cameraPitch = clampedPitch
+            state.zoom = clampedZoom
+        }
         needsRedraw?()
     }
 
-    public func scrubMotion(amount: Double, angle: Double = 0.72, side: Double = 1.0) {
+    public func setStylingYawLive(_ yawDeg: Double) {
         guard let handle else { return }
-        let ev = merch_motion_scrub(handle, amount, angle, side)
-        handleMotionEvents(ev)
+        let clamped = min(45.0, max(-45.0, yawDeg))
+        liveStylingYaw = clamped
+        hasPendingLiveSync = true
+        merch_set_styling_yaw(handle, clamped)
         needsRedraw?()
+    }
+
+    public func setCompareTiltLive(_ degrees: Double) {
+        guard let handle else { return }
+        let clamped = min(90.0, max(0.0, degrees))
+        liveCompareTiltDeg = clamped
+        hasPendingLiveSync = true
+        merch_set_compare_tilt(handle, Float(clamped))
+        needsRedraw?()
+    }
+
+    /// Flush accumulated live hot-path shadow scalars into `@Observable state` once per gesture end.
+    public func commitLiveStageInteraction() {
+        guard hasPendingLiveSync else { return }
+        let yaw = liveCameraYaw
+        let pitch = liveCameraPitch
+        let z = liveZoom
+        let sYaw = liveStylingYaw
+        let tilt = liveCompareTiltDeg
+        let mAmt = liveMotionAmount
+        let mVel = liveMotionVelocity
+        let mAngle = liveMotionAngle
+        let mSide = liveMotionSide
+        var next = state
+        next.cameraYaw = yaw
+        next.cameraPitch = pitch
+        next.zoom = z
+        next.styling.yaw = sYaw
+        next.compareTiltDeg = Float(tilt)
+        next.compareAngle = tilt < 15.0 ? .front : (tilt > 78.0 ? .side : .tilted)
+        next.motionPose.amount = mAmt
+        next.motionPose.velocity = mVel
+        next.motionPose.angle = mAngle
+        next.motionPose.side = mSide
+        state = next
+    }
+
+    public func scrubMotion(amount: Double, angle: Double = 0.72, side: Double = 1.0, live: Bool = false) {
+        guard let handle else { return }
+        if angle.isFinite {
+            liveMotionAngle = angle
+        }
+        if side.isFinite && side != 0 {
+            liveMotionSide = side > 0 ? 1.0 : -1.0
+        }
+        let ev = merch_motion_scrub(handle, amount, liveMotionAngle, liveMotionSide)
+        handleMotionEvents(ev, live: live)
+        needsRedraw?()
+    }
+
+    public func setMotionDragging(_ dragging: Bool) {
+        guard let handle else { return }
+        merch_motion_set_dragging(handle, dragging)
+        if dragging {
+            hasPendingLiveSync = true
+        }
+    }
+
+    public var isMotionActive: Bool {
+        guard let handle else { return false }
+        return merch_motion_is_active(handle)
     }
 
     public func tickMotion(dtSecs: Double) {
         guard let handle else { return }
         let ev = merch_motion_tick(handle, dtSecs)
-        handleMotionEvents(ev)
+        handleMotionEvents(ev, live: true)
         needsRedraw?()
     }
 
-    private func handleMotionEvents(_ ev: SaierMerchFrameEvents) {
+    private func handleMotionEvents(_ ev: SaierMerchFrameEvents, live: Bool) {
+        liveMotionAmount = ev.pose_amount
+        liveMotionVelocity = ev.pose_velocity
+        if !live || abs(ev.pose_amount - liveMotionProgress.amount) >= 0.008 {
+            liveMotionProgress.amount = ev.pose_amount
+        }
+        if live {
+            hasPendingLiveSync = true
+        } else {
+            state.motionPose.amount = ev.pose_amount
+            state.motionPose.velocity = ev.pose_velocity
+            state.motionPose.angle = liveMotionAngle
+            state.motionPose.side = liveMotionSide
+        }
         if ev.audio_cue > 0 {
             sound.playCue(ev.audio_cue, amount: ev.pose_amount)
         }
         if ev.star_impact_triggered {
             haptics.playStarImpact()
-        } else if state.motion.action != .swing && ev.peel_delta > 0.008 {
+        } else if state.motion.action != .swing && state.motion.action != .shaker && ev.peel_delta > 0.008 {
             haptics.playProgressTick(delta: ev.peel_delta, action: state.motion.action)
         }
     }
@@ -562,6 +931,12 @@ public final class MerchEngineBridge {
                 p.title = ""
                 p.author = ""
                 setPoster(p)
+                if preferences.defaultImportFitMode == .contain {
+                    fitArtwork(mode: "contain")
+                }
+                if preferences.defaultBleedFillMode != .none {
+                    setBleedFill(preferences.defaultBleedFillMode.rawValue)
+                }
             }
             needsRedraw?()
         }
@@ -703,6 +1078,16 @@ public final class MerchEngineBridge {
         drawCentered(title, 56, 122, 0.92)
         drawCentered(author, 30, 62, 0.68)
 
+        // Convert premultiplied CoreGraphics buffer to straight RGBA8 expected by the GPU shader.
+        for i in stride(from: 0, to: rgba.count, by: 4) {
+            let a = Int(rgba[i + 3])
+            if a > 0 && a < 255 {
+                rgba[i] = UInt8(min(255, (Int(rgba[i]) * 255 + a / 2) / a))
+                rgba[i + 1] = UInt8(min(255, (Int(rgba[i + 1]) * 255 + a / 2) / a))
+                rgba[i + 2] = UInt8(min(255, (Int(rgba[i + 2]) * 255 + a / 2) / a))
+            }
+        }
+
         _ = rgba.withUnsafeBufferPointer { buf in
             merch_set_text_overlay_rgba(handle, buf.baseAddress, UInt32(w), UInt32(h))
         }
@@ -742,6 +1127,50 @@ public final class MerchEngineBridge {
 
     public func exportGuideSVG() -> String? {
         guard let handle, let ptr = merch_export_guide_svg(handle) else { return nil }
+        defer { merch_free_string(ptr) }
+        return String(cString: ptr)
+    }
+
+    public func exportPrintBundleZIP() -> Data? {
+        guard let handle else { return nil }
+        var ptr: UnsafeMutablePointer<UInt8>?
+        var len: Int = 0
+        guard merch_export_print_bundle_zip(handle, &ptr, &len), let ptr else {
+            lastError = "送印打包 ZIP 导出失败。"
+            return nil
+        }
+        defer { merch_free_bytes(ptr, len) }
+        return Data(bytes: ptr, count: len)
+    }
+
+    public func exportPrintPDF(cmyk: Bool) -> Data? {
+        guard let handle else { return nil }
+        var ptr: UnsafeMutablePointer<UInt8>?
+        var len: Int = 0
+        guard merch_export_print_pdf(handle, cmyk, &ptr, &len), let ptr else {
+            lastError = "PDF 导出失败。"
+            return nil
+        }
+        defer { merch_free_bytes(ptr, len) }
+        return Data(bytes: ptr, count: len)
+    }
+
+    public func exportPrintPSD(cmyk: Bool) -> Data? {
+        guard let handle else { return nil }
+        var ptr: UnsafeMutablePointer<UInt8>?
+        var len: Int = 0
+        guard merch_export_print_psd(handle, cmyk, &ptr, &len), let ptr else {
+            lastError = "PSD 导出失败。"
+            return nil
+        }
+        defer { merch_free_bytes(ptr, len) }
+        return Data(bytes: ptr, count: len)
+    }
+
+    public func deliveryFilename(kind: String) -> String {
+        guard let handle, let ptr = kind.withCString({ merch_copy_delivery_filename(handle, $0) }) else {
+            return "saier-\(state.spec.id)-\(kind)"
+        }
         defer { merch_free_string(ptr) }
         return String(cString: ptr)
     }
@@ -794,5 +1223,15 @@ public final class MerchEngineBridge {
         guard ok, let ptr else { return nil }
         defer { merch_free_bytes(ptr, len) }
         return (Data(bytes: ptr, count: len), ev)
+    }
+
+    public func renderTurntableFrameRGBA(phase: Double, width: UInt32, height: UInt32) -> Data? {
+        guard let handle else { return nil }
+        var ptr: UnsafeMutablePointer<UInt8>?
+        var len: Int = 0
+        let ok = merch_render_turntable_frame_rgba(handle, phase, width, height, &ptr, &len)
+        guard ok, let ptr else { return nil }
+        defer { merch_free_bytes(ptr, len) }
+        return Data(bytes: ptr, count: len)
     }
 }

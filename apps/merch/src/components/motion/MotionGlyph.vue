@@ -25,6 +25,16 @@ defineProps<{ name: Action }>()
       <path d="M25 11v3m0 5v2m0 5v2m0 4v1m5-16h5m-5 5h5m-5 5h4" />
       <path fill="var(--paper)" d="M14 15l2.3 4.6 5 1-3.6 3.4.9 4.8-4.6-2.3-4.6 2.3.9-4.8-3.6-3.4 5-1Z" stroke-width="1.8" />
     </g>
+    <g v-else-if="name === 'shaker'" stroke-width="2.2">
+      <path fill="var(--rose)" d="M22 39C12 32 4.5 25 4.5 16.5 4.5 10.5 9 6 14.5 6c3.4 0 6 1.8 7.5 4.6C23.5 7.8 26.1 6 29.5 6c5.5 0 10 4.5 10 10.5C39.5 25 32 32 22 39Z" />
+      <path fill="var(--paper)" stroke-width="1.7" d="M11.6 25.6a2.9 2.9 0 01-1.6-5.3l6.4-4.3a2.9 2.9 0 013.2 4.8l-6.4 4.3a2.9 2.9 0 01-1.6.5Z" />
+      <path fill="var(--coral)" stroke-width="1.7" d="M16.4 16a2.9 2.9 0 013.2 4.8l-3.2 2.2-3.2-4.8Z" />
+      <circle fill="var(--sky)" cx="27.5" cy="24.5" r="3.3" stroke-width="1.7" />
+      <circle fill="var(--sun)" cx="20.5" cy="30.5" r="2.9" stroke-width="1.7" />
+      <path fill="var(--sun)" stroke-width="1.5" d="M29 11.5l1.1 2.4 2.6.3-1.9 1.8.5 2.6-2.3-1.3-2.3 1.3.5-2.6-1.9-1.8 2.6-.3Z" />
+      <path fill="none" stroke="#fff" stroke-width="1.8" d="M9 15.5c.3-2.6 2-4.6 4.6-5" />
+      <path fill="none" stroke-width="1.9" d="M1.8 20.5v4.5m40.4-4.5v4.5" />
+    </g>
     <g v-else stroke-width="2.3">
       <circle fill="var(--paper)" cx="26" cy="10" r="8" />
       <circle fill="var(--sky)" cx="26" cy="10" r="4" stroke-width="1.7" />
@@ -42,6 +52,7 @@ svg {
   --coral: #ff7769;
   --sun: #ffda68;
   --sky: #91d5ff;
+  --rose: #ffd3df;
   display: block;
   width: 100%;
   height: 100%;

@@ -17,6 +17,8 @@ pub enum MotionAction {
     Open,
     Tear,
     Swing,
+    /// Crystal heart shaker (透明摇摇乐): tilt/shake tosses beads inside a clear heart window.
+    Shaker,
 }
 
 /// Output aspect ratios for showcase video export.
@@ -121,6 +123,45 @@ pub fn swing(pose: &mut MotionPose, elapsed: f64) {
     }
 }
 
+/// Half-sine window envelope that is `0` outside `[start, start + len]`.
+fn window(time: f64, start: f64, len: f64) -> f64 {
+    if time <= start || time >= start + len {
+        0.0
+    } else {
+        (std::f64::consts::PI * (time - start) / len).sin()
+    }
+}
+
+/// Deterministic 6-second Crystal Heart Shaker tilt curve (`-1..=1`, loops seamlessly at 0).
+///
+/// * `0.00–0.45s` rest
+/// * `0.45–1.75s` brisk tilt left to `-0.88` with a lively shake wobble
+/// * `1.75–3.45s` dramatic sweep right to `+0.92`
+/// * `3.45–5.05s` playful counter-tilt to `-0.48`, then back toward `0`
+/// * `5.05–6.00s` damped settle to `0`
+#[must_use]
+pub fn shaker_tilt_amount(time: f64) -> f64 {
+    use std::f64::consts::TAU;
+    if !time.is_finite() || time <= 0.45 || time >= MOTION_DURATION_SECS {
+        return 0.0;
+    }
+    let base = -0.88 * smooth(time, 0.45, 1.05) + 1.80 * smooth(time, 1.75, 2.45)
+        - 1.40 * smooth(time, 3.45, 4.05)
+        + 0.64 * smooth(time, 4.20, 4.90)
+        - 0.16 * smooth(time, 5.05, 5.80);
+    let wobble = 0.10 * (TAU * 5.2 * (time - 0.45)).sin() * window(time, 0.45, 1.30)
+        + 0.06 * (TAU * 3.4 * (time - 1.75)).sin() * window(time, 1.75, 1.70)
+        + 0.05 * (TAU * 4.0 * (time - 3.45)).sin() * window(time, 3.45, 1.60);
+    let settle = if time > 5.05 {
+        0.07 * (-4.0 * (time - 5.05)).exp()
+            * (TAU * 2.6 * (time - 5.05)).sin()
+            * (1.0 - smooth(time, 5.6, MOTION_DURATION_SECS))
+    } else {
+        0.0
+    };
+    (base + wobble + settle).clamp(-1.0, 1.0)
+}
+
 /// Sample the deterministic absolute timeline used identically by interactive playback and export.
 #[must_use]
 pub fn perform_motion(
@@ -155,6 +196,12 @@ pub fn perform_motion(
         }
         MotionAction::Tear => {
             pose.amount = 0.75 * smooth(time, 0.42, 3.21) + 0.25 * smooth(time, 3.12, 3.95);
+        }
+        MotionAction::Shaker => {
+            const EPS: f64 = 1e-3;
+            pose.amount = shaker_tilt_amount(time);
+            pose.velocity =
+                (shaker_tilt_amount(time + EPS) - shaker_tilt_amount(time - EPS)) / (2.0 * EPS);
         }
     }
     pose

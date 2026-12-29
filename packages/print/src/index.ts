@@ -1,6 +1,13 @@
-/** Platform-independent print geometry, artwork placement and alpha contours. */
+/** Platform-independent print geometry, artwork placement, alpha contours, and delivery formats. */
 export * from './artwork'
+export * from './bleedFill'
+export * from './cmyk'
+export * from './delivery'
+export * from './pdf'
 export * from './png'
 export * from './preflight'
 export * from './printDieCut'
 export * from './printTemplate'
+export * from './psd'
+export * from './whiteInk'
+export * from './zip'

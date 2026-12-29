@@ -228,12 +228,53 @@
 .mockup-actions {
   bottom: 7px;
   flex-direction: column;
+  flex-wrap: wrap;
+  justify-content: center;
+  max-width: calc(100% - 16px);
   gap: 6px;
 }
 .mockup-actions .controls {
+  flex-wrap: wrap;
+  justify-content: center;
   gap: 4px;
   font-size: 13px;
   padding: 3px 5px;
+}
+.mockup-progress {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 8px;
+  height: 32px;
+  font-weight: 600;
+  color: var(--saier-color-selected-text);
+}
+.mockup-saved {
+  position: absolute;
+  top: 66px;
+  left: 50%;
+  translate: -50% 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px 4px 12px;
+  border-radius: 99px;
+  font-size: 13px;
+  white-space: nowrap;
+  z-index: var(--saier-z-canvas-overlay);
+}
+.mockup-saved > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.mockup-saved .i-ph-check-circle-fill {
+  color: var(--saier-color-positive);
+}
+.mockup-saved button {
+  color: var(--saier-color-selected-text);
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 99px;
 }
 .mockup-actions button,
 .mockup-actions label,
@@ -269,12 +310,12 @@
 @container (min-width: 540px) {
   .mockup {
     /* Leave room for the floating controls only when the studio floor is too short. */
-    height: calc(100% - max(0px, 60px - 10cqh));
+    height: calc(100% - max(0px, 92px - 10cqh));
   }
   .mockup-actions {
     bottom: 10px;
     flex-direction: row;
-    gap: 10px;
+    gap: 8px;
   }
 }
 

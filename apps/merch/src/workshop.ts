@@ -1,4 +1,4 @@
-import type { PrintArtworkTransform, PrintGuideRole, PrintSize, PrintTemplateSpec } from '@saier/print'
+import type { BleedFillMode, PrintArtworkTransform, PrintGuideRole, PrintSize, PrintTemplateSpec } from '@saier/print'
 import type { InjectionKey } from 'vue'
 import { BUILTIN_PRINT_TEMPLATES, fitPrintArtwork, printTemplatePixelSize, sanitizePrintTemplateSpec } from '@saier/print'
 import { computed, inject, onUnmounted, provide, reactive, ref, shallowRef } from 'vue'
@@ -22,6 +22,7 @@ export interface Design {
   artwork: Artwork | null
   hidden: PrintGuideRole[]
   dieCut: boolean
+  bleedFill: BleedFillMode
 }
 
 const origin = { offsetX: 0, offsetY: 0, scale: 1, rotation: 0 }
@@ -45,7 +46,7 @@ async function decode(url: string, name: string): Promise<Artwork> {
 }
 
 function createWorkshop() {
-  const design = shallowRef<Design>({ spec: first, artwork: null, transform: origin, hidden: [], dieCut: true })
+  const design = shallowRef<Design>({ spec: first, artwork: null, transform: origin, hidden: [], dieCut: true, bleedFill: 'none' })
   const panel = ref<MobilePanel>('templates')
   const mode = ref<'flat' | 'mockup'>('flat')
   const pixels = computed(() => printTemplatePixelSize(design.value.spec))
@@ -149,7 +150,8 @@ function createWorkshop() {
     if (spec.id === design.value.spec.id)
       return
     const artwork = artworkFor(spec)
-    edit({ spec, artwork, transform: initialTransform(spec, artwork), hidden: [], dieCut: true })
+    const nextBleedFill: BleedFillMode = spec.transparent_background || spec.bleed_mm <= 0 ? 'none' : design.value.bleedFill
+    edit({ spec, artwork, transform: initialTransform(spec, artwork), hidden: [], dieCut: true, bleedFill: nextBleedFill })
     zoom.value = 1
   }
 
@@ -173,17 +175,24 @@ function createWorkshop() {
       transform(fitPrintArtwork(pixels.value, artwork.size, kind, t.rotation))
   }
 
-  function installArt(artwork: Artwork): void {
+  function installArt(artwork: Artwork, options?: { fit?: 'cover' | 'contain', bleedFill?: BleedFillMode }): void {
     // Start a new history on import so old full-resolution images can be released.
     start = undefined
     past.value = []
     future.value = []
-    design.value = { ...design.value, artwork, transform: initialTransform(design.value.spec, artwork) }
+    const spec = design.value.spec
+    const transform = options?.fit === 'contain'
+      ? fitPrintArtwork(pixels.value, artwork.size, 'contain', 0)
+      : initialTransform(spec, artwork)
+    const bleedFill: BleedFillMode = options?.bleedFill && options.bleedFill !== 'none' && !spec.transparent_background && spec.bleed_mm > 0
+      ? options.bleedFill
+      : design.value.bleedFill
+    design.value = { ...design.value, artwork, transform, bleedFill }
     zoom.value = 1
     notice.value = ''
   }
 
-  async function openFile(file: File): Promise<void> {
+  async function openFile(file: File, options?: { fit?: 'cover' | 'contain', bleedFill?: BleedFillMode }): Promise<void> {
     if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
       notice.value = '请选择 PNG、JPG 或 WebP 图片。'
       return
@@ -195,7 +204,7 @@ function createWorkshop() {
       const art = await decode(url, file.name)
       if (id === loadId) {
         samples.value = undefined
-        installArt(art)
+        installArt(art, options)
       }
     }
     catch {

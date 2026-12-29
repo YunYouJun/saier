@@ -1,6 +1,8 @@
 import { computed, onUnmounted, shallowRef, watch } from 'vue'
 
 export type Theme = 'system' | 'light' | 'dark'
+export type ImportFitMode = 'cover' | 'contain'
+export type DefaultBleedFill = 'none' | 'mirror' | 'edge'
 
 function media(query: string) {
   const list = window.matchMedia(query)
@@ -51,4 +53,33 @@ export function useAppearance() {
     set: (enabled: boolean) => { material.value = enabled ? 'acrylic' : 'solid' },
   })
   return { theme, dark, acrylic, disabledReason }
+}
+
+/** Cross-document preferences for appearance, import defaults, and preflight checks. */
+export function usePreferences() {
+  const appearance = useAppearance()
+  const preflightGateRaw = preference('saier.merch.preflightGate', ['true', 'false'])
+  const importFit = preference<ImportFitMode>('saier.merch.importFit', ['cover', 'contain'])
+  const defaultBleedFill = preference<DefaultBleedFill>('saier.merch.defaultBleedFill', ['none', 'mirror', 'edge'])
+
+  const preflightGate = computed({
+    get: () => preflightGateRaw.value === 'true',
+    set: (enabled: boolean) => { preflightGateRaw.value = enabled ? 'true' : 'false' },
+  })
+
+  function resetDefaults(): void {
+    appearance.theme.value = 'system'
+    appearance.acrylic.value = true
+    preflightGate.value = true
+    importFit.value = 'cover'
+    defaultBleedFill.value = 'none'
+  }
+
+  return {
+    ...appearance,
+    preflightGate,
+    importFit,
+    defaultBleedFill,
+    resetDefaults,
+  }
 }

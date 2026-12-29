@@ -143,8 +143,11 @@
                     </DropDownButton.Content>
                     <DropDownButton.Flyout>
                         <MenuFlyout>
-                            <MenuFlyoutItem Text="印刷稿 PNG（含出血）" Click="OnExportPrintPngClick">
+                            <MenuFlyoutItem Text="印刷稿 PNG（含出血·直接送印）" Click="OnExportPrintPngClick">
                                 <MenuFlyoutItem.Icon><FontIcon Glyph="&#xEB9F;" /></MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
+                            <MenuFlyoutItem Text="送印打包 ZIP（含说明/刀线/白墨）" Click="OnExportBundleZipClick">
+                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE7B8;" /></MenuFlyoutItem.Icon>
                             </MenuFlyoutItem>
                             <MenuFlyoutItem Text="成品图 PNG（已裁切）" Click="OnExportTrimPngClick">
                                 <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE7A1;" /></MenuFlyoutItem.Icon>
@@ -155,12 +158,22 @@
                             <MenuFlyoutItem Text="模板线稿 SVG" Click="OnExportSvgClick">
                                 <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE70F;" /></MenuFlyoutItem.Icon>
                             </MenuFlyoutItem>
+                            <MenuFlyoutSubItem Text="更多印厂格式">
+                                <MenuFlyoutSubItem.Icon><FontIcon Glyph="&#xE8B7;" /></MenuFlyoutSubItem.Icon>
+                                <MenuFlyoutItem Text="印厂 PDF (RGB)" Click="OnExportPdfRgbClick" />
+                                <MenuFlyoutItem Text="印厂 PDF (CMYK)" Click="OnExportPdfCmykClick" />
+                                <MenuFlyoutItem Text="分层 PSD (RGB)" Click="OnExportPsdRgbClick" />
+                                <MenuFlyoutItem Text="分层 PSD (CMYK)" Click="OnExportPsdCmykClick" />
+                            </MenuFlyoutSubItem>
                             <MenuFlyoutSeparator />
                             <MenuFlyoutItem Text="实物预览图 PNG" Click="OnExportShowcasePngClick">
                                 <MenuFlyoutItem.Icon><FontIcon Glyph="&#xEB9F;" /></MenuFlyoutItem.Icon>
                             </MenuFlyoutItem>
                             <MenuFlyoutItem Text="3D 样机图 PNG" Click="OnExportMockupPngClick">
                                 <MenuFlyoutItem.Icon><FontIcon Glyph="&#xF158;" /></MenuFlyoutItem.Icon>
+                            </MenuFlyoutItem>
+                            <MenuFlyoutItem Text="导出 3D 旋转展示视频 MP4" Click="OnExportTurntableMp4Click">
+                                <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE714;" /></MenuFlyoutItem.Icon>
                             </MenuFlyoutItem>
                             <MenuFlyoutItem Text="同人摊位展示图 PNG" Click="OnExportPosterPngClick">
                                 <MenuFlyoutItem.Icon><FontIcon Glyph="&#xE719;" /></MenuFlyoutItem.Icon>
@@ -183,14 +196,24 @@
                 </DropDownButton>
 
                 <Button
-                    x:Name="ThemeBtn"
+                    x:Name="GuideBtn"
                     Style="{StaticResource FluentSubtleButtonStyle}"
-                    Click="OnToggleThemeClick"
-                    ToolTipService.ToolTip="切换外观">
+                    Click="OnShowHelpGuideClick"
+                    ToolTipService.ToolTip="30 秒看懂怎么送印">
                     <StackPanel Orientation="Horizontal" Spacing="5">
-                        <FontIcon x:Name="ThemeIcon" Glyph="&#xE708;" FontSize="13" />
-                        <TextBlock x:Name="ThemeLabel" Text="夜间" FontSize="12.5" />
+                        <FontIcon Glyph="&#xE768;" FontSize="12" />
+                        <TextBlock Text="引导" FontSize="12.5" />
                     </StackPanel>
+                </Button>
+
+                <Button
+                    x:Name="SettingsBtn"
+                    Style="{StaticResource FluentSubtleButtonStyle}"
+                    Padding="8,6"
+                    Click="OnOpenSettingsClick"
+                    ToolTipService.ToolTip="设置 (Ctrl+,)"
+                    AutomationProperties.Name="设置">
+                    <FontIcon Glyph="&#xE713;" FontSize="13.5" />
                 </Button>
 
                 <Button
@@ -415,6 +438,41 @@
                     </StackPanel>
                 </Border>
 
+                <!-- Top-Center Contextual Animated Gesture Guidance Pill -->
+                <Border
+                    x:Name="StageGuideBanner"
+                    Style="{StaticResource FluentFloatingBarStyle}"
+                    Visibility="Collapsed"
+                    IsHitTestVisible="False"
+                    HorizontalAlignment="Center"
+                    VerticalAlignment="Top"
+                    Margin="0,14,0,0"
+                    Padding="12,6">
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                        <Border
+                            Width="22"
+                            Height="22"
+                            CornerRadius="11"
+                            Background="{ThemeResource AccentFillColorTertiaryBrush}">
+                            <FontIcon
+                                x:Name="StageGuideIcon"
+                                Glyph="&#xE762;"
+                                FontSize="11.5"
+                                Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}"
+                                RenderTransformOrigin="0.5,0.5">
+                                <FontIcon.RenderTransform>
+                                    <CompositeTransform x:Name="StageGuideIconTransform" />
+                                </FontIcon.RenderTransform>
+                            </FontIcon>
+                        </Border>
+                        <TextBlock
+                            x:Name="StageGuideText"
+                            FontSize="12"
+                            FontWeight="Medium"
+                            VerticalAlignment="Center" />
+                    </StackPanel>
+                </Border>
+
                 <!-- Bottom-Center Native Fluent 2 Floating Command Bars -->
                 <Border
                     x:Name="FlatHud"
@@ -462,12 +520,22 @@
                             <SelectorBarItem x:Name="HudMatteItem" Text="磨砂" Tag="matte" Padding="8,4" FontSize="12" />
                             <SelectorBarItem x:Name="HudHoloItem" Text="幻彩" Tag="holo" Padding="8,4" FontSize="12" />
                         </SelectorBar>
-                        <Button x:Name="HudResetCamBtn" Style="{StaticResource FluentSubtleButtonStyle}" Click="OnResetCameraClick">
-                            <StackPanel Orientation="Horizontal" Spacing="5">
-                                <FontIcon Glyph="&#xE72C;" FontSize="12" />
-                                <TextBlock Text="重置视角" FontSize="12" />
-                            </StackPanel>
-                        </Button>
+                        <StackPanel x:Name="HudCamPresetPanel" Orientation="Horizontal" Spacing="2" Visibility="Collapsed">
+                            <AppBarSeparator Margin="4,4" />
+                            <Button Style="{StaticResource FluentSubtleButtonStyle}" Content="正面" FontSize="12" Click="OnCamFrontClick" />
+                            <Button Style="{StaticResource FluentSubtleButtonStyle}" Content="斜侧" FontSize="12" Click="OnCamTiltedClick" />
+                            <Button Style="{StaticResource FluentSubtleButtonStyle}" Content="侧面" FontSize="12" Click="OnCamSideClick" />
+                            <Button Style="{StaticResource FluentSubtleButtonStyle}" Content="背面" FontSize="12" Click="OnCamBackClick" />
+                            <AppBarSeparator Margin="4,4" />
+                            <Button
+                                x:Name="HudTurntablePlayBtn"
+                                Style="{StaticResource FluentSubtleButtonStyle}"
+                                Padding="8,4"
+                                ToolTipService.ToolTip="自动旋转 / 暂停"
+                                Click="OnTurntablePlayClick">
+                                <FontIcon x:Name="HudTurntablePlayIcon" Glyph="&#xE768;" FontSize="12" />
+                            </Button>
+                        </StackPanel>
                     </StackPanel>
                 </Border>
 
@@ -583,6 +651,19 @@
                                         <Button Grid.Column="1" Content="适应" HorizontalAlignment="Stretch" Padding="4,4" FontSize="12" Click="OnFitContainClick" />
                                         <Button Grid.Column="2" Content="居中" HorizontalAlignment="Stretch" Padding="4,4" FontSize="12" Click="OnFitCenterClick" />
                                         <Button Grid.Column="3" Content="重置" HorizontalAlignment="Stretch" Padding="4,4" FontSize="12" Click="OnFitResetClick" />
+                                    </Grid>
+
+                                    <Grid ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="自动补出血" FontSize="12" Opacity="0.72" VerticalAlignment="Center" />
+                                        <ComboBox x:Name="BleedFillCombo" Grid.Column="1" HorizontalAlignment="Stretch" SelectionChanged="OnBleedFillChanged">
+                                            <ComboBoxItem Content="关闭" Tag="none" />
+                                            <ComboBoxItem Content="镜像延展" Tag="mirror" />
+                                            <ComboBoxItem Content="边缘延展" Tag="edge" />
+                                        </ComboBox>
                                     </Grid>
                                 </StackPanel>
                             </Border>
@@ -805,6 +886,65 @@
                                     <CheckBox x:Name="CraftSoftProofCheck" Content="CMYK 软打样模拟" Checked="OnSoftProofChanged" Unchecked="OnSoftProofChanged" />
                                 </StackPanel>
                             </Border>
+
+                            <Border x:Name="Mockup3dTurntableCard" Style="{StaticResource FluentCardStyle}" Visibility="Collapsed">
+                                <StackPanel Spacing="9">
+                                    <Grid>
+                                        <TextBlock Text="3D 自动旋转与视频" FontWeight="SemiBold" FontSize="13" VerticalAlignment="Center" />
+                                        <TextBlock
+                                            x:Name="TurntableDurationLabel"
+                                            Text="6 秒无缝循环"
+                                            FontSize="11"
+                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                            HorizontalAlignment="Right"
+                                            VerticalAlignment="Center" />
+                                    </Grid>
+                                    <Button
+                                        x:Name="TurntablePlayBtn"
+                                        Content="开始自动旋转"
+                                        HorizontalAlignment="Stretch"
+                                        Style="{StaticResource AccentButtonStyle}"
+                                        Click="OnTurntablePlayClick" />
+                                    <Grid ColumnSpacing="6" RowSpacing="6">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
+                                        </Grid.RowDefinitions>
+                                        <Button x:Name="PresetTurntableBtn" Grid.Row="0" Grid.Column="0" Tag="turntable" Style="{StaticResource FluentSwatchTileStyle}" Click="OnTurntablePresetClick">
+                                            <TextBlock Text="360° 转盘" FontSize="11.5" HorizontalAlignment="Center" />
+                                        </Button>
+                                        <Button x:Name="PresetShimmerBtn" Grid.Row="0" Grid.Column="1" Tag="shimmer" Style="{StaticResource FluentSwatchTileStyle}" Click="OnTurntablePresetClick">
+                                            <TextBlock Text="光影微摆" FontSize="11.5" HorizontalAlignment="Center" />
+                                        </Button>
+                                        <Button x:Name="PresetFlipBtn" Grid.Row="1" Grid.Column="0" Tag="flip" Style="{StaticResource FluentSwatchTileStyle}" Click="OnTurntablePresetClick">
+                                            <TextBlock Text="正反翻面" FontSize="11.5" HorizontalAlignment="Center" />
+                                        </Button>
+                                        <Button x:Name="PresetOrbitBtn" Grid.Row="1" Grid.Column="1" Tag="orbit" Style="{StaticResource FluentSwatchTileStyle}" Click="OnTurntablePresetClick">
+                                            <TextBlock Text="立体环绕" FontSize="11.5" HorizontalAlignment="Center" />
+                                        </Button>
+                                    </Grid>
+                                    <ComboBox x:Name="TurntableSpeedBox" Header="旋转速度" HorizontalAlignment="Stretch" SelectionChanged="OnTurntableOptionsChanged">
+                                        <ComboBoxItem Content="慢速 0.5× (12秒)" Tag="slow" />
+                                        <ComboBoxItem Content="标准 1× (6秒)" Tag="medium" />
+                                        <ComboBoxItem Content="快速 1.5× (4秒)" Tag="fast" />
+                                    </ComboBox>
+                                    <ComboBox x:Name="TurntableVideoShapeBox" Header="视频画幅" HorizontalAlignment="Stretch" SelectionChanged="OnTurntableOptionsChanged">
+                                        <ComboBoxItem Content="3:4 竖版 (1080×1440)" Tag="portrait" />
+                                        <ComboBoxItem Content="1:1 方图 (1080×1080)" Tag="square" />
+                                        <ComboBoxItem Content="9:16 全屏 (1080×1920)" Tag="story" />
+                                    </ComboBox>
+                                    <Button
+                                        x:Name="Export3dMp4Btn"
+                                        Content="导出 3D 展示视频 MP4"
+                                        HorizontalAlignment="Stretch"
+                                        Style="{StaticResource AccentButtonStyle}"
+                                        Click="OnExportTurntableMp4Click" />
+                                </StackPanel>
+                            </Border>
                         </StackPanel>
 
                         <!-- Booth Poster Inspector -->
@@ -919,6 +1059,7 @@
                                         <ComboBoxItem Content="拆包装" Tag="open" />
                                         <ComboBoxItem Content="撕卡片" Tag="tear" />
                                         <ComboBoxItem Content="摇挂件" Tag="swing" />
+                                        <ComboBoxItem Content="摇摇乐" Tag="shaker" />
                                     </ComboBox>
                                     <CheckBox x:Name="MotionCutoutCheck" Content="随形轮廓（取消则按模板外框）" Checked="OnMotionToggled" Unchecked="OnMotionToggled" />
                                 </StackPanel>
@@ -932,7 +1073,7 @@
                                         <ComboBoxItem Content="1:1 方图 (1080×1080)" Tag="square" />
                                         <ComboBoxItem Content="9:16 全屏 (1080×1920)" Tag="story" />
                                     </ComboBox>
-                                    <CheckBox x:Name="FeedbackCheck" Content="音效与触感（同时写入导出视频）" Checked="OnFeedbackChanged" Unchecked="OnFeedbackChanged" />
+                                    <CheckBox x:Name="FeedbackCheck" Content="互动音效" Checked="OnFeedbackChanged" Unchecked="OnFeedbackChanged" />
                                     <Button
                                         x:Name="ExportMp4Btn"
                                         Content="导出 6 秒动态视频 MP4"

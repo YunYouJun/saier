@@ -1,9 +1,18 @@
-//! Cross-platform `wgpu 31` unified stage renderer for Saier Merch Studio.
+//! Cross-platform `wgpu 31` unified stage renderer for YunMerch (云造).
+//!
+//! Combines two pipelines sharing one device, surface, and mipmapped texture set:
+//! - A 2D SDF stage shader (`shader.wgsl`) for Flat, Showcase, Booth, Compare (minted ¥1 coins &
+//!   ISO bank card), and Motion scenes.
+//! - A true 3D 4× MSAA PBR pipeline (`mockup3d.wgsl` + `mesh3d.rs`) ported from
+//!   `packages/print-web/src/printMockup3d.ts` for real-time 3D mockups.
 //!
 //! Works both attached to a native surface (`CAMetalLayer` on Apple, DX12 `SwapChainPanel` on
 //! Windows) and headlessly for offscreen video frame rendering and automated GPU regression tests.
 
 pub mod mask;
+pub mod mesh3d;
+pub mod mipmap;
+pub mod reference;
 pub mod state;
 
 #[cfg(any(target_vendor = "apple", target_os = "windows"))]
@@ -13,11 +22,16 @@ use std::time::Duration;
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 
-pub use mask::{rasterize_contour_mask, CONTOUR_MASK_SIZE};
+pub use mask::{rasterize_contour_mask, CONTOUR_MASK_SIZE, CONTOUR_SDF_RANGE};
+pub use mesh3d::{build_mockup_mesh, compute_frame_and_shadow, Mesh3DData, Mesh3DKey, Vertex3D};
+pub use mipmap::{generate_rgba_mipmaps, mip_level_count};
+pub use reference::{mint_bank_card_rgba, mint_coin_rgba};
 pub use state::{
-    CompareAngle, CompareReference, MerchFrameEvents, MerchStageParams, StageTheme, StageUniforms,
-    StageViewMode,
+    CompareAngle, CompareReference, MerchFrameEvents, MerchStageParams, Mockup3dUniforms,
+    StageTheme, StageUniforms, StageViewMode,
 };
+
+const MSAA_SAMPLE_COUNT: u32 = 4;
 
 /// Errors produced by [`MerchGpuRenderer`].
 #[derive(Debug, Error)]
@@ -42,15 +56,49 @@ struct AttachedSurface {
     pixel_h: u32,
 }
 
+struct CachedMesh3D {
+    key: Mesh3DKey,
+    vbuf: wgpu::Buffer,
+    ibuf: wgpu::Buffer,
+    data: Mesh3DData,
+    wall_shadow: Option<[f32; 4]>,
+}
+
+struct MsaaTargets3D {
+    width: u32,
+    height: u32,
+    _color_tex: wgpu::Texture,
+    color_view: wgpu::TextureView,
+    _depth_tex: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+}
+
 /// Self-contained `wgpu 31` renderer driving all 6 merch stage view modes.
 pub struct MerchGpuRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     target_format: wgpu::TextureFormat,
+    // 2D stage pipeline (Flat / Showcase / Booth / Compare / Motion)
     pipeline: wgpu::RenderPipeline,
+    shaker_pipeline: wgpu::RenderPipeline,
+    peel_pipeline: wgpu::RenderPipeline,
+    open_pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     uniform_buffer: wgpu::Buffer,
     sampler: wgpu::Sampler,
+    bind_group: wgpu::BindGroup,
+    // 3D MSAA PBR pipeline (Mockup3d)
+    m3d_bgl: wgpu::BindGroupLayout,
+    m3d_bind_group: wgpu::BindGroup,
+    m3d_uniform_buffer: wgpu::Buffer,
+    m3d_studio_pipeline: wgpu::RenderPipeline,
+    m3d_opaque_pipeline: wgpu::RenderPipeline,
+    m3d_blend_back_pipeline: wgpu::RenderPipeline,
+    m3d_art_blend_pipeline: wgpu::RenderPipeline,
+    m3d_blend_front_pipeline: wgpu::RenderPipeline,
+    m3d_targets: Option<MsaaTargets3D>,
+    m3d_mesh: Option<CachedMesh3D>,
+    // Shared mipmapped textures
     artwork_tex: wgpu::Texture,
     artwork_view: wgpu::TextureView,
     foil_tex: wgpu::Texture,
@@ -59,13 +107,19 @@ pub struct MerchGpuRenderer {
     text_view: wgpu::TextureView,
     contour_tex: wgpu::Texture,
     contour_view: wgpu::TextureView,
-    bind_group: wgpu::BindGroup,
+    ref_tex: wgpu::Texture,
+    ref_view: wgpu::TextureView,
+    // Lazily minted CPU caches for reference coin/card textures
+    ref_cache: [Option<(u32, u32, Vec<u8>)>; 3],
+    active_ref_kind: Option<CompareReference>,
+    // Surface & deferred staging uploads
     surface: Option<AttachedSurface>,
     presented_frames: u64,
     pending_artwork: Option<(u32, u32, Vec<u8>)>,
     pending_foil: Option<(u32, u32, Vec<u8>)>,
     pending_text: Option<(u32, u32, Vec<u8>)>,
     pending_contour: Option<(u32, u32, Vec<u8>)>,
+    pending_ref: Option<(CompareReference, u32, u32, Vec<u8>)>,
     offscreen_tex: Option<(u32, u32, wgpu::Texture)>,
 }
 
@@ -74,18 +128,25 @@ fn create_rgba_texture(
     label: &str,
     width: u32,
     height: u32,
+    is_srgb: bool,
 ) -> (wgpu::Texture, wgpu::TextureView) {
+    let w = width.max(1);
+    let h = height.max(1);
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
         size: wgpu::Extent3d {
-            width: width.max(1),
-            height: height.max(1),
+            width: w,
+            height: h,
             depth_or_array_layers: 1,
         },
-        mip_level_count: 1,
+        mip_level_count: mip_level_count(w, h),
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        format: if is_srgb {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        },
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
         texture_binding_view_dimension: None,
@@ -94,33 +155,40 @@ fn create_rgba_texture(
     (tex, view)
 }
 
-fn create_linear_rgba_texture(
-    device: &wgpu::Device,
-    label: &str,
-    width: u32,
-    height: u32,
-) -> (wgpu::Texture, wgpu::TextureView) {
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some(label),
-        size: wgpu::Extent3d {
-            width: width.max(1),
-            height: height.max(1),
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    });
-    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-    (tex, view)
+fn write_texture_with_mipmaps(
+    queue: &wgpu::Queue,
+    tex: &wgpu::Texture,
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+    is_srgb: bool,
+) {
+    let levels = generate_rgba_mipmaps(w, h, rgba, is_srgb);
+    for (mip_idx, (mw, mh, data)) in levels.iter().enumerate() {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: mip_idx as u32,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(mw * 4),
+                rows_per_image: Some(*mh),
+            },
+            wgpu::Extent3d {
+                width: *mw,
+                height: *mh,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_bind_group(
+fn build_stage_bind_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     uniform_buffer: &wgpu::Buffer,
@@ -129,6 +197,7 @@ fn build_bind_group(
     foil_view: &wgpu::TextureView,
     text_view: &wgpu::TextureView,
     contour_view: &wgpu::TextureView,
+    ref_view: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("merch_stage_bind_group"),
@@ -158,30 +227,126 @@ fn build_bind_group(
                 binding: 5,
                 resource: wgpu::BindingResource::TextureView(contour_view),
             },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(ref_view),
+            },
         ],
     })
 }
 
-fn write_rgba_texture(queue: &wgpu::Queue, tex: &wgpu::Texture, w: u32, h: u32, rgba: &[u8]) {
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
+fn build_m3d_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniform_buffer: &wgpu::Buffer,
+    sampler: &wgpu::Sampler,
+    artwork_view: &wgpu::TextureView,
+    foil_view: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("merch_m3d_bind_group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(artwork_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(foil_view),
+            },
+        ],
+    })
+}
+
+fn vertex_3d_layout() -> wgpu::VertexBufferLayout<'static> {
+    const ATTRS: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
+        0 => Float32x3,
+        1 => Float32x3,
+        2 => Float32x2,
+        3 => Float32,
+    ];
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Vertex3D>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &ATTRS,
+    }
+}
+
+fn alpha_blend_separate() -> wgpu::BlendState {
+    wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::SrcAlpha,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
         },
-        rgba,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(w * 4),
-            rows_per_image: Some(h),
+        alpha: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
         },
-        wgpu::Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_m3d_mesh_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    target_format: wgpu::TextureFormat,
+    cull_mode: Option<wgpu::Face>,
+    depth_write_enabled: bool,
+    blend: Option<wgpu::BlendState>,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_mesh"),
+            buffers: &[Some(vertex_3d_layout())],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
         },
-    );
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_mesh"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target_format,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode,
+            ..wgpu::PrimitiveState::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth24Plus,
+            depth_write_enabled: Some(depth_write_enabled),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState {
+            count: MSAA_SAMPLE_COUNT,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 fn select_backends() -> wgpu::Backends {
@@ -200,9 +365,6 @@ fn select_backends() -> wgpu::Backends {
 }
 
 fn select_instance_flags() -> wgpu::InstanceFlags {
-    // Avoid `wgpu-hal 31` running its Metal render ICB probe against iOS Simulator's `MTLSimDevice`,
-    // which aborts with SIGABRT in `newIndirectCommandBufferWithDescriptor:maxCommandCount:options:`.
-    // `saier-merch-render` only draws a single fullscreen triangle, so ICB lowering is unused.
     #[cfg(target_os = "ios")]
     {
         wgpu::InstanceFlags::from_build_config() | wgpu::InstanceFlags::STRICT_WEBGPU_COMPLIANCE
@@ -239,10 +401,6 @@ fn acquire_adapter(
         return Ok(adapter);
     }
 
-    // On iOS Simulator (`MTLSimDevice`), `STRICT_WEBGPU_COMPLIANCE` avoids the crashing render
-    // ICB probe during `Adapter::open`, but causes `wgpu-core`'s `request_adapter` to filter out
-    // `MTLSimDevice` for lacking `CORE_FEATURES_AND_LIMITS`. Enumerating via Metal HAL bypasses
-    // only that `request_adapter` filter while keeping `STRICT_WEBGPU_COMPLIANCE` active.
     #[cfg(target_os = "ios")]
     {
         use wgpu::hal::Instance as _;
@@ -257,6 +415,19 @@ fn acquire_adapter(
 
     #[cfg(not(target_os = "ios"))]
     Err(MerchRenderError::NoAdapter)
+}
+
+fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            multisampled: false,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+        },
+        count: None,
+    }
 }
 
 impl MerchGpuRenderer {
@@ -314,6 +485,20 @@ impl MerchGpuRenderer {
             (wgpu::TextureFormat::Rgba8UnormSrgb, None)
         };
 
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("merch_stage_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            anisotropy_clamp: 8,
+            ..wgpu::SamplerDescriptor::default()
+        });
+
+        // ---------------------------------------------------------------------
+        // 2D stage pipeline (`shader.wgsl`)
+        // ---------------------------------------------------------------------
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("merch_stage_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
@@ -338,46 +523,11 @@ impl MerchGpuRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        multisampled: false,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        multisampled: false,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        multisampled: false,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        multisampled: false,
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    },
-                    count: None,
-                },
+                texture_entry(2),
+                texture_entry(3),
+                texture_entry(4),
+                texture_entry(5),
+                texture_entry(6),
             ],
         });
 
@@ -387,18 +537,105 @@ impl MerchGpuRenderer {
             immediate_size: 0,
         });
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("merch_stage_pipeline"),
-            layout: Some(&pipeline_layout),
+        let make_stage = |label, entry| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(entry),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+
+        let pipeline = make_stage("merch_stage_pipeline", "fs_main");
+        let shaker_pipeline = make_stage("merch_shaker_pipeline", "fs_shaker");
+        let peel_pipeline = make_stage("merch_peel_pipeline", "fs_peel");
+        let open_pipeline = make_stage("merch_open_pipeline", "fs_open");
+
+        let default_spec = saier_merch_core::template::builtin_print_templates()[0]
+            .spec
+            .clone();
+        let default_params = MerchStageParams::new(default_spec);
+        let default_uniforms = StageUniforms::from_params_with_srgb(
+            &default_params,
+            1.0,
+            1.0,
+            target_format.has_srgb_suffix(),
+        );
+        let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("merch_stage_uniforms"),
+            contents: bytemuck::bytes_of(&default_uniforms),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        // ---------------------------------------------------------------------
+        // 3D MSAA PBR pipeline (`mockup3d.wgsl`)
+        // ---------------------------------------------------------------------
+        let m3d_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("merch_m3d_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("mockup3d.wgsl").into()),
+        });
+
+        let m3d_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("merch_m3d_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                texture_entry(2),
+                texture_entry(3),
+            ],
+        });
+
+        let m3d_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("merch_m3d_pipeline_layout"),
+            bind_group_layouts: &[Some(&m3d_bgl)],
+            immediate_size: 0,
+        });
+
+        let m3d_studio_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("merch_m3d_studio_pipeline"),
+            layout: Some(&m3d_pipeline_layout),
             vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
+                module: &m3d_shader,
+                entry_point: Some("vs_studio"),
                 buffers: &[],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
+                module: &m3d_shader,
+                entry_point: Some("fs_studio"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: target_format,
                     blend: None,
@@ -407,44 +644,96 @@ impl MerchGpuRenderer {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             }),
             primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth24Plus,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: MSAA_SAMPLE_COUNT,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
             multiview_mask: None,
             cache: None,
         });
 
-        let default_uniforms = StageUniforms::from_params(
-            &MerchStageParams::new(
-                saier_merch_core::template::builtin_print_templates()[0]
-                    .spec
-                    .clone(),
-            ),
-            1.0,
-            1.0,
+        let m3d_opaque_pipeline = create_m3d_mesh_pipeline(
+            &device,
+            "merch_m3d_opaque",
+            &m3d_pipeline_layout,
+            &m3d_shader,
+            target_format,
+            Some(wgpu::Face::Back),
+            true,
+            None,
         );
-        let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("merch_stage_uniforms"),
-            contents: bytemuck::bytes_of(&default_uniforms),
+        let m3d_blend_back_pipeline = create_m3d_mesh_pipeline(
+            &device,
+            "merch_m3d_blend_back",
+            &m3d_pipeline_layout,
+            &m3d_shader,
+            target_format,
+            Some(wgpu::Face::Front),
+            false,
+            Some(alpha_blend_separate()),
+        );
+        let m3d_art_blend_pipeline = create_m3d_mesh_pipeline(
+            &device,
+            "merch_m3d_art_blend",
+            &m3d_pipeline_layout,
+            &m3d_shader,
+            target_format,
+            Some(wgpu::Face::Back),
+            true,
+            Some(alpha_blend_separate()),
+        );
+        let m3d_blend_front_pipeline = create_m3d_mesh_pipeline(
+            &device,
+            "merch_m3d_blend_front",
+            &m3d_pipeline_layout,
+            &m3d_shader,
+            target_format,
+            Some(wgpu::Face::Back),
+            false,
+            Some(alpha_blend_separate()),
+        );
+
+        let default_m3d_u = Mockup3dUniforms::from_params(
+            &default_params,
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+            ],
+            [1.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.1],
+            false,
+            0.0,
+            0.0,
+            true,
+            false,
+            target_format.has_srgb_suffix(),
+        );
+        let m3d_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("merch_m3d_uniforms"),
+            contents: bytemuck::bytes_of(&default_m3d_u),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("merch_stage_sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            ..wgpu::SamplerDescriptor::default()
-        });
-
-        let (artwork_tex, artwork_view) = create_rgba_texture(&device, "merch_artwork", 1, 1);
-        let (foil_tex, foil_view) = create_linear_rgba_texture(&device, "merch_foil", 1, 1);
-        let (text_tex, text_view) = create_rgba_texture(&device, "merch_text", 1, 1);
+        // ---------------------------------------------------------------------
+        // Shared mipmapped textures
+        // ---------------------------------------------------------------------
+        let (artwork_tex, artwork_view) = create_rgba_texture(&device, "merch_artwork", 1, 1, true);
+        let (foil_tex, foil_view) = create_rgba_texture(&device, "merch_foil", 1, 1, false);
+        let (text_tex, text_view) = create_rgba_texture(&device, "merch_text", 1, 1, true);
         let (contour_tex, contour_view) =
-            create_linear_rgba_texture(&device, "merch_contour", 1, 1);
+            create_rgba_texture(&device, "merch_contour", 1, 1, false);
+        let (ref_tex, ref_view) = create_rgba_texture(&device, "merch_ref", 1, 1, true);
 
-        let bind_group = build_bind_group(
+        let bind_group = build_stage_bind_group(
             &device,
             &bind_group_layout,
             &uniform_buffer,
@@ -453,6 +742,15 @@ impl MerchGpuRenderer {
             &foil_view,
             &text_view,
             &contour_view,
+            &ref_view,
+        );
+        let m3d_bind_group = build_m3d_bind_group(
+            &device,
+            &m3d_bgl,
+            &m3d_uniform_buffer,
+            &sampler,
+            &artwork_view,
+            &foil_view,
         );
 
         Ok(Self {
@@ -460,9 +758,23 @@ impl MerchGpuRenderer {
             queue,
             target_format,
             pipeline,
+            shaker_pipeline,
+            peel_pipeline,
+            open_pipeline,
             bind_group_layout,
             uniform_buffer,
             sampler,
+            bind_group,
+            m3d_bgl,
+            m3d_bind_group,
+            m3d_uniform_buffer,
+            m3d_studio_pipeline,
+            m3d_opaque_pipeline,
+            m3d_blend_back_pipeline,
+            m3d_art_blend_pipeline,
+            m3d_blend_front_pipeline,
+            m3d_targets: None,
+            m3d_mesh: None,
             artwork_tex,
             artwork_view,
             foil_tex,
@@ -471,13 +783,17 @@ impl MerchGpuRenderer {
             text_view,
             contour_tex,
             contour_view,
-            bind_group,
+            ref_tex,
+            ref_view,
+            ref_cache: [None, None, None],
+            active_ref_kind: None,
             surface: attached_surface,
             presented_frames: 0,
             pending_artwork: None,
             pending_foil: None,
             pending_text: None,
             pending_contour: None,
+            pending_ref: None,
             offscreen_tex: None,
         })
     }
@@ -548,7 +864,7 @@ impl MerchGpuRenderer {
         Self::from_instance_and_surface(instance, Some((surface, pixel_w, pixel_h)))
     }
 
-    /// Number of frames successfully presented via `surface_texture.present()`.
+    /// Number of frames successfully presented via `queue.present()`.
     #[must_use]
     pub const fn presented_frames(&self) -> u64 {
         self.presented_frames
@@ -615,64 +931,97 @@ impl MerchGpuRenderer {
         self.pending_text = Some((1, 1, vec![0, 0, 0, 0]));
     }
 
-    /// Stage a contour mask RGBA8 texture produced by [`rasterize_contour_mask`].
+    /// Stage a contour SDF mask RGBA8 texture produced by [`rasterize_contour_mask`].
     pub fn set_contour_mask(&mut self, width: u32, height: u32, rgba: Vec<u8>) {
         if width > 0 && height > 0 && rgba.len() == (width as usize * height as usize * 4) {
             self.pending_contour = Some((width, height, rgba));
         }
     }
 
+    fn ensure_reference_staged(&mut self, kind: CompareReference) {
+        if self.active_ref_kind == Some(kind) && self.pending_ref.is_none() {
+            return;
+        }
+        let idx = kind.as_u32() as usize;
+        if self.ref_cache[idx].is_none() {
+            let minted = match kind {
+                CompareReference::Coin2019 => mint_coin_rgba(true),
+                CompareReference::Coin1999 => mint_coin_rgba(false),
+                CompareReference::BankCard => mint_bank_card_rgba(),
+            };
+            self.ref_cache[idx] = Some(minted);
+        }
+        if let Some((w, h, ref data)) = self.ref_cache[idx] {
+            self.pending_ref = Some((kind, w, h, data.clone()));
+        }
+    }
+
     fn flush_pending_uploads(&mut self) {
-        let mut rebuilt = false;
+        let mut stage_rebuilt = false;
+        let mut m3d_rebuilt = false;
         let max_dim = self.device.limits().max_texture_dimension_2d.max(1);
 
         if let Some((w, h, rgba)) = self.pending_artwork.take() {
             if w <= max_dim && h <= max_dim {
                 if self.artwork_tex.width() != w || self.artwork_tex.height() != h {
-                    let (t, v) = create_rgba_texture(&self.device, "merch_artwork", w, h);
+                    let (t, v) = create_rgba_texture(&self.device, "merch_artwork", w, h, true);
                     self.artwork_tex = t;
                     self.artwork_view = v;
-                    rebuilt = true;
+                    stage_rebuilt = true;
+                    m3d_rebuilt = true;
                 }
-                write_rgba_texture(&self.queue, &self.artwork_tex, w, h, &rgba);
+                write_texture_with_mipmaps(&self.queue, &self.artwork_tex, w, h, &rgba, true);
             }
         }
         if let Some((w, h, rgba)) = self.pending_foil.take() {
             if w <= max_dim && h <= max_dim {
                 if self.foil_tex.width() != w || self.foil_tex.height() != h {
-                    let (t, v) = create_linear_rgba_texture(&self.device, "merch_foil", w, h);
+                    let (t, v) = create_rgba_texture(&self.device, "merch_foil", w, h, false);
                     self.foil_tex = t;
                     self.foil_view = v;
-                    rebuilt = true;
+                    stage_rebuilt = true;
+                    m3d_rebuilt = true;
                 }
-                write_rgba_texture(&self.queue, &self.foil_tex, w, h, &rgba);
+                write_texture_with_mipmaps(&self.queue, &self.foil_tex, w, h, &rgba, false);
             }
         }
         if let Some((w, h, rgba)) = self.pending_text.take() {
             if w <= max_dim && h <= max_dim {
                 if self.text_tex.width() != w || self.text_tex.height() != h {
-                    let (t, v) = create_rgba_texture(&self.device, "merch_text", w, h);
+                    let (t, v) = create_rgba_texture(&self.device, "merch_text", w, h, true);
                     self.text_tex = t;
                     self.text_view = v;
-                    rebuilt = true;
+                    stage_rebuilt = true;
                 }
-                write_rgba_texture(&self.queue, &self.text_tex, w, h, &rgba);
+                write_texture_with_mipmaps(&self.queue, &self.text_tex, w, h, &rgba, true);
             }
         }
         if let Some((w, h, rgba)) = self.pending_contour.take() {
             if w <= max_dim && h <= max_dim {
                 if self.contour_tex.width() != w || self.contour_tex.height() != h {
-                    let (t, v) = create_linear_rgba_texture(&self.device, "merch_contour", w, h);
+                    let (t, v) = create_rgba_texture(&self.device, "merch_contour", w, h, false);
                     self.contour_tex = t;
                     self.contour_view = v;
-                    rebuilt = true;
+                    stage_rebuilt = true;
                 }
-                write_rgba_texture(&self.queue, &self.contour_tex, w, h, &rgba);
+                write_texture_with_mipmaps(&self.queue, &self.contour_tex, w, h, &rgba, false);
+            }
+        }
+        if let Some((kind, w, h, rgba)) = self.pending_ref.take() {
+            if w <= max_dim && h <= max_dim {
+                if self.ref_tex.width() != w || self.ref_tex.height() != h {
+                    let (t, v) = create_rgba_texture(&self.device, "merch_ref", w, h, true);
+                    self.ref_tex = t;
+                    self.ref_view = v;
+                    stage_rebuilt = true;
+                }
+                write_texture_with_mipmaps(&self.queue, &self.ref_tex, w, h, &rgba, true);
+                self.active_ref_kind = Some(kind);
             }
         }
 
-        if rebuilt {
-            self.bind_group = build_bind_group(
+        if stage_rebuilt {
+            self.bind_group = build_stage_bind_group(
                 &self.device,
                 &self.bind_group_layout,
                 &self.uniform_buffer,
@@ -681,11 +1030,234 @@ impl MerchGpuRenderer {
                 &self.foil_view,
                 &self.text_view,
                 &self.contour_view,
+                &self.ref_view,
+            );
+        }
+        if m3d_rebuilt {
+            self.m3d_bind_group = build_m3d_bind_group(
+                &self.device,
+                &self.m3d_bgl,
+                &self.m3d_uniform_buffer,
+                &self.sampler,
+                &self.artwork_view,
+                &self.foil_view,
             );
         }
     }
 
-    fn encode_pass(&self, encoder: &mut wgpu::CommandEncoder, target_view: &wgpu::TextureView) {
+    fn ensure_m3d_targets(&mut self, width: u32, height: u32) {
+        let reuse = self
+            .m3d_targets
+            .as_ref()
+            .is_some_and(|t| t.width == width && t.height == height);
+        if reuse {
+            return;
+        }
+        let color_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("merch_m3d_msaa_color"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: MSAA_SAMPLE_COUNT,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let color_view = color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("merch_m3d_msaa_depth"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: MSAA_SAMPLE_COUNT,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth24Plus,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        self.m3d_targets = Some(MsaaTargets3D {
+            width,
+            height,
+            _color_tex: color_tex,
+            color_view,
+            _depth_tex: depth_tex,
+            depth_view,
+        });
+    }
+
+    fn ensure_m3d_mesh(&mut self, params: &MerchStageParams) {
+        if self
+            .m3d_mesh
+            .as_ref()
+            .is_some_and(|m| m.key.matches(params))
+        {
+            return;
+        }
+        let key = Mesh3DKey::from_params(params);
+        let data = build_mockup_mesh(params);
+        let vbuf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("merch_m3d_vbuf"),
+                contents: bytemuck::cast_slice(&data.vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+        let ibuf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("merch_m3d_ibuf"),
+                contents: bytemuck::cast_slice(&data.indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+        // Suspended acrylic uses a projected wall shadow instead of the floor ellipse.
+        let wall_shadow = (data.punch_radius > 0.0).then(|| {
+            let longest = data.page_width.max(data.page_height);
+            [
+                data.page_width / longest,
+                data.page_height / longest,
+                data.bounds_points
+                    .iter()
+                    .map(|p| p[1])
+                    .fold(f32::NEG_INFINITY, f32::max),
+                f32::from(key.contour_sig.is_some()),
+            ]
+        });
+        self.m3d_mesh = Some(CachedMesh3D {
+            wall_shadow,
+            key,
+            vbuf,
+            ibuf,
+            data,
+        });
+    }
+
+    fn prepare_and_encode(
+        &mut self,
+        params: &MerchStageParams,
+        width: u32,
+        height: u32,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+    ) {
+        let output_is_srgb = self.target_format.has_srgb_suffix();
+        if params.view_mode == StageViewMode::Mockup3d {
+            self.ensure_m3d_targets(width, height);
+            self.ensure_m3d_mesh(params);
+            let cached = self.m3d_mesh.as_ref().unwrap();
+            let mesh_ref = &cached.data;
+            let aspect = width as f32 / height.max(1) as f32;
+            let (rot, frame_slope, shadow) = compute_frame_and_shadow(
+                mesh_ref,
+                params.camera_yaw,
+                params.camera_pitch,
+                params.zoom,
+                aspect,
+            );
+            let u3d = Mockup3dUniforms::from_params(
+                params,
+                rot,
+                frame_slope,
+                cached.wall_shadow.unwrap_or(shadow),
+                mesh_ref.is_stand,
+                mesh_ref.punch_y,
+                mesh_ref.punch_radius,
+                mesh_ref.is_badge_ring,
+                mesh_ref.is_heart,
+                output_is_srgb,
+            );
+            self.queue
+                .write_buffer(&self.m3d_uniform_buffer, 0, bytemuck::bytes_of(&u3d));
+
+            let targets = self.m3d_targets.as_ref().unwrap();
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("merch_m3d_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.color_view,
+                    depth_slice: None,
+                    resolve_target: Some(target_view),
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Discard,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+
+            // 1. Studio radial backdrop + perspective contact shadow
+            rpass.set_pipeline(&self.m3d_studio_pipeline);
+            rpass.set_bind_group(0, &self.m3d_bind_group, &[]);
+            rpass.draw(0..3, 0..1);
+
+            // 2. Real 3D mesh pass (5-layer glass/art sort for acrylic standees/keychains, single opaque pass otherwise)
+            rpass.set_vertex_buffer(0, cached.vbuf.slice(..));
+            rpass.set_index_buffer(cached.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+            let total_indices = cached.data.indices.len() as u32;
+            if let (Some(base_start), Some(slab_start)) =
+                (cached.data.glass_start, cached.data.slab_glass_start)
+            {
+                if slab_start >= base_start && total_indices >= slab_start {
+                    // Back faces of oval base & die-cut slab
+                    rpass.set_pipeline(&self.m3d_blend_back_pipeline);
+                    rpass.set_bind_group(0, &self.m3d_bind_group, &[]);
+                    if slab_start > base_start {
+                        rpass.draw_indexed(base_start..slab_start, 0, 0..1);
+                    }
+                    if total_indices > slab_start {
+                        rpass.draw_indexed(slab_start..total_indices, 0, 0..1);
+                    }
+                    // Registered artwork sandwich (front + mirrored back)
+                    rpass.set_pipeline(&self.m3d_art_blend_pipeline);
+                    rpass.set_bind_group(0, &self.m3d_bind_group, &[]);
+                    if base_start > 0 {
+                        rpass.draw_indexed(0..base_start, 0, 0..1);
+                    }
+                    // Front faces of die-cut slab & oval base
+                    rpass.set_pipeline(&self.m3d_blend_front_pipeline);
+                    rpass.set_bind_group(0, &self.m3d_bind_group, &[]);
+                    if total_indices > slab_start {
+                        rpass.draw_indexed(slab_start..total_indices, 0, 0..1);
+                    }
+                    if slab_start > base_start {
+                        rpass.draw_indexed(base_start..slab_start, 0, 0..1);
+                    }
+                }
+            } else if total_indices > 0 {
+                rpass.set_pipeline(&self.m3d_opaque_pipeline);
+                rpass.set_bind_group(0, &self.m3d_bind_group, &[]);
+                rpass.draw_indexed(0..total_indices, 0, 0..1);
+            }
+            return;
+        }
+
+        // 2D SDF stage pass
+        let uniforms = StageUniforms::from_params_with_srgb(
+            params,
+            width as f32,
+            height as f32,
+            output_is_srgb,
+        );
+        self.queue
+            .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
         let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("merch_stage_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -702,7 +1274,17 @@ impl MerchGpuRenderer {
             timestamp_writes: None,
             multiview_mask: None,
         });
-        rpass.set_pipeline(&self.pipeline);
+        let active_pipeline = if params.view_mode == StageViewMode::Motion {
+            match params.motion.action {
+                saier_merch_core::motion::MotionAction::Shaker => &self.shaker_pipeline,
+                saier_merch_core::motion::MotionAction::Peel => &self.peel_pipeline,
+                saier_merch_core::motion::MotionAction::Open => &self.open_pipeline,
+                _ => &self.pipeline,
+            }
+        } else {
+            &self.pipeline
+        };
+        rpass.set_pipeline(active_pipeline);
         rpass.set_bind_group(0, &self.bind_group, &[]);
         rpass.draw(0..3, 0..1);
     }
@@ -745,10 +1327,10 @@ impl MerchGpuRenderer {
         };
 
         // Uploads strictly happen after acquiring the surface drawable.
+        if params.view_mode == StageViewMode::Compare {
+            self.ensure_reference_staged(params.compare_ref);
+        }
         self.flush_pending_uploads();
-        let uniforms = StageUniforms::from_params(params, pixel_w as f32, pixel_h as f32);
-        self.queue
-            .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
         let view = surface_texture
             .texture
@@ -758,7 +1340,7 @@ impl MerchGpuRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("merch_stage_surface_encoder"),
             });
-        self.encode_pass(&mut encoder, &view);
+        self.prepare_and_encode(params, pixel_w, pixel_h, &mut encoder, &view);
         self.queue.submit(Some(encoder.finish()));
         self.queue.present(surface_texture);
         self.presented_frames += 1;
@@ -801,10 +1383,10 @@ impl MerchGpuRenderer {
             self.offscreen_tex = Some((width, height, tex));
         }
 
+        if params.view_mode == StageViewMode::Compare {
+            self.ensure_reference_staged(params.compare_ref);
+        }
         self.flush_pending_uploads();
-        let uniforms = StageUniforms::from_params(params, width as f32, height as f32);
-        self.queue
-            .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
         let unpadded_bpr = width * 4;
         let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
@@ -818,17 +1400,17 @@ impl MerchGpuRenderer {
             mapped_at_creation: false,
         });
 
-        let target_tex = &self.offscreen_tex.as_ref().unwrap().2;
+        let target_tex = self.offscreen_tex.as_ref().unwrap().2.clone();
         let view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("merch_offscreen_encoder"),
             });
-        self.encode_pass(&mut encoder, &view);
+        self.prepare_and_encode(params, width, height, &mut encoder, &view);
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
-                texture: target_tex,
+                texture: &target_tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,

@@ -59,6 +59,7 @@ public final class HapticsEngine {
         case .open: 0.65
         case .tear: 0.88
         case .swing: 0.50
+        case .shaker: 0.82
         }
         let intensityVal = Float(min(0.65, max(0.18, delta * 9.0)))
         let intensity = CHHapticEventParameter(parameterID: .hapticIntensity, value: intensityVal)

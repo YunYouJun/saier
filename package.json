@@ -97,6 +97,7 @@
     "publish:beta:dry": "pnpm -r --filter @saier/print --filter @saier/print-web --filter @saier/core --filter @saier/pixi --filter saier --filter @saier/vue publish --dry-run --access public --tag beta --no-git-checks",
     "publish:beta": "pnpm -r --filter @saier/print --filter @saier/print-web --filter @saier/core --filter @saier/pixi --filter saier --filter @saier/vue publish --access public --tag beta --no-git-checks",
     "release": "bumpp",
+    "release:notes": "node scripts/generate-release-notes.ts",
     "release:beta": "bumpp --preid beta"
   },
   "devDependencies": {

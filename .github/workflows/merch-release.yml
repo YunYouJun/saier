@@ -505,10 +505,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 0 # Release notes compare actual published tags for each OS.
 
       - name: Verify release tag still matches this run
         run: |
-          git fetch --no-tags --depth=1 origin "$GITHUB_REF"
+          git fetch --no-tags origin "$GITHUB_REF"
           test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$(git rev-parse "${GITHUB_SHA}^{commit}")"
           test "$(git rev-parse HEAD)" = "$(git rev-parse "${GITHUB_SHA}^{commit}")"
 
@@ -650,7 +652,7 @@ jobs:
             fi
             NOTE_LINES+=('- **Windows**: Verify the download against `SHA256SUMS.txt`. For portable use, extract the entire archive and keep `SaierMerchWin.exe`, `saier_merch_ffi.dll`, and all runtime files in the same folder.')
           fi
-          NOTES="$(printf '%s\n' "${NOTE_LINES[@]}")"
+          DOWNLOADS="$(printf '%s\n' "${NOTE_LINES[@]}")"
           PRERELEASE_FLAG=()
           if [[ "$IS_PRERELEASE" == "true" ]]; then
             PRERELEASE_FLAG+=(--prerelease)
@@ -659,11 +661,17 @@ jobs:
           UPLOAD_LIST_FILE="$(mktemp)"
           DELETE_LIST_FILE="$(mktemp)"
           trap 'rm -f "$REMOTE_ASSETS_FILE" "$UPLOAD_LIST_FILE" "$DELETE_LIST_FILE"' EXIT
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --verify-tag --title "$TAG" "${PRERELEASE_FLAG[@]}" --notes "$NOTES"
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          EXISTING=()
+          if gh release view "$TAG" --json body --jq .body > "$RUNNER_TEMP/previous-notes.md" 2>/dev/null; then
+            EXISTING=(--existing "$RUNNER_TEMP/previous-notes.md")
+          fi
+          node scripts/generate-release-notes.ts --tag "$TAG" --downloads "$DOWNLOADS" "${EXISTING[@]}" > "$NOTES_FILE"
+          if [[ ${#EXISTING[@]} -eq 0 ]]; then
+            gh release create "$TAG" --verify-tag --title "$TAG" "${PRERELEASE_FLAG[@]}" --notes-file "$NOTES_FILE"
             printf '[]\n' > "$REMOTE_ASSETS_FILE"
           else
-            gh release edit "$TAG" --notes "$NOTES"
+            gh release edit "$TAG" --notes-file "$NOTES_FILE"
             gh api "repos/$REPO/releases/tags/$TAG" --jq '.assets' > "$REMOTE_ASSETS_FILE"
           fi
           node scripts/publish-release-github.ts plan-github-assets \

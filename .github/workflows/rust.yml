@@ -127,6 +127,7 @@ jobs:
           $dxcDir = (& ./scripts/ensure-merch-dxc.ps1 | Select-Object -Last 1).Trim()
           $env:SAIER_MERCH_DXC_PATH = Join-Path $dxcDir 'dxcompiler.dll'
           Write-Host "Using pinned DXC: $env:SAIER_MERCH_DXC_PATH"
+          cargo clippy -p saier-merch-core -p saier-merch-render -p saier-merch-ffi -p saier-merch-mcp --all-targets -- -D warnings
           foreach ($debug in @('1', '0')) {
             $env:WGPU_DEBUG = $debug
             Write-Host "==> saier-merch-render render_tests (WGPU_DEBUG=$debug)"

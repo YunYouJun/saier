@@ -505,7 +505,7 @@ fn windows_instance_descriptor(
 ) -> Result<wgpu::InstanceDescriptor, MerchRenderError> {
     let dxc_path = resolve_windows_dxc_path(allow_env_override)?;
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::DX12;
+    desc.backends = select_backends();
     desc.flags = flags;
     desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::DynamicDxc {
         dxc_path: dxc_path.to_string_lossy().into_owned(),

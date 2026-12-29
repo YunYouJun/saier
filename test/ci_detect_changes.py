@@ -119,6 +119,24 @@ class TestCiDetectChanges(unittest.TestCase):
             },
         )
 
+    def test_merch_windows_and_dxc_scripts_run_windows_native(self):
+        expected = {
+            "web_lint": False,
+            "web_quality": False,
+            "web_test": False,
+            "rust_core": False,
+            "macos_native": False,
+            "windows_native": True,
+        }
+        for path in [
+            "apps/merch-windows/App.xaml.cs",
+            "scripts/bundle-merch-windows.ps1",
+            "scripts/run-merch-windows.ps1",
+            "scripts/ensure-merch-dxc.ps1",
+            "scripts/windows-merch-installer.nsi",
+        ]:
+            self.assertEqual(detector.classify_changed_paths([path]), expected, path)
+
     def test_blender_addon_runs_rust_core_only(self):
         self.assertEqual(
             detector.classify_changed_paths(["addons/blender-saier-bridge/mockup_render.py"]),

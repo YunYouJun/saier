@@ -460,7 +460,9 @@ fn p5_sticker_visual_qa() {
     let dir = PathBuf::from(dir);
     let mut renderer = match MerchGpuRenderer::new_headless() {
         Ok(r) => r,
-        Err(MerchRenderError::NoAdapter) => {
+        Err(MerchRenderError::NoAdapter)
+            if std::env::var_os("SAIER_MERCH_REQUIRE_GPU").is_none() =>
+        {
             eprintln!("No graphics adapter available. Skipped QA image capture.");
             return;
         }
@@ -562,7 +564,9 @@ fn dump_visual_qa_screenshots_when_requested() {
     let out_dir = PathBuf::from(out_dir_str);
     let mut renderer = match MerchGpuRenderer::new_headless() {
         Ok(r) => r,
-        Err(MerchRenderError::NoAdapter) => {
+        Err(MerchRenderError::NoAdapter)
+            if std::env::var_os("SAIER_MERCH_REQUIRE_GPU").is_none() =>
+        {
             eprintln!("No graphics adapter available. Skipped QA image capture.");
             return;
         }

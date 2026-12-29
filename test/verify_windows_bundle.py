@@ -20,6 +20,7 @@ SPEC.loader.exec_module(MOD)
 
 def build_synthetic_pe64(
     *,
+    machine: int = 0x8664,
     subsystem: int = 2,
     imports: tuple[str, ...] = (),
     delay_imports: tuple[str, ...] = (),
@@ -68,6 +69,7 @@ def build_synthetic_pe64(
     buf[0:2] = b"MZ"
     struct.pack_into("<I", buf, 0x3C, pe_off)
     buf[pe_off : pe_off + 4] = b"PE\0\0"
+    struct.pack_into("<H", buf, pe_off + 4, machine)
     struct.pack_into("<H", buf, pe_off + 6, 1)  # 1 section
     struct.pack_into("<H", buf, pe_off + 20, opt_size)
 
@@ -248,6 +250,9 @@ class VerifyWindowsBundleTests(unittest.TestCase):
         root: Path,
         *,
         ffi_imports: tuple[str, ...] = ("kernel32.dll", "dxgi.dll"),
+        dxc_imports: tuple[str, ...] = ("KERNEL32.dll", "ole32.dll", "OLEAUT32.dll", "ADVAPI32.dll"),
+        dxc_machine: int = 0x8664,
+        dxil_delay_imports: tuple[str, ...] = (),
         omit_files: tuple[str, ...] = (),
         missing_cswinrt_types: tuple[str, ...] = (),
     ) -> Path:
@@ -269,6 +274,13 @@ class VerifyWindowsBundleTests(unittest.TestCase):
             "App.xbf": b"XBF\0app",
             "MainWindow.xbf": b"XBF\0main",
             "saier_merch_ffi.dll": build_synthetic_pe64(imports=ffi_imports),
+            "dxcompiler.dll": build_synthetic_pe64(machine=dxc_machine, imports=dxc_imports),
+            "dxil.dll": build_synthetic_pe64(
+                imports=("KERNEL32.dll", "ADVAPI32.dll", "ole32.dll"),
+                delay_imports=dxil_delay_imports,
+            ),
+            "LICENSE-DXC-MS.txt": b"Microsoft Software License Terms",
+            "LICENSE-DXC-LLVM.txt": b"LLVM License",
             "AppIcon.ico": b"ico",
             "AppLogo.png": b"png",
             "README.txt": b"readme",
@@ -310,6 +322,32 @@ class VerifyWindowsBundleTests(unittest.TestCase):
             errors = MOD.verify_bundle_dir(bundle, app="merch")
             self.assertTrue(any("TemplateSilhouetteBadge" in e for e in errors), errors)
             self.assertTrue(any("VCRUNTIME140.dll" in e for e in errors), errors)
+
+    def test_merch_rejects_missing_dxcompiler_and_dxil(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = self._make_merch_bundle(
+                Path(tmp), omit_files=("dxcompiler.dll", "dxil.dll")
+            )
+            errors = MOD.verify_bundle_dir(bundle, app="merch")
+            self.assertTrue(any("dxcompiler.dll" in e for e in errors), errors)
+            self.assertTrue(any("dxil.dll" in e for e in errors), errors)
+
+    def test_merch_rejects_non_amd64_dxcompiler(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = self._make_merch_bundle(Path(tmp), dxc_machine=0xAA64)
+            errors = MOD.verify_bundle_dir(bundle, app="merch")
+            self.assertTrue(any("dxcompiler.dll" in e and "0x8664" in e for e in errors), errors)
+
+    def test_merch_rejects_crt_import_in_dxcompiler_and_delay_import_in_dxil(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = self._make_merch_bundle(
+                Path(tmp),
+                dxc_imports=("KERNEL32.dll", "VCRUNTIME140.dll"),
+                dxil_delay_imports=("MSVCP140.dll",),
+            )
+            errors = MOD.verify_bundle_dir(bundle, app="merch")
+            self.assertTrue(any("dxcompiler.dll" in e and "VCRUNTIME140.dll" in e for e in errors), errors)
+            self.assertTrue(any("dxil.dll" in e and "MSVCP140.dll" in e for e in errors), errors)
 
 
 if __name__ == "__main__":

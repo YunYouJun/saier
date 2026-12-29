@@ -307,9 +307,15 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
+          $dxcDir = (& ./scripts/ensure-merch-dxc.ps1 | Select-Object -Last 1).Trim()
+          $env:SAIER_MERCH_DXC_PATH = Join-Path $dxcDir 'dxcompiler.dll'
+          Write-Host "Using pinned DXC: $env:SAIER_MERCH_DXC_PATH"
           cargo fmt --check -p saier-merch-core -p saier-merch-render -p saier-merch-ffi -p saier-merch-mcp
           cargo clippy -p saier-merch-core -p saier-merch-render -p saier-merch-ffi -p saier-merch-mcp --all-targets -- -D warnings
+          $env:WGPU_DEBUG = '1'
           cargo test --locked -p saier-merch-core -p saier-merch-render -p saier-merch-ffi -p saier-merch-mcp -- --test-threads=1
+          $env:WGPU_DEBUG = '0'
+          cargo test --locked -p saier-merch-render --test render_tests -- --test-threads=1
 
       - name: Build self-contained WinUI 3 YunMerch and export signing inputs
         shell: pwsh
@@ -343,11 +349,101 @@ jobs:
         run: python scripts/verify-windows-bundle.py --app merch dist/YunMerch-windows-x86_64.zip
 
       # The installer changes HKCU file associations. Only run on disposable hosted VMs.
-      - name: Install silently, run smoke test, verify .saiermerch association, and uninstall
+      - name: Install silently, run GPU smoke tests (ZIP, missing-DXC, NSIS), verify .saiermerch association, and uninstall
         if: runner.environment == 'github-hosted'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          function Invoke-MerchSmokeTest {
+            param(
+              [string]$Label,
+              [string]$ExePath,
+              [string]$WorkDir,
+              [string]$ReportPath,
+              [switch]$ExpectFailure,
+              [int]$TimeoutMs = 120000
+            )
+            if (Test-Path -LiteralPath $ReportPath) { Remove-Item -LiteralPath $ReportPath -Force }
+            $psi = [System.Diagnostics.ProcessStartInfo]::new()
+            $psi.FileName = $ExePath
+            $psi.WorkingDirectory = $WorkDir
+            $psi.UseShellExecute = $false
+            $psi.ArgumentList.Add('--smoke-test')
+            $psi.ArgumentList.Add('--smoke-report')
+            $psi.ArgumentList.Add($ReportPath)
+            foreach ($varName in @('WGPU_DX12_COMPILER', 'WGPU_DEBUG', 'SAIER_MERCH_DXC_PATH')) {
+              $null = $psi.Environment.Remove($varName)
+            }
+            $origPath = $psi.Environment['PATH']
+            if ($origPath) {
+              $filtered = @($origPath.Split(';') | Where-Object { $_ -and ($_ -notmatch 'Windows Kits') })
+              $psi.Environment['PATH'] = ($filtered -join ';')
+            }
+            Write-Host "==> Smoke test: $Label"
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            if (-not $proc.WaitForExit($TimeoutMs)) {
+              try { $proc.Kill($true) } catch {}
+              $crashLog = Join-Path $env:LOCALAPPDATA 'SaierMerch\crash.log'
+              if (Test-Path -LiteralPath $crashLog) { Write-Host '=== crash.log ==='; Get-Content -LiteralPath $crashLog }
+              throw "$Label timed out after ${TimeoutMs}ms"
+            }
+            $report = $null
+            if (Test-Path -LiteralPath $ReportPath -PathType Leaf) {
+              $raw = Get-Content -LiteralPath $ReportPath -Raw
+              Write-Host "[$Label report] $raw"
+              $report = $raw | ConvertFrom-Json
+            } else {
+              $crashLog = Join-Path $env:LOCALAPPDATA 'SaierMerch\crash.log'
+              if (Test-Path -LiteralPath $crashLog) { Write-Host '=== crash.log ==='; Get-Content -LiteralPath $crashLog }
+            }
+            if ($ExpectFailure) {
+              if ($proc.ExitCode -eq 0) {
+                throw "$Label unexpectedly succeeded without dxcompiler.dll"
+              }
+              if ($proc.ExitCode -eq -1073741571) {
+                throw "$Label crashed with STATUS_STACK_OVERFLOW (0xC00000FD) — FXC fallback must not happen!"
+              }
+              if ($null -eq $report) {
+                throw "$Label exited ($($proc.ExitCode)) without writing smoke report"
+              }
+              if ($report.ok -or $report.compilerAppLocal) {
+                throw "$Label report invalid for missing-DXC negative test (ok=$($report.ok), compilerAppLocal=$($report.compilerAppLocal))"
+              }
+            } else {
+              if ($proc.ExitCode -ne 0 -or $null -eq $report) {
+                $crashLog = Join-Path $env:LOCALAPPDATA 'SaierMerch\crash.log'
+                if (Test-Path -LiteralPath $crashLog) { Write-Host '=== crash.log ==='; Get-Content -LiteralPath $crashLog }
+                throw "$Label failed (exit=$($proc.ExitCode), reportExists=$($null -ne $report))"
+              }
+              if (-not $report.ok -or -not $report.compilerAppLocal -or -not $report.peelContrastOk -or
+                  -not $report.motionFramesDistinct -or -not $report.surfaceAttached -or
+                  $report.presentedFrames -lt 1) {
+                throw "$Label GPU assertions failed: $($report | ConvertTo-Json -Compress)"
+              }
+            }
+          }
+
+          $smokeRoot = Join-Path $env:RUNNER_TEMP ('yunmerch-smoke-' + [Guid]::NewGuid().ToString('N'))
+          $zipExtractDir = Join-Path $smokeRoot 'zip-extracted'
+          New-Item -ItemType Directory -Force -Path $zipExtractDir | Out-Null
+          $zipPath = (Resolve-Path 'dist/YunMerch-windows-x86_64.zip').Path
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $zipExtractDir)
+          Invoke-MerchSmokeTest -Label 'extracted-zip' `
+            -ExePath (Join-Path $zipExtractDir 'SaierMerchWin.exe') `
+            -WorkDir $zipExtractDir `
+            -ReportPath (Join-Path $smokeRoot 'zip-report.json')
+
+          $missingDxcDir = Join-Path $smokeRoot 'zip-missing-dxc'
+          Copy-Item -LiteralPath $zipExtractDir -Destination $missingDxcDir -Recurse -Force
+          Remove-Item -LiteralPath (Join-Path $missingDxcDir 'dxcompiler.dll') -Force
+          Invoke-MerchSmokeTest -Label 'missing-dxc-negative' `
+            -ExePath (Join-Path $missingDxcDir 'SaierMerchWin.exe') `
+            -WorkDir $missingDxcDir `
+            -ReportPath (Join-Path $smokeRoot 'missing-dxc-report.json') `
+            -ExpectFailure -TimeoutMs 60000
+
           $installDir = Join-Path $env:RUNNER_TEMP 'YunMerch-Install-Test'
           $setup = (Resolve-Path 'dist/YunMerch-windows-x86_64-setup.exe').Path
           $proc = Start-Process -FilePath $setup -ArgumentList "/S /D=$installDir" -Wait -PassThru
@@ -355,8 +451,10 @@ jobs:
 
           $exe = Join-Path $installDir 'SaierMerchWin.exe'
           if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Installed exe missing: $exe" }
-          $smoke = Start-Process -FilePath $exe -ArgumentList '--smoke-test' -Wait -PassThru
-          if ($smoke.ExitCode -ne 0) { throw "Installed --smoke-test failed with exit code $($smoke.ExitCode)" }
+          Invoke-MerchSmokeTest -Label 'installed-nsis' `
+            -ExePath $exe `
+            -WorkDir $installDir `
+            -ReportPath (Join-Path $smokeRoot 'nsis-report.json')
 
           $assoc = (Get-ItemProperty -Path 'HKCU:\Software\Classes\.saiermerch' -ErrorAction Stop).'(default)'
           if ($assoc -ne 'YunMerch.Project') { throw "Unexpected .saiermerch association: $assoc" }

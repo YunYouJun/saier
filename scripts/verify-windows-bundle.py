@@ -163,6 +163,10 @@ APP_PROFILES = {
             "App.xbf",
             "MainWindow.xbf",
             "saier_merch_ffi.dll",
+            "dxcompiler.dll",
+            "dxil.dll",
+            "LICENSE-DXC-MS.txt",
+            "LICENSE-DXC-LLVM.txt",
             "AppIcon.ico",
             "AppLogo.png",
             "README.txt",
@@ -235,6 +239,16 @@ def _read_cstr(data: bytes, offset: int) -> str:
     if end == -1:
         end = len(data)
     return data[offset:end].decode("ascii", errors="replace")
+
+
+def parse_pe_machine(data: bytes) -> int:
+    """Parse COFF Machine field from a PE header (e.g. 0x8664 for AMD64)."""
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        raise ValueError("Not a valid MZ/PE executable")
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe_off + 6 > len(data) or data[pe_off : pe_off + 4] != b"PE\0\0":
+        raise ValueError("Invalid PE signature")
+    return struct.unpack_from("<H", data, pe_off + 4)[0]
 
 
 def parse_pe_subsystem(data: bytes) -> int:
@@ -383,7 +397,17 @@ def verify_bundle_entries(
 
     for rel_path in sorted(file_sizes):
         if rel_path.lower().endswith((".exe", ".dll")) and file_sizes[rel_path] > 0:
-            _check_pe_dependencies(rel_path, read_file(rel_path), basenames_lower, errors)
+            pe_bytes = read_file(rel_path)
+            _check_pe_dependencies(rel_path, pe_bytes, basenames_lower, errors)
+            if app == "merch" and os.path.basename(rel_path).lower() in {"dxcompiler.dll", "dxil.dll"}:
+                try:
+                    machine = parse_pe_machine(pe_bytes)
+                    if machine != 0x8664:
+                        errors.append(
+                            f"{rel_path}: expected AMD64 PE machine (0x8664), got {hex(machine)}"
+                        )
+                except ValueError as exc:
+                    errors.append(f"{rel_path}: invalid PE machine header: {exc}")
 
     if not aot:
         dll_key = lower_map.get(dll_name.lower())

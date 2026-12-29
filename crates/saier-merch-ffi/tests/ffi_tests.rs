@@ -107,7 +107,15 @@ fn ffi_full_lifecycle_export_motion_and_project_round_trip() {
         merch_free_bytes(png_ptr, png_len);
 
         // Offscreen motion frame render at t = 1.5s and stage PNG exports (requires GPU adapter).
-        let has_gpu = saier_merch_render::MerchGpuRenderer::new_headless().is_ok();
+        let has_gpu = match saier_merch_render::MerchGpuRenderer::new_headless() {
+            Ok(_) => true,
+            Err(saier_merch_render::MerchRenderError::NoAdapter)
+                if std::env::var_os("SAIER_MERCH_REQUIRE_GPU").is_none() =>
+            {
+                false
+            }
+            Err(e) => panic!("GPU adapter init failed: {e}"),
+        };
         if has_gpu {
             let mut frame_ptr: *mut u8 = ptr::null_mut();
             let mut frame_len: usize = 0;
@@ -238,7 +246,16 @@ fn ffi_turntable_presets_tick_and_render_seamless_loop() {
         .unwrap();
         assert_eq!(paused["turntablePlaying"], false);
 
-        if saier_merch_render::MerchGpuRenderer::new_headless().is_ok() {
+        let has_gpu = match saier_merch_render::MerchGpuRenderer::new_headless() {
+            Ok(_) => true,
+            Err(saier_merch_render::MerchRenderError::NoAdapter)
+                if std::env::var_os("SAIER_MERCH_REQUIRE_GPU").is_none() =>
+            {
+                false
+            }
+            Err(e) => panic!("GPU adapter init failed: {e}"),
+        };
+        if has_gpu {
             let render = |phase: f64| -> Vec<u8> {
                 let mut ptr_out: *mut u8 = ptr::null_mut();
                 let mut len_out: usize = 0;
@@ -352,7 +369,16 @@ fn ffi_shaker_motion_ticks_clinks_soundtrack_and_renders() {
         assert!(pcm.iter().any(|s| s.abs() > 1e-4));
         merch_free_f32(pcm_ptr, pcm_len);
 
-        if saier_merch_render::MerchGpuRenderer::new_headless().is_ok() {
+        let has_gpu = match saier_merch_render::MerchGpuRenderer::new_headless() {
+            Ok(_) => true,
+            Err(saier_merch_render::MerchRenderError::NoAdapter)
+                if std::env::var_os("SAIER_MERCH_REQUIRE_GPU").is_none() =>
+            {
+                false
+            }
+            Err(e) => panic!("GPU adapter init failed: {e}"),
+        };
+        if has_gpu {
             let render = |t: f64| -> (Vec<u8>, SaierMerchFrameEvents) {
                 let mut ptr_out: *mut u8 = ptr::null_mut();
                 let mut len_out: usize = 0;

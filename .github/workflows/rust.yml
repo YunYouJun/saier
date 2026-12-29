@@ -118,9 +118,23 @@ jobs:
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/test-windows-studio.ps1
 
       - name: Check Merch DX12 output
+        shell: pwsh
         env:
           SAIER_MERCH_REQUIRE_GPU: '1'
-        run: cargo test --locked -p saier-merch-render --test render_tests -- --test-threads=1
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $dxcDir = (& ./scripts/ensure-merch-dxc.ps1 | Select-Object -Last 1).Trim()
+          $env:SAIER_MERCH_DXC_PATH = Join-Path $dxcDir 'dxcompiler.dll'
+          Write-Host "Using pinned DXC: $env:SAIER_MERCH_DXC_PATH"
+          foreach ($debug in @('1', '0')) {
+            $env:WGPU_DEBUG = $debug
+            Write-Host "==> saier-merch-render render_tests (WGPU_DEBUG=$debug)"
+            cargo test --locked -p saier-merch-render --test render_tests -- --test-threads=1
+          }
+          $env:WGPU_DEBUG = '0'
+          Write-Host "==> saier-merch-ffi tests (WGPU_DEBUG=0)"
+          cargo test --locked -p saier-merch-ffi -- --test-threads=1
 
   windows-native-winui-check:
     if: ${{ inputs.run_windows }}

@@ -27,8 +27,14 @@ try {
     $exePath = Join-Path $RepoRoot "apps\merch-windows\bin\x64\$Config\net10.0-windows10.0.19041.0\win-x64\SaierMerchWin.exe"
     if (-not (Test-Path $exePath)) { throw "Built binary not found: $exePath" }
 
+    $exeDir = Split-Path -Parent $exePath
+    $dxcDir = (& (Join-Path $ScriptDir 'ensure-merch-dxc.ps1') | Select-Object -Last 1).Trim()
+    foreach ($dxcFile in @('dxcompiler.dll', 'dxil.dll')) {
+        Copy-Item -LiteralPath (Join-Path $dxcDir $dxcFile) -Destination (Join-Path $exeDir $dxcFile) -Force
+    }
+
     if (-not $NoRun) {
-        Start-Process -FilePath $exePath -WorkingDirectory (Split-Path -Parent $exePath)
+        Start-Process -FilePath $exePath -WorkingDirectory $exeDir
     }
 }
 finally {

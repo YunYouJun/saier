@@ -142,6 +142,18 @@ try {
     New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
     Copy-Item -Path (Join-Path $publishDir '*') -Destination $stageDir -Recurse -Force
 
+    # Stage pinned CRT-free Microsoft DXC (dxcompiler.dll + dxil.dll) and licenses
+    # for both -PrepareSigning and -NoBuild -UsePreparedBinaries so releases never
+    # fall back to legacy FXC (d3dcompiler_47.dll). Keep Microsoft DLLs outside $ownedPeFiles.
+    $dxcDir = (& (Join-Path $ScriptDir 'ensure-merch-dxc.ps1') | Select-Object -Last 1).Trim()
+    foreach ($dxcFile in @('dxcompiler.dll', 'dxil.dll', 'LICENSE-DXC-MS.txt', 'LICENSE-DXC-LLVM.txt')) {
+        $srcDxc = Join-Path $dxcDir $dxcFile
+        if (-not (Test-Path -LiteralPath $srcDxc -PathType Leaf)) {
+            throw "Missing verified DXC asset: $srcDxc"
+        }
+        Copy-Item -LiteralPath $srcDxc -Destination (Join-Path $stageDir $dxcFile) -Force
+    }
+
     if ($UsePreparedBinaries) {
         if (-not (Test-Path -LiteralPath $signingManifestPath -PathType Leaf)) {
             throw "Prepared signing manifest missing: $signingManifestPath"
@@ -219,6 +231,10 @@ try {
         'App.xbf',
         'MainWindow.xbf',
         'saier_merch_ffi.dll',
+        'dxcompiler.dll',
+        'dxil.dll',
+        'LICENSE-DXC-MS.txt',
+        'LICENSE-DXC-LLVM.txt',
         'AppIcon.ico',
         'AppLogo.png',
         'README.txt',

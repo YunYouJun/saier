@@ -439,6 +439,80 @@ fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn resolve_windows_dxc_path(
+    allow_env_override: bool,
+) -> Result<std::path::PathBuf, MerchRenderError> {
+    let missing_err = |path: &std::path::Path| {
+        MerchRenderError::Device(format!(
+            "Required Windows DXC shader compiler (dxcompiler.dll) not found at {}; run scripts/ensure-merch-dxc.ps1 or place Microsoft dxcompiler.dll + dxil.dll beside the executable.",
+            path.display()
+        ))
+    };
+
+    if allow_env_override {
+        if let Some(raw) = std::env::var_os("SAIER_MERCH_DXC_PATH") {
+            if !raw.is_empty() {
+                let path = std::path::PathBuf::from(raw);
+                return if path.is_file() {
+                    Ok(path)
+                } else {
+                    Err(missing_err(&path))
+                };
+            }
+        }
+        if let Some(raw) = std::env::var_os("WGPU_DX12_COMPILER") {
+            if !raw.is_empty() {
+                let lower = raw.to_string_lossy().to_ascii_lowercase();
+                if !matches!(
+                    lower.as_str(),
+                    "fxc" | "auto" | "dxc" | "dynamicdxc" | "staticdxc"
+                ) {
+                    let path = std::path::PathBuf::from(raw);
+                    return if path.is_file() {
+                        Ok(path)
+                    } else {
+                        Err(missing_err(&path))
+                    };
+                }
+            }
+        }
+    }
+
+    let exe_path = std::env::current_exe().map_err(|e| {
+        MerchRenderError::Device(format!(
+            "Failed to locate current executable to resolve app-local dxcompiler.dll: {e}"
+        ))
+    })?;
+    let exe_dir = exe_path.parent().ok_or_else(|| {
+        MerchRenderError::Device(format!(
+            "Failed to resolve parent directory of executable {} for app-local dxcompiler.dll",
+            exe_path.display()
+        ))
+    })?;
+    let app_local = exe_dir.join("dxcompiler.dll");
+    if app_local.is_file() {
+        Ok(app_local)
+    } else {
+        Err(missing_err(&app_local))
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_instance_descriptor(
+    allow_env_override: bool,
+    flags: wgpu::InstanceFlags,
+) -> Result<wgpu::InstanceDescriptor, MerchRenderError> {
+    let dxc_path = resolve_windows_dxc_path(allow_env_override)?;
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::DX12;
+    desc.flags = flags;
+    desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::DynamicDxc {
+        dxc_path: dxc_path.to_string_lossy().into_owned(),
+    };
+    Ok(desc)
+}
+
 impl MerchGpuRenderer {
     fn from_instance_and_surface(
         instance: wgpu::Instance,
@@ -819,6 +893,12 @@ impl MerchGpuRenderer {
 
     /// Create a headless renderer for offscreen MP4 frame rendering and automated GPU tests.
     pub fn new_headless() -> Result<Self, MerchRenderError> {
+        #[cfg(target_os = "windows")]
+        let instance = wgpu::Instance::new(windows_instance_descriptor(
+            true,
+            select_instance_flags().with_env(),
+        )?);
+        #[cfg(not(target_os = "windows"))]
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: select_backends(),
             flags: select_instance_flags().with_env(),
@@ -872,11 +952,8 @@ impl MerchGpuRenderer {
                 "Invalid SwapChainPanel or dimensions".to_owned(),
             ));
         }
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::DX12,
-            flags: select_instance_flags(),
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
+        let instance =
+            wgpu::Instance::new(windows_instance_descriptor(false, select_instance_flags())?);
         let surface = instance
             .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::SwapChainPanel(swapchain_panel))
             .map_err(|e| MerchRenderError::Surface(e.to_string()))?;

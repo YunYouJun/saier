@@ -397,6 +397,19 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    internal (bool Attached, ulong PresentedFrames) EnsureSmokeSurfaceAndPresent()
+    {
+        if (!_session.IsAttached)
+        {
+            EnsureStageAttached();
+        }
+        else if (_session.PresentedFrames == 0)
+        {
+            _session.RenderFrame();
+        }
+        return (_session.IsAttached, _session.PresentedFrames);
+    }
+
     private void OnStageLoaded(object sender, RoutedEventArgs e) => EnsureStageAttached();
 
     private void OnStageSizeChanged(object sender, SizeChangedEventArgs e) => EnsureStageAttached();

@@ -80,9 +80,13 @@ def _is_macos_script(p: str) -> bool:
 def _is_windows_script(p: str) -> bool:
     return p in {
         "scripts/bundle-windows-native.ps1",
+        "scripts/bundle-merch-windows.ps1",
+        "scripts/run-merch-windows.ps1",
+        "scripts/ensure-merch-dxc.ps1",
         "scripts/test-windows-studio.ps1",
         "scripts/verify-windows-bundle.py",
         "scripts/windows-winui-installer.nsi",
+        "scripts/windows-merch-installer.nsi",
     }
 
 
@@ -142,7 +146,7 @@ def classify_changed_paths(paths: Iterable[str]) -> dict[str, bool]:
             out["macos_native"] = True
             continue
 
-        if p.startswith("apps/windows/") or _is_windows_script(p):
+        if p.startswith(("apps/windows/", "apps/merch-windows/")) or _is_windows_script(p):
             out["windows_native"] = True
             continue
 

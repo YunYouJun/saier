@@ -2276,7 +2276,7 @@ public sealed partial class MainWindow : Window
 
     private void OnBleedFillChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_suppressUiSync) return;
+        if (_syncingUi) return;
         string mode = (BleedFillCombo.SelectedItem as ComboBoxItem)?.Tag as string ?? "none";
         _session.SetBleedFill(mode);
     }
@@ -2351,7 +2351,7 @@ public sealed partial class MainWindow : Window
 
         byte[]? bytes = _session.ExportSheetPng(kind);
         if (bytes is null) return;
-        string defaultName = Path.GetFileNameWithoutExtension(_session.GetDeliveryFilename(kind));
+        string defaultName = System.IO.Path.GetFileNameWithoutExtension(_session.GetDeliveryFilename(kind));
         var file = await CreateSavePicker(defaultName, "PNG Image", ".png").PickSaveFileAsync();
         if (file is not null)
         {
@@ -2364,7 +2364,7 @@ public sealed partial class MainWindow : Window
     {
         byte[]? bytes = _session.ExportPrintBundleZip();
         if (bytes is null) return;
-        string defaultName = Path.GetFileNameWithoutExtension(_session.GetDeliveryFilename("bundle"));
+        string defaultName = System.IO.Path.GetFileNameWithoutExtension(_session.GetDeliveryFilename("bundle"));
         var file = await CreateSavePicker(defaultName, "ZIP Archive", ".zip").PickSaveFileAsync();
         if (file is not null)
         {
@@ -2378,7 +2378,7 @@ public sealed partial class MainWindow : Window
         byte[]? bytes = _session.ExportPrintPdf(cmyk);
         if (bytes is null) return;
         string kind = cmyk ? "pdf_cmyk" : "pdf";
-        string defaultName = Path.GetFileNameWithoutExtension(_session.GetDeliveryFilename(kind));
+        string defaultName = System.IO.Path.GetFileNameWithoutExtension(_session.GetDeliveryFilename(kind));
         var file = await CreateSavePicker(defaultName, "PDF Document", ".pdf").PickSaveFileAsync();
         if (file is not null)
         {
@@ -2392,7 +2392,7 @@ public sealed partial class MainWindow : Window
         byte[]? bytes = _session.ExportPrintPsd(cmyk);
         if (bytes is null) return;
         string kind = cmyk ? "psd_cmyk" : "psd";
-        string defaultName = Path.GetFileNameWithoutExtension(_session.GetDeliveryFilename(kind));
+        string defaultName = System.IO.Path.GetFileNameWithoutExtension(_session.GetDeliveryFilename(kind));
         var file = await CreateSavePicker(defaultName, "Photoshop PSD", ".psd").PickSaveFileAsync();
         if (file is not null)
         {
@@ -2422,7 +2422,7 @@ public sealed partial class MainWindow : Window
     private async Task ExportSvgAsync()
     {
         string svg = _session.ExportGuideSvg();
-        string defaultName = Path.GetFileNameWithoutExtension(_session.GetDeliveryFilename("svg"));
+        string defaultName = System.IO.Path.GetFileNameWithoutExtension(_session.GetDeliveryFilename("svg"));
         var file = await CreateSavePicker(defaultName, "SVG Vector", ".svg").PickSaveFileAsync();
         if (file is not null)
         {

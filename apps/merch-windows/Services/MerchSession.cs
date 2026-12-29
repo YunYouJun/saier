@@ -867,8 +867,11 @@ internal sealed partial class MerchSession : IDisposable
         return MerchFfi.TakeOwnedString(MerchFfi.merch_copy_delivery_filename(_handle, kind));
     }
 
-    public void SetBleedFill(string mode) =>
-        DispatchCommand(new { cmd = "set_bleed_fill", mode });
+    public void SetBleedFill(string mode) => DispatchJson(w =>
+    {
+        w.WriteString("cmd", "set_bleed_fill");
+        w.WriteString("mode", mode);
+    });
 
     public float[] SynthesizeSoundtrackPcm()
     {

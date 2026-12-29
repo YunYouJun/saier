@@ -7,7 +7,7 @@ import { isDieCutSticker, specAllowsAlphaDieCut } from '@saier/print'
 import { fill, linear, rad, star } from '../showcase/drawing'
 import { prepareProduct, releaseProduct } from '../showcase/product'
 import { backing, perforation, ticket } from './card'
-import { attachment, hanger, swingCharm } from './charm'
+import { attachment, createCharm, hanger } from './charm'
 import { seconds, smooth } from './model'
 import { cast, Paper, tabletop } from './paper'
 import { adhesive, castSticker, createPeel, sticker } from './peel'
@@ -25,6 +25,7 @@ export interface Composition {
 }
 
 export interface MotionScene {
+  spatial: boolean
   draw: (g: Context, pose: Pose) => void
   dispose: () => void
 }
@@ -61,7 +62,7 @@ function print(input: Composition, density: number) {
   // The badge dome would darken everything outside its circle on a flat cutout.
   if (action === 'peel' && design.spec.category === 'badge')
     product.spec = { ...product.spec, category: 'paper' }
-  if (action === 'swing' && !isDieCutSticker(design.spec))
+  if (action === 'shaker' || (action === 'swing' && !isDieCutSticker(design.spec)))
     product.spec = { ...product.spec, category: 'acrylic' }
   return product
 }
@@ -175,10 +176,12 @@ function paperScene(paper: Paper, input: Composition, skin: HTMLCanvasElement): 
 }
 
 /** Preview and encoding use separate instances, so a new import cannot change an in-flight film. */
-export function createScene(input: Composition, density: number): MotionScene {
+export function createScene(input: Composition, density: number, preview = false): MotionScene {
   const paper = new Paper(input.poster, density)
   const product = print(input, density)
+  let dispose3D: (() => void) | undefined
   function dispose(): void {
+    dispose3D?.()
     releaseProduct(product)
     paper.dispose()
   }
@@ -191,12 +194,13 @@ export function createScene(input: Composition, density: number): MotionScene {
       const pin = attachment(g, product)
       g.translate(width / 2, height / 2)
       hanger(g, paper, input.styling.shadow)
-      render = (target, pose) => swingCharm(target, product, input.styling, input.thickness, pin, pose, desk)
+      render = createCharm(paper, product, input.styling, input.thickness, pin, desk, preview)
     }
     else if (input.action === 'shaker') {
-      const skin = sticker(paper, product, input.styling, input.thickness)
+      const shaker = createShaker(paper, product, input.styling, input.thickness)
+      render = shaker.draw
+      dispose3D = shaker.dispose
       releaseProduct(product)
-      render = createShaker(paper, skin, input.styling)
     }
     else {
       const skin = sticker(paper, product, input.styling, input.thickness)
@@ -204,6 +208,7 @@ export function createScene(input: Composition, density: number): MotionScene {
       render = paperScene(paper, input, skin)
     }
     return {
+      spatial: !!dispose3D,
       draw(g, pose) {
         g.save()
         // Text and artwork are already rasterized at the destination density.

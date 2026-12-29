@@ -5,6 +5,7 @@ import { computed, inject, onUnmounted, provide, reactive, ref, shallowRef } fro
 import portraitUrl from './assets/yun-alpha-compressed.webp'
 import chibiUrl from './assets/yun-good-alpha-compressed.png'
 import avatarUrl from './assets/yun-good-with-bg.jpg'
+import shyUrl from './assets/yun-shy.png'
 
 export type MobilePanel = 'templates' | 'spec' | 'image' | 'guides'
 
@@ -55,7 +56,7 @@ function createWorkshop() {
   const busy = ref(false)
   const exporting = ref(false)
   const interacting = ref(false)
-  const samples = shallowRef<{ avatar: Artwork, chibi: Artwork, portrait: Artwork }>()
+  const samples = shallowRef<{ avatar: Artwork, chibi: Artwork, portrait: Artwork, shy: Artwork }>()
   // A material estimate is shared by both physical views, separate from print history.
   const thicknesses = reactive<Record<string, number>>({})
   const defaults = { badge: 3, acrylic: 3, paper: 0.4, book: 0.15 }
@@ -237,14 +238,15 @@ function createWorkshop() {
 
   async function loadSamples(): Promise<void> {
     const id = ++loadId
-    const [avatar, chibi, portrait] = await Promise.all([
+    const [avatar, chibi, portrait, shy] = await Promise.all([
       decode(avatarUrl, '云游君头像.jpg').catch(() => null),
       decode(chibiUrl, '小云点赞.png').catch(() => null),
       decode(portraitUrl, '小云立绘.webp').catch(() => null),
+      decode(shyUrl, '小云害羞.png').catch(() => null),
     ])
     if (id !== loadId)
       return
-    const available = avatar ?? chibi ?? portrait
+    const available = avatar ?? chibi ?? portrait ?? shy
     if (!available) {
       notice.value = '示例加载失败，可以直接导入自己的图片。'
       return
@@ -253,6 +255,7 @@ function createWorkshop() {
       avatar: avatar ?? available,
       chibi: chibi ?? portrait ?? available,
       portrait: portrait ?? chibi ?? available,
+      shy: shy ?? chibi ?? available,
     }
     installArt(artworkFor(design.value.spec) ?? available)
   }
@@ -267,7 +270,14 @@ function createWorkshop() {
     artwork: computed(() => design.value.artwork),
     spec: computed(() => design.value.spec),
     demo: computed(() => Boolean(samples.value)),
-    // Only the untouched opening example has a matching transparent alternate.
+    // Fit the tall spring sample inside the opening sheet, including the hair curl.
+    springSample: computed(() => {
+      if (!samples.value || design.value.spec !== first || design.value.transform !== origin)
+        return
+      const artwork = samples.value.shy
+      const fit = fitPrintArtwork(printTemplatePixelSize(first), artwork.size, 'contain')
+      return { artwork, transform: { ...fit, scale: fit.scale * 0.88 } }
+    }),
     sampleCutout: computed(() => design.value.spec === first && design.value.transform === origin
       ? samples.value?.chibi
       : undefined),

@@ -579,11 +579,11 @@ export function findTemplateMotionHint(query: string): TemplateMotionHint | unde
   const norm = normalizeSearchText(query)
   if (!norm)
     return undefined
-  if (norm.includes('摇摇乐') || norm.includes('流沙') || norm.includes('shaker')) {
+  if (norm.includes('摇摇乐') || norm.includes('弹簧') || norm.includes('shaker')) {
     return {
       action: 'shaker',
-      labelZh: '进入互动试玩 · 水晶心形摇摇乐',
-      hintZh: '当前为互动展示效果，可倾斜摇晃体验珠粒碰撞',
+      labelZh: '进入互动试玩 · 弹簧底座摇摇乐',
+      hintZh: '左右拨动立牌，松手看弹簧回摆',
     }
   }
   if (norm.includes('揭贴纸') || norm.includes('撕贴纸') || norm.includes('贴纸') || norm.includes('sticker')) {

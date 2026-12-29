@@ -144,6 +144,140 @@ test('five reversible interactions preserve the booth, poster controls and print
   await expect(page.locator('.dimensions')).toContainText('965 × 965 px')
 })
 
+test('swing playback paints on consecutive animation frames', async ({ page }) => {
+  await page.goto('./#motion/swing')
+  await expect(button(page, exportLabel)).toBeEnabled()
+  await button(page, '播放演示').click()
+  const painted = await page.locator('.motion-frame canvas').evaluate(async (canvas: HTMLCanvasElement) => {
+    const g = canvas.getContext('2d')!
+    const original = g.drawImage
+    let drew = false
+    let count = 0
+    g.drawImage = new Proxy(original, {
+      apply(target, receiver, args) {
+        drew = true
+        return Reflect.apply(target, receiver, args)
+      },
+    })
+    try {
+      await new Promise(requestAnimationFrame)
+      for (let i = 0; i < 16; i++) {
+        drew = false
+        await new Promise(requestAnimationFrame)
+        if (drew)
+          count++
+      }
+    }
+    finally {
+      g.drawImage = original
+    }
+    return count
+  })
+  // Count painted frames, not individual layers or elapsed time on the CI host.
+  expect(painted).toBeGreaterThanOrEqual(14)
+})
+
+test('a flick carries the charm forward and a held drag releases under gravity', async ({ page }) => {
+  await page.goto('./#motion/swing')
+  await expect(button(page, exportLabel)).toBeEnabled()
+  const canvas = page.locator('.motion-frame canvas')
+  const rect = (await canvas.boundingBox())!
+  const y = rect.y + rect.height * 0.52
+  const x = rect.x + rect.width / 2
+  const amount = async () => Number(await canvas.getAttribute('aria-valuenow'))
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await page.mouse.move(x + rect.width * 0.08, y)
+  await page.mouse.up()
+  await expect.poll(amount, { intervals: [16] }).toBeGreaterThan(40)
+  await page.mouse.down()
+  const caught = await amount()
+  await page.waitForTimeout(240)
+  expect(await amount()).toBe(caught)
+  await page.mouse.move(x + rect.width * 0.16, y)
+  await page.waitForTimeout(260)
+  const held = await amount()
+  expect(held).toBeGreaterThan(caught)
+  await page.mouse.up()
+  await expect.poll(amount, { intervals: [30] }).toBeLessThan(-15)
+  await page.mouse.down()
+  await page.waitForTimeout(240)
+  await page.mouse.up()
+  await expect(button(page, '播放演示')).toBeVisible()
+  await expect.poll(amount, { intervals: [30] }).toBeGreaterThan(5)
+  await button(page, '复位').click()
+  await expect(canvas).toHaveAttribute('aria-valuenow', '0')
+})
+
+test('the spring standee rebounds above a stationary base and resets cleanly', async ({ page }) => {
+  await page.goto('./#motion/shaker')
+  await expect(button(page, exportLabel)).toBeEnabled()
+  const canvas = page.locator('.motion-frame canvas')
+  await expect(canvas).toHaveAccessibleName(/拨动立牌/)
+  const rect = (await canvas.boundingBox())!
+  const initial = await image(page)
+  const base = () => canvas.evaluate((c: HTMLCanvasElement) => {
+    const sample = document.createElement('canvas')
+    sample.width = 100
+    sample.height = 12
+    sample.getContext('2d')!.drawImage(c, 0, c.height * 0.78, c.width, c.height * 0.1, 0, 0, 100, 12)
+    return sample.toDataURL()
+  })
+  const anchored = await base()
+  const y = rect.y + rect.height * 0.39
+  await page.mouse.move(rect.x + rect.width * 0.5, y)
+  await page.mouse.down()
+  await page.mouse.move(rect.x + rect.width * 0.7, y, { steps: 5 })
+  expect(await image(page)).not.toBe(initial)
+  expect(await base()).toBe(anchored)
+  await page.mouse.up()
+  await expect.poll(async () => Number(await canvas.getAttribute('aria-valuenow')), { intervals: [25] }).toBeLessThan(-15)
+  await button(page, '复位').click()
+  expect(await image(page)).toBe(initial)
+})
+
+test('orbiting the 3D standee preserves the pose and lets the user pull in depth', async ({ page }) => {
+  await page.goto('./#motion/shaker')
+  await expect(button(page, '拨动')).toHaveAttribute('aria-pressed', 'true')
+  const canvas = page.locator('.motion-frame canvas')
+  const rect = (await canvas.boundingBox())!
+  const x = rect.x + rect.width / 2
+  const y = rect.y + rect.height * 0.38
+  const front = await image(page)
+  await button(page, '转视角').click()
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await page.mouse.move(x + rect.width * 0.22, y + rect.width * 0.18, { steps: 4 })
+  await page.mouse.up()
+  const side = await image(page)
+  expect(side).not.toBe(front)
+  await expect(canvas).toHaveAttribute('aria-valuetext', /水平 -8.°，俯仰 5.°/)
+  await button(page, '拨动').click()
+  await expect(canvas).toHaveAttribute('aria-valuenow', '0')
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await page.mouse.move(x, y + rect.width * 0.19, { steps: 4 })
+  expect(await image(page)).not.toBe(side)
+  await page.mouse.up()
+  await expect.poll(async () => (await image(page)) === side, { timeout: 8000 }).toBe(true)
+  await button(page, '恢复初始视角').click()
+  expect(await image(page)).toBe(front)
+})
+
+test('a browser without WebGL2 retains flat standee playback', async ({ page }) => {
+  await page.addInitScript(() => {
+    HTMLCanvasElement.prototype.getContext = new Proxy(HTMLCanvasElement.prototype.getContext, {
+      apply: (target, canvas, args) => args[0] === 'webgl2' ? null : Reflect.apply(target, canvas, args),
+    })
+  })
+  await page.goto('./#motion/shaker')
+  await expect(button(page, exportLabel)).toBeEnabled()
+  await expect(button(page, '转视角')).toBeHidden()
+  const before = await image(page)
+  await page.getByRole('slider', { name: '摇摇乐摆幅' }).fill('75')
+  expect(await image(page)).not.toBe(before)
+})
+
 test('touch pulls start at either edge, with a two-stage opening and a bounded swing', async ({ browser, baseURL }) => {
   const page = await browser.newPage({ baseURL, isMobile: true, hasTouch: true, deviceScaleFactor: 2, viewport: { width: 390, height: 844 } })
   try {

@@ -3,9 +3,10 @@ import type { Action } from '../motion/model'
 import type { Composition, MotionScene } from '../motion/render'
 import type { Movie } from '../motion/video'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef, watch } from 'vue'
-import { seconds } from '../motion/model'
+import { clamp, seconds } from '../motion/model'
 import { usePlayer } from '../motion/player'
 import { createScene } from '../motion/render'
+import { homeView } from '../motion/standee3d'
 import { download, loadMovieEncoder } from '../output'
 import { showcaseContext } from '../showcase/render'
 import { useShowcase } from '../showcase/settings'
@@ -20,7 +21,13 @@ const studio = useShowcase()
 const canvas = useTemplateRef('canvas')
 const saveButton = useTemplateRef('saveButton')
 const saveAgain = useTemplateRef('saveAgain')
-const { pose, sound, playing, active, value, timeline, pendulum, hint, info, start, move, end, play, seek, scrub, reset, mute } = usePlayer(() => props.action)
+const spatial = ref(false)
+const orbit = ref(false)
+const view = shallowRef(homeView)
+let turn: { id: number, x: number, y: number, width: number, initial: typeof homeView } | undefined
+const { pose, sound, playing, active, value, timeline, pendulum, hint, info, start, move, end, play, seek, scrub, reset, mute } = usePlayer(() => props.action, () => spatial.value ? (view.value.pitch < 0 ? -1 : 1) : 0)
+const rotating = computed(() => spatial.value && orbit.value)
+const cameraText = computed(() => `水平 ${Math.round(view.value.yaw * 180 / Math.PI)}°，俯仰 ${Math.round(view.value.pitch * 180 / Math.PI)}°`)
 const ready = ref(false)
 const progress = ref(0)
 const saved = shallowRef<Movie>()
@@ -31,8 +38,9 @@ const disabled = computed(() => !ready.value || !ws.artwork || ws.busy || ws.exp
 const composition = computed<Composition>(() => {
   const { cutout, mask } = studio
   const alternate = cutout && !mask && ws.sampleCutout
+  const sample = alternate && (props.action === 'shaker' ? ws.springSample : { artwork: alternate })
   return {
-    design: alternate ? { ...ws.design, artwork: alternate } : ws.design,
+    design: sample ? { ...ws.design, ...sample } : ws.design,
     mask,
     action: props.action,
     cutout,
@@ -68,8 +76,9 @@ function draw(): void {
     release()
   }
   try {
-    scene ??= createScene(composition.value, Math.max(1.3, w / (studio.videoShape === 'square' ? 464 : 384)))
-    scene.draw(showcaseContext(target, false), pose.value)
+    scene ??= createScene(composition.value, Math.max(1.3, w / (studio.videoShape === 'square' ? 464 : 384)), true)
+    spatial.value = scene.spatial
+    scene.draw(showcaseContext(target, false), spatial.value ? { ...pose.value, camera: view.value } : pose.value)
     ready.value = true
   }
   catch {
@@ -83,6 +92,70 @@ function schedule(): void {
     frame = requestAnimationFrame(draw)
 }
 
+function pointerDown(e: PointerEvent): void {
+  if (!spatial.value || !(orbit.value || e.shiftKey)) {
+    start(e)
+    return
+  }
+  if (!e.isPrimary || e.button !== 0)
+    return
+  const target = e.currentTarget as HTMLCanvasElement
+  turn = { id: e.pointerId, x: e.clientX, y: e.clientY, width: target.clientWidth, initial: view.value }
+  target.setPointerCapture(e.pointerId)
+  active.value = true
+}
+
+function rotate(yaw: number, pitch: number): void {
+  view.value = { yaw: yaw % (2 * Math.PI), pitch: clamp(pitch, -Math.PI / 2, Math.PI / 2) }
+}
+
+function pointerMove(e: PointerEvent): void {
+  if (!turn)
+    return move(e)
+  if (e.pointerId !== turn.id)
+    return
+  const scale = Math.PI / turn.width
+  rotate(turn.initial.yaw - (e.clientX - turn.x) * scale * 2, turn.initial.pitch + (e.clientY - turn.y) * scale)
+}
+
+function pointerEnd(e: PointerEvent): void {
+  if (!turn)
+    return end(e)
+  if (e.pointerId !== turn.id)
+    return
+  if (e.type === 'pointerup')
+    pointerMove(e)
+  else
+    view.value = turn.initial
+  turn = undefined
+  active.value = false
+}
+
+function adjust(x: number, y: number): void {
+  if (rotating.value)
+    rotate(view.value.yaw - x * Math.PI / 12, view.value.pitch + y * Math.PI / 12)
+  else
+    seek(value.value + (x - y) * 5)
+}
+
+function restore(): void {
+  reset()
+  turn = undefined
+  orbit.value = false
+  view.value = homeView
+}
+
+watch(view, () => {
+  saved.value = undefined
+  schedule()
+})
+watch(() => props.action, () => {
+  turn = undefined
+  orbit.value = false
+  view.value = homeView
+  spatial.value = false
+})
+
 function cancel(): void {
   job?.abort()
 }
@@ -94,7 +167,7 @@ async function save(): Promise<void> {
   job = controller
   const { signal } = controller
   const input = composition.value
-  const direction = pose.value
+  const direction = spatial.value ? { ...pose.value, camera: view.value } : pose.value
   const audio = sound.value
   ws.exporting = exporting.value = true
   saved.value = undefined
@@ -108,7 +181,7 @@ async function save(): Promise<void> {
     if (signal.aborted)
       return
     // The user may have changed the layout while the independent export was running.
-    if (input === composition.value && audio === sound.value)
+    if (input === composition.value && audio === sound.value && (!direction.camera || view.value === direction.camera))
       saved.value = result
     download(result.file.name, result.file)
     if (audio && !result.sound)
@@ -150,7 +223,9 @@ watch(() => ws.artwork, () => {
   reset()
 })
 watch(sound, () => { saved.value = undefined })
-watch(pose, schedule)
+// Queue the draw before the next physics tick. A deferred watcher can otherwise
+// see the previous draw still pending and skip every second animation frame.
+watch(pose, schedule, { flush: 'sync' })
 onMounted(() => {
   resize = new ResizeObserver(schedule)
   resize.observe(canvas.value!)
@@ -167,14 +242,26 @@ onBeforeUnmount(() => {
   <div class="motion-frame" :class="studio.videoShape">
     <canvas
       ref="canvas" role="slider" tabindex="0" :class="{ active }"
-      :aria-label="`${info.label}，${hint}`" :aria-valuemin="pendulum ? -100 : 0" :aria-valuemax="100"
-      :aria-valuenow="value" :aria-valuetext="`${value}%`" aria-keyshortcuts="Space Enter Home End ArrowLeft ArrowRight ArrowUp ArrowDown"
-      @pointerdown="start" @pointermove="move" @pointerup="end" @pointercancel="end" @lostpointercapture="end"
-      @keydown.left.prevent="seek(value - 5)" @keydown.right.prevent="seek(value + 5)"
-      @keydown.up.prevent="seek(value + 5)" @keydown.down.prevent="seek(value - 5)"
-      @keydown.home.prevent="reset" @keydown.end.prevent="seek(100)"
+      :aria-label="rotating ? '转视角，左右旋转，上下俯仰' : `${info.label}，${hint}`"
+      :aria-valuemin="rotating ? -360 : pendulum ? -100 : 0" :aria-valuemax="rotating ? 360 : 100"
+      :aria-valuenow="rotating ? Math.round(view.yaw * 180 / Math.PI) : value" :aria-valuetext="rotating ? cameraText : `${value}%`" aria-keyshortcuts="Space Enter Home End ArrowLeft ArrowRight ArrowUp ArrowDown"
+      @pointerdown="pointerDown" @pointermove="pointerMove" @pointerup="pointerEnd" @pointercancel="pointerEnd" @lostpointercapture="pointerEnd"
+      @keydown.left.prevent="adjust(-1, 0)" @keydown.right.prevent="adjust(1, 0)"
+      @keydown.up.prevent="adjust(0, -1)" @keydown.down.prevent="adjust(0, 1)"
+      @keydown.home.prevent="restore" @keydown.end.prevent="rotating ? rotate(Math.PI, 0) : seek(100)"
       @keydown.enter.prevent="!$event.repeat && play()" @keydown.space.prevent="!$event.repeat && play()"
     />
+    <div v-if="spatial" class="view-controls" role="group" aria-label="3D 摇摇乐">
+      <button :aria-pressed="!orbit" @click="orbit = false">
+        <span class="i-ph-hand-grabbing" />拨动
+      </button>
+      <button :aria-pressed="orbit" @click="orbit = true">
+        <span class="i-ph-cube" />转视角
+      </button>
+      <button aria-label="恢复初始视角" title="恢复初始视角" @click="view = homeView">
+        <span class="i-ph-arrow-counter-clockwise" />
+      </button>
+    </div>
   </div>
   <div v-if="saved" class="motion-saved" role="status">
     <span class="motion-status">
@@ -193,7 +280,7 @@ onBeforeUnmount(() => {
   <div v-else class="motion-hint">
     <span class="motion-hint-pill">
       <span :class="exporting ? 'i-ph-film-strip' : 'i-ph-hand-tap'" />
-      {{ exporting ? '请保持页面在前台' : hint }}
+      {{ exporting ? '请保持页面在前台' : rotating ? '左右旋转 · 上下俯仰' : hint }}
     </span>
   </div>
 
@@ -208,7 +295,7 @@ onBeforeUnmount(() => {
       <MotionTransport
         :playing="playing" :sound="sound" :disabled="!ready || exporting" :action="action"
         :time="timeline ? pose.time : null" :amount="value"
-        @play="play" @reset="reset" @mute="mute" @seek="seek" @scrub="scrub"
+        @play="play" @reset="restore" @mute="mute" @seek="seek" @scrub="scrub"
       />
       <div v-if="exporting" class="movie-progress">
         <progress :value="progress" max="100" aria-label="视频导出进度" />
@@ -243,6 +330,46 @@ canvas {
     0 0 0 1px var(--saier-color-border),
     0 3px 8px -2px rgb(var(--saier-color-shade) / 10%),
     0 18px 38px -10px rgb(var(--saier-color-shade) / 24%);
+}
+.view-controls {
+  position: absolute;
+  top: 6px;
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--saier-color-border);
+  border-radius: 20px;
+  background: var(--saier-color-panel);
+  box-shadow: var(--saier-shadow-control);
+}
+.view-controls button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-height: 30px;
+  min-width: 30px;
+  padding-inline: 8px;
+  border-radius: 16px;
+  font-size: 12px;
+}
+.view-controls [aria-pressed='true'] {
+  color: var(--saier-color-accent);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+.view-controls span {
+  font-size: 16px;
+}
+@container (max-height: 315px) {
+  .view-controls {
+    top: 0;
+    right: 0;
+    flex-direction: column;
+  }
+  .view-controls button {
+    font-size: 0;
+    gap: 0;
+  }
 }
 canvas.active {
   cursor: grabbing;

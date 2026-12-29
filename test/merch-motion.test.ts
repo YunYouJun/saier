@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { actions, fps, perform, rest, seconds, starDrop, swing, videoSizes } from '../apps/merch/src/motion/model'
+import { actions, fps, perform, rest, seconds, starDrop, swing, swingVelocity, videoSizes } from '../apps/merch/src/motion/model'
 
 describe('merchandise motion', () => {
   it('produces reproducible frames independent of seek order, including the last frame', () => {
@@ -51,6 +51,19 @@ describe('merchandise motion', () => {
     expect(impacts).toBeGreaterThan(0)
     expect(impacts).toBeLessThan(5)
     expect(touching).toBe(false)
+  })
+
+  it('carries the same throw across different pointer rates and reverses with the hand', () => {
+    const speeds = [30, 60, 120, 240].map((hz) => {
+      let velocity = 0
+      for (let i = 0; i < hz / 5; i++)
+        velocity = swingVelocity(velocity, 3 / hz, 1000 / hz)
+      return velocity
+    })
+    expect(Math.max(...speeds) - Math.min(...speeds)).toBeLessThan(0.001)
+    expect(speeds[0]).toBeGreaterThan(2.9)
+    expect(swingVelocity(3, -0.25, 50)).toBeLessThan(0)
+    expect(swingVelocity(0, 1, 0)).toBe(6)
   })
 
   it('limits the fling, reverses under gravity and comes to rest across refresh rates', () => {

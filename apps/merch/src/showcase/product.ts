@@ -13,6 +13,7 @@ export interface Product {
   mask?: HTMLCanvasElement
   spec: PrintTemplateSpec
   path: Path2D
+  outline: Point[]
   hasProductionContour: boolean
   w: number
   h: number
@@ -112,6 +113,7 @@ export function prepareProduct(design: Design, layer?: HTMLImageElement | null, 
     w,
     h,
     path,
+    outline: points,
     hasProductionContour: !!die,
     unit,
     bounds: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)],

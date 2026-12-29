@@ -1,7 +1,7 @@
 import type { Action, Pose } from './model'
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { Feedback } from './feedback'
-import { actions, clamp, isPendulum, perform, rest, seconds, smooth, swing } from './model'
+import { actions, clamp, isPendulum, perform, rest, seconds, smooth, spring, springAtRest, swing, swingVelocity } from './model'
 
 interface Drag {
   id: number
@@ -11,12 +11,18 @@ interface Drag {
   start: Pose
   moved: boolean
   pause: boolean
+  caught: boolean
   timeline: boolean
   tick: number
+  lastY: number
+  depthSpeed: number
+  lastX: number
+  rect: DOMRect
+  velocity: number
 }
 
 /** Pointer, keyboard and automatic playback all drive one pose outside document history. */
-export function usePlayer(action: () => Action) {
+export function usePlayer(action: () => Action, depthDirection: () => number) {
   const feedback = new Feedback()
   const sound = ref(false)
   const pose = shallowRef(rest())
@@ -36,32 +42,15 @@ export function usePlayer(action: () => Action) {
       return '轻点继续，或拖动进度条'
     if (!pendulum.value && value.value === 100)
       return '轻点还原，或反向拖动'
+    if (depthDirection())
+      return '拨动立牌，松手回弹 · 可切换转视角'
     if (action() === 'open' && value.value >= 52)
       return '向下拉开包装袋'
     return `轻点播放，或${info.value.hint}`
   })
   let drag: Drag | undefined
   let frame = 0
-  // The hand-driven shaker keeps redrawing while its beads are still tumbling.
-  let live = 0
-  let lingering = 0
-  let applied = 0
-
-  function linger(): void {
-    if (action() !== 'shaker')
-      return
-    lingering = performance.now() + 2600
-    live ||= requestAnimationFrame(pulse)
-  }
-
-  function pulse(now: number): void {
-    live = 0
-    if (playing.value || timeline.value || now > lingering)
-      return
-    if (now - applied > 12)
-      apply({ ...pose.value })
-    live = requestAnimationFrame(pulse)
-  }
+  let swinging = false
 
   function mute(): void {
     sound.value = !sound.value
@@ -75,11 +64,11 @@ export function usePlayer(action: () => Action) {
     if (sound.value)
       feedback.play(action(), pose.value, next, touch)
     pose.value = next
-    applied = performance.now()
   }
 
   function stop(): void {
     cancelAnimationFrame(frame)
+    swinging = false
     playing.value = false
     active.value = false
     drag = undefined
@@ -88,15 +77,13 @@ export function usePlayer(action: () => Action) {
   function reset(): void {
     stop()
     timeline.value = false
-    // The last film frame is the resting pile, so the shaker's beads snap back onto their seats.
-    pose.value = action() === 'shaker' ? { ...rest(), time: seconds } : rest()
+    pose.value = rest()
   }
 
   function seek(percent: number): void {
     stop()
     timeline.value = false
-    apply({ ...pose.value, amount: clamp(percent / 100, pendulum.value ? -1 : 0, 1), velocity: 0, time: 0 })
-    linger()
+    apply({ ...pose.value, depth: 0, depthSpeed: 0, amount: clamp(percent / 100, pendulum.value ? -1 : 0, 1), velocity: 0, time: 0 })
   }
 
   function scrub(time: number): void {
@@ -149,14 +136,20 @@ export function usePlayer(action: () => Action) {
   function releaseCharm(touch: boolean): void {
     if (reduced.matches)
       return
+    const elastic = action() === 'shaker'
+    swinging = true
     let last = performance.now()
     function tick(now: number): void {
       const next = { ...pose.value }
-      swing(next, clamp((now - last) / 1000, 0, 0.1))
+      const elapsed = Math.max(0, (now - last) / 1000)
+      if (elastic)
+        spring(next, elapsed)
+      else
+        swing(next, Math.min(elapsed, 0.1))
       last = now
-      if (Math.abs(next.amount) + Math.abs(next.velocity) < 0.005) {
+      if (elastic ? springAtRest(next) : Math.abs(next.amount) + Math.abs(next.velocity) < 0.005) {
+        swinging = false
         pose.value = rest()
-        linger()
         return
       }
       apply(next, touch)
@@ -169,9 +162,16 @@ export function usePlayer(action: () => Action) {
     if (!e.isPrimary || e.button !== 0 || drag)
       return
     const pause = playing.value
+    const caught = swinging
     stop()
     active.value = true
+    const target = e.currentTarget as HTMLCanvasElement
     drag = {
+      lastY: e.clientY,
+      depthSpeed: 0,
+      lastX: e.clientX,
+      rect: target.getBoundingClientRect(),
+      velocity: 0,
       x: e.clientX,
       y: e.clientY,
       id: e.pointerId,
@@ -180,17 +180,22 @@ export function usePlayer(action: () => Action) {
       tick: e.timeStamp,
       moved: false,
       pause,
+      caught,
       timeline: timeline.value,
     }
-    const target = e.currentTarget as HTMLCanvasElement
     target.setPointerCapture(e.pointerId)
+    if (caught) {
+      drag.depthSpeed = pose.value.depthSpeed ?? 0
+      drag.velocity = pose.value.velocity
+      frame = requestAnimationFrame(hold)
+    }
   }
 
   function move(e: PointerEvent): void {
     if (!drag || e.pointerId !== drag.id)
       return
     const d = drag
-    const rect = (e.currentTarget as HTMLCanvasElement).getBoundingClientRect()
+    const { rect } = d
     const dx = (e.clientX - d.x) / rect.width
     const dy = (e.clientY - d.y) / rect.width
     if (!d.moved && Math.hypot(dx, dy) * rect.width < 4)
@@ -207,9 +212,23 @@ export function usePlayer(action: () => Action) {
       }
     }
     if (pendulum.value) {
-      next.amount = clamp(d.start.amount + dx * 4.4, -1, 1)
-      const speed = (next.amount - pose.value.amount) * 1000 / Math.max(8, e.timeStamp - d.tick)
-      next.velocity = clamp(pose.value.velocity * 0.45 + speed * 0.55, -6, 6)
+      const x = d.start.amount + dx * 4.4
+      const dt = Math.min(100, e.timeStamp - d.tick)
+      next.amount = clamp(x, -1, 1)
+      if (depthDirection()) {
+        const z = (d.start.depth ?? 0) + dy * depthDirection() * 4.4
+        const radius = Math.max(1, Math.hypot(x, z))
+        next.amount = x / radius
+        next.depth = z / radius
+        d.lastY = e.clientY
+        d.depthSpeed = swingVelocity(d.depthSpeed, next.depth - (pose.value.depth ?? 0), dt)
+        next.depthSpeed = d.depthSpeed
+      }
+      d.lastX = e.clientX
+      d.velocity = swingVelocity(d.velocity, next.amount - pose.value.amount, dt)
+      next.velocity = d.velocity
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(hold)
     }
     else {
       const axis = next.angle - 0.067
@@ -223,14 +242,33 @@ export function usePlayer(action: () => Action) {
     }
     d.tick = e.timeStamp
     apply(next, d.touch)
-    if (pendulum.value)
-      linger()
+  }
+
+  // Let the chain relax under a stationary finger without moving the grab point.
+  function hold(now: number): void {
+    if (!drag)
+      return
+    const velocity = releaseSpeed(drag, now)
+    const depthSpeed = releaseSpeed(drag, now, drag.depthSpeed)
+    if (velocity !== pose.value.velocity || depthSpeed !== (pose.value.depthSpeed ?? 0))
+      pose.value = { ...pose.value, velocity, depthSpeed }
+    if (velocity || depthSpeed)
+      frame = requestAnimationFrame(hold)
+  }
+
+  function releaseSpeed(d: Drag, now: number, initial = d.velocity): number {
+    const speed = initial * Math.exp(-Math.max(0, now - d.tick - 16) / 35)
+    return Math.abs(speed) < 0.025 ? 0 : speed
   }
 
   function end(e: PointerEvent): void {
     if (!drag || e.pointerId !== drag.id)
       return
     const d = drag
+    // A short flick can finish before the browser dispatches its last pointermove.
+    if (pendulum.value && e.type === 'pointerup' && (e.clientX !== d.lastX || (depthDirection() && e.clientY !== d.lastY)))
+      move(e)
+    cancelAnimationFrame(frame)
     drag = undefined
     active.value = false
     const t = pose.value.amount
@@ -239,8 +277,10 @@ export function usePlayer(action: () => Action) {
       timeline.value = d.timeline
       if (d.pause)
         play()
+      else if (d.caught)
+        releaseCharm(d.touch)
     }
-    else if (!d.moved) {
+    else if (!d.moved && !d.caught) {
       if (!d.pause) {
         if (t === 1 && !pendulum.value && (!timeline.value || pose.value.time === seconds))
           settle(0, d.touch)
@@ -249,10 +289,12 @@ export function usePlayer(action: () => Action) {
       }
     }
     else if (pendulum.value) {
-      if (e.timeStamp - d.tick > 90)
-        pose.value = { ...pose.value, velocity: 0 }
+      pose.value = {
+        ...pose.value,
+        velocity: reduced.matches ? 0 : releaseSpeed(d, e.timeStamp),
+        depthSpeed: reduced.matches ? 0 : releaseSpeed(d, e.timeStamp, d.depthSpeed),
+      }
       releaseCharm(d.touch)
-      linger()
     }
     else if (action() === 'open' && t > 0.39 && t < 0.68) {
       settle(0.58, d.touch)
@@ -265,7 +307,6 @@ export function usePlayer(action: () => Action) {
   watch(action, reset)
   onBeforeUnmount(() => {
     stop()
-    cancelAnimationFrame(live)
     feedback.close()
   })
   return { pose, sound, playing, active, value, timeline, pendulum, hint, info, start, move, end, play, seek, scrub, reset, mute }

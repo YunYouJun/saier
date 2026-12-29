@@ -141,7 +141,7 @@ describe('print template catalog & search', () => {
 
   it('returns interactive motion hints for shaker and sticker queries', () => {
     expect(findTemplateMotionHint('摇摇乐')?.action).toBe('shaker')
-    expect(findTemplateMotionHint('流沙')?.action).toBe('shaker')
+    expect(findTemplateMotionHint('弹簧立牌')?.action).toBe('shaker')
     expect(findTemplateMotionHint('模切贴纸')?.action).toBe('peel')
     expect(findTemplateMotionHint('钥匙扣')).toBeUndefined()
   })

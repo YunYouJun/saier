@@ -1,6 +1,6 @@
 import type { PrintPreflight } from '@saier/print'
 import type { Design, MobilePanel } from './workshop'
-import { preflightPrint } from '@saier/print'
+import { preflightPrint, specAllowsAlphaDieCut } from '@saier/print'
 import { sampleArtwork, sheetContour } from './render'
 
 export interface CheckRow {
@@ -28,7 +28,7 @@ function describe({ resolution, bleed, safe, cut }: PrintPreflight, design: Desi
   const tab = cut.tabWidthMm && spec.standee_slot_mm
     ? `插脚中段约 ${Number(cut.tabWidthMm.toFixed(2))} mm，槽宽 ${spec.standee_slot_mm.width_mm} mm。`
     : ''
-  const cutSummary = spec.category === 'acrylic' && !design.dieCut
+  const cutSummary = specAllowsAlphaDieCut(spec) && !design.dieCut
     ? '自动刀模已关闭，将沿模板外框裁切。'
     : '轮廓闭合，未发现自交或越界。'
   const notes = {

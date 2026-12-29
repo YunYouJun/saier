@@ -306,7 +306,59 @@ fn golden_templates_match_ts() {
     assert_eq!(golden.schema, "saier.print-golden.v1");
     let builtins = builtin_print_templates();
     assert_eq!(golden.templates.len(), builtins.len());
-    assert_eq!(builtins.len(), 21);
+    assert_eq!(builtins.len(), 28);
+    assert_eq!(builtins[0].spec.id, "badge_58_circle");
+
+    // Verify catalog metadata invariants and canonical soft-proof schema enum.
+    let schema_raw = include_str!("../../../schemas/print-template.v1.json");
+    let schema_json: serde_json::Value = serde_json::from_str(schema_raw).unwrap();
+    let allowed_proofs: Vec<&str> = schema_json["properties"]["recommended_soft_proof"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let mut defaults_per_family = std::collections::HashMap::<String, usize>::new();
+    let mut unique_ids = std::collections::HashSet::new();
+    for preset in &builtins {
+        assert!(
+            unique_ids.insert(preset.spec.id.clone()),
+            "duplicate template id {}",
+            preset.spec.id
+        );
+        let spec_json = serde_json::to_value(&preset.spec).unwrap();
+        let proof = spec_json["recommended_soft_proof"].as_str().unwrap();
+        assert!(
+            allowed_proofs.contains(&proof),
+            "{}: invalid serialized soft-proof enum {proof}",
+            preset.spec.id
+        );
+        let cat = preset
+            .catalog
+            .as_ref()
+            .unwrap_or_else(|| panic!("missing catalog for {}", preset.spec.id));
+        if cat.is_family_default {
+            *defaults_per_family
+                .entry(cat.family_id.clone())
+                .or_insert(0) += 1;
+        }
+        // Legacy alias deserializes cleanly.
+        let mut legacy = spec_json.clone();
+        legacy["recommended_soft_proof"] = serde_json::json!("japan_color2001_coated");
+        let parsed: PrintTemplateSpec = serde_json::from_value(legacy).unwrap();
+        let reserialized = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(
+            reserialized["recommended_soft_proof"].as_str().unwrap(),
+            "japan_color_2001_coated"
+        );
+    }
+    assert_eq!(defaults_per_family.len(), 12);
+    for (fid, count) in &defaults_per_family {
+        assert_eq!(
+            *count, 1,
+            "family {fid} expected exactly 1 default, got {count}"
+        );
+    }
 
     for tc in &golden.templates {
         let spec = find_builtin_template(&tc.id).expect("template must exist");
@@ -726,4 +778,128 @@ fn project_zip_round_trip_and_undo_stack() {
     assert!(stack.can_redo());
     let redone = stack.redo().unwrap();
     assert_close(redone.transform.offset_x, 0.50, 1e-12, "redo");
+}
+
+#[test]
+fn sticker_physical_margins_preserve_mm_on_large_and_wide_sheets() {
+    let base = find_builtin_template("paper_sticker_7cm").expect("sticker template must exist");
+    let (rw, rh) = (192usize, 192usize);
+    let mut rgba = vec![0u8; rw * rh * 4];
+    for y in 0..rh {
+        for x in 0..rw {
+            if x >= rw * 3 / 10 && x < rw * 7 / 10 && y >= rh * 3 / 10 && y < rh * 7 / 10 {
+                let i = (y * rw + x) * 4;
+                rgba[i] = 240;
+                rgba[i + 1] = 100;
+                rgba[i + 2] = 140;
+                rgba[i + 3] = 255;
+            }
+        }
+    }
+
+    // 400×400mm sticker with 2mm bleed: 1mm, 2mm, 3mm must yield strictly increasing bounds.
+    let mut widths = Vec::new();
+    for margin_mm in [1.0, 2.0, 3.0] {
+        let mut spec = base.clone();
+        spec.trim_width_mm = 400.0;
+        spec.trim_height_mm = 400.0;
+        spec.bleed_mm = 2.0;
+        spec.cut_policy = Some(saier_merch_core::template::PrintCutPolicy {
+            default_mode: saier_merch_core::template::PrintCutMode::Alpha,
+            allow_alpha: true,
+            margin_mm: Some(margin_mm),
+        });
+        let opts = print_template_die_cut_options(&spec, DieCutTarget::Sheet);
+        let c = extract_die_cut_contour(&rgba, rw, rh, &opts).expect("contour");
+        widths.push(c.bounds_norm[2] - c.bounds_norm[0]);
+    }
+    assert!(
+        widths[0] < widths[1] && widths[1] < widths[2],
+        "expected strictly increasing widths for 1/2/3mm on 400x400mm, got {widths:?}"
+    );
+
+    // 400×100mm wide sticker with 2mm bleed and 2mm border keeps equal physical borders.
+    let mut wide = base;
+    wide.trim_width_mm = 400.0;
+    wide.trim_height_mm = 100.0;
+    wide.bleed_mm = 2.0;
+    wide.cut_policy = Some(saier_merch_core::template::PrintCutPolicy {
+        default_mode: saier_merch_core::template::PrintCutMode::Alpha,
+        allow_alpha: true,
+        margin_mm: Some(2.0),
+    });
+    let wide_opts = print_template_die_cut_options(&wide, DieCutTarget::Sheet);
+    let wide_c = extract_die_cut_contour(&rgba, rw, rh, &wide_opts).expect("wide contour");
+    let left_mm = (0.3 - wide_c.bounds_norm[0]) * print_template_total_width_mm(&wide);
+    let top_mm = (0.3 - wide_c.bounds_norm[1]) * print_template_total_height_mm(&wide);
+    assert!(
+        (left_mm - 2.0).abs() < 1.4,
+        "left border {left_mm}mm far from 2mm"
+    );
+    assert!(
+        (top_mm - 2.0).abs() < 0.8,
+        "top border {top_mm}mm far from 2mm"
+    );
+
+    // P1 repro: 500×500mm sticker with 2mm bleed and 1mm border must stay OUTSIDE artwork.
+    let mut small = find_builtin_template("paper_sticker_7cm").unwrap();
+    small.trim_width_mm = 500.0;
+    small.trim_height_mm = 500.0;
+    small.bleed_mm = 2.0;
+    small.cut_policy = Some(saier_merch_core::template::PrintCutPolicy {
+        default_mode: saier_merch_core::template::PrintCutMode::Alpha,
+        allow_alpha: true,
+        margin_mm: Some(1.0),
+    });
+    let mut sq = vec![0u8; rw * rh * 4];
+    for y in 0..rh {
+        for x in 0..rw {
+            if x >= rw / 4 && x < rw * 3 / 4 && y >= rh / 4 && y < rh * 3 / 4 {
+                let i = (y * rw + x) * 4;
+                sq[i] = 240;
+                sq[i + 1] = 100;
+                sq[i + 2] = 140;
+                sq[i + 3] = 255;
+            }
+        }
+    }
+    let small_opts = print_template_die_cut_options(&small, DieCutTarget::Sheet);
+    let small_c = extract_die_cut_contour(&sq, rw, rh, &small_opts).expect("small contour");
+    assert!(
+        small_c.bounds_norm[0] < 0.25
+            && small_c.bounds_norm[1] < 0.25
+            && small_c.bounds_norm[2] > 0.75
+            && small_c.bounds_norm[3] > 0.75,
+        "1mm border on 500x500mm cut inside artwork: {:?}",
+        small_c.bounds_norm
+    );
+
+    // P2 repro: 10cm standee with 3mm cut_policy margin compensates plug width using X margin.
+    let mut standee = find_builtin_template("acrylic_standee_10cm").unwrap();
+    standee.cut_policy = Some(saier_merch_core::template::PrintCutPolicy {
+        default_mode: saier_merch_core::template::PrintCutMode::Alpha,
+        allow_alpha: true,
+        margin_mm: Some(3.0),
+    });
+    let standee_opts = print_template_die_cut_options(&standee, DieCutTarget::Sheet);
+    let standee_c = extract_die_cut_contour(&sq, rw, rh, &standee_opts).expect("standee contour");
+    let pf = preflight_print(PrintPreflightInput {
+        spec: &standee,
+        source: [rw as f64, rh as f64],
+        transform: PrintArtworkTransform::default(),
+        sample: PrintSheetSample {
+            width: rw,
+            height: rh,
+            data: &sq,
+        },
+        contour: PreflightContour::Automatic(&standee_c),
+    })
+    .expect("preflight");
+    assert!(
+        !pf.cut
+            .issues
+            .contains(&saier_merch_core::preflight::CutIssue::Slot),
+        "expected no slot issue on 10cm standee with 3mm border, got {:?}",
+        pf.cut.issues
+    );
 }

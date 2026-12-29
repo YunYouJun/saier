@@ -3,6 +3,7 @@ import type { Styling } from '../showcase/settings'
 import type { Design } from '../workshop'
 import type { Action, Pose } from './model'
 import type { MotionPoster } from './paper'
+import { isDieCutSticker, specAllowsAlphaDieCut } from '@saier/print'
 import { fill, linear, rad, star } from '../showcase/drawing'
 import { prepareProduct, releaseProduct } from '../showcase/product'
 import { backing, perforation, ticket } from './card'
@@ -36,13 +37,29 @@ function print(input: Composition, density: number) {
     standee_slot_mm: null,
     punch_hole_mm: action === 'swing' ? design.spec.punch_hole_mm : null,
   }
-  const trace = cutout && design.artwork?.hasTransparency
+  const trace = Boolean(cutout && design.artwork?.hasTransparency)
+  const useProductionAlpha = cutout && specAllowsAlphaDieCut(design.spec) && design.dieCut
   const product = prepareProduct({
     ...design,
-    spec: trace ? { ...spec, transparent_background: true, category: 'acrylic' } : spec,
-    dieCut: trace || (design.spec.category === 'acrylic' && design.dieCut),
+    spec: (trace && !useProductionAlpha)
+      ? {
+          ...spec,
+          cut_policy: {
+            default_mode: 'alpha',
+            allow_alpha: true,
+            margin_mm: spec.cut_policy?.margin_mm ?? 2,
+          },
+        }
+      : spec,
+    dieCut: trace || useProductionAlpha,
   }, mask, Math.min(1280, Math.ceil(398 * density)))
-  product.spec = { ...product.spec, category: action === 'swing' ? 'acrylic' : 'paper' }
+  // A motion-only alpha trace changes the path, not the physical stock or margin.
+  if (trace && !useProductionAlpha) {
+    product.spec = spec
+    product.hasProductionContour = false
+  }
+  if (action === 'swing' && !isDieCutSticker(design.spec))
+    product.spec = { ...product.spec, category: 'acrylic' }
   return product
 }
 

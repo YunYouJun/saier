@@ -131,6 +131,25 @@
         }
       }
     },
+    "cut_policy": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["default_mode", "allow_alpha"],
+      "properties": {
+        "default_mode": {
+          "type": "string",
+          "enum": ["fixed", "alpha"]
+        },
+        "allow_alpha": {
+          "type": "boolean"
+        },
+        "margin_mm": {
+          "type": ["number", "null"],
+          "minimum": 0.5,
+          "maximum": 20
+        }
+      }
+    },
     "dpi": {
       "type": "number",
       "minimum": 72,

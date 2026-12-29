@@ -1,9 +1,12 @@
-import type { PrintTemplateSpec } from '@saier/print'
+import type { DieCutContourResult, PrintTemplateSpec } from '@saier/print'
 import {
   buildPrintTemplateGeometry,
   downsampleAlphaCoverage,
   extractDieCutContourFromAlpha,
+  isDieCutSticker,
   polygonHasSelfIntersection,
+  printTemplateTotalHeightMm,
+  printTemplateTotalWidthMm,
   STANDEE_SOCKET_FLOOR_Y,
   STANDEE_SOCKET_HALF_W,
   STANDEE_SOCKET_TOP_Y,
@@ -14,7 +17,7 @@ import {
 /** Physical stock and cut of the preview. */
 export type PrintPresetId = 'badge_58_circle' | 'badge_57x52_heart' | 'book_b5_cover_spread' | 'acrylic_standee_15cm'
 /** Surface treatment applied independently of the ink proof. */
-export type PrintCraftFinish = 'glossy' | 'foil' | 'glitter' | 'holo'
+export type PrintCraftFinish = 'glossy' | 'matte' | 'foil' | 'glitter' | 'holo'
 /** Acrylic sandwich printing craft. */
 export type AcrylicPrintMode = 'double_sided' | 'white_back' | 'translucent'
 
@@ -26,6 +29,10 @@ export interface PrintMockup3DRenderParams {
   preset: PrintPresetId
   /** Optional physical stock for precomposed, trim-only textures. Omit for the four classic models. */
   template?: PrintTemplateSpec
+  /** Production sticker outline in normalized full-sheet coordinates, including bleed. */
+  contour?: DieCutContourResult | null
+  /** Physical sticker stock thickness. Defaults to 0.32 mm. */
+  thicknessMm?: number
   finish: PrintCraftFinish
   yaw: number
   pitch: number
@@ -108,6 +115,7 @@ function spreadWidth(mm: number): number {
 class Mesh {
   vertices: number[] = []
   indices: number[] = []
+  freeform = false
   glassStart = -1
   slabGlassStart = -1
   glassVertexStart = 0
@@ -239,10 +247,68 @@ class Mesh {
     this.grid(3, 1, 1, (u, v) => [w - 0.008, 2 * v * 0.994 - 0.994, d * 0.94 * (1 - 2 * u)])
   }
 
-  /** Extrude the convex trim outline with independent front, edge and back materials. */
-  sheet(template: PrintTemplateSpec): void {
+  // Match native material IDs: 7 satin cut edge, 8 release liner, 9 laminated print.
+  private vinyl(template: PrintTemplateSpec, points: Pair[], halfDepth: number): boolean {
     const { trim_width_mm: width, trim_height_mm: height } = template
     const longest = Math.max(width, height)
+    const sx = printTemplateTotalWidthMm(template) / longest
+    const sy = printTemplateTotalHeightMm(template) / longest
+    const rim = points.map<Pair>(([u, v]) => [(2 * u - 1) * sx, (1 - 2 * v) * sy])
+    const n = rim.length
+    if (rim.some(([x, y]) => !Number.isFinite(x) || !Number.isFinite(y)) || polygonHasSelfIntersection(rim))
+      return false
+    const area = rim.reduce((sum, [x, y], i) => {
+      const [tx, ty] = rim[(i + 1) % n]!
+      return sum + x * ty - y * tx
+    }, 0)
+    if (area < 0)
+      rim.reverse()
+    const triangles = triangulateSimplePolygon2D(rim)
+    if (triangles.length !== (n - 2) * 3)
+      return false
+
+    // renderSheet('texture') crops bleed, and UNPACK_FLIP_Y_WEBGL makes V point up.
+    for (const side of [1, -1]) {
+      const base = this.vertices.length / stride
+      for (const [x, y] of rim) {
+        const u = 0.5 + x * longest / (2 * width)
+        const v = 0.5 + y * longest / (2 * height)
+        this.vertices.push(x, y, side * halfDepth, 0, 0, side, u, v, side > 0 ? 9 : 8)
+      }
+      for (let i = 0; i < triangles.length; i += 3) {
+        const a = base + triangles[i]!
+        const b = base + triangles[i + 1]!
+        const c = base + triangles[i + 2]!
+        this.indices.push(a, side > 0 ? b : c, side > 0 ? c : b)
+      }
+    }
+
+    const normals = rim.map(([x, y], i) => {
+      const [tx, ty] = rim[(i + 1) % n]!
+      return unit([ty - y, x - tx, 0])
+    })
+    const crease = cos(35 * PI / 180)
+    for (let i = 0; i < n; i++) {
+      const [x, y] = normals[i]!
+      const join = (k: number) => {
+        const [a, b] = normals[k]!
+        return x * a + y * b < crease ? normals[i]! : unit([x + a, y + b, 0])
+      }
+      const j = (i + 1) % n
+      const wall = (u: number, v: number): Vec => [...rim[u ? j : i]!, (2 * v - 1) * halfDepth]
+      this.grid(7, 1, 1, wall, (_, u, v) => [u, v], u => join(u ? j : (i + n - 1) % n))
+    }
+    return true
+  }
+
+  /** Extrude a production sticker or fall back to convex template trim. */
+  sheet(template: PrintTemplateSpec, cut: Pair[] | undefined, thicknessMm: number): void {
+    const { trim_width_mm: width, trim_height_mm: height } = template
+    const longest = Math.max(width, height)
+    if (cut && this.vinyl(template, cut, Math.max(0.003, Math.min(0.008, thicknessMm / longest)))) {
+      this.freeform = true
+      return
+    }
     const halfDepth = (template.category === 'badge' ? 3 : 0.4) / longest
     const rim = buildPrintTemplateGeometry({ ...template, bleed_mm: 0 }, [width, height])
       .trim_mask_loop_doc
@@ -1049,6 +1115,7 @@ function prepareExternalArtwork(
   preset: PrintPresetId,
   proof: boolean,
   flatStock: boolean,
+  vinyl: boolean,
 ): CanvasRenderingContext2D[] {
   const size = 1024
   const c = document.createElement('canvas').getContext('2d', { willReadFrequently: true })!
@@ -1059,7 +1126,7 @@ function prepareExternalArtwork(
   const isAcrylic = preset === stand
   c.clearRect(0, 0, size, size)
   if (!isAcrylic) {
-    c.fillStyle = '#f8f6f0'
+    c.fillStyle = vinyl ? '#fffefa' : '#f8f6f0'
     c.fillRect(0, 0, size, size)
   }
   drawFittedArtwork(c, source, size, isAcrylic)
@@ -1139,7 +1206,7 @@ void main(){
   uv=aUV;
   material=int(aMatId);
   float w=1.-world.z/6.;
-  gl_Position=vec4(world.xy*uFrame.xy+vec2(0.,uFrame.z*w),-world.z*.25,w);
+  gl_Position=vec4(world.xy*uFrame.xy+vec2(0.,uFrame.z*w),-world.z*.10,w);
   if(uStudio){
     vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);
     uv=p;
@@ -1241,6 +1308,8 @@ void main(){
   vec3 base=pow(art.rgb,vec3(2.2));
   float metallic=0., rough=.49, coatWeight=0., coatRoughness=.07;
   vec3 extra=vec3(0.);
+  vec2 linerUV=vec2(uv.x+uv.y,uv.x-uv.y)*5.;
+  vec2 linerAA=max(fwidth(linerUV),vec2(.001));
   float sheetWidth=fwidth(model.z)*2450.;
   float grain=hash(floor(uv*1120.))-.5;
   vec3 dx=dFdx(world),dy=dFdy(world);
@@ -1319,7 +1388,11 @@ void main(){
     return;
   }
   float outAlpha=1.;
-  if(material==0 || material==5){
+  if(material==0 || material==5 || material==9){
+    if(material==9 && any(greaterThan(abs(uv-.5),vec2(.5)))){
+      base=vec3(1.,.993,.976);
+      mask=0.;
+    }
     bool isBack=(material==5);
     bool isWhiteBack=uStand && uPrintMode==1 && isBack;
     bool isTranslucent=uStand && uPrintMode==2;
@@ -1331,7 +1404,10 @@ void main(){
       float lum=dot(base,vec3(.299,.587,.114));
       base=mix(base,pow(art.rgb,vec3(1.85)),.25);
       outAlpha=art.a*mix(.58,.84,1.-lum);
-      if(uFinish==0){
+      if(uFinish==4){
+        rough=.78;
+        coatWeight=.06;
+      }else if(uFinish==0){
         coatWeight=.88;
         coatRoughness=.04;
         rough=.28;
@@ -1355,7 +1431,12 @@ void main(){
       }
     }else{
       if(uStand) outAlpha=art.a;
-      if(uFinish==0){
+      if(uFinish==4){
+        rough=.78;
+        coatWeight=.06;
+        vec2 fiber=vec2(grain,hash(floor(uv*910.)+17.)-.5);
+        N=normalize(N+uRotation*vec3(fiber*.09,0.));
+      }else if(uFinish==0){
         coatWeight=.96;
         coatRoughness=.035;
         N=normalize(N+uRotation*vec3((uv-.5)*.036,0.));
@@ -1385,6 +1466,19 @@ void main(){
       }
     }
     if(uStand && outAlpha<.02) discard;
+  }else if(material==7){
+    float lip=smoothstep(.56,1.,abs(2.*uv.y-1.));
+    base=vec3(.98,.946,.886);
+    extra=base*(.26+.40*lip);
+    rough=.56;
+  }else if(material==8){
+    vec2 d=abs(fract(linerUV+.5)-.5);
+    vec2 grid=(1.-smoothstep(vec2(0.),linerAA,d))*min(vec2(1.),.022/linerAA);
+    float slitAA=max(fwidth(uv.x),.001);
+    float slit=(1.-smoothstep(0.,slitAA*1.4,abs(uv.x-.5)))*.22;
+    base=vec3(.84,.775,.665)*(1.+.036*grain-.24*max(grid.x,grid.y))*(1.-slit);
+    extra=base*.08;
+    rough=.80;
   }else if(material==1){
     vec3 axis=uRotation*vec3(0,1,0);
     float brush=hash(vec2(floor(model.y*1300.),floor(model.x*6.)))-.5;
@@ -1417,9 +1511,14 @@ void main(){
   vec3 F=fresnel(f0,dot(V,H));
   vec3 R=reflect(-V,N);
   float lightTerm=uStand?.34+.46*nl+.28*nl2+.06*max(0.,N.y):.27+.58*nl+.08*N.y;
+  if(material==9) lightTerm+=.22;
   vec3 diffuse=(1.-F)*(1.-metallic)*base*lightTerm;
   vec3 spec=environment(R,rough)*fresnel(f0,nv)*(.97-.72*rough);
   spec+=F*ggx(nh,nv,nl,rough)*nl*.36;
+  if(material==9){
+    spec*=.72;
+    coatWeight*=.65;
+  }
   if(uStand) spec*=mix(.14,.68,metallic);
   vec3 coat=environment(R,coatRoughness)*fresnel(vec3(.04),nv);
   coat+=vec3(.014*ggx(nh,nv,nl,coatRoughness)*nl);
@@ -1511,6 +1610,8 @@ function pipeline(gl: WebGL2RenderingContext) {
   function render({
     preset,
     template,
+    contour: productionContour,
+    thicknessMm = 0.32,
     finish,
     yaw,
     pitch,
@@ -1544,13 +1645,17 @@ function pipeline(gl: WebGL2RenderingContext) {
     const punchRadius = punch ? 0.85 * punch.diameter_mm / longest : 0
     const dieCutActive = preset === stand && acrylicDieCut
     const marginQ = dieCutActive ? Math.max(15, Math.min(80, Math.round(acrylicMarginMm * 10))) : 0
+    const vinyl = !!template && isDieCutSticker(template)
     const printKey = artworkSource
-      ? `${preset}:${mm}:${softProof}:${sheet}:ext:${artworkVersion ?? 0}:${foilMaskSource ? 1 : 0}`
+      ? `${preset}:${mm}:${softProof}:${sheet}:${vinyl}:ext:${artworkVersion ?? 0}:${foilMaskSource ? 1 : 0}`
       : `${preset}:${mm}:${softProof}:demo`
     const artSourceKey = artworkSource ? `ext:${artworkVersion ?? 0}` : 'demo'
+    const cut = vinyl && productionContour && productionContour.pointsNorm.length >= 6
+      ? productionContour.pointsNorm
+      : undefined
     const stockKey = template ? [template.id, template.trim_width_mm, template.trim_height_mm, template.corner_radius_mm, punch?.offset_top_mm, punch?.diameter_mm].join(':') : ''
     const shape = sheet
-      ? `sheet:${stockKey}`
+      ? `sheet:${stockKey}:${template?.bleed_mm}:${thicknessMm}:${cut?.join(';') ?? 'trim'}`
       : preset === stand
         ? `${preset}:${dieCutActive ? 1 : 0}:${marginQ}:${artSourceKey}:${stockKey}`
         : `${preset}:${mm}:${stockKey}`
@@ -1559,7 +1664,7 @@ function pipeline(gl: WebGL2RenderingContext) {
     let entry = cache.get(printKey)
     if (!entry) {
       const sheets = artworkSource
-        ? prepareExternalArtwork(artworkSource, foilMaskSource, preset, softProof, sheet)
+        ? prepareExternalArtwork(artworkSource, foilMaskSource, preset, softProof, sheet, vinyl)
         : artwork(preset, softProof, mm)
       const textures: WebGLTexture[] = []
       for (const ctx of sheets) {
@@ -1595,7 +1700,7 @@ function pipeline(gl: WebGL2RenderingContext) {
     if (key !== shape) {
       mesh = new Mesh()
       if (sheet && template) {
-        mesh.sheet(template)
+        mesh.sheet(template, cut, thicknessMm)
       }
       else if (preset === book) {
         mesh.cover(mm, pageWidth, pageHeight)
@@ -1710,7 +1815,7 @@ function pipeline(gl: WebGL2RenderingContext) {
     let slope = 0
     let centerY = bottom
     let radius = Math.max(0.22, (right - left) * 0.68)
-    if ((preset === book || sheet) && Math.abs(cy) > 0.25 && Math.abs(cp) > 0.45) {
+    if (!mesh.freeform && (preset === book || sheet) && Math.abs(cy) > 0.25 && Math.abs(cp) > 0.45) {
       const edge = (x: number): Pair => {
         const z = mm / longest * Math.sign(sp + 0.00001) * Math.sign(cy)
         const depth = cy * z - sy * x
@@ -1733,7 +1838,7 @@ function pipeline(gl: WebGL2RenderingContext) {
     gl.uniform1i(uniforms.stand, Number(preset === stand))
     gl.uniform1i(uniforms.printMode, preset === stand ? printModeId : 0)
     gl.uniform1i(uniforms.glare, Number(preset === stand && acrylicGlare))
-    gl.uniform1i(uniforms.finish, ['glossy', 'foil', 'glitter', 'holo'].indexOf(finish))
+    gl.uniform1i(uniforms.finish, ['glossy', 'foil', 'glitter', 'holo', 'matte'].indexOf(finish))
     gl.uniform1f(uniforms.time, timeSec)
     gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight)
     gl.clear(gl.DEPTH_BUFFER_BIT)

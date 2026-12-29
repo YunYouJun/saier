@@ -12,6 +12,7 @@ import {
   printTemplatePixelSize,
   printTemplateTotalHeightMm,
   printTemplateTotalWidthMm,
+  specAllowsAlphaDieCut,
 } from '@saier/print'
 
 export const guides = {
@@ -54,7 +55,7 @@ export function sampleArtwork(design: Design): ImageData {
 
 /** Keep the exact same contour for preflight, preview and vector output. */
 export function sheetContour(design: Design, sample?: ImageData): DieCutContourResult | null | undefined {
-  if (design.spec.category !== 'acrylic' || !design.dieCut || !design.artwork)
+  if (!specAllowsAlphaDieCut(design.spec) || !design.dieCut || !design.artwork)
     return undefined
   const { data, width, height } = sample ?? sampleArtwork(design)
   return extractDieCutContour(data, width, height, printTemplateDieCutOptions(design.spec, 'sheet'))
@@ -154,6 +155,7 @@ export function renderSheet(
     design.bleedFill !== 'none'
     && spec.bleed_mm > 0
     && !spec.transparent_background
+    && !specAllowsAlphaDieCut(spec)
     && (kind === 'print' || kind === 'preview' || kind === 'proof')
   ) {
     const scaleX = canvas.width / outW

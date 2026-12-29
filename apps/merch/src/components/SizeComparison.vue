@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { printTemplateTotalWidthMm } from '@saier/print'
+import { printTemplateTotalWidthMm, specAllowsAlphaDieCut } from '@saier/print'
 import { computed, shallowRef, toRefs, useId } from 'vue'
 import { references } from '../references'
 import { useWorkshop } from '../workshop'
@@ -21,8 +21,8 @@ const sizeLabel = computed(() => {
   const w = Number(width.value.toFixed(3))
   if (ws.spec.shape === 'circle')
     return `直径 ${w} mm`
-  const acrylic = ws.spec.category === 'acrylic' && ws.design.dieCut
-  const kind = ws.spec.spine_width_mm ? '展开' : acrylic ? '规格框' : '成品'
+  const dieCut = specAllowsAlphaDieCut(ws.spec) && ws.design.dieCut
+  const kind = ws.spec.spine_width_mm ? '展开' : dieCut ? '规格框' : '成品'
   return `${kind} ${w} × ${Number(height.value.toFixed(3))} mm`
 })
 const comparison = computed(() => {

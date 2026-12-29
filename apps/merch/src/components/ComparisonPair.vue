@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { Reference } from '../references'
 import type { Design } from '../workshop'
+import { specAllowsAlphaDieCut } from '@saier/print'
 import { computed, onMounted, onUnmounted, shallowRef, useTemplateRef, watch } from 'vue'
 import { drawEdgeDetail, drawPlate, productPlate, projectedHeight, referencePlate } from '../comparison'
 
@@ -100,7 +101,7 @@ onUnmounted(() => {
     <div ref="space" class="projection">
       <div class="comparison-pair" :style="{ gap: `${gap}px` }">
         <canvas
-          ref="product" class="product" :class="{ framed: !angle && design.spec.category === 'acrylic' && design.dieCut }"
+          ref="product" class="product" :class="{ framed: !angle && specAllowsAlphaDieCut(design.spec) && design.dieCut }"
           role="img" :aria-label="label" :style="size(width, silhouette)"
         />
         <canvas

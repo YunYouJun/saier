@@ -158,7 +158,7 @@ internal sealed partial class MerchSession : IDisposable
         {
             return SampleKind.Portrait;
         }
-        return spec.Category == "acrylic" ? SampleKind.Chibi : SampleKind.Avatar;
+        return (spec.Category == "acrylic" || spec.IsDieCutSticker) ? SampleKind.Chibi : SampleKind.Avatar;
     }
 
     private static MerchArtworkTransform DemoInitialTransform(MerchTemplateSpec spec, SampleKind kind)
@@ -185,7 +185,7 @@ internal sealed partial class MerchSession : IDisposable
         {
             return new MerchArtworkTransform { OffsetX = 0, OffsetY = -0.015, Scale = 0.9, Rotation = 0 };
         }
-        if (spec.Category == "acrylic")
+        if (spec.Category == "acrylic" || spec.IsDieCutSticker)
         {
             return new MerchArtworkTransform
             {
@@ -381,6 +381,7 @@ internal sealed partial class MerchSession : IDisposable
 
     public void SelectTemplate(string id)
     {
+        ulong revBefore = State.StateRevision;
         if (!DispatchJson(w =>
         {
             w.WriteString("cmd", "select_template");
@@ -389,7 +390,7 @@ internal sealed partial class MerchSession : IDisposable
         {
             return;
         }
-        if (IsDemoMode && _demoSamples.Count > 0)
+        if (IsDemoMode && _demoSamples.Count > 0 && State.StateRevision != revBefore)
         {
             ApplyDemoArtwork(State.Spec);
         }
@@ -420,6 +421,21 @@ internal sealed partial class MerchSession : IDisposable
         w.WriteStartObject("punch_hole_mm");
         w.WriteNumber("offset_top_mm", Math.Max(0, offsetTopMm));
         w.WriteNumber("diameter_mm", Math.Max(0.5, diameterMm));
+        w.WriteEndObject();
+        w.WriteEndObject();
+    });
+
+    public void UpdateCutPolicy(string defaultMode, bool allowAlpha, double? marginMm) => DispatchJson(w =>
+    {
+        w.WriteString("cmd", "update_spec");
+        w.WriteStartObject("patch");
+        w.WriteStartObject("cut_policy");
+        w.WriteString("default_mode", defaultMode);
+        w.WriteBoolean("allow_alpha", allowAlpha);
+        if (marginMm is double mm)
+        {
+            w.WriteNumber("margin_mm", Math.Clamp(mm, 0.5, 20.0));
+        }
         w.WriteEndObject();
         w.WriteEndObject();
     });

@@ -1,0 +1,275 @@
+{
+  "schema": "saier.print-template-catalog.v1",
+  "entries": {
+    "badge_58_circle": {
+      "family_id": "badge_round",
+      "family_name_zh": "圆形吧唧",
+      "family_name_en": "Round Badge",
+      "variant_label_zh": "58mm 标准",
+      "variant_label_en": "58mm Standard",
+      "tags": ["吧唧", "徽章", "马口铁", "铁底", "圆章", "圆形吧唧", "胸针", "谷子", "58mm", "58x58", "badge", "can badge", "button", "round", "pin"],
+      "sort_order": 20,
+      "is_family_default": true
+    },
+    "badge_44_circle": {
+      "family_id": "badge_round",
+      "family_name_zh": "圆形吧唧",
+      "family_name_en": "Round Badge",
+      "variant_label_zh": "44mm 小圆",
+      "variant_label_en": "44mm Mini",
+      "tags": ["吧唧", "徽章", "马口铁", "铁底", "圆章", "小圆吧唧", "小徽章", "胸针", "谷子", "44mm", "44x44", "badge", "can badge", "button", "mini", "round", "pin"],
+      "sort_order": 10
+    },
+    "badge_75_circle": {
+      "family_id": "badge_round",
+      "family_name_zh": "圆形吧唧",
+      "family_name_en": "Round Badge",
+      "variant_label_zh": "75mm 大圆",
+      "variant_label_en": "75mm Large",
+      "tags": ["吧唧", "徽章", "马口铁", "铁底", "圆章", "大圆吧唧", "大吧唧", "谷子", "75mm", "75x75", "badge", "can badge", "button", "large", "round"],
+      "sort_order": 30
+    },
+    "badge_65x40_rect": {
+      "family_id": "badge_shaped",
+      "family_name_zh": "异形吧唧",
+      "family_name_en": "Shaped Badge",
+      "variant_label_zh": "长方 65×40",
+      "variant_label_en": "Rect 65×40",
+      "tags": ["吧唧", "徽章", "马口铁", "长方吧唧", "长方形吧唧", "矩形吧唧", "异形吧唧", "谷子", "65x40", "65mm", "badge", "rectangle", "rect", "shaped"],
+      "sort_order": 40,
+      "is_family_default": true
+    },
+    "badge_58_square": {
+      "family_id": "badge_shaped",
+      "family_name_zh": "异形吧唧",
+      "family_name_en": "Shaped Badge",
+      "variant_label_zh": "方形 58×58",
+      "variant_label_en": "Square 58×58",
+      "tags": ["吧唧", "徽章", "马口铁", "方吧唧", "方形吧唧", "圆角方章", "方章", "异形吧唧", "谷子", "58mm", "58x58", "badge", "square", "shaped"],
+      "sort_order": 50
+    },
+    "badge_57x52_heart": {
+      "family_id": "badge_shaped",
+      "family_name_zh": "异形吧唧",
+      "family_name_en": "Shaped Badge",
+      "variant_label_zh": "心形 57×52",
+      "variant_label_en": "Heart 57×52",
+      "tags": ["吧唧", "徽章", "马口铁", "心形吧唧", "爱心吧唧", "桃心吧唧", "异形吧唧", "谷子", "57x52", "badge", "heart", "shaped"],
+      "sort_order": 60
+    },
+    "acrylic_standee_10cm": {
+      "family_id": "acrylic_standee",
+      "family_name_zh": "亚克力立牌",
+      "family_name_en": "Acrylic Standee",
+      "variant_label_zh": "10cm 小立牌",
+      "variant_label_en": "10cm Mini",
+      "tags": ["亚克力", "立牌", "小立牌", "桌面摆件", "立绘立牌", "底座", "插槽", "谷子", "10cm", "100mm", "70x100", "acrylic", "standee", "stand"],
+      "sort_order": 10
+    },
+    "acrylic_standee_15cm": {
+      "family_id": "acrylic_standee",
+      "family_name_zh": "亚克力立牌",
+      "family_name_en": "Acrylic Standee",
+      "variant_label_zh": "15cm 标准",
+      "variant_label_en": "15cm Standard",
+      "tags": ["亚克力", "立牌", "桌面摆件", "立绘立牌", "底座", "插槽", "谷子", "15cm", "150mm", "100x150", "acrylic", "standee", "stand"],
+      "sort_order": 20,
+      "is_family_default": true
+    },
+    "acrylic_standee_18cm": {
+      "family_id": "acrylic_standee",
+      "family_name_zh": "亚克力立牌",
+      "family_name_en": "Acrylic Standee",
+      "variant_label_zh": "18cm 大立牌",
+      "variant_label_en": "18cm Large",
+      "tags": ["亚克力", "立牌", "大立牌", "桌面摆件", "立绘立牌", "底座", "插槽", "谷子", "18cm", "180mm", "120x180", "acrylic", "standee", "stand", "large"],
+      "sort_order": 30
+    },
+    "acrylic_keychain_5cm": {
+      "family_id": "acrylic_keychain",
+      "family_name_zh": "亚克力钥匙扣 / 挂件",
+      "family_name_en": "Acrylic Keychain",
+      "variant_label_zh": "5cm 小挂件",
+      "variant_label_en": "5cm Mini",
+      "tags": ["钥匙扣", "挂件", "挂饰", "吊坠", "珠链", "亚克力扣", "包挂", "亚克力挂件", "亚克力钥匙扣", "小挂件", "谷子", "5cm", "50mm", "45x50", "keychain", "charm", "pendant", "keyring", "acrylic"],
+      "sort_order": 40,
+      "recommended_motion": "swing"
+    },
+    "acrylic_keychain_6cm": {
+      "family_id": "acrylic_keychain",
+      "family_name_zh": "亚克力钥匙扣 / 挂件",
+      "family_name_en": "Acrylic Keychain",
+      "variant_label_zh": "6cm 标准",
+      "variant_label_en": "6cm Standard",
+      "tags": ["钥匙扣", "挂件", "挂饰", "吊坠", "珠链", "亚克力扣", "包挂", "亚克力挂件", "亚克力钥匙扣", "谷子", "6cm", "60mm", "50x60", "keychain", "charm", "pendant", "keyring", "acrylic"],
+      "sort_order": 50,
+      "is_family_default": true,
+      "recommended_motion": "swing"
+    },
+    "acrylic_keychain_8cm": {
+      "family_id": "acrylic_keychain",
+      "family_name_zh": "亚克力钥匙扣 / 挂件",
+      "family_name_en": "Acrylic Keychain",
+      "variant_label_zh": "8cm 大挂件",
+      "variant_label_en": "8cm Large",
+      "tags": ["钥匙扣", "挂件", "挂饰", "吊坠", "珠链", "亚克力扣", "包挂", "亚克力挂件", "亚克力钥匙扣", "大挂件", "谷子", "8cm", "80mm", "65x80", "keychain", "charm", "pendant", "keyring", "acrylic", "large"],
+      "sort_order": 60,
+      "recommended_motion": "swing"
+    },
+    "paper_postcard": {
+      "family_id": "paper_postcard",
+      "family_name_zh": "明信片",
+      "family_name_en": "Postcard",
+      "variant_label_zh": "100×148",
+      "variant_label_en": "100×148",
+      "tags": ["明信片", "无料", "卡片", "纸品", "贺卡", "日规明信片", "100x148", "postcard", "card"],
+      "sort_order": 10,
+      "is_family_default": true
+    },
+    "paper_shikishi_small": {
+      "family_id": "paper_shikishi",
+      "family_name_zh": "色纸 / 签绘板",
+      "family_name_en": "Shikishi Board",
+      "variant_label_zh": "小色纸 120×135",
+      "variant_label_en": "Mini 120×135",
+      "tags": ["色纸", "小色纸", "签绘板", "包边色纸", "纸品", "谷子", "120x135", "shikishi", "board"],
+      "sort_order": 20,
+      "is_family_default": true
+    },
+    "paper_shikishi_long": {
+      "family_id": "paper_shikishi",
+      "family_name_zh": "色纸 / 签绘板",
+      "family_name_en": "Shikishi Board",
+      "variant_label_zh": "长条 140×210",
+      "variant_label_en": "Long 140×210",
+      "tags": ["色纸", "长条色纸", "长色纸", "签绘板", "展示色纸", "纸品", "谷子", "140x210", "shikishi", "long"],
+      "sort_order": 30
+    },
+    "paper_polaroid": {
+      "family_id": "paper_card",
+      "family_name_zh": "相卡 / 小卡",
+      "family_name_en": "Photo & Clear Cards",
+      "variant_label_zh": "拍立得 54×86",
+      "variant_label_en": "Polaroid 54×86",
+      "tags": ["拍立得", "相卡", "小卡", "吧唧小卡", "白边卡", "拍立得相卡", "纸品", "谷子", "54x86", "polaroid", "instax", "photocard", "card"],
+      "sort_order": 40,
+      "is_family_default": true
+    },
+    "paper_photocard_55x85": {
+      "family_id": "paper_card",
+      "family_name_zh": "相卡 / 小卡",
+      "family_name_en": "Photo & Clear Cards",
+      "variant_label_zh": "饭制小卡 55×85",
+      "variant_label_en": "Photocard 55×85",
+      "tags": ["小卡", "饭制小卡", "圆角小卡", "相卡", "卡片", "自印小卡", "应援小卡", "谷子", "55x85", "photocard", "card", "kpop"],
+      "sort_order": 50
+    },
+    "paper_clear_card": {
+      "family_id": "paper_card",
+      "family_name_zh": "相卡 / 小卡",
+      "family_name_en": "Photo & Clear Cards",
+      "variant_label_zh": "圆角透卡 63×88",
+      "variant_label_en": "Clear Card 63×88",
+      "tags": ["透卡", "透明卡", "圆角透卡", "小卡", "卡牌", "pvc透卡", "谷子", "63x88", "clear card", "transparent card", "card"],
+      "sort_order": 60
+    },
+    "paper_laser_ticket": {
+      "family_id": "paper_laser_ticket",
+      "family_name_zh": "镭射票 / 票根",
+      "family_name_en": "Laser Ticket",
+      "variant_label_zh": "70×200",
+      "variant_label_en": "70×200",
+      "tags": ["镭射票", "激光票", "票根", "纪念票", "流沙票", "门票", "谷子", "70x200", "laser ticket", "ticket", "foil ticket"],
+      "sort_order": 70,
+      "is_family_default": true,
+      "recommended_motion": "tear"
+    },
+    "paper_sticker_5cm": {
+      "family_id": "paper_sticker",
+      "family_name_zh": "模切贴纸",
+      "family_name_en": "Die-Cut Sticker",
+      "variant_label_zh": "5cm 小贴纸",
+      "variant_label_en": "5cm Mini",
+      "tags": ["贴纸", "模切贴纸", "异形贴纸", "不干胶", "防水贴纸", "手账贴纸", "无料贴纸", "谷子", "5cm", "50mm", "50x50", "sticker", "die cut", "vinyl sticker"],
+      "sort_order": 80,
+      "recommended_motion": "peel"
+    },
+    "paper_sticker_7cm": {
+      "family_id": "paper_sticker",
+      "family_name_zh": "模切贴纸",
+      "family_name_en": "Die-Cut Sticker",
+      "variant_label_zh": "7cm 标准",
+      "variant_label_en": "7cm Standard",
+      "tags": ["贴纸", "模切贴纸", "异形贴纸", "不干胶", "防水贴纸", "手账贴纸", "无料贴纸", "谷子", "7cm", "70mm", "70x70", "sticker", "die cut", "vinyl sticker"],
+      "sort_order": 90,
+      "is_family_default": true,
+      "recommended_motion": "peel"
+    },
+    "book_b5_color_page": {
+      "family_id": "book_b5",
+      "family_name_zh": "B5 同人本",
+      "family_name_en": "B5 Doujinshi",
+      "variant_label_zh": "彩页 350dpi",
+      "variant_label_en": "Color 350dpi",
+      "tags": ["b5", "同人本", "彩页", "本子", "插画集", "单页", "350dpi", "182x257", "doujinshi", "book", "color"],
+      "sort_order": 10,
+      "is_family_default": true
+    },
+    "book_b5_manga_600": {
+      "family_id": "book_b5",
+      "family_name_zh": "B5 同人本",
+      "family_name_en": "B5 Doujinshi",
+      "variant_label_zh": "漫画 600dpi",
+      "variant_label_en": "Manga 600dpi",
+      "tags": ["b5", "同人本", "漫画", "黑白", "网点", "内页", "本子", "600dpi", "182x257", "manga", "doujinshi", "book"],
+      "sort_order": 20
+    },
+    "book_b5_cover_spread": {
+      "family_id": "book_b5",
+      "family_name_zh": "B5 同人本",
+      "family_name_en": "B5 Doujinshi",
+      "variant_label_zh": "展开封面",
+      "variant_label_en": "Cover Spread",
+      "tags": ["b5", "同人本", "封面", "封底", "书脊", "展开", "封面展开", "本子", "182x257", "cover", "spread", "spine", "doujinshi"],
+      "sort_order": 30
+    },
+    "book_a5_page": {
+      "family_id": "book_a5",
+      "family_name_zh": "A5 同人本",
+      "family_name_en": "A5 Booklet",
+      "variant_label_zh": "内页单页",
+      "variant_label_en": "Inner Page",
+      "tags": ["a5", "同人本", "小册子", "轻小说", "内页", "单页", "本子", "148x210", "booklet", "doujinshi", "book"],
+      "sort_order": 40,
+      "is_family_default": true
+    },
+    "book_a5_cover_spread": {
+      "family_id": "book_a5",
+      "family_name_zh": "A5 同人本",
+      "family_name_en": "A5 Booklet",
+      "variant_label_zh": "展开封面",
+      "variant_label_en": "Cover Spread",
+      "tags": ["a5", "同人本", "封面", "封底", "书脊", "展开", "封面展开", "本子", "148x210", "cover", "spread", "spine", "booklet"],
+      "sort_order": 50
+    },
+    "book_a4_artbook": {
+      "family_id": "book_artbook",
+      "family_name_zh": "画集 / 16开",
+      "family_name_en": "Artbook & 16K",
+      "variant_label_zh": "A4 画集",
+      "variant_label_en": "A4 Artbook",
+      "tags": ["a4", "画集", "画册", "作品集", "单页", "本子", "210x297", "artbook", "book"],
+      "sort_order": 60,
+      "is_family_default": true
+    },
+    "book_16k_page": {
+      "family_id": "book_artbook",
+      "family_name_zh": "画集 / 16开",
+      "family_name_en": "Artbook & 16K",
+      "variant_label_zh": "16开 内页",
+      "variant_label_en": "16K Page",
+      "tags": ["16k", "16开", "内页", "杂志", "画册", "本子", "185x260", "book"],
+      "sort_order": 70
+    }
+  }
+}

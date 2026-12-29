@@ -26,12 +26,14 @@ describe('print layout without a DOM', () => {
 
   it('includes slots and punched holes in the shared die-cut settings', () => {
     const presets = BUILTIN_PRINT_TEMPLATES.filter(p => p.spec.category === 'acrylic')
-    expect(presets).toHaveLength(4)
+    expect(presets).toHaveLength(6)
     for (const { spec } of presets) {
       const options = printTemplateDieCutOptions(spec)
       expect(options.includeStandeeTab).toBe(Boolean(spec.standee_slot_mm))
-      if (spec.punch_hole_mm)
-        expect(options.punchHole?.cyNorm).toBeCloseTo(8.5 / 68)
+      if (spec.punch_hole_mm) {
+        const expectedCy = (spec.bleed_mm + spec.punch_hole_mm.offset_top_mm) / (spec.trim_height_mm + spec.bleed_mm * 2)
+        expect(options.punchHole?.cyNorm).toBeCloseTo(expectedCy)
+      }
     }
   })
 

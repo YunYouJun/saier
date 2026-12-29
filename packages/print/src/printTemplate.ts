@@ -1,3 +1,6 @@
+import type { PrintTemplateCatalogMeta } from './printCatalog'
+import { BUILTIN_PRINT_CATALOG } from './printCatalog'
+
 /**
  * Cross-platform print & merchandise template specification and deterministic
  * geometry helpers. Mirrors `schemas/print-template.v1.json` and
@@ -10,6 +13,12 @@ export const MM_PER_INCH = 25.4
 export type PrintTemplateCategory = 'badge' | 'book' | 'acrylic' | 'paper'
 export type PrintTemplateShape = 'rect' | 'rounded_rect' | 'circle' | 'heart'
 export type PrintGuideRole = 'bleed' | 'trim' | 'safe' | 'fold' | 'punch' | 'slot'
+export type PrintCutMode = 'fixed' | 'alpha'
+export interface PrintCutPolicy {
+  default_mode: PrintCutMode
+  allow_alpha: boolean
+  margin_mm?: number | null
+}
 export type PrintSoftProofProfile
   = | 'off'
     | 'japan_color_2001_coated'
@@ -45,6 +54,7 @@ export interface PrintTemplateSpec {
   spine_width_mm?: number | null
   punch_hole_mm?: PunchHoleSpec | null
   standee_slot_mm?: StandeeSlotSpec | null
+  cut_policy?: PrintCutPolicy | null
   dpi: number
   transparent_background: boolean
   recommended_soft_proof: PrintSoftProofProfile
@@ -57,6 +67,8 @@ export interface PrintTemplatePreset {
   spec: PrintTemplateSpec
   recommended_width_px: number
   recommended_height_px: number
+  /** Optional catalog-only grouping/search metadata (never serialized inside `spec`). */
+  catalog?: PrintTemplateCatalogMeta
 }
 
 export interface PrintGuidePath {
@@ -101,6 +113,37 @@ export function printTemplateTotalHeightMm(spec: PrintTemplateSpec): number {
   return spec.trim_height_mm + spec.bleed_mm * 2
 }
 
+/**
+ * Resolve the effective cut policy for `spec`, defaulting legacy acrylic specs to alpha die-cut
+ * and all other categories (including `paper_clear_card`) to fixed template trim.
+ */
+export function effectivePrintCutPolicy(spec: PrintTemplateSpec): PrintCutPolicy {
+  if (spec.cut_policy) {
+    const margin = spec.cut_policy.margin_mm != null && Number.isFinite(spec.cut_policy.margin_mm)
+      ? clampFinite(spec.cut_policy.margin_mm, 0.5, 20, 2)
+      : undefined
+    return {
+      default_mode: spec.cut_policy.default_mode === 'alpha' ? 'alpha' : 'fixed',
+      allow_alpha: Boolean(spec.cut_policy.allow_alpha),
+      ...(margin !== undefined ? { margin_mm: margin } : {}),
+    }
+  }
+  if (spec.category === 'acrylic') {
+    return { default_mode: 'alpha', allow_alpha: true }
+  }
+  return { default_mode: 'fixed', allow_alpha: false }
+}
+
+/** Returns `true` if `spec` permits automatic alpha-silhouette die-cut contour extraction. */
+export function specAllowsAlphaDieCut(spec: PrintTemplateSpec): boolean {
+  return effectivePrintCutPolicy(spec).allow_alpha
+}
+
+/** Returns `true` if `spec` is a white-border die-cut paper sticker. */
+export function isDieCutSticker(spec: PrintTemplateSpec): boolean {
+  return spec.category === 'paper' && specAllowsAlphaDieCut(spec)
+}
+
 export function sanitizePrintTemplateSpec(spec: PrintTemplateSpec): PrintTemplateSpec {
   const trimW = clampFinite(spec.trim_width_mm, 5, 2000, 58)
   const trimH = clampFinite(spec.trim_height_mm, 5, 2000, 58)
@@ -127,10 +170,21 @@ export function sanitizePrintTemplateSpec(spec: PrintTemplateSpec): PrintTemplat
         height_mm: clampFinite(spec.standee_slot_mm.height_mm, 0.5, 100, 3),
       }
     : undefined
+  const cutPolicy = spec.cut_policy
+    ? {
+        default_mode: (spec.cut_policy.default_mode === 'alpha' ? 'alpha' : 'fixed') as PrintCutMode,
+        allow_alpha: Boolean(spec.cut_policy.allow_alpha),
+        ...(spec.cut_policy.margin_mm != null && Number.isFinite(spec.cut_policy.margin_mm)
+          ? { margin_mm: clampFinite(spec.cut_policy.margin_mm, 0.5, 20, 2) }
+          : {}),
+      }
+    : undefined
   const dpi = clampFinite(spec.dpi, 72, 2400, 350)
   const maskOpacity = clampFinite(spec.mask_opacity, 0, 0.95, 0.42)
-  const proof = VALID_SOFT_PROOF.includes(spec.recommended_soft_proof)
-    ? spec.recommended_soft_proof
+  const rawProof = spec.recommended_soft_proof as string
+  const normalizedProof = rawProof === 'japan_color2001_coated' ? 'japan_color_2001_coated' : spec.recommended_soft_proof
+  const proof = VALID_SOFT_PROOF.includes(normalizedProof)
+    ? normalizedProof
     : 'japan_color_2001_coated'
 
   return {
@@ -151,6 +205,7 @@ export function sanitizePrintTemplateSpec(spec: PrintTemplateSpec): PrintTemplat
     ...(spine !== undefined ? { spine_width_mm: spine } : {}),
     ...(punch !== undefined ? { punch_hole_mm: punch } : {}),
     ...(slot !== undefined ? { standee_slot_mm: slot } : {}),
+    ...(cutPolicy !== undefined ? { cut_policy: cutPolicy } : {}),
     dpi,
     transparent_background: Boolean(spec.transparent_background),
     recommended_soft_proof: proof,
@@ -179,14 +234,17 @@ function makePreset(input: Omit<PrintTemplateSpec, 'schema' | 'visible' | 'mask_
     mask_opacity: 0.42,
   })
   const [recommended_width_px, recommended_height_px] = resolvePrintTemplateCanvasSize(spec, 16384)
-  return { spec, recommended_width_px, recommended_height_px }
+  const catalog = BUILTIN_PRINT_CATALOG[spec.id]
+  return catalog
+    ? { spec, recommended_width_px, recommended_height_px, catalog }
+    : { spec, recommended_width_px, recommended_height_px }
 }
 
 /**
- * Canonical 21 built-in merchandise/print templates mirroring Rust `builtin_print_templates()`.
+ * Canonical 28 built-in merchandise/print templates mirroring Rust `builtin_print_templates()`.
  */
 export const BUILTIN_PRINT_TEMPLATES: readonly PrintTemplatePreset[] = [
-  // === 1. Badge / Can Badge (4) ===
+  // === 1. Badge / Can Badge (6) ===
   makePreset({
     id: 'badge_58_circle',
     name_zh: '58mm 圆形吧唧',
@@ -199,6 +257,24 @@ export const BUILTIN_PRINT_TEMPLATES: readonly PrintTemplatePreset[] = [
     trim_height_mm: 58,
     bleed_mm: 6,
     safe_margin_mm: 5,
+    corner_radius_mm: 0,
+    dpi: 350,
+    transparent_background: false,
+    recommended_soft_proof: 'japan_color_2001_coated',
+    show_trim_mask: true,
+  }),
+  makePreset({
+    id: 'badge_44_circle',
+    name_zh: '44mm 小圆吧唧',
+    name_en: '44mm Mini Round Badge',
+    note_zh: '小巧马口铁圆章，含 5.5mm 卷边出血与 4mm 安全区',
+    note_en: 'Compact round badge, 5.5mm wrap bleed + 4mm safe zone',
+    category: 'badge',
+    shape: 'circle',
+    trim_width_mm: 44,
+    trim_height_mm: 44,
+    bleed_mm: 5.5,
+    safe_margin_mm: 4,
     corner_radius_mm: 0,
     dpi: 350,
     transparent_background: false,
@@ -236,6 +312,24 @@ export const BUILTIN_PRINT_TEMPLATES: readonly PrintTemplatePreset[] = [
     bleed_mm: 6,
     safe_margin_mm: 4,
     corner_radius_mm: 4,
+    dpi: 350,
+    transparent_background: false,
+    recommended_soft_proof: 'japan_color_2001_coated',
+    show_trim_mask: true,
+  }),
+  makePreset({
+    id: 'badge_58_square',
+    name_zh: '58×58mm 方形吧唧',
+    name_en: '58×58mm Square Badge',
+    note_zh: '圆角方形徽章，含 6mm 包边出血与 5mm 安全区',
+    note_en: 'Rounded square badge, 6mm wrap + 5mm safe',
+    category: 'badge',
+    shape: 'rounded_rect',
+    trim_width_mm: 58,
+    trim_height_mm: 58,
+    bleed_mm: 6,
+    safe_margin_mm: 5,
+    corner_radius_mm: 5,
     dpi: 350,
     transparent_background: false,
     recommended_soft_proof: 'japan_color_2001_coated',
@@ -447,6 +541,25 @@ export const BUILTIN_PRINT_TEMPLATES: readonly PrintTemplatePreset[] = [
     show_trim_mask: false,
   }),
   makePreset({
+    id: 'acrylic_keychain_5cm',
+    name_zh: '5cm 亚克力挂件',
+    name_en: '5cm Acrylic Keychain',
+    note_zh: '默认透明底，45×50mm + 顶部 Ø3mm 挂孔参考（适配自动刀模）',
+    note_en: 'Transparent BG, 45×50mm + top Ø3mm punch hole',
+    category: 'acrylic',
+    shape: 'rounded_rect',
+    trim_width_mm: 45,
+    trim_height_mm: 50,
+    bleed_mm: 3,
+    safe_margin_mm: 3,
+    corner_radius_mm: 4,
+    punch_hole_mm: { offset_top_mm: 6.5, diameter_mm: 3 },
+    dpi: 350,
+    transparent_background: true,
+    recommended_soft_proof: 'japan_color_2001_coated',
+    show_trim_mask: false,
+  }),
+  makePreset({
     id: 'acrylic_keychain_6cm',
     name_zh: '6cm 亚克力挂件',
     name_en: '6cm Acrylic Keychain',
@@ -465,7 +578,26 @@ export const BUILTIN_PRINT_TEMPLATES: readonly PrintTemplatePreset[] = [
     recommended_soft_proof: 'japan_color_2001_coated',
     show_trim_mask: false,
   }),
-  // === 4. Paper Goods / Cards / Tickets (6) ===
+  makePreset({
+    id: 'acrylic_keychain_8cm',
+    name_zh: '8cm 大亚克力挂件',
+    name_en: '8cm Large Acrylic Keychain',
+    note_zh: '默认透明底，65×80mm + 顶部 Ø3mm 挂孔参考（适配自动刀模）',
+    note_en: 'Transparent BG, 65×80mm + top Ø3mm punch hole',
+    category: 'acrylic',
+    shape: 'rounded_rect',
+    trim_width_mm: 65,
+    trim_height_mm: 80,
+    bleed_mm: 4,
+    safe_margin_mm: 4,
+    corner_radius_mm: 5,
+    punch_hole_mm: { offset_top_mm: 8, diameter_mm: 3 },
+    dpi: 350,
+    transparent_background: true,
+    recommended_soft_proof: 'japan_color_2001_coated',
+    show_trim_mask: false,
+  }),
+  // === 4. Paper Goods / Cards / Tickets (7) ===
   makePreset({
     id: 'paper_postcard',
     name_zh: '明信片 (100×148mm)',
@@ -540,6 +672,24 @@ export const BUILTIN_PRINT_TEMPLATES: readonly PrintTemplatePreset[] = [
     show_trim_mask: false,
   }),
   makePreset({
+    id: 'paper_photocard_55x85',
+    name_zh: '饭制小卡 (55×85mm)',
+    name_en: 'Photocard (55×85mm)',
+    note_zh: '标准圆角饭制小卡，含 2mm 出血与 4mm 安全区',
+    note_en: '55×85mm rounded photocard, 2mm bleed + 4mm safe',
+    category: 'paper',
+    shape: 'rounded_rect',
+    trim_width_mm: 55,
+    trim_height_mm: 85,
+    bleed_mm: 2,
+    safe_margin_mm: 4,
+    corner_radius_mm: 3,
+    dpi: 350,
+    transparent_background: false,
+    recommended_soft_proof: 'japan_color_2001_coated',
+    show_trim_mask: false,
+  }),
+  makePreset({
     id: 'paper_clear_card',
     name_zh: '圆角透卡 (63×88mm)',
     name_en: 'Clear Card (63×88mm)',
@@ -570,6 +720,44 @@ export const BUILTIN_PRINT_TEMPLATES: readonly PrintTemplatePreset[] = [
     bleed_mm: 3,
     safe_margin_mm: 5,
     corner_radius_mm: 0,
+    dpi: 350,
+    transparent_background: false,
+    recommended_soft_proof: 'japan_color_2001_coated',
+    show_trim_mask: false,
+  }),
+  makePreset({
+    id: 'paper_sticker_5cm',
+    name_zh: '5cm 模切贴纸',
+    name_en: '5cm Die-Cut Sticker',
+    note_zh: '白底随形模切贴纸，50×50mm，默认 2mm 等宽白边（支持 1/2/3mm）',
+    note_en: 'White vinyl die-cut sticker, 50×50mm, uniform 2mm border',
+    category: 'paper',
+    shape: 'rounded_rect',
+    trim_width_mm: 50,
+    trim_height_mm: 50,
+    bleed_mm: 2,
+    safe_margin_mm: 3,
+    corner_radius_mm: 4,
+    cut_policy: { default_mode: 'alpha', allow_alpha: true, margin_mm: 2 },
+    dpi: 350,
+    transparent_background: false,
+    recommended_soft_proof: 'japan_color_2001_coated',
+    show_trim_mask: false,
+  }),
+  makePreset({
+    id: 'paper_sticker_7cm',
+    name_zh: '7cm 模切贴纸',
+    name_en: '7cm Die-Cut Sticker',
+    note_zh: '白底随形模切贴纸，70×70mm，默认 2mm 等宽白边（支持 1/2/3mm）',
+    note_en: 'White vinyl die-cut sticker, 70×70mm, uniform 2mm border',
+    category: 'paper',
+    shape: 'rounded_rect',
+    trim_width_mm: 70,
+    trim_height_mm: 70,
+    bleed_mm: 2,
+    safe_margin_mm: 4,
+    corner_radius_mm: 5,
+    cut_policy: { default_mode: 'alpha', allow_alpha: true, margin_mm: 2 },
     dpi: 350,
     transparent_background: false,
     recommended_soft_proof: 'japan_color_2001_coated',

@@ -4,7 +4,9 @@
 //! so outputs match TypeScript IEEE-754 numbers.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::f64::consts::PI;
+use std::sync::OnceLock;
 
 /// Current schema tag for [`PrintTemplateSpec`].
 pub const PRINT_TEMPLATE_SCHEMA: &str = "saier.print-template.v1";
@@ -48,13 +50,17 @@ pub enum PrintGuideRole {
 
 /// Recommended soft-proof ICC profile identifier.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
 pub enum PrintSoftProofProfile {
+    #[serde(rename = "off")]
     Off,
     #[default]
+    #[serde(rename = "japan_color_2001_coated", alias = "japan_color2001_coated")]
     JapanColor2001Coated,
+    #[serde(rename = "fogra39_coated")]
     Fogra39Coated,
+    #[serde(rename = "swop_v2_coated")]
     SwopV2Coated,
+    #[serde(rename = "uncoated_newsprint")]
     UncoatedNewsprint,
 }
 
@@ -63,6 +69,24 @@ pub enum PrintSoftProofProfile {
 pub struct PunchHoleSpec {
     pub offset_top_mm: f64,
     pub diameter_mm: f64,
+}
+
+/// Outer contour cutting strategy decoupled from product category.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PrintCutMode {
+    #[default]
+    Fixed,
+    Alpha,
+}
+
+/// Optional per-template die-cut capability policy persisted on [`PrintTemplateSpec`].
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PrintCutPolicy {
+    pub default_mode: PrintCutMode,
+    pub allow_alpha: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin_mm: Option<f64>,
 }
 
 /// Optional acrylic standee base insertion slot centered on the bottom trim edge.
@@ -104,6 +128,8 @@ pub struct PrintTemplateSpec {
     pub punch_hole_mm: Option<PunchHoleSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standee_slot_mm: Option<StandeeSlotSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_policy: Option<PrintCutPolicy>,
     #[serde(default = "default_dpi")]
     pub dpi: f64,
     #[serde(default)]
@@ -134,12 +160,46 @@ const fn default_mask_opacity() -> f64 {
     0.42
 }
 
-/// Built-in preset paired with its recommended canvas pixel size.
+/// Catalog-only UI grouping and synonym search metadata (never persisted inside [`PrintTemplateSpec`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrintTemplateCatalogMeta {
+    pub family_id: String,
+    pub family_name_zh: String,
+    pub family_name_en: String,
+    pub variant_label_zh: String,
+    pub variant_label_en: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub sort_order: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_family_default: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_motion: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CatalogFile {
+    entries: HashMap<String, PrintTemplateCatalogMeta>,
+}
+
+fn builtin_catalog_map() -> &'static HashMap<String, PrintTemplateCatalogMeta> {
+    static MAP: OnceLock<HashMap<String, PrintTemplateCatalogMeta>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let raw = include_str!("../../../schemas/print-template-catalog.v1.json");
+        serde_json::from_str::<CatalogFile>(raw)
+            .expect("invalid schemas/print-template-catalog.v1.json")
+            .entries
+    })
+}
+
+/// Built-in preset paired with its recommended canvas pixel size and catalog metadata.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PrintTemplatePreset {
     pub spec: PrintTemplateSpec,
     pub recommended_width_px: u32,
     pub recommended_height_px: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<PrintTemplateCatalogMeta>,
 }
 
 /// Vector guide polyline in document coordinates.
@@ -214,6 +274,47 @@ pub fn print_template_total_height_mm(spec: &PrintTemplateSpec) -> f64 {
     spec.trim_height_mm + spec.bleed_mm * 2.0
 }
 
+/// Resolve the effective cut policy for `spec`, defaulting legacy acrylic specs to alpha die-cut
+/// and all other categories (including `paper_clear_card`) to fixed template trim.
+#[must_use]
+pub fn effective_cut_policy(spec: &PrintTemplateSpec) -> PrintCutPolicy {
+    if let Some(p) = spec.cut_policy {
+        return PrintCutPolicy {
+            default_mode: p.default_mode,
+            allow_alpha: p.allow_alpha,
+            margin_mm: p
+                .margin_mm
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.5, 20.0)),
+        };
+    }
+    if spec.category == PrintTemplateCategory::Acrylic {
+        PrintCutPolicy {
+            default_mode: PrintCutMode::Alpha,
+            allow_alpha: true,
+            margin_mm: None,
+        }
+    } else {
+        PrintCutPolicy {
+            default_mode: PrintCutMode::Fixed,
+            allow_alpha: false,
+            margin_mm: None,
+        }
+    }
+}
+
+/// Returns `true` if `spec` permits automatic alpha-silhouette die-cut contour extraction.
+#[must_use]
+pub fn spec_allows_alpha_die_cut(spec: &PrintTemplateSpec) -> bool {
+    effective_cut_policy(spec).allow_alpha
+}
+
+/// Returns `true` if `spec` is a white-border die-cut paper sticker.
+#[must_use]
+pub fn is_die_cut_sticker(spec: &PrintTemplateSpec) -> bool {
+    spec.category == PrintTemplateCategory::Paper && spec_allows_alpha_die_cut(spec)
+}
+
 /// Clamp and normalize a template spec to safe physical bounds.
 #[must_use]
 pub fn sanitize_print_template_spec(spec: &PrintTemplateSpec) -> PrintTemplateSpec {
@@ -238,6 +339,14 @@ pub fn sanitize_print_template_spec(spec: &PrintTemplateSpec) -> PrintTemplateSp
     let slot = spec.standee_slot_mm.map(|s| StandeeSlotSpec {
         width_mm: clamp_finite(s.width_mm, 1.0, trim_w, 30.0),
         height_mm: clamp_finite(s.height_mm, 0.5, 100.0, 3.0),
+    });
+    let cut_policy = spec.cut_policy.map(|p| PrintCutPolicy {
+        default_mode: p.default_mode,
+        allow_alpha: p.allow_alpha,
+        margin_mm: p
+            .margin_mm
+            .filter(|v| v.is_finite())
+            .map(|v| clamp_finite(v, 0.5, 20.0, 2.0)),
     });
     let dpi = clamp_finite(spec.dpi, 72.0, 2400.0, 350.0);
     let mask_opacity = clamp_finite(spec.mask_opacity, 0.0, 0.95, 0.42);
@@ -283,6 +392,7 @@ pub fn sanitize_print_template_spec(spec: &PrintTemplateSpec) -> PrintTemplateSp
         spine_width_mm: spine,
         punch_hole_mm: punch,
         standee_slot_mm: slot,
+        cut_policy,
         dpi,
         transparent_background: spec.transparent_background,
         recommended_soft_proof: spec.recommended_soft_proof,
@@ -353,6 +463,7 @@ fn make_preset(
         spine_width_mm,
         punch_hole_mm,
         standee_slot_mm,
+        cut_policy: None,
         dpi,
         transparent_background,
         recommended_soft_proof,
@@ -362,14 +473,16 @@ fn make_preset(
     });
     let [recommended_width_px, recommended_height_px] =
         resolve_print_template_canvas_size(&spec, 16_384);
+    let catalog = builtin_catalog_map().get(&spec.id).cloned();
     PrintTemplatePreset {
         spec,
         recommended_width_px,
         recommended_height_px,
+        catalog,
     }
 }
 
-/// Canonical 21 built-in merchandise/print templates mirroring `@saier/print`.
+/// Canonical 28 built-in merchandise/print templates mirroring `@saier/print`.
 #[must_use]
 pub fn builtin_print_templates() -> Vec<PrintTemplatePreset> {
     use PrintSoftProofProfile::{JapanColor2001Coated as JpCoated, Off};
@@ -377,7 +490,7 @@ pub fn builtin_print_templates() -> Vec<PrintTemplatePreset> {
     use PrintTemplateShape::{Circle, Heart, Rect, RoundedRect};
 
     vec![
-        // === 1. Badge / Can Badge (4) ===
+        // === 1. Badge / Can Badge (6) ===
         make_preset(
             "badge_58_circle",
             "58mm 圆形吧唧",
@@ -390,6 +503,28 @@ pub fn builtin_print_templates() -> Vec<PrintTemplatePreset> {
             58.0,
             6.0,
             5.0,
+            None,
+            0.0,
+            None,
+            None,
+            None,
+            350.0,
+            false,
+            JpCoated,
+            true,
+        ),
+        make_preset(
+            "badge_44_circle",
+            "44mm 小圆吧唧",
+            "44mm Mini Round Badge",
+            "小巧马口铁圆章，含 5.5mm 卷边出血与 4mm 安全区",
+            "Compact round badge, 5.5mm wrap bleed + 4mm safe zone",
+            Badge,
+            Circle,
+            44.0,
+            44.0,
+            5.5,
+            4.0,
             None,
             0.0,
             None,
@@ -436,6 +571,28 @@ pub fn builtin_print_templates() -> Vec<PrintTemplatePreset> {
             4.0,
             None,
             4.0,
+            None,
+            None,
+            None,
+            350.0,
+            false,
+            JpCoated,
+            true,
+        ),
+        make_preset(
+            "badge_58_square",
+            "58×58mm 方形吧唧",
+            "58×58mm Square Badge",
+            "圆角方形徽章，含 6mm 包边出血与 5mm 安全区",
+            "Rounded square badge, 6mm wrap + 5mm safe",
+            Badge,
+            RoundedRect,
+            58.0,
+            58.0,
+            6.0,
+            5.0,
+            None,
+            5.0,
             None,
             None,
             None,
@@ -698,6 +855,31 @@ pub fn builtin_print_templates() -> Vec<PrintTemplatePreset> {
             false,
         ),
         make_preset(
+            "acrylic_keychain_5cm",
+            "5cm 亚克力挂件",
+            "5cm Acrylic Keychain",
+            "默认透明底，45×50mm + 顶部 Ø3mm 挂孔参考（适配自动刀模）",
+            "Transparent BG, 45×50mm + top Ø3mm punch hole",
+            Acrylic,
+            RoundedRect,
+            45.0,
+            50.0,
+            3.0,
+            3.0,
+            None,
+            4.0,
+            None,
+            Some(PunchHoleSpec {
+                offset_top_mm: 6.5,
+                diameter_mm: 3.0,
+            }),
+            None,
+            350.0,
+            true,
+            JpCoated,
+            false,
+        ),
+        make_preset(
             "acrylic_keychain_6cm",
             "6cm 亚克力挂件",
             "6cm Acrylic Keychain",
@@ -722,7 +904,32 @@ pub fn builtin_print_templates() -> Vec<PrintTemplatePreset> {
             JpCoated,
             false,
         ),
-        // === 4. Paper Goods / Cards / Tickets (6) ===
+        make_preset(
+            "acrylic_keychain_8cm",
+            "8cm 大亚克力挂件",
+            "8cm Large Acrylic Keychain",
+            "默认透明底，65×80mm + 顶部 Ø3mm 挂孔参考（适配自动刀模）",
+            "Transparent BG, 65×80mm + top Ø3mm punch hole",
+            Acrylic,
+            RoundedRect,
+            65.0,
+            80.0,
+            4.0,
+            4.0,
+            None,
+            5.0,
+            None,
+            Some(PunchHoleSpec {
+                offset_top_mm: 8.0,
+                diameter_mm: 3.0,
+            }),
+            None,
+            350.0,
+            true,
+            JpCoated,
+            false,
+        ),
+        // === 4. Paper Goods / Cards / Tickets / Stickers (9) ===
         make_preset(
             "paper_postcard",
             "明信片 (100×148mm)",
@@ -812,6 +1019,28 @@ pub fn builtin_print_templates() -> Vec<PrintTemplatePreset> {
             false,
         ),
         make_preset(
+            "paper_photocard_55x85",
+            "饭制小卡 (55×85mm)",
+            "Photocard (55×85mm)",
+            "标准圆角饭制小卡，含 2mm 出血与 4mm 安全区",
+            "55×85mm rounded photocard, 2mm bleed + 4mm safe",
+            Paper,
+            RoundedRect,
+            55.0,
+            85.0,
+            2.0,
+            4.0,
+            None,
+            3.0,
+            None,
+            None,
+            None,
+            350.0,
+            false,
+            JpCoated,
+            false,
+        ),
+        make_preset(
             "paper_clear_card",
             "圆角透卡 (63×88mm)",
             "Clear Card (63×88mm)",
@@ -855,6 +1084,66 @@ pub fn builtin_print_templates() -> Vec<PrintTemplatePreset> {
             JpCoated,
             false,
         ),
+        {
+            let mut p = make_preset(
+                "paper_sticker_5cm",
+                "5cm 模切贴纸",
+                "5cm Die-Cut Sticker",
+                "白底随形模切贴纸，50×50mm，默认 2mm 等宽白边（支持 1/2/3mm）",
+                "White vinyl die-cut sticker, 50×50mm, uniform 2mm border",
+                Paper,
+                RoundedRect,
+                50.0,
+                50.0,
+                2.0,
+                3.0,
+                None,
+                4.0,
+                None,
+                None,
+                None,
+                350.0,
+                false,
+                JpCoated,
+                false,
+            );
+            p.spec.cut_policy = Some(PrintCutPolicy {
+                default_mode: PrintCutMode::Alpha,
+                allow_alpha: true,
+                margin_mm: Some(2.0),
+            });
+            p
+        },
+        {
+            let mut p = make_preset(
+                "paper_sticker_7cm",
+                "7cm 模切贴纸",
+                "7cm Die-Cut Sticker",
+                "白底随形模切贴纸，70×70mm，默认 2mm 等宽白边（支持 1/2/3mm）",
+                "White vinyl die-cut sticker, 70×70mm, uniform 2mm border",
+                Paper,
+                RoundedRect,
+                70.0,
+                70.0,
+                2.0,
+                4.0,
+                None,
+                5.0,
+                None,
+                None,
+                None,
+                350.0,
+                false,
+                JpCoated,
+                false,
+            );
+            p.spec.cut_policy = Some(PrintCutPolicy {
+                default_mode: PrintCutMode::Alpha,
+                allow_alpha: true,
+                margin_mm: Some(2.0),
+            });
+            p
+        },
     ]
 }
 
@@ -865,6 +1154,12 @@ pub fn find_builtin_template(id: &str) -> Option<PrintTemplateSpec> {
         .into_iter()
         .find(|p| p.spec.id == id)
         .map(|p| p.spec)
+}
+
+/// Find catalog metadata for a built-in template ID.
+#[must_use]
+pub fn find_builtin_template_catalog(id: &str) -> Option<PrintTemplateCatalogMeta> {
+    builtin_catalog_map().get(id).cloned()
 }
 
 /// Build non-destructive bleed/trim/safe/fold/punch/slot geometry at the target canvas size.

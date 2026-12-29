@@ -345,6 +345,12 @@ public struct MerchStandeeSlot: Codable, Equatable, Sendable {
     public var height_mm: Double
 }
 
+public struct MerchCutPolicy: Codable, Equatable, Sendable {
+    public var default_mode: String
+    public var allow_alpha: Bool
+    public var margin_mm: Double?
+}
+
 public struct MerchTemplateSpec: Codable, Equatable, Identifiable, Sendable {
     public var schema: String
     public var id: String
@@ -363,18 +369,40 @@ public struct MerchTemplateSpec: Codable, Equatable, Identifiable, Sendable {
     public var spine_width_mm: Double?
     public var punch_hole_mm: MerchPunchHole?
     public var standee_slot_mm: MerchStandeeSlot?
+    public var cut_policy: MerchCutPolicy?
     public var dpi: Double
     public var transparent_background: Bool
     public var recommended_soft_proof: String
     public var visible: Bool
     public var show_trim_mask: Bool
     public var mask_opacity: Double
+
+    public var allowsAlphaDieCut: Bool {
+        cut_policy?.allow_alpha ?? (category == .acrylic)
+    }
+
+    public var isDieCutSticker: Bool {
+        category == .paper && allowsAlphaDieCut
+    }
+}
+
+public struct MerchTemplateCatalogMeta: Codable, Equatable, Sendable {
+    public var family_id: String
+    public var family_name_zh: String
+    public var family_name_en: String
+    public var variant_label_zh: String
+    public var variant_label_en: String
+    public var tags: [String]
+    public var sort_order: Int
+    public var is_family_default: Bool?
+    public var recommended_motion: String?
 }
 
 public struct MerchTemplatePreset: Codable, Equatable, Identifiable, Sendable {
     public var spec: MerchTemplateSpec
     public var recommended_width_px: Int
     public var recommended_height_px: Int
+    public var catalog: MerchTemplateCatalogMeta?
 
     public var id: String { spec.id }
 }

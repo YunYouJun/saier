@@ -1,6 +1,6 @@
 import type { PrintTemplateSpec } from './printTemplate'
 import { rgbaToCmykBytes } from './cmyk'
-import { buildPrintTemplateGeometry, printTemplateTotalHeightMm, printTemplateTotalWidthMm } from './printTemplate'
+import { buildPrintTemplateGeometry, printTemplateTotalHeightMm, printTemplateTotalWidthMm, specAllowsAlphaDieCut } from './printTemplate'
 
 const PT_PER_MM = 72 / 25.4
 
@@ -186,7 +186,7 @@ export async function encodePrintPdf(options: PrintPdfOptions): Promise<Uint8Arr
   const totalWpt = printTemplateTotalWidthMm(spec) * PT_PER_MM
   const totalHpt = printTemplateTotalHeightMm(spec) * PT_PER_MM
   const bleedPt = Math.max(0, spec.bleed_mm) * PT_PER_MM
-  const includeCutPage = options.includeCutPage ?? (spec.category === 'acrylic' || Boolean(contourPointsNorm?.length))
+  const includeCutPage = options.includeCutPage ?? (specAllowsAlphaDieCut(spec) || Boolean(contourPointsNorm?.length))
 
   const rawPixels = colorMode === 'cmyk'
     ? rgbaToCmykBytes(rgba, width, height, true)

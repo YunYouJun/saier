@@ -137,17 +137,8 @@ fn rainbow(t: f32) -> vec3<f32> {
 }
 
 fn studio_backdrop(uv: vec2<f32>, is_dark: bool) -> vec3<f32> {
-    let d = length((uv - vec2<f32>(0.5, 0.42)) * vec2<f32>(1.2, 1.0));
-    let border = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-    let edge_fade = smoothstep(0.0, 0.20, border);
-    if (is_dark) {
-        let edge = vec3<f32>(16.0, 21.0, 32.0) / 255.0;
-        let center = vec3<f32>(28.0, 36.0, 52.0) / 255.0;
-        return mix(edge, center, exp(-d * d * 2.8) * edge_fade);
-    }
-    let edge = vec3<f32>(220.0, 223.0, 230.0) / 255.0;
-    let center = vec3<f32>(238.0, 241.0, 246.0) / 255.0;
-    return mix(edge, center, exp(-d * d * 2.6) * edge_fade);
+    let aspect = u.viewport_sheet.x / max(1.0, u.viewport_sheet.y);
+    return studio_wall((uv - 0.5) * vec2<f32>(aspect, 1.0), is_dark);
 }
 
 fn checker_color(frag_xy: vec2<f32>) -> vec3<f32> {
@@ -308,6 +299,11 @@ fn badge_edge_gradient(t: f32) -> vec3<f32> {
     return mix(stops[i], stops[i + 1], x - f32(i));
 }
 
+// style_extra.w retains the die-cut guide threshold (> 0.5) for both kinds of cut.
+fn production_sticker() -> bool {
+    return u.style_extra.w > 1.5;
+}
+
 fn product_edge_color(u_x: f32, v_y: f32, is_nickel: bool, is_badge: bool, is_acrylic: bool, is_clear_card: bool, is_card: bool) -> vec3<f32> {
     var col: vec3<f32>;
     if (is_nickel) {
@@ -325,6 +321,9 @@ fn product_edge_color(u_x: f32, v_y: f32, is_nickel: bool, is_badge: bool, is_ac
         col = acrylic_edge_gradient(u_x);
         col = mix(col, vec3<f32>(1.0), exp(-pow((v_y - 0.25) / 0.11, 2.0)) * 0.58);
         col = mix(col, vec3<f32>(0.145, 0.337, 0.518), exp(-pow((v_y - 0.70) / 0.09, 2.0)) * 0.34);
+    } else if (is_card && production_sticker()) {
+        let lip = 1.0 - smoothstep(0.0, 0.36, v_y);
+        return mix(vec3<f32>(0.84, 0.817, 0.78), vec3<f32>(1.0, 0.994, 0.98), lip + 0.1 * u_x);
     } else if (is_clear_card || is_card) {
         let a = vec3<f32>(0.569, 0.651, 0.737);
         let b = vec3<f32>(0.933, 0.957, 0.988);
@@ -381,9 +380,11 @@ fn apply_craft(base_col: vec3<f32>, sheet_uv: vec2<f32>, outer_sdf: f32, yaw_rad
     let tilt = yaw_rad * 0.85;
     let sheen_pos = (sheet_uv.x - 0.5) * cos(tilt) + (sheet_uv.y - 0.5) * sin(tilt);
     let shift = sin(yaw_rad) * 0.34;
-    let band_soft = exp(-pow((sheen_pos - shift) * 4.2, 2.0));
-    let band_sharp1 = exp(-pow((sheen_pos - shift + 0.09) * 14.0, 2.0));
-    let band_sharp2 = exp(-pow((sheen_pos - shift - 0.07) * 9.0, 2.0));
+    let bands = (vec3<f32>(sheen_pos - shift) + vec3<f32>(0.0, 0.09, -0.07)) * vec3<f32>(4.2, 14.0, 9.0);
+    let response = exp(-bands * bands);
+    let band_soft = response.x;
+    let band_sharp1 = response.y;
+    let band_sharp2 = response.z;
 
     if (finish_id < 0.5) {
         // Gloss studio softbox window reflection streak
@@ -401,6 +402,11 @@ fn apply_craft(base_col: vec3<f32>, sheet_uv: vec2<f32>, outer_sdf: f32, yaw_rad
         col = mix(col, col * 0.88 + holo * 0.58, (0.14 + 0.28 * band_soft) * (0.4 + 0.6 * gloss));
         let sp = holo_sparkles(sheet_uv, sheet_step, yaw_rad);
         col = col + vec3<f32>(1.0, 0.99, 0.96) * sp * (0.42 + 0.58 * gloss);
+    }
+
+    if (production_sticker()) {
+        // Keep the laminate translucent over ink and avoid clipping the white border.
+        col = mix(base_col, min(col, vec3<f32>(1.0)), 0.68);
     }
 
     // Independent metallic foil stamping (Gold / Silver / Rose Gold)
@@ -480,11 +486,16 @@ fn render_product_layer_with_cutout(s_uv: vec2<f32>, yaw_rad: f32, use_cutout: b
     );
     let plate_alpha = select(1.0, select(0.38, 0.88, u.mode_flags.z > 0.5 && u.mode_flags.z < 1.5), is_acrylic);
     let art = sample_artwork(s_uv, sheet_step);
-    var col = over_rgba(art, vec4<f32>(base_plate, plate_alpha)).rgb;
+    let stock = select(base_plate, vec3<f32>(1.0, 0.997, 0.989), production_sticker());
+    let printed = over_rgba(art, vec4<f32>(stock, plate_alpha));
+    var col = printed.rgb;
     col = apply_craft(col, s_uv, sdf, yaw_rad, sheet_step);
 
     // Subtle multi-layer refractive acrylic rim highlight
-    if (is_acrylic) {
+    if (production_sticker()) {
+        let lip = 1.0 - smoothstep(0.0, 0.003, sdf);
+        col = mix(col, vec3<f32>(0.96, 0.948, 0.924), lip * 0.65);
+    } else if (is_acrylic) {
         let rim_outer = 1.0 - smoothstep(0.003, 0.011, sdf);
         let rim_inner = 1.0 - smoothstep(0.004, 0.009, abs(sdf - 0.016));
         col = mix(col, vec3<f32>(0.92, 0.98, 1.0), rim_outer * 0.62);
@@ -493,7 +504,8 @@ fn render_product_layer_with_cutout(s_uv: vec2<f32>, yaw_rad: f32, use_cutout: b
         let crisp = 1.0 - smoothstep(0.001, 0.006, sdf);
         col = mix(col, vec3<f32>(0.92, 0.95, 0.99), crisp * 0.28);
     }
-    return vec4<f32>(col, cov);
+    // Keep the studio visible through the unprinted stock of a clear card.
+    return vec4<f32>(col, cov * select(1.0, printed.a, u.style_extra.z > 0.5));
 }
 
 fn render_flat(uv: vec2<f32>, frag_xy: vec2<f32>, is_dark: bool) -> vec3<f32> {
@@ -501,7 +513,7 @@ fn render_flat(uv: vec2<f32>, frag_xy: vec2<f32>, is_dark: bool) -> vec3<f32> {
     let s_uv = viewport_to_sheet(uv, 0.16);
     let step = sheet_pixel_step(0.16);
     if (s_uv.x < 0.0 || s_uv.x > 1.0 || s_uv.y < 0.0 || s_uv.y > 1.0) {
-        let sd = sd_rounded_box(s_uv - vec2<f32>(0.5), vec2<f32>(0.5), 0.0);
+        let sd = sd_rounded_box(s_uv - vec2<f32>(0.510, 0.514), vec2<f32>(0.5), 0.0);
         let sh_a = exp(-max(sd, 0.0) * 18.0) * select(0.11, 0.28, is_dark);
         let sh_c = exp(-max(sd, 0.0) * 58.0) * select(0.10, 0.24, is_dark);
         return bg * (1.0 - clamp(sh_a + sh_c, 0.0, 0.55));
@@ -620,14 +632,16 @@ fn render_showcase(uv: vec2<f32>, is_dark: bool) -> vec3<f32> {
     let cur_sdf = contour_combined_sdf(sample_contour_raw(s_uv, step));
     let aa = max(step * 0.9, 0.0012);
 
+    let vinyl = production_sticker();
     // Dual-layer studio ambient + contact shadow (kept outside acrylic silhouette!)
     if (u.toggles.x > 0.5) {
-        let off_c = vec2<f32>(0.020 - sin(yaw) * 0.02, 0.032 + u.slot_params.w * 0.45);
-        let off_a = vec2<f32>(0.032 - sin(yaw) * 0.03, 0.068 + u.slot_params.w * 0.55);
+        let spread = select(1.0, 0.23, vinyl);
+        let off_c = spread * vec2<f32>(0.020 - sin(yaw) * 0.02, 0.032 + u.slot_params.w * 0.45);
+        let off_a = spread * vec2<f32>(0.032 - sin(yaw) * 0.03, 0.068 + u.slot_params.w * 0.55);
         let sdf_c = contour_combined_sdf(sample_contour_raw(s_uv - off_c, step));
         let sdf_a = contour_combined_sdf(sample_contour_raw(s_uv - off_a, step));
-        let sh_c = smoothstep(-0.028, 0.006, sdf_c) * select(0.22, 0.46, is_dark);
-        let sh_a = smoothstep(-0.055, 0.015, sdf_a) * select(0.14, 0.34, is_dark);
+        let sh_c = smoothstep(-0.028 * spread, 0.006, sdf_c) * select(0.22, 0.46, is_dark);
+        let sh_a = smoothstep(select(-0.055, -0.026, vinyl), 0.015, sdf_a) * select(0.14, 0.34, is_dark);
         let outside_acrylic = select(1.0, 1.0 - smoothstep(-aa, aa, cur_sdf), is_acrylic);
         out_col = out_col * (1.0 - clamp(sh_c + sh_a, 0.0, 0.60) * outside_acrylic);
     }
@@ -653,11 +667,13 @@ fn render_showcase(uv: vec2<f32>, is_dark: bool) -> vec3<f32> {
         out_col = over_rgba(render_split_ring(s_uv, ring_center, 0.056, aspect, aa, false), vec4<f32>(out_col, 1.0)).rgb;
     }
 
-    // 10-step extruded material-accurate sidewall (skipped outside bbox & opaque interior)
-    let thick_vec = vec2<f32>(sin(yaw) * u.slot_params.w * 1.15, max(0.012, u.slot_params.w * 0.78));
-    if ((is_acrylic || cur_sdf <= 0.004) && s_uv.x > -0.15 && s_uv.x < 1.15 && s_uv.y > -0.15 && s_uv.y < 1.15) {
-        for (var i = 10; i >= 1; i = i - 1) {
-            let t = f32(i) / 10.0;
+    // A thin vinyl edge needs fewer samples to avoid stacking coverage at the AA fringe.
+    let depth = select(u.slot_params.w, clamp(u.slot_params.w, 0.003, 0.008), vinyl);
+    let thick_vec = vec2<f32>(sin(yaw) * depth * 1.15, max(select(0.012, step, vinyl), depth * 0.78));
+    if (((is_acrylic && !is_clear_card) || cur_sdf <= 0.004) && s_uv.x > -0.15 && s_uv.x < 1.15 && s_uv.y > -0.15 && s_uv.y < 1.15) {
+        let taps = select(10, 3, vinyl);
+        for (var i = taps; i >= 1; i = i - 1) {
+            let t = f32(i) / f32(taps);
             let sm = sample_contour_raw(s_uv - thick_vec * t, step);
             let cov = smoothstep(-aa, aa, contour_combined_sdf(sm));
             if (cov > 0.02) {
@@ -678,28 +694,6 @@ fn render_showcase(uv: vec2<f32>, is_dark: bool) -> vec3<f32> {
     }
 
     return out_col;
-}
-
-fn booth_palette_desk(p_id: f32, t: f32) -> vec3<f32> {
-    let k = clamp(t, 0.0, 1.0);
-    if (p_id < 0.5) {
-        // sakura
-        let a = vec3<f32>(1.000, 0.961, 0.910);
-        let b = vec3<f32>(1.000, 0.937, 0.969);
-        let c = vec3<f32>(0.851, 0.812, 0.933);
-        return select(mix(b, c, (k - 0.5) * 2.0), mix(a, b, k * 2.0), k < 0.5);
-    } else if (p_id < 1.5) {
-        // sky
-        let a = vec3<f32>(0.965, 0.996, 1.000);
-        let b = vec3<f32>(0.882, 0.957, 1.000);
-        let c = vec3<f32>(0.675, 0.737, 0.906);
-        return select(mix(b, c, (k - 0.5) * 2.0), mix(a, b, k * 2.0), k < 0.5);
-    }
-    // oat
-    let a = vec3<f32>(1.000, 0.988, 0.898);
-    let b = vec3<f32>(0.992, 0.914, 0.835);
-    let c = vec3<f32>(0.957, 0.804, 0.663);
-    return select(mix(b, c, (k - 0.5) * 2.0), mix(a, b, k * 2.0), k < 0.5);
 }
 
 fn candy_stripe(idx: i32) -> vec3<f32> {
@@ -740,10 +734,7 @@ fn render_booth(uv: vec2<f32>, is_dark: bool) -> vec3<f32> {
         cloth_dark = vec3<f32>(0.412, 0.294, 0.188);
     }
 
-    var col = booth_palette_desk(p_id, uv.y * 0.75 + (1.0 - uv.x) * 0.25);
-    if (is_dark) {
-        col = col * 0.28 + vec3<f32>(0.04, 0.05, 0.08);
-    }
+    var col = studio_wall(p, is_dark);
 
     if (is_bag) {
         // Subtle woven canvas tote bag tilted slightly
@@ -914,7 +905,7 @@ fn render_compare(uv: vec2<f32>, is_dark: bool) -> vec3<f32> {
     let item_front_top = -item_proj_h * 0.5;
 
     // Contact shadow beneath product
-    let ish_d = length(vec2<f32>(ip.x / max(item_w * 0.56, 1.0), (ip.y - (base_y - item_cy + 0.6)) / max(2.2, item_d * 0.7)));
+    let ish_d = length(vec2<f32>((ip.x - 0.022 * item_w) / max(item_w * 0.56, 1.0), (ip.y - (base_y - item_cy + 0.6)) / max(2.2, item_d * 0.7)));
     col *= 1.0 - exp(-ish_d * ish_d * 2.2) * select(0.14, 0.36, is_dark);
 
     if (is_side) {
@@ -976,7 +967,7 @@ fn render_compare(uv: vec2<f32>, is_dark: bool) -> vec3<f32> {
     let ref_front_top = -ref_proj_h * 0.5;
 
     // Contact shadow beneath reference object
-    let rsh_d = length(vec2<f32>(rp.x / max(ref_w * 0.56, 1.0), (rp.y - (base_y - ref_cy + 0.6)) / max(2.2, ref_d * 0.7)));
+    let rsh_d = length(vec2<f32>((rp.x - 0.022 * ref_w) / max(ref_w * 0.56, 1.0), (rp.y - (base_y - ref_cy + 0.6)) / max(2.2, ref_d * 0.7)));
     col *= 1.0 - exp(-rsh_d * rsh_d * 2.2) * select(0.14, 0.36, is_dark);
 
     if (is_side) {
@@ -1066,6 +1057,13 @@ fn render_compare(uv: vec2<f32>, is_dark: bool) -> vec3<f32> {
 
 // Kiss-cut white vinyl border width beyond the artwork contour (sheet uv units).
 const PEEL_KISS: f32 = 0.024;
+
+// The production contour already includes the physical margin. Use the same
+// boundary for the face, adhesive, liner score, fold travel and both shadows.
+fn kiss_extra() -> f32 {
+    return select(PEEL_KISS, 0.0, production_sticker() && u.toggles.z > 0.5);
+}
+
 // Lift angle of the tangent tail once the sheet leaves the curl cylinder (0.68 * PI).
 const PEEL_PHI: f32 = 2.136283;
 
@@ -1124,10 +1122,16 @@ fn su_to_uv(su: vec2<f32>, aspect: f32) -> vec2<f32> {
     return vec2<f32>(su.x / aspect, su.y) + vec2<f32>(0.5);
 }
 
+fn curl_radius(base: f32, axial: f32) -> f32 {
+    return base * clamp(1.0 + 0.65 * axial, 0.64, 1.36);
+}
+
 // Elevation-aware cast shadow: intersect the key-light ray from the ground point with the planar
 // lifted tail (z rises linearly with distance behind the fold), then test the sticker material at
 // the hit point. A 9-tap penumbra widens with the hit distance (= occluder height).
-fn curl_cast_shadow(g: vec2<f32>, dir: vec2<f32>, fold: f32, rad: f32, sa: f32, step: f32, use_cutout: bool) -> f32 {
+fn curl_cast_shadow(g: vec2<f32>, dir: vec2<f32>, fold: f32, base_rad: f32, sa: f32, step: f32, use_cutout: bool) -> f32 {
+    let axis = vec2<f32>(-dir.y, dir.x);
+    let rad = curl_radius(base_rad, dot(g, axis));
     let ldir = normalize(vec2<f32>(-0.42, -0.62));
     let rise = 1.02;
     let tphi = abs(tan(PEEL_PHI));
@@ -1145,15 +1149,16 @@ fn curl_cast_shadow(g: vec2<f32>, dir: vec2<f32>, fold: f32, rad: f32, sa: f32, 
     if (d0 < 0.0 && tc <= 0.0) {
         return 0.0;
     }
-    let soft = 0.008 + tc * 0.16;
+    let soft = 0.014 + tc * 0.16;
     let hit = g + ldir * tc;
     var acc = 0.0;
     for (var k = 0; k < 9; k = k + 1) {
         let pos = hit + PEEL_SHADOW_TAPS[k] * soft;
         let dpos = dot(pos, dir) - fold;
-        let tq = curl_top_param(min(dpos, rad), rad);
+        let hit_rad = curl_radius(base_rad, dot(pos, axis));
+        let tq = curl_top_param(min(dpos, hit_rad), hit_rad);
         let src = pos + dir * (tq.x - dpos);
-        let m = smoothstep(-0.005, 0.022, sticker_sdf(su_to_uv(src, sa), step, use_cutout) + PEEL_KISS);
+        let m = smoothstep(-0.005, 0.022, sticker_sdf(su_to_uv(src, sa), step, use_cutout) + kiss_extra());
         acc = acc + m * select(0.1, 0.2, k == 8);
     }
     return acc * (1.0 - smoothstep(0.0, 0.45, tc) * 0.72);
@@ -1164,7 +1169,7 @@ fn flat_shadow_cov(ssu: vec2<f32>, soft: f32, sa: f32, step: f32, use_cutout: bo
     var acc = 0.0;
     for (var k = 0; k < 9; k = k + 1) {
         let pos = ssu + PEEL_SHADOW_TAPS[k] * soft;
-        let m = smoothstep(-0.005, 0.022, sticker_sdf(su_to_uv(pos, sa), step, use_cutout) + PEEL_KISS);
+        let m = smoothstep(-0.005, 0.022, sticker_sdf(su_to_uv(pos, sa), step, use_cutout) + kiss_extra());
         acc = acc + m * select(0.1, 0.2, k == 8);
     }
     return acc;
@@ -1172,33 +1177,36 @@ fn flat_shadow_cov(ssu: vec2<f32>, soft: f32, sa: f32, step: f32, use_cutout: bo
 
 // Printed face of the kiss-cut sticker: white vinyl border + artwork product layer.
 fn sticker_front(s_uv: vec2<f32>, step: f32, yaw: f32, use_cutout: bool) -> vec4<f32> {
+    if (production_sticker() && use_cutout) {
+        return render_product_layer_with_cutout(s_uv, yaw, true, step);
+    }
     let sdf = sticker_sdf(s_uv, step, use_cutout);
     let aa_s = clamp(step * 1.1, 0.0008, 0.03);
-    let cov = smoothstep(-min(aa_s, 0.004), aa_s, sdf + PEEL_KISS);
+    let cov = smoothstep(-min(aa_s, 0.004), aa_s, sdf + kiss_extra());
     if (cov <= 0.002) {
         return vec4<f32>(0.0);
     }
-    let lip = 1.0 - smoothstep(0.0, 0.008, sdf + PEEL_KISS);
+    let lip = 1.0 - smoothstep(0.0, 0.008, sdf + kiss_extra());
     var c = vec3<f32>(0.997, 0.995, 0.99) * (1.0 - lip * 0.06);
     let prod = render_product_layer_with_cutout(s_uv, yaw, use_cutout, step);
     c = over_rgba(prod, vec4<f32>(c, 1.0)).rgb;
     return vec4<f32>(c, cov);
 }
 
-// Matte warm-white vinyl backing (~75% white adhesive + ~25% mirrored artwork bleed-through).
+// Matte warm-white vinyl backing with diffused, mirrored artwork showing through the adhesive.
 fn sticker_back(s_uv: vec2<f32>, step: f32, use_cutout: bool) -> vec4<f32> {
     let sdf = sticker_sdf(s_uv, step, use_cutout);
     let aa_s = clamp(step * 1.1, 0.0008, 0.03);
-    let cov = smoothstep(-min(aa_s, 0.004), aa_s, sdf + PEEL_KISS);
+    let cov = smoothstep(-min(aa_s, 0.004), aa_s, sdf + kiss_extra());
     if (cov <= 0.002) {
         return vec4<f32>(0.0);
     }
-    let art = sample_artwork(s_uv, step);
+    let art = sample_artwork(s_uv, step * 6.0);
     let inside = smoothstep(-aa_s, aa_s, sdf);
     let cream = vec3<f32>(0.974, 0.971, 0.956);
     let grain = (hash21(floor(s_uv * 380.0)) - 0.5) * 0.018;
-    var c = mix(cream, art.rgb, 0.25 * art.a * inside) + vec3<f32>(grain);
-    let lip = 1.0 - smoothstep(0.0, 0.009, sdf + PEEL_KISS);
+    var c = mix(cream, art.rgb, select(0.45, 0.085, production_sticker()) * art.a * inside) + vec3<f32>(grain);
+    let lip = 1.0 - smoothstep(0.0, select(0.009, 0.003, production_sticker()), sdf + kiss_extra());
     c = c * (1.0 - lip * 0.10);
     return vec4<f32>(c, cov);
 }
@@ -1219,24 +1227,19 @@ fn curl_top_param(d: f32, rad: f32) -> vec2<f32> {
 fn studio_wall(p: vec2<f32>, dark: bool) -> vec3<f32> {
     let d = p + vec2<f32>(0.13, 0.15);
     let spot = exp(-2.2 * dot(d, d));
-    let palette = u.poster_params.y;
-    var tint = vec3<f32>(3.0, -0.5, 0.6);
-    if (palette > 1.5) {
-        tint = vec3<f32>(4.0, 1.5, -4.0);
-    } else if (palette > 0.5) {
-        tint = vec3<f32>(-4.0, 1.0, 6.0);
-    }
     let edge = select(vec3<f32>(216, 216, 210), vec3<f32>(16, 18, 22), dark);
     let center = select(vec3<f32>(230, 230, 225), vec3<f32>(46, 49, 56), dark);
-    return (mix(edge, center, spot) + tint * (0.55 + 0.45 * spot)) / 255.0;
+    return mix(edge, center, spot) / 255.0;
 }
 
 fn coverage(d: f32, aa: f32) -> f32 {
     return 1.0 - smoothstep(-aa, aa, d);
 }
 
-fn wall_shadow(d: f32, blur: f32) -> f32 {
-    return u.toggles.x * (0.18 * coverage(d, blur) + 0.075 * coverage(d, blur * 2.8));
+fn wall_shadow(d: f32, blur: f32, dark: bool) -> f32 {
+    let penumbra = 0.60 * coverage(d, blur) + 0.25 * coverage(d, blur * 2.8);
+    let core = 0.15 * coverage(d + blur * 0.32, blur * 0.42);
+    return u.toggles.x * select(0.27, 0.60, dark) * (penumbra + core);
 }
 
 fn paper_grain(p: vec2<f32>) -> f32 {
@@ -1281,13 +1284,19 @@ fn collector_marks(p: vec2<f32>, aa: f32, paper: vec3<f32>) -> vec3<f32> {
 // Same matte card, die impression, and attached vinyl for both Open and Peel.
 fn collector_card(cp: vec2<f32>, px: f32, dark: bool, wall: vec3<f32>, attached: bool) -> vec3<f32> {
     let shadow = sd_rounded_box(cp - vec2<f32>(0.057, 0.045), CARD_HALF, 0.005);
-    var col = wall * (1.0 - wall_shadow(shadow, 0.017));
+    var col = wall * (1.0 - wall_shadow(shadow, 0.017, dark));
     let d = sd_rounded_box(cp, CARD_HALF, 0.003);
-    if (d > px) {
-        return col;
+    // Expose the cut stock only along the two edges facing away from the key.
+    if (d > -px) {
+        let back = sd_rounded_box(cp - vec2<f32>(0.0038, 0.0048), CARD_HALF, 0.003);
+        let stock = vec3<f32>(0.77, 0.76, 0.74) * select(1.0, 0.63, dark);
+        col = mix(col, stock, coverage(back, px));
+        if (d > px) {
+            return col;
+        }
     }
     let bevel = coverage(-d - 0.0013, px);
-    let lit = dot(cp, vec2<f32>(-0.09, -0.16));
+    let lit = dot(cp, vec2<f32>(-0.09, -0.16)) * select(1.0, 1.6, dark);
     let fiber = paper_grain(cp) + 0.37 * lit + bevel * (lit - 0.032);
     var paper = collector_marks(cp, px, vec3<f32>(0.969, 0.969, 0.961) + fiber);
     let sa = max(u.viewport_sheet.z, 0.05);
@@ -1295,13 +1304,16 @@ fn collector_card(cp: vec2<f32>, px: f32, dark: bool, wall: vec3<f32>, attached:
     let st = px / hs;
     let uv = su_to_uv(cp / hs, sa);
     let die = u.toggles.z > 0.5;
-    let cut = sticker_sdf(uv, st, die) + PEEL_KISS;
+    let cut = sticker_sdf(uv, st, die) + kiss_extra();
     // The mask saturates at -0.03, leaving only 0.006 outside the kiss edge.
     let w = min(0.004, st);
     paper += 0.027 * coverage(abs(cut - 0.004) - 0.002, w);
     paper -= 0.125 * coverage(abs(cut) - 0.0016, w);
     paper -= 0.012 * smoothstep(0.0, 0.01, cut);
-    paper *= select(1.0, 0.88, dark);
+    if (dark) {
+        let rim = coverage(min(cp.x + CARD_HALF.x, cp.y + CARD_HALF.y) - px, px * 0.65);
+        paper = paper * 0.72 + vec3<f32>(0.10, 0.14, 0.18) * rim;
+    }
     if (attached && cut > -0.006) {
         let f = sticker_front(uv, st, -0.2, die);
         paper = mix(paper, f.rgb, f.a);
@@ -1352,28 +1364,34 @@ fn render_peel_stage(uv: vec2<f32>, is_dark: bool) -> vec3<f32> {
     }
     let s_uv = su_to_uv(sheet, sa);
     let dir = normalize(vec2<f32>(cos(angle) * side, sin(angle)));
-    let ext = abs(dir.x) * sa * 0.5 + abs(dir.y) * 0.5 + PEEL_KISS + 0.01;
+    let ext = abs(dir.x) * sa * 0.5 + abs(dir.y) * 0.5 + kiss_extra() + 0.01;
     // Roll the tangent flap flat while the whole sheet lifts. No crossfade / double image.
     let pe = min(amount / 0.63, 1.0) * (1.0 - smoothstep(0.63, 0.81, amount));
-    let rad = mix(0.032, 0.054, pe);
+    // A tapered roll shares its local radius with both surfaces and the projected shadow.
+    let axial = dot(sheet, vec2<f32>(-dir.y, dir.x));
+    let base_rad = mix(0.032, 0.054, pe);
+    let rad = curl_radius(base_rad, axial);
     let fold = mix(ext + 0.004, -0.15 * ext, pe);
     let d = dot(sheet, dir) - fold;
     if (d < 0.0) {
         let f = sticker_front(s_uv, s_step / sc, (amount - 0.5) * 0.4, use_cutout);
         let stripe = dot(sheet, vec2<f32>(0.81, 0.59)) - mix(-0.75, 0.70, lift);
-        let sheen = exp(-stripe * stripe * 96.0) * 0.11 + 0.073 * coverage(abs(stripe + 0.11) - 0.009, 0.006);
-        cc = mix(cc, f.rgb + sheen * lift, f.a);
+        let sheen = exp(-stripe * stripe * 96.0) * 0.085;
+        // The free corner relaxes more slowly than the centre of the vinyl.
+        let flex = smoothstep(0.08, 0.51, abs(dot(sheet, dir) + 0.18 * axial * axial));
+        let warp = flex * (0.024 - 0.061 * flex + 0.045 * axial);
+        cc = mix(cc, f.rgb * (1.0 + warp * lift) + sheen * lift, f.a);
     }
     if (pe == 0.0) {
         return cc;
     }
     if (d > -1.2 && d < rad + 0.45) {
-        let occ = curl_cast_shadow(sheet, dir, fold, rad, sa, s_step, use_cutout);
+        let occ = curl_cast_shadow(sheet, dir, fold, base_rad, sa, s_step, use_cutout);
         cc *= 1.0 - occ * select(0.24, 0.31, is_dark);
     }
 
     // Anti-aliased cylinder silhouette at the crest (d == rad)
-    let sil = 1.0 - smoothstep(rad - 0.85 * s_step, rad, d);
+    let sil = 1.0 - smoothstep(rad - 1.4 * s_step, rad, d);
     // Front-facing lower half of the curl cylinder (printed side still visible)
     if (d >= 0.0 && d <= rad) {
         let ang = asin(clamp(d / rad, 0.0, 1.0));
@@ -1384,7 +1402,6 @@ fn render_peel_stage(uv: vec2<f32>, is_dark: bool) -> vec3<f32> {
             let n3 = vec3<f32>(-sin(ang) * dir, cos(ang));
             let wrap = dot(n3, key) * 0.5 + 0.5;
             var c = f.rgb * (0.66 + 0.40 * wrap);
-            c = c * (1.0 - exp(-ang / 0.16) * 0.16);
             c = c * (1.0 - smoothstep(0.85, 1.55, ang) * 0.30);
             c = c + vec3<f32>(pow(max(dot(n3, normalize(key + vec3<f32>(0.0, 0.0, 1.0))), 0.0), 36.0) * 0.30);
             cc = mix(cc, c, f.a * sil);
@@ -1400,26 +1417,28 @@ fn render_peel_stage(uv: vec2<f32>, is_dark: bool) -> vec3<f32> {
         if (b.a > 0.002) {
             let n3 = vec3<f32>(sin(t.y) * dir, -cos(t.y));
             let wrap = max(dot(n3, key) * 0.5 + 0.5, dot(n3, fill) * 0.5 + 0.5);
-            var c = b.rgb * (0.86 + 0.17 * wrap);
+            var c = b.rgb * (0.91 + 0.10 * wrap);
             // Darken toward the curl crease, lighten toward the free lifted edge
             c = c * mix(0.92, 1.03, smoothstep(rad * PI * 0.5, rad * PEEL_PHI + 0.35, t.x));
-            // Dual glossy cylinder crest highlights (key + front softbox)
-            let crest = 0.34 * coverage(abs(t.y - 2.0) - 0.076, 0.06);
+            // Broad, low-contrast reflection on the matte adhesive.
+            let crest = 0.10 * coverage(abs(t.y - 2.0) - 0.076, 0.22);
             let h_fill = pow(max(dot(n3, normalize(fill + vec3<f32>(0.0, 0.0, 1.0))), 0.0), 28.0) * 0.045;
             c = c + vec3<f32>(crest + h_fill);
             // Underside pocket AO where the flap rolls over (near the vertical part of the arc)
-            c = c * (1.0 - coverage(t.y - 1.85, 0.17) * 0.44);
+            c = c * (1.0 - coverage(t.y - 1.85, 0.17) * 0.25);
             // Crisp free-edge definition of the lifted vinyl
-            let edge_sdf = sticker_sdf(su_to_uv(src, sa), s_step / comp, use_cutout) + PEEL_KISS;
-            c = c * (1.0 - (1.0 - smoothstep(0.0, 0.010, edge_sdf)) * 0.14);
+            let edge_sdf = sticker_sdf(su_to_uv(src, sa), s_step / comp, use_cutout) + kiss_extra();
+            c = c * (1.0 - (1.0 - smoothstep(0.0, select(0.010, 0.003, production_sticker()), edge_sdf)) * 0.14);
             cc = mix(cc, c, b.a * sil);
         }
     }
     // A narrow occlusion line on the liner immediately beneath the raised crest.
-    if (d > rad - s_step && d < rad + 0.065) {
+    if (d > rad - s_step && d < rad + 0.13) {
         let crease_uv = su_to_uv(sheet + dir * (rad * PI * 0.5 - d), sa);
-        let crease = smoothstep(-0.004, 0.008, sticker_sdf(crease_uv, s_step, use_cutout) + PEEL_KISS);
-        cc *= 1.0 - crease * 0.49 * exp(-abs(d - rad) / 0.012);
+        let crease = smoothstep(-0.004, 0.018, sticker_sdf(crease_uv, s_step, use_cutout) + kiss_extra())
+            * smoothstep(rad - s_step, rad + s_step, d);
+        let occlusion = crease * 0.20 * exp(-abs(d - rad) / 0.028);
+        cc *= 1.0 - vec3<f32>(0.90, 0.96, 1.0) * occlusion;
     }
     return cc;
 }
@@ -1631,7 +1650,6 @@ fn render_shaker(uv: vec2<f32>, is_dark: bool) -> vec3<f32> {
     let pv = (p - heart_screen) / zoom;
     let px_h = 1.0 / (vh * zoom);
     let aa_h = px_h * 1.1;
-    let key = motion_key_light();
     let tilt = amount * 0.52;
 
     var deep = vec3<f32>(1.0, 0.42, 0.39);
@@ -1656,15 +1674,36 @@ fn render_shaker(uv: vec2<f32>, is_dark: bool) -> vec3<f32> {
     // only on the visible side of the bezel and within the existing SDF bound.
     if (shell > HEART_BEZEL - aa_h && u.toggles.x > 0.5) {
         let sh = heart_shell_sdf(q - rot2(vec2<f32>(0.029, 0.025), -tilt));
-        col *= 1.0 - wall_shadow(sh - 0.009, 0.012) * select(1.0, 1.65, is_dark);
+        col *= 1.0 - wall_shadow(sh - 0.009, 0.012, is_dark);
         col += light * 0.046 * exp(-abs(sh - 0.012) * 190.0);
+    }
+    // Project the back edge of the 5 mm wall toward the low side of the tilt.
+    let side_shift = vec2<f32>(0.004 * sin(tilt), 0.006);
+    if (shell > HEART_BEZEL + 0.008 + aa_h) {
+        return col;
+    }
+    if (shell > HEART_BEZEL - aa_h) {
+        let rear = heart_shell_sdf(q - side_shift) - HEART_BEZEL;
+        let side = col * (0.42 + deep * 0.38) + light * (0.09 + 0.14 * coverage(abs(rear) - px_h, aa_h));
+        col = mix(col, side, coverage(rear, aa_h));
+        if (shell > HEART_BEZEL + aa_h) {
+            return col;
+        }
     }
     let bg = col;
     let wall_w = HEART_WALL_INSET * HEART_S;
     let chamber = shell + wall_w;
+    let e_d = clamp(-shell / 0.085, 0.0, 1.0);
+    var bead_q = q;
     var g_s = vec2<f32>(0.0);
     if (shell > -0.09) {
-        g_s = rot2(heart_shell_grad(q), tilt);
+        let grad = heart_shell_grad(q);
+        g_s = rot2(grad, tilt);
+        // The SDF normal flips at the V's medial axis. Blend the two sides
+        // there so a capsule crossing the tip keeps a continuous silhouette.
+        let across = smoothstep(0.0, 0.038, abs(q.x));
+        let optical_grad = vec2<f32>(grad.x * across, grad.y * mix(0.70, 1.0, across));
+        bead_q += optical_grad * 0.012 * (1.0 - e_d);
     }
     let screen_y = rot2(q - vec2<f32>(0.0, HEART_CENTER_Y), tilt).y;
 
@@ -1699,7 +1738,7 @@ fn render_shaker(uv: vec2<f32>, is_dark: bool) -> vec3<f32> {
                 continue;
             }
             let r = fract(b.w);
-            let dv = q - b.xy - sh_off;
+            let dv = bead_q - b.xy - sh_off;
             let max_r = r * 1.48;
             let d2 = dot(dv, dv);
             if (d2 >= max_r * max_r) {
@@ -1725,7 +1764,7 @@ fn render_shaker(uv: vec2<f32>, is_dark: bool) -> vec3<f32> {
                 continue;
             }
             let r = fract(b.w);
-            let dv = q - b.xy;
+            let dv = bead_q - b.xy;
             let max_r = r * 1.3 + aa_h * 2.0;
             if (dot(dv, dv) > max_r * max_r) {
                 continue;
@@ -1735,45 +1774,46 @@ fn render_shaker(uv: vec2<f32>, is_dark: bool) -> vec3<f32> {
             let bl = rot2(dv, -b.z);
             let hit = shade_bead(bl, r, kind, bead_palette(cid), b.z + tilt, aa_h, impact);
             let contact = 1.0 - smoothstep(0.24, 1.0, length(dv - 0.28 * sh_off) / r);
-            inner = mix(inner * (1.0 - contact * 0.28), hit.rgb, hit.a * chamber_cov);
+            let through_glass = mix(hit.rgb, light, 0.25 * (1.0 - e_d));
+            inner = mix(inner * (1.0 - contact * 0.28), through_glass, hit.a * chamber_cov);
         }
 
         // Front curved glass dome over the chamber
-        let e_d = clamp(-shell / 0.085, 0.0, 1.0);
         let slope = pow(1.0 - e_d, 2.2) * 2.4 + 0.05 * (1.0 - smoothstep(0.080, 0.090, -shell));
         let n_d = normalize(vec3<f32>(g_s * slope, 1.0));
         let fres = fresnel_schlick(n_d.z);
         inner = mix(inner, mix(vec3<f32>(1.0), light, 0.35), clamp(fres * 1.65, 0.0, 0.75));
-        inner = inner + vec3<f32>(pow(max(dot(n_d, MOTION_H1), 0.0), 140.0) * 0.85 + pow(max(dot(n_d, MOTION_H1), 0.0), 16.0) * 0.06);
-        // Delicate internal heart-contour veins on the light-facing arc
-        let facing = dot(g_s, normalize(vec2<f32>(-0.42, -0.62)));
-        let v1 = 1.0 - smoothstep(0.0006, 0.0006 + aa_h, abs(shell + 0.026));
-        let v2 = 1.0 - smoothstep(0.0004, 0.0004 + aa_h, abs(shell + 0.044));
-        inner = mix(inner, vec3<f32>(1.0), (v1 * 0.42 + v2 * 0.26) * smoothstep(0.15, 0.75, facing));
+        // Soft rectangular reflection, occluded by the flag on the fill side.
+        let window = abs(n_d.xy - MOTION_H1.xy) - vec2<f32>(0.14, 0.055);
+        let box = coverage(max(window.x, window.y), 0.043);
+        let key_weight = 1.0 - 0.75 * smoothstep(-0.10, 0.05, pv.x);
+        inner += vec3<f32>(box * key_weight * 0.42 * smoothstep(0.020, 0.056, abs(q.x)));
     }
 
-    // Thick refractive crystal wall + plump outer bezel
-    let t = clamp((shell + wall_w) / (wall_w + HEART_BEZEL), 0.0, 1.0);
-    let nb = normalize(vec3<f32>(g_s * (-cos(PI * t)) * 1.2, max(sin(PI * t), 0.0) + 0.22));
-    let reflection = fresnel_schlick(nb.z);
-    let facing = dot(g_s, vec2<f32>(-0.6, -0.8));
-    let rail = coverage(abs(t - 0.81) - 0.025, 0.045);
-    let inner_lip = coverage(abs(t - 0.135) - 0.05, 0.053);
-    let return_line = coverage(abs(t - 0.68) - 0.038, 0.065);
-    var gl = mix(bg, deep, 0.31 + 0.24 * (1.0 - nb.z));
-    gl = mix(gl, light, 0.23) * (0.86 + 0.21 * dot(nb, key));
-    gl *= 1.0 - 0.23 * return_line - 0.37 * smoothstep(0.915, 1.0, t);
-    gl += light * (0.43 * reflection + inner_lip * (0.26 - 0.20 * facing));
-    gl += vec3<f32>(rail * (0.22 + 0.18 * facing));
-    gl += vec3<f32>(pow(max(dot(nb, MOTION_H1), 0.0), 87.0) * 1.12);
-    gl += vec3<f32>(pow(max(dot(nb, MOTION_H2), 0.0), 46.0) * 0.43);
-
-    let wall_m = smoothstep(-aa_h, aa_h, chamber);
-    var heart = mix(inner, gl, wall_m);
+    var heart = inner;
+    if (chamber > -aa_h) {
+        let t = clamp(chamber / (wall_w + HEART_BEZEL), 0.0, 1.0);
+        let nb = normalize(vec3<f32>(g_s * (-cos(PI * t)) * 1.2, max(sin(PI * t), 0.0) + 0.22));
+        let reflection = fresnel_schlick(nb.z);
+        let aa_t = aa_h / (wall_w + HEART_BEZEL);
+        let rail = coverage(abs(t - 0.81) - 0.008, aa_t);
+        let return_line = coverage(abs(t - 0.68) - 0.017, aa_t);
+        let transmitted = studio_wall(p + g_s * 0.035 * (1.0 - nb.z), is_dark);
+        let absorption = exp(-(1.0 - deep) * 0.9 / max(nb.z, 0.25));
+        var gl = linear_to_srgb(srgb_to_linear(transmitted) * absorption);
+        gl *= 1.0 - 0.10 * return_line;
+        gl += light * (0.37 * reflection + 0.10 * rail);
+        if (is_dark) {
+            gl += deep * (0.055 + 0.20 * (1.0 - nb.z));
+        }
+        gl += vec3<f32>(pow(max(dot(nb, MOTION_H1), 0.0), 87.0) * 0.83);
+        gl += vec3<f32>(pow(max(dot(nb, MOTION_H2), 0.0), 46.0) * 0.26);
+        heart = mix(inner, gl, smoothstep(-aa_h, aa_h, chamber));
+    }
 
     // Crisp sweeping diagonal studio softbox ribbon across the whole glass (screen-fixed light)
     let bdir = normalize(vec2<f32>(0.78, 0.62));
-    let n_off = g_s * (1.0 - clamp(-shell / 0.085, 0.0, 1.0));
+    let n_off = g_s * (1.0 - e_d);
     let bc = dot(pv + n_off * 0.018, bdir);
     let b0 = -0.088;
     let along = dot(pv, vec2<f32>(-bdir.y, bdir.x));
@@ -1789,9 +1829,17 @@ fn render_shaker(uv: vec2<f32>, is_dark: bool) -> vec3<f32> {
 const BAG_HALF = vec2<f32>(0.328, 0.414);
 const RIP_Y = -0.343;
 
+fn tear_noise(x: f32) -> f32 {
+    let k = floor(x);
+    let a = hash21(vec2<f32>(k, 7.0));
+    let b = hash21(vec2<f32>(k + 1.0, 7.0));
+    return 2.0 * mix(a, b, smoothstep(0.0, 1.0, fract(x))) - 1.0;
+}
+
 fn ripped_edge(x: f32) -> f32 {
-    let fibers = hash21(vec2<f32>(floor(x * 540.0), 4.0)) - 0.5;
-    return RIP_Y + fibers * 0.007 + sin(x * 281.0) * 0.003 + sin(x * 73.0) * 0.002;
+    let fiber = hash21(vec2<f32>(floor(x * 540.0), 4.0));
+    let wander = 0.004 * tear_noise(x * 35.0) + 0.0015 * tear_noise(x * 110.0);
+    return RIP_Y + wander + (fiber - 0.5) * 0.002 - 0.003 * smoothstep(0.94, 1.0, fiber);
 }
 
 // Embossed orthogonal welds fade out before the grid crosses Nyquist.
@@ -1814,19 +1862,25 @@ fn glassine(q: vec2<f32>, px: f32, under: vec3<f32>, dark: bool) -> vec3<f32> {
     let puff = smoothstep(0.034, 0.070, inset);
     let paper = vec3<f32>(0.975, 0.971, 0.950);
     let weld = 1.0 - smoothstep(0.033, 0.04, inset);
-    var c = mix(paper, under, 0.118 + 0.185 * weld);
+    let gray = dot(under, vec3<f32>(0.213, 0.715, 0.072));
+    let frosted = mix(mix(under, vec3<f32>(gray), 0.40), paper, 0.10);
+    let sealed = mix(paper, under, select(0.085, 0.22, dark));
+    var c = mix(mix(paper, frosted, 0.08 + 0.27 * puff), sealed, weld);
     c += paper_grain(q) * 1.9 + seal_texture(q, px) * weld;
     c = mix(c, vec3<f32>(0.68, 0.245, 0.316), reverse_print(q, px) * (0.013 + 0.127 * weld));
     // The side and end bevels meet along a diagonal gusset at each corner.
     let facing = mix(-sign(q.y), -sign(q.x), smoothstep(-0.004, 0.004, 0.390 - abs(q.y - 0.024) - side.x));
     let bevel = exp(-abs(inset - 0.051) * 128.0);
     c += bevel * (0.21 * facing - 0.066) + coverage(rim - 0.0012, px) * 0.045;
-    c += 0.079 * exp(-abs(inset - 0.064) * 200.0);
     let diag = q.y + 0.57 * q.x + 0.009 * sin(q.x * 26.0 + q.y * 10.0);
     let folds = sin(diag * 41.0) * 0.010 + sin(diag * 88.0 + q.x * 11.0) * 0.005;
     let crease = diag - 0.124 + 0.024 * sin(q.y * 9.0);
     let spec = 0.045 * exp(-abs(crease) * 78.0) - 0.032 * exp(-abs(crease - 0.016) * 61.0);
     c += puff * (folds + spec + 0.036 * exp(-abs(diag + 0.24) * 22.0) - 0.048 * q.y);
+    if (dark) {
+        let lit = dot(q, vec2<f32>(-0.09, -0.16));
+        c += 1.6 * lit + vec3<f32>(0.14, 0.19, 0.24) * coverage(min(q.x + BAG_HALF.x, q.y + BAG_HALF.y) - px, px * 0.65);
+    }
     // Rose seal: a punched disk beside two clean typesetting rules.
     let mark = q - vec2<f32>(0.0, 0.018);
     let disk = length(mark + vec2<f32>(0.119, 0.0));
@@ -1834,7 +1888,7 @@ fn glassine(q: vec2<f32>, px: f32, under: vec3<f32>, dark: bool) -> vec3<f32> {
     let top = sd_rounded_box(mark - vec2<f32>(0.036, -0.011), vec2<f32>(0.109, 0.009), 0.009);
     let bottom = sd_rounded_box(mark - vec2<f32>(0.005, 0.013), vec2<f32>(0.078, 0.005), 0.005);
     c = mix(c, vec3<f32>(0.827, 0.305, 0.435), coverage(min(icon, min(top, bottom)), px));
-    return c * select(1.0, 0.88, dark);
+    return c * select(1.0, 0.72, dark);
 }
 
 fn render_open(uv: vec2<f32>, dark: bool) -> vec3<f32> {
@@ -1847,7 +1901,7 @@ fn render_open(uv: vec2<f32>, dark: bool) -> vec3<f32> {
     let slide = smoothstep(0.48, 1.0, amount);
     let reveal = smoothstep(0.69, 1.0, amount);
     let scale = mix(0.814, 1.0, reveal);
-    let rise = 0.190 * sin(PI * slide);
+    let rise = 0.135 * sin(PI * slide);
     let cp = card_point((p / fit - vec2<f32>(0.0, 0.054 * (1.0 - slide) - rise)) / scale);
     let wall = studio_wall(p, dark);
     if (amount >= 1.0) {
@@ -1856,45 +1910,49 @@ fn render_open(uv: vec2<f32>, dark: bool) -> vec3<f32> {
     let q = card_point(p / fit) - vec2<f32>(0.0, 0.028 + 0.954 * slide);
     let cursor = mix(BAG_HALF.x + px, -BAG_HALF.x - 2.0 * px, tear);
     let torn = smoothstep(cursor - px, cursor + px, q.x);
-    let edge = ripped_edge(q.x);
+    var edge = RIP_Y;
+    if (tear > 0.0 && q.y < RIP_Y + 0.02 && abs(q.x) < BAG_HALF.x + px) {
+        edge = ripped_edge(q.x);
+    }
     let notch = 0.012 - (BAG_HALF.x - abs(q.x)) - abs(q.y - RIP_Y) * 1.40;
-    let d = max(max(sd_rounded_box(q, BAG_HALF, 0.001), notch), mix(-BAG_HALF.y, edge, torn) - q.y);
+    let d = max(max(sd_rounded_box(q, BAG_HALF, 0.001), notch), min(q.x - cursor, edge - q.y));
     let opacity = 1.0 - smoothstep(0.77, 0.97, amount);
     let sp = q - vec2<f32>(0.064, 0.052);
-    let shadow = max(sd_rounded_box(sp, BAG_HALF, 0.006), mix(-BAG_HALF.y, RIP_Y, torn) - sp.y);
-    let bag_shadow = opacity * wall_shadow(shadow, 0.020);
+    let shadow = max(sd_rounded_box(sp, BAG_HALF, 0.006), min(sp.x - cursor, RIP_Y - sp.y));
+    let bag_shadow = opacity * wall_shadow(shadow, 0.020, dark);
     var col = collector_card(cp, px / scale, dark, wall, true);
     if (sd_rounded_box(cp, CARD_HALF, 0.003) > px) {
         col = min(col, wall * (1.0 - bag_shadow));
     }
     if (d < px) {
         var bag = glassine(q, px, col, dark);
-        let lip = torn * exp(-abs(q.y - edge) * 182.0);
-        bag += lip * 0.102;
+        let lip = (q.y - edge) / px;
+        bag += torn * (0.125 * coverage(lip - 1.35, 0.68) - 0.049 * coverage(abs(lip - 2.0) - 0.52, 0.62));
         col = mix(col, bag, coverage(d, px) * opacity);
     }
-    // Project the detached strip onto a rising arch. Its changing width and
-    // narrow reflected key light describe the roll from the notch to the free end.
+    // A stiff laminate rotates out of plane at the travelling tear. Keep its
+    // root fixed to the packet until the last weld breaks.
     if (tear > 0.0 && amount < 0.56 && q.y < RIP_Y + 0.08) {
-        let away = smoothstep(0.45, 0.56, amount);
+        let away = smoothstep(0.48, 0.56, amount);
         let x = q.x - cursor + away * 0.075;
-        let t = max(x, 0.0);
-        let arch = 0.102 * (1.0 - exp(-t * 9.0)) + 0.009 * sin(15.0 * t) + 0.18 * away;
-        let twist = smoothstep(0.0, 0.12, t) * sin(t * 16.0 - 0.2);
-        let width = 0.071 * (1.0 - 0.51 * twist * twist);
+        let end = 0.135 * (1.0 - exp(-4.8 * tear));
+        let t = clamp(x, 0.0, end);
+        let lift = 0.94 * (1.0 - exp(-t * 22.0));
+        let arch = t * (0.88 - 1.52 * t) + 0.18 * away;
+        let width = (BAG_HALF.y + RIP_Y) * cos(lift);
         let y = q.y - RIP_Y + arch;
-        let end = BAG_HALF.x * tear * 1.37;
-        let strip = max(max(-x, x - end), max(-y - width, y - (edge - RIP_Y)));
-        let sh = max(max(-x + 0.012, x - end - 0.022), abs(y + width * 0.5 - 0.031) - width * 0.48);
-        col *= 1.0 - 0.16 * u.toggles.x * coverage(sh, 0.021) * smoothstep(0.0, 0.06, t);
+        let strip = max(max(-x - px, x - end), max(-y - width, y - (edge - RIP_Y)));
+        let offset = arch * vec2<f32>(0.28, 0.44);
+        let sh = max(max(-x + offset.x, x - end - offset.x), abs(y + width * 0.5 - offset.y) - width * 0.48);
+        col *= 1.0 - 0.18 * u.toggles.x * coverage(sh, px + 0.27 * arch) * smoothstep(0.0, 0.024, t);
         if (strip < px) {
-            let local = vec2<f32>(q.x, RIP_Y + y * 0.071 / width);
-            let ridge = 0.16 * exp(-abs(t - 0.034) * 91.0);
-            let tone = 0.87 + 0.095 * cos(t * 18.0 + 1.7) + ridge + 0.072 * twist;
-            var band = vec3<f32>(0.996, 0.984, 0.962) * tone;
-            band += seal_texture(local, px) + paper_grain(local) + 0.115 * coverage(-strip - 0.002, px);
+            let local = vec2<f32>(cursor + t, RIP_Y + y / cos(lift));
+            let ridge = 0.13 * exp(-abs(t - 0.014) * 105.0);
+            let tone = 0.985 - 0.135 * sin(lift) + ridge;
+            var band = vec3<f32>(0.990, 0.982, 0.965) * tone;
+            band += seal_texture(local, px) + paper_grain(local) + 0.095 * coverage(-strip - px, px);
             band -= vec3<f32>(0.028, 0.134, 0.104) * reverse_print(local, px);
-            col = mix(col, band * select(1.0, 0.88, dark), coverage(strip, px));
+            col = mix(col, band * select(1.0, 0.72, dark), coverage(strip, px));
         }
     }
     return col;
@@ -1929,8 +1987,10 @@ fn swing_hardware(p: vec2<f32>, angle: f32, px: f32, bg: vec3<f32>) -> vec3<f32>
     let radial = length(ring);
     let clasp = p + vec2<f32>(0.0, 0.069);
     if (abs(p.x) < 0.042 && p.y < -0.092) {
-        let strand = vec2<f32>(abs(p.x) - 0.014, p.y + 0.105);
-        c = ball_chain(c, strand, 0.029, angle, px);
+        let pitch = 0.029;
+        let phase = select(0.0, 0.5 * pitch, p.x > 0.0);
+        let strand = vec2<f32>(abs(p.x) - 0.014, p.y + 0.105 + phase);
+        c = ball_chain(c, strand, pitch, angle, px);
     }
     if (abs(p.x) < 0.04 && abs(clasp.y) < 0.042) {
         let d = sd_rounded_box(clasp, vec2<f32>(0.0185, 0.034), 0.009);
@@ -1952,8 +2012,14 @@ fn swing_star(p: vec2<f32>, bob: vec2<f32>, px: f32, bg: vec3<f32>) -> vec3<f32>
     let chain = vec2<f32>(dot(p, vec2<f32>(axis.y, -axis.x)), dot(p, axis));
     let delta = p - bob;
     var col = bg;
-    if (abs(chain.x) < 0.012 && chain.y > 0.034 && chain.y < length(bob)) {
+    if (abs(chain.x) < 0.012 && chain.y > 0.012 && chain.y < length(bob)) {
         col = ball_chain(col, chain, 0.016, -axis.x, px);
+    }
+    let jump = chain - vec2<f32>(0.0, 0.006);
+    let link = length(jump) - 0.0095;
+    if (abs(link) < 0.0032 + px) {
+        let normal = jump * (link / (0.0032 * max(0.0001, length(jump))));
+        col = mix(col, chrome(normal, -axis.x), coverage(abs(link) - 0.0032, px));
     }
     if (dot(delta, delta) > 0.004) {
         return col;
@@ -1995,8 +2061,9 @@ fn render_swing(p: vec2<f32>, aspect: f32, dark: bool) -> vec3<f32> {
     let anchor = select(select(0.0, u.shape_params.z, die) + 0.023, u.punch_params.y, punched);
     let hole = center + vec2<f32>(0.0, (anchor - 0.5) * hs);
     let ring = hole - vec2<f32>(0.0, 0.040);
-    let bob = vec2<f32>(0.088 + 0.164 * u.motion_b.w, 0.107);
-    let from_ring = p / scale - pivot - rot2(ring, angle);
+    let hinge = rot2(ring + vec2<f32>(0.0, 0.040), angle);
+    let from_ring = p / scale - pivot - hinge;
+    let bob = rot2(vec2<f32>(0.0, 0.126), -angle * 0.55 - u.motion_b.w * 0.62);
     var c = studio_wall(p, dark);
     if (u.toggles.x > 0.5) {
         let shift = vec2<f32>(0.068, 0.056);
@@ -2010,9 +2077,14 @@ fn render_swing(p: vec2<f32>, aspect: f32, dark: bool) -> vec3<f32> {
     let sdf = sticker_sdf(uv, st, die);
     let hole_d = length(local - hole) - select(0.012, u.punch_params.z * min(1.0, sa) * hs, punched);
     if (sdf > -0.026) {
-        let rim = coverage(abs(sdf + 0.013) - 0.009, st);
-        let bevel = coverage(abs(sdf + 0.016) - 0.002, st);
-        c = mix(c, vec3<f32>(0.36, 0.37, 0.38) + 0.70 * bevel, rim * 0.69);
+        if (sdf < st) {
+            let n = rot2(art, angle) / max(length(art), 0.001);
+            let transmitted = studio_wall(p + n * 0.01, dark) * 0.92;
+            let highlight = coverage(abs(sdf + 0.004) - 0.0017, st);
+            let inner = coverage(abs(sdf + 0.022) - 0.0019, st);
+            let rim = mix(transmitted * (1.0 - 0.27 * inner), vec3<f32>(1.0), highlight);
+            c = mix(c, rim, smoothstep(-0.025 - st, -0.025 + st, sdf));
+        }
         let prod = render_product_layer_with_cutout(uv, angle * 1.4, die, st);
         c = mix(c, prod.rgb, prod.a * smoothstep(-px, px, hole_d));
     }
@@ -2040,12 +2112,7 @@ fn render_motion(uv: vec2<f32>, is_dark: bool) -> vec3<f32> {
     let side = u.motion_b.y;
     let use_cutout = u.toggles.z > 0.5;
     let step = sheet_pixel_step(0.28);
-    var col = booth_palette_desk(p_id, uv.y * 0.8 + uv.x * 0.2);
-    let grain = (hash21(floor(uv * 260.0)) - 0.5) * 0.015;
-    col = col + vec3<f32>(grain);
-    if (is_dark) {
-        col = col * 0.26 + vec3<f32>(0.04, 0.05, 0.08);
-    }
+    var col = studio_wall(p, is_dark);
     var ink = vec3<f32>(0.40, 0.34, 0.60);
     if (p_id >= 0.5 && p_id < 1.5) {
         ink = vec3<f32>(0.21, 0.31, 0.60);
@@ -2060,6 +2127,18 @@ fn render_motion(uv: vec2<f32>, is_dark: bool) -> vec3<f32> {
     let jag = (sin(uv.y * 210.0) * 0.006 + sin(uv.y * 470.0) * 0.003);
     let s_left = viewport_to_sheet(uv + vec2<f32>(sep * 0.28, 0.0), 0.28);
     let s_right = viewport_to_sheet(uv - vec2<f32>(sep, tear * 0.045), 0.28);
+    if (u.toggles.x > 0.5) {
+        // Clip the projected silhouette at the perforation. Only the visible
+        // half on either side of the gap needs a contour lookup.
+        let shift = vec2<f32>(0.032 / max(u.viewport_sheet.z, 0.05), 0.042);
+        let left = s_left - shift;
+        let right = s_right - shift;
+        let seam = split_x + jag;
+        let gap = min(left.x - seam, seam - right.x) - 0.024 * (1.0 - smoothstep(0.0, 0.15, tear));
+        let cast_uv = select(right, left, left.x - seam < seam - right.x);
+        let outline = -sticker_sdf(cast_uv, step, use_cutout);
+        col *= 1.0 - wall_shadow(max(outline, gap), 0.018, is_dark);
+    }
     if (s_left.x < split_x + jag) {
         let p_l = render_product_layer_with_cutout(s_left, -0.15, use_cutout, step);
         col = over_rgba(p_l, vec4<f32>(col, 1.0)).rgb;

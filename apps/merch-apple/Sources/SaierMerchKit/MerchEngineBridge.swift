@@ -334,7 +334,7 @@ public final class MerchEngineBridge {
         if spec.standee_slot_mm != nil || spec.spine_width_mm != nil || spec.id == "paper_laser_ticket" {
             return .portrait
         }
-        return spec.category == .acrylic ? .chibi : .avatar
+        return (spec.category == .acrylic || spec.isDieCutSticker) ? .chibi : .avatar
     }
 
     private func demoInitialTransform(for spec: MerchTemplateSpec, kind: SampleKind) -> MerchArtworkTransform {
@@ -350,7 +350,7 @@ public final class MerchEngineBridge {
         if kind == .portrait && spec.standee_slot_mm != nil {
             return MerchArtworkTransform(offsetX: 0, offsetY: -0.015, scale: 0.9, rotation: 0)
         }
-        if spec.category == .acrylic {
+        if spec.category == .acrylic || spec.isDieCutSticker {
             return MerchArtworkTransform(offsetX: 0, offsetY: spec.standee_slot_mm != nil ? 0.12 : 0, scale: 0.82, rotation: 0)
         }
         return MerchArtworkTransform(offsetX: 0, offsetY: 0, scale: 1, rotation: 0)
@@ -473,8 +473,9 @@ public final class MerchEngineBridge {
     }
 
     public func selectTemplate(id: String) {
+        let revBefore = state.stateRevision
         guard dispatch(["cmd": "select_template", "id": id]) else { return }
-        if isDemoMode {
+        if isDemoMode && state.stateRevision != revBefore {
             applyDemoArtwork(for: state.spec)
         }
     }
@@ -934,7 +935,10 @@ public final class MerchEngineBridge {
                 if preferences.defaultImportFitMode == .contain {
                     fitArtwork(mode: "contain")
                 }
-                if preferences.defaultBleedFillMode != .none {
+                if preferences.defaultBleedFillMode != .none,
+                   !updated.spec.transparent_background,
+                   updated.spec.bleed_mm > 0,
+                   !updated.spec.allowsAlphaDieCut {
                     setBleedFill(preferences.defaultBleedFillMode.rawValue)
                 }
             }

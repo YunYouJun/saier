@@ -324,7 +324,7 @@ fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "merch_list_templates",
-            "description": "List all 21 built-in print templates (badges, acrylic standees/keychains, paper goods, books).",
+            "description": "List all built-in print templates (badges, acrylic standees/keychains, paper goods, books) including catalog family/tag metadata.",
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({

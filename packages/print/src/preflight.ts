@@ -4,7 +4,7 @@ import type { DieCutContourResult } from './printDieCut'
 import type { PrintTemplateSpec } from './printTemplate'
 import { printArtworkScale, printTemplatePixelSize } from './artwork'
 import { polygonHasSelfIntersection } from './printDieCut'
-import { buildPrintTemplateGeometry, BUILTIN_PRINT_TEMPLATES, MM_PER_INCH, printTemplateTotalHeightMm, printTemplateTotalWidthMm } from './printTemplate'
+import { buildPrintTemplateGeometry, BUILTIN_PRINT_TEMPLATES, MM_PER_INCH, printTemplateTotalHeightMm, printTemplateTotalWidthMm, specAllowsAlphaDieCut } from './printTemplate'
 
 type Point = [number, number]
 
@@ -202,7 +202,7 @@ export function preflightPrint({ spec, source, transform, sample, contour, bleed
   const bleed: PrintPreflight['bleed'] = {
     mm: spec.bleed_mm,
     recommendedMm: preset.bleed_mm,
-    fullBleed: !spec.transparent_background && spec.category !== 'acrylic',
+    fullBleed: !spec.transparent_background && !specAllowsAlphaDieCut(spec),
     issues: [],
   }
   const safe: PrintPreflight['safe'] = {

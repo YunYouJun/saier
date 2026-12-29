@@ -6,6 +6,7 @@
 //! - Book cover spreads (hinge crease grooves, curved spine, exposed returns, inset paper block)
 //! - Acrylic standees & keychains (registered sandwich artwork, chamfered PMMA die-cut slab,
 //!   optional clear oval standee base with slot, cylindrical punch wall)
+//! - Concave vinyl stickers (registered print, satin cut wall and release liner)
 //! - Flat card/paper/rounded-rect badges (extruded trim outline with physical thickness)
 
 use std::f64::consts::{PI, TAU};
@@ -16,12 +17,16 @@ use saier_merch_core::die_cut::{
     STANDEE_SOCKET_FLOOR_Y, STANDEE_SOCKET_HALF_W, STANDEE_SOCKET_TOP_Y, STANDEE_TAB_MAX_CENTER_X,
 };
 use saier_merch_core::template::{
-    build_print_template_geometry, print_template_total_height_mm, print_template_total_width_mm,
-    PrintTemplateCategory, PrintTemplateShape, PrintTemplateSpec,
+    build_print_template_geometry, is_die_cut_sticker, print_template_total_height_mm,
+    print_template_total_width_mm, PrintTemplateCategory, PrintTemplateShape, PrintTemplateSpec,
 };
 
 use crate::state::MerchStageParams;
 
+// Opaque sticker materials shared with mockup3d.wgsl and printMockup3d.ts.
+const VINYL_EDGE: f64 = 7.0;
+const RELEASE_LINER: f64 = 8.0;
+const VINYL_PRINT: f64 = 9.0;
 const SLAB_H: f64 = 0.044;
 
 type Vec3 = [f64; 3];
@@ -55,14 +60,29 @@ pub struct Mesh3DData {
     pub punch_radius: f32,
     pub is_badge_ring: bool,
     pub is_book_or_sheet: bool,
+    /// Freeform silhouettes use their actual lowest vertices for the contact shadow.
+    pub freeform: bool,
     pub is_heart: bool,
     pub page_width: f32,
     pub page_height: f32,
     pub spine_mm: f32,
 }
 
-/// Compact geometric signature of an extracted die-cut contour loop.
-pub type ContourSignature = (usize, [i64; 2], [i64; 2], [i64; 2], i64);
+/// Keep every point: a local edit can leave the length and all extrema unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContourSignature {
+    points: Vec<[u64; 2]>,
+    tab_x: u64,
+    has_tab: bool,
+    sticker: bool,
+}
+
+fn active_contour(params: &MerchStageParams) -> Option<&DieCutContourResult> {
+    params
+        .contour
+        .as_ref()
+        .filter(|c| params.die_cut_enabled && c.points_norm.len() >= 3)
+}
 
 /// Comparable cache key so GPU vertex/index buffers are only rebuilt when geometry changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,10 +106,6 @@ fn q100(v: f64) -> i64 {
     (v * 100.0).round() as i64
 }
 
-fn q1000(v: f64) -> i64 {
-    (v * 1000.0).round() as i64
-}
-
 impl Mesh3DKey {
     #[must_use]
     pub fn from_params(params: &MerchStageParams) -> Self {
@@ -106,26 +122,12 @@ impl Mesh3DKey {
             PrintTemplateShape::Circle => 2,
             PrintTemplateShape::Heart => 3,
         };
-        let contour_sig = if params.die_cut_enabled {
-            params.contour.as_ref().and_then(|c| {
-                let n = c.points_norm.len();
-                if n < 3 {
-                    return None;
-                }
-                let p0 = c.points_norm[0];
-                let pm = c.points_norm[n / 2];
-                let pl = c.points_norm[n - 1];
-                Some((
-                    n,
-                    [q1000(p0[0]), q1000(p0[1])],
-                    [q1000(pm[0]), q1000(pm[1])],
-                    [q1000(pl[0]), q1000(pl[1])],
-                    q1000(c.tab_center_x_norm),
-                ))
-            })
-        } else {
-            None
-        };
+        let contour_sig = active_contour(params).map(|c| ContourSignature {
+            points: c.points_norm.iter().map(|p| p.map(f64::to_bits)).collect(),
+            tab_x: c.tab_center_x_norm.to_bits(),
+            has_tab: c.has_tab,
+            sticker: is_die_cut_sticker(s),
+        });
         Self {
             template_id: s.id.clone(),
             category,
@@ -161,26 +163,6 @@ impl Mesh3DKey {
             PrintTemplateShape::Circle => 2,
             PrintTemplateShape::Heart => 3,
         };
-        let contour_sig = if params.die_cut_enabled {
-            params.contour.as_ref().and_then(|c| {
-                let n = c.points_norm.len();
-                if n < 3 {
-                    return None;
-                }
-                let p0 = c.points_norm[0];
-                let pm = c.points_norm[n / 2];
-                let pl = c.points_norm[n - 1];
-                Some((
-                    n,
-                    [q1000(p0[0]), q1000(p0[1])],
-                    [q1000(pm[0]), q1000(pm[1])],
-                    [q1000(pl[0]), q1000(pl[1])],
-                    q1000(c.tab_center_x_norm),
-                ))
-            })
-        } else {
-            None
-        };
         self.template_id == s.id
             && self.category == category
             && self.shape == shape
@@ -195,7 +177,20 @@ impl Mesh3DKey {
                     .map(|p| (q100(p.offset_top_mm), q100(p.diameter_mm)))
             && self.has_slot == s.standee_slot_mm.is_some()
             && self.die_cut_enabled == params.die_cut_enabled
-            && self.contour_sig == contour_sig
+            && match (&self.contour_sig, active_contour(params)) {
+                (None, None) => true,
+                (Some(sig), Some(c)) => {
+                    sig.sticker == is_die_cut_sticker(s)
+                        && sig.tab_x == c.tab_center_x_norm.to_bits()
+                        && sig.has_tab == c.has_tab
+                        && sig
+                            .points
+                            .iter()
+                            .copied()
+                            .eq(c.points_norm.iter().map(|p| p.map(f64::to_bits)))
+                }
+                _ => false,
+            }
     }
 }
 
@@ -626,7 +621,96 @@ impl MeshBuilder {
         });
     }
 
-    fn sheet(&mut self, template: &PrintTemplateSpec, thickness_mm: f64) {
+    // Validate before emitting any vertices so an invalid cut can fall back to template trim.
+    fn vinyl(&mut self, template: &PrintTemplateSpec, points: &[Pair], thickness_mm: f64) -> bool {
+        let width = template.trim_width_mm;
+        let height = template.trim_height_mm;
+        let longest = width.max(height).max(1.0);
+        let sx = print_template_total_width_mm(template) / longest;
+        let sy = print_template_total_height_mm(template) / longest;
+        let mut rim: Vec<Pair> = points
+            .iter()
+            .map(|&[u, v]| [(2.0 * u - 1.0) * sx, (1.0 - 2.0 * v) * sy])
+            .collect();
+        let n = rim.len();
+        if !rim.iter().flatten().all(|x| x.is_finite()) || polygon_has_self_intersection(&rim) {
+            return false;
+        }
+        let area: f64 = rim
+            .iter()
+            .zip(rim.iter().cycle().skip(1))
+            .map(|(p, q)| p[0] * q[1] - p[1] * q[0])
+            .sum();
+        if area < 0.0 {
+            rim.reverse();
+        }
+        let triangles = triangulate_simple_polygon_2d(&rim);
+        if triangles.len() != (n - 2) * 3 {
+            return false;
+        }
+        // Model span is two units. UVs are trim-relative, with +V up on both faces.
+        let half_depth = (thickness_mm / longest).clamp(0.003, 0.008);
+        for (side, mat) in [(1.0, VINYL_PRINT), (-1.0, RELEASE_LINER)] {
+            let base = self.vertices.len() as u32;
+            for &[x, y] in &rim {
+                let uv = [
+                    0.5 + x * longest / (2.0 * width),
+                    0.5 + y * longest / (2.0 * height),
+                ];
+                self.push_vert([x, y, side * half_depth], [0.0, 0.0, side], uv, mat);
+            }
+            for &[i0, i1, i2] in triangles.as_chunks::<3>().0 {
+                let [a, b, c] = [i0, i1, i2].map(|i| base + i as u32);
+                self.indices
+                    .extend(if side > 0.0 { [a, b, c] } else { [a, c, b] });
+            }
+        }
+
+        // Right-hand normal of each CCW edge. Split sharp corners, bisect smooth joins.
+        let normals: Vec<Vec3> = (0..n)
+            .map(|i| {
+                let [x, y] = rim[i];
+                let [tx, ty] = rim[(i + 1) % n];
+                unit([ty - y, x - tx, 0.0])
+            })
+            .collect();
+        for i in 0..n {
+            let [x, y, _] = normals[i];
+            let join = |j: usize| {
+                let [a, b, _] = normals[j];
+                if x * a + y * b < 35.0_f64.to_radians().cos() {
+                    normals[i]
+                } else {
+                    unit([x + a, y + b, 0.0])
+                }
+            };
+            let j = (i + 1) % n;
+            self.grid(
+                VINYL_EDGE,
+                1,
+                1,
+                |u, v| {
+                    let [px, py] = rim[if u == 0.0 { i } else { j }];
+                    [px, py, (2.0 * v - 1.0) * half_depth]
+                },
+                |_, u, v| [u, v],
+                Some(|u: f64, _| join(if u == 0.0 { (i + n - 1) % n } else { j })),
+            );
+        }
+        true
+    }
+
+    fn sheet(&mut self, params: &MerchStageParams) -> bool {
+        let template = &params.spec;
+        let thickness_mm = params.thickness_mm;
+        if is_die_cut_sticker(template)
+            && active_contour(params).is_some_and(|c| {
+                c.points_norm.len() >= 6 && self.vinyl(template, &c.points_norm, thickness_mm)
+            })
+        {
+            return true;
+        }
+
         let width = template.trim_width_mm;
         let height = template.trim_height_mm;
         let longest = width.max(height).max(1.0);
@@ -647,7 +731,7 @@ impl MeshBuilder {
             .map(|[x, y]| [(2.0 * x - width) / longest, (height - 2.0 * y) / longest])
             .collect();
         if rim.len() < 3 {
-            return;
+            return false;
         }
         let edge_mat = if template.category == PrintTemplateCategory::Badge {
             1.0
@@ -697,6 +781,7 @@ impl MeshBuilder {
                 ]
             });
         }
+        false
     }
 
     fn acrylic(&mut self, die_cut: Option<(&[Pair], f64)>, with_base: bool) {
@@ -868,7 +953,11 @@ impl MeshBuilder {
                             },
                         ]
                     },
-                    dummy_n,
+                    // Ellipse gradient in XZ, tilted by the profile on each bevel.
+                    Some(|_, v: f64| {
+                        let (sin, cos) = (TAU * v).sin_cos();
+                        [(b - d) * cos / 0.68, c - a, -(b - d) * sin / 0.39]
+                    }),
                 );
             }
         }
@@ -887,24 +976,48 @@ impl MeshBuilder {
         }
     }
 
+    // Three latitude rings and two shared poles. Eight triangles per fan,
+    // sixteen per belt, with true sphere normals even at the poles.
     fn chrome_bead(&mut self, x: f64, y: f64) {
-        let sphere = |u: f64, v: f64| {
-            let (sin, cos) = (TAU * u).sin_cos();
-            let (h, radial) = (PI * (v - 0.5)).sin_cos();
-            let r = if v == 0.0 || v == 1.0 { 0.0 } else { radial };
-            [r * cos, h, -r * sin]
-        };
-        self.grid(
-            2.0,
-            8,
-            4,
-            |u, v| {
-                let [dx, dy, dz] = sphere(u, v);
-                [x + dx * 0.032, y + dy * 0.032, dz * 0.032]
-            },
-            |_, u, v| [u, v],
-            Some(sphere),
-        );
+        let radius = 0.044;
+        let bottom = self.push_vert([x, y - radius, 0.0], [0.0, -1.0, 0.0], [0.0; 2], 2.0);
+        for row in -1..=1 {
+            let (h, r) = (f64::from(row) * PI * 0.25).sin_cos();
+            for i in 0..8 {
+                let (s, c) = (f64::from(i) * TAU / 8.0).sin_cos();
+                let normal = [r * c, h, -r * s];
+                self.push_vert(
+                    [x + radius * normal[0], y + radius * h, radius * normal[2]],
+                    normal,
+                    [0.0; 2],
+                    2.0,
+                );
+            }
+        }
+        let top = self.push_vert([x, y + radius, 0.0], [0.0, 1.0, 0.0], [0.0; 2], 2.0);
+        for i in 0..8 {
+            let a = bottom + 1 + i;
+            let b = bottom + 1 + (i + 1) % 8;
+            self.indices
+                .extend_from_slice(&[bottom, b, a, a + 16, b + 16, top]);
+            for (l, r) in [(a, b), (a + 8, b + 8)] {
+                self.indices
+                    .extend_from_slice(&[l, r, r + 8, l, r + 8, l + 8]);
+            }
+        }
+    }
+
+    // Four-sided wire between bead centres, including the two sloping crown links.
+    fn chain_wire(&mut self, a: Pair, b: Pair) {
+        let [nx, ny, _] = unit([b[1] - a[1], a[0] - b[0], 0.0]);
+        self.grid_default_uv(2.0, 4, 1, |u, t| {
+            let (s, c) = (TAU * u).sin_cos();
+            [
+                a[0] + (b[0] - a[0]) * t + 0.008 * c * nx,
+                a[1] + (b[1] - a[1]) * t + 0.008 * c * ny,
+                -0.008 * s,
+            ]
+        });
     }
 
     fn keychain_hardware(&mut self, punch_y: f64, bore: f64, top: f64) {
@@ -913,7 +1026,7 @@ impl MeshBuilder {
         let radius = ((top - punch_y) * 0.5 + 0.036).max(0.104);
         let wire = (bore * 0.35).min(0.015);
         let (sx, sz) = (-0.21_f64).sin_cos();
-        self.grid_default_uv(2.0, 6, 32, |u, v| {
+        self.grid_default_uv(2.0, 5, 20, |u, v| {
             let (sin, cos) = ((v - 0.5) * TAU * 1.12).sin_cos();
             let (across, radial) = (TAU * u).sin_cos();
             let r = radius + wire * radial;
@@ -926,48 +1039,46 @@ impl MeshBuilder {
         });
 
         let joint = punch_y + 2.0 * radius;
+        self.chain_wire([0.0, joint], [0.0, joint + 0.103]);
+        self.chrome_bead(0.0, joint + 0.049);
         self.chrome_lathe(
             0.0,
-            joint,
+            joint + 0.090,
             &[
                 [0.0, 0.0],
-                [0.0, 0.027],
-                [0.012, 0.040],
-                [0.026, 0.040],
-                [0.030, 0.036],
-                [0.034, 0.040],
-                [0.106, 0.040],
-                [0.118, 0.029],
-                [0.118, 0.0],
+                [0.0, 0.035],
+                [0.012, 0.044],
+                [0.028, 0.044],
+                [0.034, 0.038],
+                [0.040, 0.044],
+                [0.130, 0.044],
+                [0.136, 0.038],
+                [0.142, 0.044],
+                [0.170, 0.036],
+                [0.170, 0.0],
             ],
-            10,
+            6,
         );
 
-        // Two fine stems run through the balls. Bend the last links around
-        // a semicircle, keeping the bead spacing close to the straight runs.
-        let start = joint + 0.125;
-        let end = start + 9.0 * 0.075;
-        let spread = 0.047;
+        let pitch = 0.127;
+        let start = joint + 0.258;
+        let run = 14.0 * pitch;
+        let crown = [0.0, start + run + 0.037];
+        self.chrome_bead(crown[0], crown[1]);
         for side in [-1.0, 1.0] {
-            self.chrome_lathe(
-                side * spread,
-                start,
-                &[[-0.018, 0.007], [end - start, 0.007]],
-                5,
-            );
-            for i in 0..10 {
-                self.chrome_bead(side * spread, start + f64::from(i) * 0.075);
+            let phase = if side < 0.0 { 0.25 } else { 0.75 };
+            let link = |index: f64| {
+                let t = 1.0 - index / 14.0;
+                [side * 0.066 * (1.0 - 0.55 * t), start + index * pitch]
+            };
+            for i in 0..14 {
+                let [x, y] = link(f64::from(i) + phase);
+                self.chrome_bead(x, y);
             }
+            let last = link(13.0 + phase);
+            self.chain_wire(link(0.0), last);
+            self.chain_wire(last, crown);
         }
-        self.chrome_bead(0.0, end + spread);
-        self.grid_default_uv(2.0, 5, 8, |u, v| {
-            let r = spread + 0.005 * (TAU * u).cos();
-            [
-                r * (PI * v).cos(),
-                end + r * (PI * v).sin(),
-                -0.005 * (TAU * u).sin(),
-            ]
-        });
     }
 
     fn punch_wall(&mut self, center_y: f64, radius: f64) {
@@ -1021,7 +1132,7 @@ impl MeshBuilder {
         }
 
         let n = outer.len();
-        let max_bevel_z = 0.011;
+        let max_bevel_z = 0.004;
         let mut edge_normals = Vec::with_capacity(n);
         let mut edge_lengths = Vec::with_capacity(n);
         for i in 0..n {
@@ -1034,40 +1145,45 @@ impl MeshBuilder {
             edge_normals.push([dy / len, -dx / len]);
         }
 
-        let compute_safe_inset = |inset: f64| -> Vec<Pair> {
-            let mut ring = Vec::with_capacity(n);
-            for i in 0..n {
-                let pi = outer[i];
-                let n0 = edge_normals[(i + n - 1) % n];
-                let n1 = edge_normals[i];
-                let mut ax = n0[0] + n1[0];
-                let mut ay = n0[1] + n1[1];
-                let alen = ax.hypot(ay);
-                if alen < 1e-5 {
-                    ax = n1[0];
-                    ay = n1[1];
-                } else {
-                    ax /= alen;
-                    ay /= alen;
+        // Compute the bisectors and clearance once, even if a smaller inset
+        // must be retried for a concave die cut.
+        let mut miters = Vec::with_capacity(n);
+        let crease_cos = 35.0_f64.to_radians().cos();
+        for (i, p) in outer.iter().enumerate() {
+            let prev = (i + n - 1) % n;
+            let n0 = edge_normals[prev];
+            let n1 = edge_normals[i];
+            let sharp = n0[0] * n1[0] + n0[1] * n1[1] < crease_cos;
+            let x = n0[0] + n1[0];
+            let y = n0[1] + n1[1];
+            let len = x.hypot(y);
+            let axis = if len < 1e-5 { n1 } else { [x / len, y / len] };
+            let cosine = (axis[0] * n1[0] + axis[1] * n1[1]).max(0.45);
+            let mut clearance = edge_lengths[prev].min(edge_lengths[i]);
+            for (j, q) in outer.iter().enumerate() {
+                let gap = i.abs_diff(j);
+                if gap > 2 && gap < n - 2 {
+                    clearance = clearance.min((q[0] - p[0]).hypot(q[1] - p[1]));
                 }
-                let dot = (ax * n1[0] + ay * n1[1]).max(0.45);
-                let mut min_non_adj_dist = f64::INFINITY;
-                for (j, pj) in outer.iter().enumerate() {
-                    let diff_idx = i.abs_diff(j);
-                    if diff_idx <= 2 || diff_idx >= n - 2 {
-                        continue;
-                    }
-                    let d = (pj[0] - pi[0]).hypot(pj[1] - pi[1]);
-                    if d < min_non_adj_dist {
-                        min_non_adj_dist = d;
-                    }
-                }
-                let adj_max = 0.30 * edge_lengths[(i + n - 1) % n].min(edge_lengths[i]);
-                let local_max = adj_max.min(min_non_adj_dist * 0.30);
-                let dist = (inset * 1.35).min(inset / dot).min(local_max);
-                ring.push([pi[0] - ax * dist, pi[1] - ay * dist]);
             }
-            ring
+            miters.push((axis, sharp, (1.0 / cosine).min(1.35), 0.30 * clearance));
+        }
+
+        let compute_safe_inset = |inset: f64| -> Vec<Pair> {
+            let distance = |i: usize| (inset * miters[i].2).min(miters[i].3);
+            outer
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let ([ax, ay], sharp, _, limit) = miters[i];
+                    let mut dist = distance(i);
+                    if !sharp {
+                        let neighbors = distance((i + n - 1) % n) + distance((i + 1) % n);
+                        dist = (dist * 0.5 + neighbors * 0.25).min(limit);
+                    }
+                    [p[0] - ax * dist, p[1] - ay * dist]
+                })
+                .collect()
         };
 
         let mut inner = outer.clone();
@@ -1144,17 +1260,20 @@ impl MeshBuilder {
                 let pb = [ring_b[i][0], ring_b[i][1], z_b];
                 let pc = [ring_b[j][0], ring_b[j][1], z_b];
                 let pd = [ring_a[j][0], ring_a[j][1], z_a];
-                let face = cross(diff(pb, pa), diff(pc, pa));
-                let flen = (face[0] * face[0] + face[1] * face[1] + face[2] * face[2]).sqrt();
-                let nrm = if flen > 1e-10 {
-                    [face[0] / flen, face[1] / flen, face[2] / flen]
-                } else {
-                    [edge_normals[i][0], edge_normals[i][1], 0.0]
+                let normal = |k: usize| {
+                    let (axis, sharp, ..) = miters[k];
+                    let [nx, ny] = if sharp { edge_normals[i] } else { axis };
+                    let dz = z_a - z_b;
+                    let bevel =
+                        (ring_b[k][0] - ring_a[k][0]) * nx + (ring_b[k][1] - ring_a[k][1]) * ny;
+                    unit([nx * dz, ny * dz, bevel])
                 };
-                let a = self.push_vert(pa, nrm, [cut_a, depth_a], 4.0);
-                let b = self.push_vert(pb, nrm, [cut_b, depth_b], 4.0);
-                let c = self.push_vert(pc, nrm, [cut_b, depth_b], 4.0);
-                let d = self.push_vert(pd, nrm, [cut_a, depth_a], 4.0);
+                let ni = normal(i);
+                let nj = normal(j);
+                let a = self.push_vert(pa, ni, [cut_a, depth_a], 4.0);
+                let b = self.push_vert(pb, ni, [cut_b, depth_b], 4.0);
+                let c = self.push_vert(pc, nj, [cut_b, depth_b], 4.0);
+                let d = self.push_vert(pd, nj, [cut_a, depth_a], 4.0);
                 self.indices.extend_from_slice(&[a, b, c, a, c, d]);
             }
         };
@@ -1257,8 +1376,9 @@ pub fn build_mockup_mesh(params: &MerchStageParams) -> Mesh3DData {
 
     let mut is_badge_ring = false;
 
+    let mut freeform = false;
     if is_sheet {
-        b.sheet(s, params.thickness_mm);
+        freeform = b.sheet(params);
     } else if is_book {
         b.cover(spine_mm, page_width, page_height);
         if longest > page_height {
@@ -1367,6 +1487,7 @@ pub fn build_mockup_mesh(params: &MerchStageParams) -> Mesh3DData {
         punch_radius: punch_radius as f32,
         is_badge_ring,
         is_book_or_sheet: is_book || is_sheet,
+        freeform,
         is_heart,
         page_width: page_width as f32,
         page_height: page_height as f32,
@@ -1443,7 +1564,7 @@ pub fn compute_frame_and_shadow(
     let mut slope = 0.0f32;
     let mut center_y = bottom;
     let mut radius = (0.22f32).max((right - left) * 0.68);
-    if mesh.is_book_or_sheet && cy.abs() > 0.25 && cp.abs() > 0.45 {
+    if mesh.is_book_or_sheet && !mesh.freeform && cy.abs() > 0.25 && cp.abs() > 0.45 {
         let longest = mesh
             .page_width
             .max(mesh.page_height)
@@ -1472,6 +1593,25 @@ pub fn compute_frame_and_shadow(
     }
 
     let frame_slope = [scale / safe_aspect, scale, frame_z, slope];
+    // Project the bottom ellipse, including its yaw-dependent shear, rather
+    // than fitting a horizontal shadow to the lowest visible vertices.
+    if mesh.is_stand && mesh.punch_radius == 0.0 {
+        let longest = mesh.page_width.max(mesh.page_height);
+        let x = 0.68 * 1.7 / 1.12 * mesh.page_width / longest;
+        let z = 0.39;
+        let y = -0.996 * mesh.page_height / longest;
+        let w = 1.0 - sp * y / 6.0;
+        let span = (cy * x).hypot(sy * z);
+        let depth = (y / 6.0 - sp) / w;
+        let shear = depth * cy * sy * (z * z - x * x) / (span * span);
+        let shadow = [
+            0.0,
+            cp * y / w,
+            span / w,
+            (depth.abs() * x * z / (span * w)).max(0.025),
+        ];
+        return (rot, [frame_slope[0], scale, frame_z, shear], shadow);
+    }
     let shadow = [
         (left + right) * 0.5,
         center_y,
@@ -1486,6 +1626,100 @@ pub fn compute_frame_and_shadow(
 mod tests {
     use super::*;
     use saier_merch_core::template::find_builtin_template;
+
+    #[test]
+    fn concave_sticker_is_a_registered_opaque_slab() {
+        let mut params = MerchStageParams::new(find_builtin_template("paper_sticker_7cm").unwrap());
+        // The sheet centre is in the missing lower-right rectangle.
+        params.contour = Some(DieCutContourResult {
+            points_norm: vec![
+                [0.1, 0.1],
+                [0.9, 0.1],
+                [0.9, 0.4],
+                [0.4, 0.4],
+                [0.4, 0.9],
+                [0.1, 0.9],
+            ],
+            bounds_norm: [0.1, 0.1, 0.9, 0.9],
+            tab_center_x_norm: 0.5,
+            has_tab: false,
+        });
+        let mesh = build_mockup_mesh(&params);
+        assert!(mesh.freeform && mesh.is_book_or_sheet);
+        assert_eq!(mesh.indices.len(), (4 * 2 + 6 * 2) * 3);
+        assert!(mesh.glass_start.is_none() && mesh.slab_glass_start.is_none());
+        let mut face_area = [0.0; 2];
+        for &[i0, i1, i2] in mesh.indices.as_chunks::<3>().0 {
+            let verts = [i0, i1, i2].map(|i| mesh.vertices[i as usize]);
+            let [a, b, c] = verts.map(|v| v.pos.map(f64::from));
+            let normal = cross(diff(b, a), diff(c, a));
+            for v in verts {
+                let [x, y, z] = v.normal.map(f64::from);
+                assert!(x * normal[0] + y * normal[1] + z * normal[2] > 0.0);
+                assert!((x * x + y * y + z * z - 1.0).abs() < 1e-6);
+                assert!((v.pos[2].abs() * 70.0 - 0.32).abs() < 1e-6);
+            }
+            if verts[0].mat_id == VINYL_EDGE as f32 {
+                // The material must be to the left of each directed perimeter edge.
+                let mid = [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0];
+                let inside = |d: f64| {
+                    let x = mid[0] + d * f64::from(verts[0].normal[0]);
+                    let y = mid[1] + d * f64::from(verts[0].normal[1]);
+                    x.abs() < 0.8 * 74.0 / 70.0
+                        && y.abs() < 0.8 * 74.0 / 70.0
+                        && (x < -0.2 * 74.0 / 70.0 || y > 0.2 * 74.0 / 70.0)
+                };
+                assert!(inside(-0.001) && !inside(0.001));
+            } else {
+                let back = a[2] < 0.0;
+                assert_eq!(normal[2] < 0.0, back);
+                face_area[usize::from(back)] += normal[2].abs() / 2.0;
+                for v in verts {
+                    assert_eq!(
+                        v.mat_id,
+                        if back { RELEASE_LINER } else { VINYL_PRINT } as f32
+                    );
+                    assert!((v.uv[0] - (0.5 + v.pos[0] * 0.5)).abs() < 1e-6);
+                    assert!((v.uv[1] - (0.5 + v.pos[1] * 0.5)).abs() < 1e-6);
+                }
+                // Each ear must lie wholly in the top bar or the left leg.
+                let notch = 0.2 * 74.0 / 70.0 - 1e-6;
+                assert!(
+                    verts.iter().all(|v| v.pos[0] <= -notch)
+                        || verts.iter().all(|v| v.pos[1] >= notch)
+                );
+            }
+        }
+        for area in face_area {
+            assert!(
+                (area - (0.8 * 0.8 - 0.5 * 0.5) * (2.0_f64 * 74.0 / 70.0).powi(2)).abs() < 1e-6
+            );
+        }
+        assert!(mesh
+            .vertices
+            .iter()
+            .all(|v| !matches!(v.mat_id, 2.0 | 4.0 | 6.0)));
+        assert!(mesh.bounds_points.iter().flatten().all(|x| x.is_finite()));
+        let (_, frame, shadow) = compute_frame_and_shadow(&mesh, -0.42, 0.22, 1.0, 1.25);
+        assert!(frame.iter().chain(&shadow).all(|x| x.is_finite()));
+        assert!(shadow[2] > 0.0 && shadow[3] > 0.0);
+
+        let key = Mesh3DKey::from_params(&params);
+        assert!(key.matches(&params));
+        let cut = |p: &MerchStageParams| {
+            crate::StageUniforms::from_params(p, 720.0, 540.0).style_extra[3]
+        };
+        assert_eq!(cut(&params), 2.0);
+        params.contour.as_mut().unwrap().points_norm[2][0] -= 0.0001;
+        assert!(!key.matches(&params));
+        params.contour.as_mut().unwrap().points_norm.swap(1, 2);
+        let fallback = build_mockup_mesh(&params);
+        params.die_cut_enabled = false;
+        assert_eq!(cut(&params), 0.0);
+        assert!(!key.matches(&params));
+        assert_eq!(fallback.indices, build_mockup_mesh(&params).indices);
+        assert!(!fallback.indices.is_empty());
+    }
 
     #[test]
     fn keychain_chrome_is_framed_and_depth_tested_with_the_print() {
@@ -1505,7 +1739,17 @@ mod tests {
             .clone()
             .map(|v| v.pos[1])
             .fold(f32::NEG_INFINITY, f32::max);
-        assert!(top > mesh.punch_y + 0.8 && mesh.bounds_points.iter().any(|p| p[1] == top));
+        assert!(top > mesh.punch_y + 2.0 && mesh.bounds_points.iter().any(|p| p[1] == top));
+        for (yaw, pitch, aspect) in [(-0.42, 0.14, 4.0 / 3.0), (0.7, -0.25, 0.75)] {
+            let (rot, frame, _) = compute_frame_and_shadow(&mesh, yaw, pitch, 1.0, aspect);
+            for v in &mesh.vertices {
+                let project =
+                    |i: usize| rot[0][i] * v.pos[0] + rot[1][i] * v.pos[1] + rot[2][i] * v.pos[2];
+                let w = 1.0 - project(2) / 6.0;
+                assert!((project(0) * frame[0] / w).abs() < 0.95);
+                assert!((project(1) * frame[1] / w + frame[2]).abs() < 0.95);
+            }
+        }
         assert!(hardware.any(|v| {
             v.pos[2].abs() < SLAB_H as f32
                 && v.pos[0].hypot(v.pos[1] - mesh.punch_y) < mesh.punch_radius
@@ -1516,11 +1760,16 @@ mod tests {
     fn builds_valid_meshes_for_all_product_families() {
         for id in [
             "badge_58_circle",
+            "badge_44_circle",
+            "badge_58_square",
             "badge_57x52_heart",
             "book_b5_cover_spread",
             "acrylic_standee_15cm",
+            "acrylic_keychain_5cm",
             "acrylic_keychain_6cm",
+            "acrylic_keychain_8cm",
             "paper_postcard",
+            "paper_photocard_55x85",
         ] {
             let spec = find_builtin_template(id).unwrap();
             let params = MerchStageParams::new(spec);
@@ -1532,6 +1781,64 @@ mod tests {
             assert!(max_idx < mesh.vertices.len(), "{id} index out of bounds");
             let (_, frame, shadow) = compute_frame_and_shadow(&mesh, -0.45, 0.18, 1.0, 1.25);
             assert!(frame[0].is_finite() && frame[1].is_finite() && shadow[2] > 0.0);
+        }
+
+        // Square badge uses the flat rounded-rect sheet path rather than round tinplate.
+        let sq = build_mockup_mesh(&MerchStageParams::new(
+            find_builtin_template("badge_58_square").unwrap(),
+        ));
+        assert!(!sq.is_badge_ring, "badge_58_square must not use round ring");
+        assert!(sq.is_book_or_sheet);
+
+        // New 5cm & 8cm acrylic keychains include chrome hardware (mat 2) and no standee base.
+        for id in ["acrylic_keychain_5cm", "acrylic_keychain_8cm"] {
+            let kc = build_mockup_mesh(&MerchStageParams::new(find_builtin_template(id).unwrap()));
+            assert!(kc.is_stand, "{id} must be acrylic stand/keychain");
+            assert!(
+                kc.punch_radius > 0.0 && kc.punch_y > 0.0,
+                "{id} missing punch hole"
+            );
+            assert!(
+                !kc.vertices.iter().any(|v| (v.mat_id - 6.0).abs() < 1e-3),
+                "{id} must not add standee base"
+            );
+            assert!(
+                kc.vertices.iter().any(|v| (v.mat_id - 2.0).abs() < 1e-3),
+                "{id} missing chrome keychain hardware"
+            );
+        }
+    }
+
+    #[test]
+    fn keychain_depth_stays_in_clip_range_across_permitted_pitches() {
+        for id in [
+            "acrylic_keychain_5cm",
+            "acrylic_keychain_6cm",
+            "acrylic_keychain_8cm",
+        ] {
+            let mesh =
+                build_mockup_mesh(&MerchStageParams::new(find_builtin_template(id).unwrap()));
+            for pitch in [-1.2f32, -1.0, -0.5, 0.0, 0.5, 1.0, 1.2] {
+                for yaw in [
+                    0.0f32,
+                    0.8,
+                    std::f32::consts::FRAC_PI_2,
+                    std::f32::consts::PI,
+                ] {
+                    let (rot, _, _) = compute_frame_and_shadow(&mesh, yaw, pitch, 1.0, 1.0);
+                    for v in &mesh.vertices {
+                        let [x, y, z] = v.pos;
+                        let wz = rot[0][2] * x + rot[1][2] * y + rot[2][2] * z;
+                        let w = 1.0 - wz / 6.0;
+                        let z_clip = 0.5 * w - wz * 0.05;
+                        assert!(
+                            w > 0.1 && z_clip > 0.0 && z_clip < 0.99 * w,
+                            "{id} clipped at yaw={yaw} pitch={pitch}: pos={:?} wz={wz} w={w} z_clip={z_clip}",
+                            v.pos
+                        );
+                    }
+                }
+            }
         }
     }
 }

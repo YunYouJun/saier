@@ -1,6 +1,6 @@
 import type { BleedFillMode, PrintArtworkTransform, PrintGuideRole, PrintSize, PrintTemplateSpec } from '@saier/print'
 import type { InjectionKey } from 'vue'
-import { BUILTIN_PRINT_TEMPLATES, fitPrintArtwork, printTemplatePixelSize, sanitizePrintTemplateSpec } from '@saier/print'
+import { BUILTIN_PRINT_TEMPLATES, effectivePrintCutPolicy, fitPrintArtwork, getPrintTemplateCatalog, isDieCutSticker, printTemplatePixelSize, sanitizePrintTemplateSpec, specAllowsAlphaDieCut } from '@saier/print'
 import { computed, inject, onUnmounted, provide, reactive, ref, shallowRef } from 'vue'
 import portraitUrl from './assets/yun-alpha-compressed.webp'
 import chibiUrl from './assets/yun-good-alpha-compressed.png'
@@ -59,7 +59,7 @@ function createWorkshop() {
   const thicknesses = reactive<Record<string, number>>({})
   const defaults = { badge: 3, acrylic: 3, paper: 0.4, book: 0.15 }
   const thickness = computed({
-    get: () => thicknesses[design.value.spec.id] ?? defaults[design.value.spec.category],
+    get: () => thicknesses[design.value.spec.id] ?? (isDieCutSticker(design.value.spec) ? 0.32 : defaults[design.value.spec.category]),
     set: (value: number) => {
       if (Number.isFinite(value))
         thicknesses[design.value.spec.id] = Number(Math.min(100, Math.max(0.01, value)).toFixed(3))
@@ -112,7 +112,7 @@ function createWorkshop() {
       return design.value.artwork
     if (spec.standee_slot_mm || spec.spine_width_mm || spec.id === 'paper_laser_ticket')
       return demo.portrait
-    return spec.category === 'acrylic' ? demo.chibi : demo.avatar
+    return (spec.category === 'acrylic' || isDieCutSticker(spec)) ? demo.chibi : demo.avatar
   }
 
   function initialTransform(spec: PrintTemplateSpec, art: Artwork | null): PrintArtworkTransform {
@@ -124,7 +124,7 @@ function createWorkshop() {
     const portrait = art === samples.value?.portrait
     if (portrait && spec.id === 'paper_laser_ticket')
       return { ...origin, scale: 0.78, offsetX: -0.01 }
-    if (spec.category !== 'acrylic' && !(portrait && spec.spine_width_mm))
+    if (spec.category !== 'acrylic' && !isDieCutSticker(spec) && !(portrait && spec.spine_width_mm))
       return origin
     const fit = fitPrintArtwork(printTemplatePixelSize(spec), art.size, 'contain')
     // Place the illustration on the front cover, or above the standee's base slot.
@@ -146,13 +146,24 @@ function createWorkshop() {
     return { href: art.thumb, width, height, x: w * (0.5 + offsetX) - width / 2, y: h * (0.5 + offsetY) - height / 2 }
   }
 
-  function select(spec: PrintTemplateSpec): void {
+  function select(spec: PrintTemplateSpec): boolean {
     if (spec.id === design.value.spec.id)
-      return
-    const artwork = artworkFor(spec)
-    const nextBleedFill: BleedFillMode = spec.transparent_background || spec.bleed_mm <= 0 ? 'none' : design.value.bleedFill
-    edit({ spec, artwork, transform: initialTransform(spec, artwork), hidden: [], dieCut: true, bleedFill: nextBleedFill })
+      return false
+    const prevFamily = getPrintTemplateCatalog(design.value.spec.id)?.family_id
+    const nextFamily = getPrintTemplateCatalog(spec.id)?.family_id
+    const sameFamily = Boolean(prevFamily && prevFamily === nextFamily)
+    const nextBleedFill: BleedFillMode = spec.transparent_background || spec.bleed_mm <= 0 || specAllowsAlphaDieCut(spec) ? 'none' : design.value.bleedFill
+    const nextDieCut = effectivePrintCutPolicy(spec).default_mode === 'alpha' ? true : design.value.dieCut
+    // Preserve custom user artwork & framing when switching sibling variants inside the same family.
+    if (sameFamily && !samples.value) {
+      edit({ spec, bleedFill: nextBleedFill, dieCut: nextDieCut })
+    }
+    else {
+      const artwork = artworkFor(spec)
+      edit({ spec, artwork, transform: initialTransform(spec, artwork), hidden: [], dieCut: true, bleedFill: nextBleedFill })
+    }
     zoom.value = 1
+    return true
   }
 
   function transform(patch: Partial<PrintArtworkTransform>, live = false): void {
@@ -184,9 +195,10 @@ function createWorkshop() {
     const transform = options?.fit === 'contain'
       ? fitPrintArtwork(pixels.value, artwork.size, 'contain', 0)
       : initialTransform(spec, artwork)
-    const bleedFill: BleedFillMode = options?.bleedFill && options.bleedFill !== 'none' && !spec.transparent_background && spec.bleed_mm > 0
-      ? options.bleedFill
-      : design.value.bleedFill
+    const allowsBleedFill = !spec.transparent_background && spec.bleed_mm > 0 && !specAllowsAlphaDieCut(spec)
+    const bleedFill: BleedFillMode = allowsBleedFill
+      ? (options?.bleedFill && options.bleedFill !== 'none' ? options.bleedFill : design.value.bleedFill)
+      : 'none'
     design.value = { ...design.value, artwork, transform, bleedFill }
     zoom.value = 1
     notice.value = ''

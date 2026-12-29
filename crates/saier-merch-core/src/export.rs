@@ -12,8 +12,8 @@ use crate::preflight::point_in_polygon;
 use crate::project::write_zip_store;
 use crate::template::{
     build_print_template_geometry, build_print_template_svg_data, mm_to_px,
-    print_template_total_height_mm, print_template_total_width_mm, PrintGuideRole,
-    PrintTemplateCategory, PrintTemplateSpec,
+    print_template_total_height_mm, print_template_total_width_mm, spec_allows_alpha_die_cut,
+    PrintGuideRole, PrintTemplateCategory, PrintTemplateSpec,
 };
 use crate::MerchCoreError;
 
@@ -621,6 +621,7 @@ pub fn render_sheet_rgba_with_bleed(
     if bleed_fill != BleedFillMode::None
         && spec.bleed_mm > 0.0
         && !spec.transparent_background
+        && !spec_allows_alpha_die_cut(spec)
         && matches!(kind, ExportKind::Print | ExportKind::Proof)
     {
         let bleed_px = mm_to_px(spec.bleed_mm, spec.dpi);

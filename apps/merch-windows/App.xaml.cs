@@ -198,9 +198,17 @@ public sealed partial class App : Application
     private static void RunSmokeTest()
     {
         using var session = new MerchSession();
-        if (session.Templates.Count != 21)
+        if (session.Templates.Count != 28)
         {
-            throw new InvalidOperationException($"Expected 21 templates, got {session.Templates.Count}");
+            throw new InvalidOperationException($"Expected 28 templates, got {session.Templates.Count}");
+        }
+        if (session.Templates[0].Spec.Id != "badge_58_circle")
+        {
+            throw new InvalidOperationException($"Expected first template badge_58_circle, got {session.Templates[0].Spec.Id}");
+        }
+        if (session.Templates.Any(t => t.Catalog is null))
+        {
+            throw new InvalidOperationException("One or more templates missing catalog metadata");
         }
         session.SelectTemplate("acrylic_keychain_6cm");
         session.UpdateDpi(72);

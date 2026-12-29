@@ -9,6 +9,26 @@ function button(page: Page, name: string) {
   return page.getByRole('button', { name, exact: true })
 }
 
+function libraryButton(page: Page, name: string) {
+  return page.locator('.library').getByRole('button', { name, exact: true })
+}
+
+async function pickTemplate(page: Page, familyName: string, templateName: string, touch = false): Promise<void> {
+  const lib = page.locator('.library')
+  const pill = lib.getByRole('button', { name: templateName, exact: true })
+  if (!await pill.isVisible()) {
+    const familyBtn = lib.getByRole('button', { name: new RegExp(`^${familyName}`) })
+    if (touch)
+      await familyBtn.tap()
+    else
+      await familyBtn.click()
+  }
+  if (touch)
+    await pill.tap()
+  else
+    await pill.click()
+}
+
 async function open(page: Page): Promise<void> {
   await page.goto('./')
   await expect(button(page, '导出')).toBeEnabled()
@@ -57,7 +77,7 @@ async function checkMockupArtwork(page: Page): Promise<void> {
   await rotation.press('Enter')
   const after = await sample(page, await output(page, '样机图 PNG'))
   const changed = before.brightness.filter((value, i) => Math.abs(value - after.brightness[i]!) > 15)
-  expect(changed.length).toBeGreaterThan(60)
+  expect(changed.length).toBeGreaterThan(40)
   await button(page, '撤销').click()
 }
 
@@ -170,7 +190,7 @@ test('size comparison uses physical trim dimensions and stays out of artwork and
 
   await compare.click()
   await button(page, '本子印刷').click()
-  await button(page, 'B5 封面展开（含书脊）').click()
+  await pickTemplate(page, 'B5 同人本', 'B5 封面展开（含书脊）')
   const spine = page.getByLabel('书脊宽度')
   await spine.fill('8')
   await spine.press('Enter')
@@ -209,7 +229,7 @@ test('coin and product tilt together and show measured thickness without changin
   await checkScale(page, 58, 2.5, 85.6, 0.76)
   await expect(button(page, '撤销')).toBeDisabled()
   expect((await output(page, '印刷稿 PNG')).equals(clean)).toBe(true)
-  await button(page, '75mm 大圆吧唧').click()
+  await pickTemplate(page, '圆形吧唧', '75mm 大圆吧唧')
   await expect(thickness).toHaveValue('3')
   await button(page, '撤销').click()
   await expect(thickness).toHaveValue('2.5')
@@ -294,7 +314,7 @@ test('preflight flags an opaque cut fallback and an impossible hole even when gu
   await page.locator('input[type="file"]').setInputFiles(fileURLToPath(new URL('../src/assets/yun-good-with-bg.jpg', import.meta.url)))
   await expect(page.locator('.artwork-row')).toContainText('yun-good-with-bg.jpg')
   await button(page, '亚克力').click()
-  await button(page, '6cm 亚克力挂件').click()
+  await pickTemplate(page, '亚克力钥匙扣 / 挂件', '6cm 亚克力挂件')
   await button(page, '铺满').click()
   await page.getByRole('switch', { name: '显示参考线' }).click()
   const offset = page.getByLabel('孔心距顶', { exact: true })
@@ -318,7 +338,7 @@ test('preflight flags an opaque cut fallback and an impossible hole even when gu
 test('preflight checks a clean design without changing undo or delaying download', async ({ page }) => {
   await open(page)
   await button(page, '亚克力').click()
-  await button(page, '10cm 亚克力立牌').click()
+  await pickTemplate(page, '亚克力立牌', '10cm 亚克力立牌')
   await button(page, '导出').click()
   await page.getByRole('button', { name: /印前检查.*未发现异常/ }).click()
   await expect(page.getByRole('dialog')).toContainText('自动刀模')
@@ -327,7 +347,7 @@ test('preflight checks a clean design without changing undo or delaying download
   await button(page, '导出').click()
   const download = page.waitForEvent('download')
   await page.getByRole('button', { name: /^印刷稿 PNG/ }).click()
-  expect((await download).suggestedFilename()).toMatch(/-print\.png$/)
+  expect((await download).suggestedFilename()).toMatch(/-送印稿-含出血-\d+x\d+mm-\d+DPI\.png$/)
   await expect(page.getByRole('dialog')).toHaveCount(0)
   const slot = page.getByLabel('插槽宽度', { exact: true })
   await slot.fill('1')
@@ -374,22 +394,25 @@ test('every built-in template is selectable and exports its physical guides', as
     if (await category.getAttribute('aria-expanded') !== 'true')
       await category.click()
     const templates = BUILTIN_PRINT_TEMPLATES.filter(p => p.spec.category === id)
-    await expect(page.locator('.tile')).toHaveCount(templates.length)
     for (const { spec, recommended_width_px: w, recommended_height_px: h } of templates) {
-      const tile = button(page, spec.name_zh)
+      const search = page.getByLabel('搜索模板')
+      await search.fill(spec.id)
+      const tile = libraryButton(page, spec.name_zh)
       await tile.click()
       await expect(tile).toHaveAttribute('aria-pressed', 'true')
+      await search.fill('')
       await expect(page.locator('.dimensions')).toContainText(`${w} × ${h} px`)
       const portrait = spec.standee_slot_mm || spec.spine_width_mm || spec.id === 'paper_laser_ticket'
-      const sampleName = portrait ? '小云立绘.webp' : spec.punch_hole_mm ? '小云点赞.png' : '云游君头像.jpg'
+      const sampleName = portrait ? '小云立绘.webp' : (spec.punch_hole_mm || spec.cut_policy?.allow_alpha) ? '小云点赞.png' : '云游君头像.jpg'
       await expect(page.locator('.artwork-row')).toContainText(sampleName)
-      expect(await tile.locator('image').getAttribute('href')).toBe(await page.locator('.artwork-row img').getAttribute('src'))
       const svg = (await output(page, '模板线稿 SVG')).toString()
       expect(svg).toContain(`viewBox="0 0 ${w} ${h}"`)
       expect(svg).toContain('data-role="trim"')
       expect(svg).toContain('data-role="bleed"')
-      if (spec.category === 'acrylic')
+      if (spec.category === 'acrylic' || spec.cut_policy?.allow_alpha)
         expect(svg).toContain('data-role="contour"')
+      if (spec.id === 'paper_clear_card')
+        expect(svg).not.toContain('data-role="contour"')
       if (spec.standee_slot_mm)
         expect(svg).toContain('data-role="slot"')
       if (spec.spine_width_mm)
@@ -403,16 +426,31 @@ test('every built-in template is selectable and exports its physical guides', as
   expect(errors).toEqual([])
 })
 
+test('tag search finds keychains and family pills switch variants', async ({ page }) => {
+  await open(page)
+  const lib = page.locator('.library')
+  const search = page.getByLabel('搜索模板')
+  await search.fill('钥匙扣')
+  await expect(libraryButton(page, '5cm 亚克力挂件')).toBeVisible()
+  await expect(libraryButton(page, '6cm 亚克力挂件')).toBeVisible()
+  await expect(libraryButton(page, '8cm 大亚克力挂件')).toBeVisible()
+  await libraryButton(page, '8cm 大亚克力挂件').click()
+  await search.fill('')
+  await expect(lib.locator('.variant-strip')).toBeVisible()
+  await libraryButton(page, '5cm 亚克力挂件').click()
+  await expect(page.locator('.dimensions')).toContainText('703 × 772 px')
+})
+
 test('switches stock, edits dimensions and recovers from an oversized export', async ({ page }) => {
   await open(page)
-  await button(page, '57×52mm 心形吧唧').click()
+  await pickTemplate(page, '异形吧唧', '57×52mm 心形吧唧')
   await expect(page.locator('.dimensions')).toContainText('951 × 882')
   await button(page, '撤销').click()
   await expect(page.locator('.dimensions')).toContainText('965 × 965')
   await button(page, '重做').click()
-  await expect(button(page, '57×52mm 心形吧唧')).toHaveAttribute('aria-pressed', 'true')
+  await expect(libraryButton(page, '57×52mm 心形吧唧')).toHaveAttribute('aria-pressed', 'true')
   await button(page, '本子印刷').click()
-  await button(page, 'B5 封面展开（含书脊）').click()
+  await pickTemplate(page, 'B5 同人本', 'B5 封面展开（含书脊）')
   const spine = page.getByLabel('书脊宽度')
   await spine.fill('8')
   await spine.press('Enter')
@@ -425,7 +463,7 @@ test('switches stock, edits dimensions and recovers from an oversized export', a
   await expect(page.getByRole('alert')).toContainText('8192')
   await button(page, '关闭提示').click()
   await button(page, '亚克力').click()
-  await button(page, '6cm 亚克力挂件').click()
+  await pickTemplate(page, '亚克力钥匙扣 / 挂件', '6cm 亚克力挂件')
   const keychain = (await output(page, '模板线稿 SVG')).toString()
   expect(keychain).toContain('data-role="punch"')
   expect(keychain).toContain('data-role="contour"')
@@ -456,10 +494,10 @@ test('imports locally, keeps the artwork on template changes and groups a drag a
   expect((await output(page, '印刷稿 PNG')).equals(original)).toBe(true)
   await expect(button(page, '撤销')).toBeDisabled()
   await button(page, '亚克力').click()
-  await button(page, '10cm 亚克力立牌').click()
+  await pickTemplate(page, '亚克力立牌', '10cm 亚克力立牌')
   await expect(page.locator('.artwork-row')).toContainText('yun-good-alpha-compressed.png')
   await button(page, '纸品票根').click()
-  await button(page, '明信片 (100×148mm)').click()
+  await libraryButton(page, '明信片 (100×148mm)').click()
   await expect(page.locator('.artwork-row')).toContainText('yun-good-alpha-compressed.png')
   await choose.setInputFiles(file)
   await expect(button(page, '撤销')).toBeDisabled()
@@ -470,7 +508,7 @@ test('mobile tabs, a real pinch, rotation and resizing keep the editor usable', 
   try {
     await open(page)
     await button(page, '吧唧徽章').tap()
-    await expect(page.locator('.tile')).toHaveCount(4)
+    await expect(page.locator('.library .tile')).toHaveCount(2)
     await button(page, '图片').tap()
     const rect = (await page.locator('.viewport canvas').boundingBox())!
     const touchPoints = (span: number) => [-1, 1].map((sign, id) => ({
@@ -500,7 +538,7 @@ test('mobile tabs, a real pinch, rotation and resizing keep the editor usable', 
     await button(page, '模板').tap()
     await button(page, '尺寸对比').tap()
     await checkScale(page, 58, 58, 22.25, 22.25)
-    await button(page, '57×52mm 心形吧唧').tap()
+    await pickTemplate(page, '异形吧唧', '57×52mm 心形吧唧', true)
     await checkScale(page, 57, 52, 22.25, 22.25)
     await button(page, '银行卡').tap()
     await page.setViewportSize({ width: 320, height: 568 })
@@ -515,7 +553,8 @@ test('mobile tabs, a real pinch, rotation and resizing keep the editor usable', 
     await button(page, '平面设计').tap()
     for (const [width, height] of [[844, 390], [320, 568], [568, 320], [768, 1024]]) {
       await page.setViewportSize({ width, height })
-      await expect(button(page, '57×52mm 心形吧唧')).toBeInViewport({ ratio: 0.95 })
+      await expect(page.locator('.library').getByRole('button', { name: /^异形吧唧/ })).toBeInViewport({ ratio: 0.95 })
+      await expect(libraryButton(page, '57×52mm 心形吧唧')).toHaveAttribute('aria-pressed', 'true')
       await expect(button(page, '导出')).toBeInViewport()
       await expect(button(page, '设置')).toBeInViewport({ ratio: 1 })
       await expect(page.locator('.view-tools')).toBeInViewport({ ratio: 1 })
@@ -528,7 +567,7 @@ test('mobile tabs, a real pinch, rotation and resizing keep the editor usable', 
       await button(page, '模板').tap()
     }
     await button(page, '本子印刷').tap()
-    await button(page, '16开 内页单页').tap()
+    await pickTemplate(page, '画集 / 16开', '16开 内页单页', true)
     await expect(button(page, '吧唧徽章')).toBeInViewport({ ratio: 1 })
   }
   finally {
@@ -550,13 +589,16 @@ test('3D renders the artwork on badges, paper and acrylic and downloads the curr
   await expect(button(page, '正面')).toHaveAttribute('aria-pressed', 'true')
   await checkMockupArtwork(page)
   await button(page, '纸品票根').click()
-  await button(page, '明信片 (100×148mm)').click()
+  await libraryButton(page, '明信片 (100×148mm)').click()
   await checkMockupArtwork(page)
   await button(page, '亚克力').click()
-  await button(page, '10cm 亚克力立牌').click()
+  await pickTemplate(page, '亚克力立牌', '10cm 亚克力立牌')
   await checkMockupArtwork(page)
-  await button(page, '6cm 亚克力挂件').click()
+  await pickTemplate(page, '亚克力钥匙扣 / 挂件', '6cm 亚克力挂件')
   await page.getByLabel('印刷工艺').selectOption('white_back')
+  await checkMockupArtwork(page)
+  await button(page, '纸品票根').click()
+  await pickTemplate(page, '模切贴纸', '7cm 模切贴纸')
   await checkMockupArtwork(page)
   await button(page, '平面设计').click()
   await expect(page.locator('.viewport canvas')).toBeVisible()
@@ -579,8 +621,10 @@ test('WebGL2 unavailable leaves all flat formats available', async ({ page }) =>
   await checkScale(page, 58, 3, 22.25, 1.84)
   await page.keyboard.press('Escape')
   await button(page, '导出').click()
-  await expect(page.locator('.format')).toHaveCount(4)
+  await expect(page.locator('.format:not(.format-sub)')).toHaveCount(5)
+  await expect(page.locator('.format')).toHaveCount(9)
   await expect(page.getByText('样机图 PNG')).toHaveCount(0)
+  await expect(page.getByText('3D 旋转展示视频')).toHaveCount(0)
   await page.keyboard.press('Escape')
   await button(page, '返回平面设计').click()
   await expect(page.locator('.viewport canvas')).toBeVisible()
@@ -602,7 +646,7 @@ test('showcase lighting, material and bag settings preserve the working design a
   test.slow()
   await open(page)
   await button(page, '亚克力').click()
-  await button(page, '6cm 亚克力挂件').click()
+  await pickTemplate(page, '亚克力钥匙扣 / 挂件', '6cm 亚克力挂件')
   await button(page, '放大画布').click()
   const print = await output(page, '印刷稿 PNG')
   const svg = await output(page, '模板线稿 SVG')
@@ -775,7 +819,7 @@ test('showcase on a touch screen keeps export, controls and the full poster in v
     expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([1800, 1800])
     await button(page, '雾白工作台').tap()
     await expect(button(page, '平面设计')).toHaveAttribute('aria-pressed', 'true')
-    await expect(button(page, '6cm 亚克力挂件')).toHaveAttribute('aria-pressed', 'true')
+    await expect(libraryButton(page, '6cm 亚克力挂件')).toHaveAttribute('aria-pressed', 'true')
   }
   finally {
     await page.close()

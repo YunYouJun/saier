@@ -2,7 +2,7 @@ import type { PrintTemplateSpec } from '@saier/print'
 import type { Design } from '../workshop'
 import type { Context } from './drawing'
 import type { Lighting, Styling } from './settings'
-import { buildPrintTemplateGeometry, printTemplatePixelSize, printTemplateTotalHeightMm, printTemplateTotalWidthMm } from '@saier/print'
+import { buildPrintTemplateGeometry, isDieCutSticker, printTemplatePixelSize, printTemplateTotalHeightMm, printTemplateTotalWidthMm } from '@saier/print'
 import { renderSheet, sheetContour } from '../render'
 import { chrome, conic, fill, foilPaint, line, linear, oval, rad, ring, shadow, star, stops } from './drawing'
 
@@ -13,6 +13,7 @@ export interface Product {
   mask?: HTMLCanvasElement
   spec: PrintTemplateSpec
   path: Path2D
+  hasProductionContour: boolean
   w: number
   h: number
   unit: number
@@ -98,7 +99,7 @@ export function prepareProduct(design: Design, layer?: HTMLImageElement | null, 
   const die = sheetContour(design)
   const points = die?.pointsNorm.map<Point>(([x, y]) => [x * w, y * h]) ?? geometry.trim_mask_loop_doc.map(toLocal)
   const path = new Path2D()
-  outline(path, points, !!die)
+  outline(path, points, !!die && !isDieCutSticker(spec))
   const punch = geometry.guides.find(guide => guide.role === 'punch')
   if (punch)
     outline(path, punch.points_doc.map(toLocal), false)
@@ -111,6 +112,7 @@ export function prepareProduct(design: Design, layer?: HTMLImageElement | null, 
     w,
     h,
     path,
+    hasProductionContour: !!die,
     unit,
     bounds: [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)],
     hole: spec.punch_hole_mm ? [w / 2, (spec.bleed_mm + spec.punch_hole_mm.offset_top_mm) * unit] : undefined,
@@ -313,23 +315,38 @@ function foil(g: Context, p: Product, style: Styling): void {
 export function drawProduct(g: Context, p: Product, style: Styling, light: Lighting, thickness: number, matrix: DOMMatrix): void {
   const { path, w, h, hole, spec } = p
   const night = light === 'night'
+  const vinyl = isDieCutSticker(spec)
   const acrylic = spec.category === 'acrylic' || spec.id === 'paper_clear_card'
   const badge = spec.category === 'badge'
   const hardware = hasRing(p, style, light)
-  const depth = Math.min(5, Math.max(0.08, thickness * p.unit * 0.83))
+  const depth = Math.min(vinyl ? 0.48 : 5, Math.max(0.08, thickness * p.unit * 0.83))
   g.save()
   g.transform(matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f)
-  const colors = badge ? chrome : style.finish === 'holo' ? holo : acrylic ? glass : ['#bcb7bc', '#faf8f5', '#aaa5ad']
+  const colors = vinyl ? ['#d3ccc1', '#fffefa', '#e9e3da', '#d3ccc1'] : badge ? chrome : style.finish === 'holo' ? holo : acrylic ? glass : ['#bcb7bc', '#faf8f5', '#aaa5ad']
   const rim = conic(g, 0.34 + style.yaw * 0.012, w * 0.52, h * 0.49, colors)
   g.lineCap = 'round'
   g.lineJoin = 'round'
   if (hole && hardware)
     clasp(g, hole, false, style.shadow)
-  if (style.shadow)
-    cast(g, path, depth, light)
+  if (style.shadow) {
+    if (vinyl) {
+      shadow(g, path, night ? '#160e1055' : '#49352a38', 1.35, 0.52, 0.92, '#fff')
+      shadow(g, path, '#382a2440', 0.44, 0.15, 0.26 + depth * 0.5, '#fff')
+    }
+    else {
+      cast(g, path, depth, light)
+    }
+  }
   if (spec.standee_slot_mm)
     stand(g, p, style, depth, light)
-  side(g, p, style, light, depth, rim)
+  if (vinyl) {
+    const dx = -Math.sin(rad(style.yaw)) * depth
+    fill(g, path, rim, dx, depth)
+    line(g, path, 0.075, '#76665477', dx, depth)
+  }
+  else {
+    side(g, p, style, light, depth, rim)
+  }
   g.save()
   g.clip(path, 'evenodd')
   if (acrylic) {
@@ -351,13 +368,17 @@ export function drawProduct(g: Context, p: Product, style: Styling, light: Light
     line(g, path, 0.86, conic(g, 1.04 - style.yaw * 0.023, w * 0.54, h * 0.46, glass))
     line(g, path, 0.27, '#ffffffde')
   }
+  else if (vinyl) {
+    line(g, path, 0.14, '#fffefa')
+  }
   else {
     line(g, path, badge ? 0.47 : 0.1, '#e8f0fb')
   }
   if (style.foil !== 'none')
     foil(g, p, style)
   g.restore()
-  line(g, path, 0.082, night ? '#dcecff' : '#4a627795')
+  if (!vinyl)
+    line(g, path, 0.082, night ? '#dcecff' : '#4a627795')
   if (hole && hardware)
     clasp(g, hole, true, false)
   g.restore()

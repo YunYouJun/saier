@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest'
 import {
   buildPrintTemplateGeometry,
   BUILTIN_PRINT_TEMPLATES,
+  encodePrintPdf,
   extractDieCutContour,
   fitPrintArtwork,
   polygonHasSelfIntersection,
@@ -205,7 +206,7 @@ const golden: GoldenFile = JSON.parse(
 )
 
 describe('print-golden v1', () => {
-  it('matches schema and all 21 built-in templates', () => {
+  it('matches schema and all 28 built-in templates', () => {
     expect(golden.schema).toBe('saier.print-golden.v1')
     expect(golden.templates.length).toBe(BUILTIN_PRINT_TEMPLATES.length)
     for (const tc of golden.templates) {
@@ -273,5 +274,104 @@ describe('print-golden v1', () => {
       })
       expect(actual).toEqual(tc.expected)
     }
+  })
+
+  it('preserves physical sticker margins on large and wide sheets and emits PDF cut page fallback', async () => {
+    const base = getTemplate('paper_sticker_7cm')
+    const rw = 192
+    const rh = 192
+    const rgba = new Uint8Array(rw * rh * 4)
+    for (let y = 0; y < rh; y++) {
+      for (let x = 0; x < rw; x++) {
+        if (x >= rw * 0.3 && x < rw * 0.7 && y >= rh * 0.3 && y < rh * 0.7) {
+          const i = (y * rw + x) * 4
+          rgba[i] = 240
+          rgba[i + 1] = 100
+          rgba[i + 2] = 140
+          rgba[i + 3] = 255
+        }
+      }
+    }
+
+    const widths: number[] = []
+    for (const marginMm of [1, 2, 3]) {
+      const spec = {
+        ...base,
+        trim_width_mm: 400,
+        trim_height_mm: 400,
+        bleed_mm: 2,
+        cut_policy: { default_mode: 'alpha' as const, allow_alpha: true, margin_mm: marginMm },
+      }
+      const c = extractDieCutContour(rgba, rw, rh, printTemplateDieCutOptions(spec, 'sheet'))!
+      widths.push(c.boundsNorm[2] - c.boundsNorm[0])
+    }
+    expect(widths[0]!).toBeLessThan(widths[1]!)
+    expect(widths[1]!).toBeLessThan(widths[2]!)
+
+    const wide = {
+      ...base,
+      trim_width_mm: 400,
+      trim_height_mm: 100,
+      bleed_mm: 2,
+      cut_policy: { default_mode: 'alpha' as const, allow_alpha: true, margin_mm: 2 },
+    }
+    const wideC = extractDieCutContour(rgba, rw, rh, printTemplateDieCutOptions(wide, 'sheet'))!
+    const leftMm = (0.3 - wideC.boundsNorm[0]) * printTemplateTotalWidthMm(wide)
+    const topMm = (0.3 - wideC.boundsNorm[1]) * printTemplateTotalHeightMm(wide)
+    expect(Math.abs(leftMm - 2)).toBeLessThan(1.4)
+    expect(Math.abs(topMm - 2)).toBeLessThan(0.8)
+
+    const tinyRgba = new Uint8Array(4 * 4 * 4).fill(255)
+    const pdfBytes = await encodePrintPdf({
+      spec: base,
+      width: 4,
+      height: 4,
+      rgba: tinyRgba,
+      colorMode: 'rgb',
+      compress: raw => raw,
+    })
+    const pdfText = new TextDecoder().decode(pdfBytes)
+    expect(pdfText).toContain('/Count 2')
+
+    // P1 repro: 500×500mm sticker with 2mm bleed and 1mm border must stay outside [0.25..0.75] artwork.
+    const small = {
+      ...base,
+      trim_width_mm: 500,
+      trim_height_mm: 500,
+      bleed_mm: 2,
+      cut_policy: { default_mode: 'alpha' as const, allow_alpha: true, margin_mm: 1 },
+    }
+    const sq = new Uint8Array(rw * rh * 4)
+    for (let y = 0; y < rh; y++) {
+      for (let x = 0; x < rw; x++) {
+        if (x >= rw / 4 && x < rw * 3 / 4 && y >= rh / 4 && y < rh * 3 / 4) {
+          const i = (y * rw + x) * 4
+          sq[i] = 240
+          sq[i + 1] = 100
+          sq[i + 2] = 140
+          sq[i + 3] = 255
+        }
+      }
+    }
+    const smallC = extractDieCutContour(sq, rw, rh, printTemplateDieCutOptions(small, 'sheet'))!
+    expect(smallC.boundsNorm[0]).toBeLessThan(0.25)
+    expect(smallC.boundsNorm[1]).toBeLessThan(0.25)
+    expect(smallC.boundsNorm[2]).toBeGreaterThan(0.75)
+    expect(smallC.boundsNorm[3]).toBeGreaterThan(0.75)
+
+    // P2 repro: 10cm standee with 3mm cut_policy margin compensates plug width using X margin.
+    const standee = {
+      ...getTemplate('acrylic_standee_10cm'),
+      cut_policy: { default_mode: 'alpha' as const, allow_alpha: true, margin_mm: 3 },
+    }
+    const standeeC = extractDieCutContour(sq, rw, rh, printTemplateDieCutOptions(standee, 'sheet'))!
+    const pf = preflightPrint({
+      spec: standee,
+      source: [rw, rh],
+      transform: { offsetX: 0, offsetY: 0, scale: 1, rotation: 0 },
+      sample: { width: rw, height: rh, data: sq },
+      contour: standeeC,
+    })
+    expect(pf.cut.issues.some(i => i.code === 'slot')).toBe(false)
   })
 })

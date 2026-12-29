@@ -98,28 +98,27 @@ public sealed partial class TemplateSilhouetteBadge : UserControl
         double h = Math.Max(1.0, spec.TrimHeightMm);
         double aspect = Math.Clamp(w / h, 0.45, 2.2);
 
-        if (spec.Shape == "circle")
+        if (spec.IsDieCutSticker)
         {
-            _canvas.Children.Add(new Ellipse
-            {
-                Width = 18,
-                Height = 18,
-                Fill = fillBrush,
-                Stroke = strokeBrush,
-                StrokeThickness = 1.4,
-            });
-            _canvas.Children.Add(new Ellipse
-            {
-                Width = 11,
-                Height = 11,
-                Stroke = new SolidColorBrush(Color.FromArgb(140, accent.R, accent.G, accent.B)),
-                StrokeThickness = 0.9,
-                StrokeDashArray = [2, 1.5],
-            });
-        }
-        else if (spec.Shape == "heart")
-        {
-            _canvas.Children.Add(BuildHeartShape(fillBrush, strokeBrush));
+            var body = new PathFigure { StartPoint = new Point(5, 2), IsClosed = true, IsFilled = true };
+            body.Segments.Add(new LineSegment { Point = new Point(17, 2) });
+            body.Segments.Add(new QuadraticBezierSegment { Point1 = new Point(20, 2), Point2 = new Point(20, 5) });
+            body.Segments.Add(new LineSegment { Point = new Point(20, 13.5) });
+            body.Segments.Add(new LineSegment { Point = new Point(13.5, 20) });
+            body.Segments.Add(new LineSegment { Point = new Point(5, 20) });
+            body.Segments.Add(new QuadraticBezierSegment { Point1 = new Point(2, 20), Point2 = new Point(2, 17) });
+            body.Segments.Add(new LineSegment { Point = new Point(2, 5) });
+            body.Segments.Add(new QuadraticBezierSegment { Point1 = new Point(2, 2), Point2 = new Point(5, 2) });
+            var bodyGeom = new PathGeometry();
+            bodyGeom.Figures.Add(body);
+            _canvas.Children.Add(new XamlPath { Data = bodyGeom, Fill = fillBrush, Stroke = strokeBrush, StrokeThickness = 1.35, Width = 22, Height = 22 });
+
+            var flap = new PathFigure { StartPoint = new Point(13.5, 20), IsClosed = true, IsFilled = true };
+            flap.Segments.Add(new LineSegment { Point = new Point(13.5, 14.5) });
+            flap.Segments.Add(new QuadraticBezierSegment { Point1 = new Point(14.5, 13.5), Point2 = new Point(20, 13.5) });
+            var flapGeom = new PathGeometry();
+            flapGeom.Figures.Add(flap);
+            _canvas.Children.Add(new XamlPath { Data = flapGeom, Fill = new SolidColorBrush(Color.FromArgb(90, accent.R, accent.G, accent.B)), Stroke = strokeBrush, StrokeThickness = 1.0, Width = 22, Height = 22 });
         }
         else if (spec.StandeeSlotMm is not null)
         {
@@ -130,13 +129,20 @@ public sealed partial class TemplateSilhouetteBadge : UserControl
                 VerticalAlignment = VerticalAlignment.Center,
             };
             var body = new Grid { Width = 14, Height = 16, HorizontalAlignment = HorizontalAlignment.Center };
-            body.Children.Add(new Border
+            if (spec.Shape == "heart")
             {
-                CornerRadius = new CornerRadius(5),
-                Background = fillBrush,
-                BorderBrush = strokeBrush,
-                BorderThickness = new Thickness(1.3),
-            });
+                body.Children.Add(BuildHeartShape(fillBrush, strokeBrush));
+            }
+            else
+            {
+                body.Children.Add(new Border
+                {
+                    CornerRadius = new CornerRadius(spec.Shape == "circle" ? 7 : 5),
+                    Background = fillBrush,
+                    BorderBrush = strokeBrush,
+                    BorderThickness = new Thickness(1.3),
+                });
+            }
             body.Children.Add(new Border
             {
                 Width = 5,
@@ -161,7 +167,7 @@ public sealed partial class TemplateSilhouetteBadge : UserControl
             double bodyW = Math.Clamp(15.0 * Math.Sqrt(aspect), 11.0, 17.0);
             var stack = new StackPanel
             {
-                Spacing = -2,
+                Spacing = spec.Shape == "heart" ? -4 : -2,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
             };
@@ -173,15 +179,36 @@ public sealed partial class TemplateSilhouetteBadge : UserControl
                 StrokeThickness = 1.3,
                 HorizontalAlignment = HorizontalAlignment.Center,
             });
-            stack.Children.Add(new Border
+            if (spec.Shape == "heart")
             {
-                Width = bodyW,
-                Height = 16,
-                CornerRadius = new CornerRadius(4),
-                Background = fillBrush,
-                BorderBrush = strokeBrush,
-                BorderThickness = new Thickness(1.3),
-            });
+                var heart = BuildHeartShape(fillBrush, strokeBrush);
+                heart.Width = 18;
+                heart.Height = 16;
+                stack.Children.Add(heart);
+            }
+            else if (spec.Shape == "circle")
+            {
+                stack.Children.Add(new Ellipse
+                {
+                    Width = 15,
+                    Height = 15,
+                    Fill = fillBrush,
+                    Stroke = strokeBrush,
+                    StrokeThickness = 1.3,
+                });
+            }
+            else
+            {
+                stack.Children.Add(new Border
+                {
+                    Width = bodyW,
+                    Height = 16,
+                    CornerRadius = new CornerRadius(spec.Shape == "rounded_rect" ? 4 : 1.5),
+                    Background = fillBrush,
+                    BorderBrush = strokeBrush,
+                    BorderThickness = new Thickness(1.3),
+                });
+            }
             _canvas.Children.Add(stack);
         }
         else if (spec.SpineWidthMm is not null)
@@ -210,6 +237,29 @@ public sealed partial class TemplateSilhouetteBadge : UserControl
             spineLines.Children.Add(new Rectangle { Width = 1, Height = 12, Fill = new SolidColorBrush(Color.FromArgb(195, accent.R, accent.G, accent.B)) });
             book.Children.Add(spineLines);
             _canvas.Children.Add(book);
+        }
+        else if (spec.Shape == "circle")
+        {
+            _canvas.Children.Add(new Ellipse
+            {
+                Width = 18,
+                Height = 18,
+                Fill = fillBrush,
+                Stroke = strokeBrush,
+                StrokeThickness = 1.4,
+            });
+            _canvas.Children.Add(new Ellipse
+            {
+                Width = 11,
+                Height = 11,
+                Stroke = new SolidColorBrush(Color.FromArgb(140, accent.R, accent.G, accent.B)),
+                StrokeThickness = 0.9,
+                StrokeDashArray = [2, 1.5],
+            });
+        }
+        else if (spec.Shape == "heart")
+        {
+            _canvas.Children.Add(BuildHeartShape(fillBrush, strokeBrush));
         }
         else
         {

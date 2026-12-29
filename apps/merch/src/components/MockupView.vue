@@ -3,6 +3,7 @@ import type { AcrylicPrintMode, PrintCraftFinish, PrintMockup3DRenderer } from '
 import type { VideoShape } from '../motion/model'
 import type { Movie } from '../videoEncode'
 import type { TurntablePreset, TurntableSpeed } from '../mockup3d/animation'
+import { isDieCutSticker } from '@saier/print'
 import { createPrintMockup3DRenderer, resolvePrintMockupPreset } from '@saier/print-web'
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef, watch } from 'vue'
 import {
@@ -14,7 +15,7 @@ import {
   wrapAngle,
 } from '../mockup3d/animation'
 import { download, loadMockupVideoEncoder } from '../output'
-import { renderSheet } from '../render'
+import { renderSheet, sheetContour } from '../render'
 import { useShowcase } from '../showcase/settings'
 import { useWorkshop } from '../workshop'
 
@@ -27,7 +28,7 @@ const fail = ref(false)
 const finish = ref<PrintCraftFinish>('glossy')
 const printMode = ref<AcrylicPrintMode>('double_sided')
 const proof = ref(false)
-const finishes = { glossy: '亮膜', foil: '烫金', glitter: '双闪', holo: '镭射' }
+const finishes = { glossy: '亮膜', matte: '哑膜', foil: '烫金', glitter: '双闪', holo: '镭射' }
 const cameras = { 正面: [0, 0], 斜侧: [-0.45, 0.18], 侧面: [-1.24, 0.1], 背面: [Math.PI, 0] } as const
 const angle = { yaw: -0.45, pitch: 0.18 }
 const targetCameraLabel = ref<keyof typeof cameras | null>('斜侧')
@@ -40,6 +41,8 @@ const exportProgress = ref(0)
 const saved = shallowRef<Movie>()
 const canShare = computed(() => saved.value && typeof navigator.share === 'function' && navigator.canShare?.({ files: [saved.value.file] }))
 
+// Cache the production loop across camera frames and freeze it with the video texture.
+const contour = computed(() => isDieCutSticker(ws.spec) ? sheetContour(ws.design) ?? null : null)
 const texture = document.createElement('canvas')
 let renderer: PrintMockup3DRenderer | null = null
 let version = 0
@@ -84,6 +87,8 @@ function render(): void {
   renderer.render({
     preset: resolvePrintMockupPreset(spec),
     template: spec,
+    contour: contour.value,
+    thicknessMm: ws.thickness,
     ...angle,
     finish: finish.value,
     spineMm: spec.spine_width_mm ?? 0,
@@ -289,6 +294,19 @@ async function saveVideo(): Promise<void> {
   exportJob = controller
   const { signal } = controller
   const wasPlaying = autoPlaying.value
+  const frozenDesign = ws.design
+  const frozenContour = contour.value
+  const frozenThickness = ws.thickness
+  const frozenPreset = preset.value
+  const frozenSpeed = speed.value
+  const frozenShape = studio.videoShape
+  const frozenYaw = wasPlaying ? anchorYaw : angle.yaw
+  const frozenPitch = wasPlaying ? anchorPitch : angle.pitch
+  const frozenFinish = finish.value
+  const frozenPrintMode = printMode.value
+  const frozenProof = proof.value
+  const frozenDark = props.dark
+  const frozenDemo = studio.poster.demo
   autoPlaying.value = false
   exporting.value = true
   saved.value = undefined
@@ -298,19 +316,21 @@ async function saveVideo(): Promise<void> {
   try {
     const { makeMockupMovie } = await loadMockupVideoEncoder()
     const result = await makeMockupMovie({
-      design: ws.design,
-      preset: preset.value,
-      speed: speed.value,
-      shape: studio.videoShape,
-      anchorYaw: wasPlaying ? anchorYaw : angle.yaw,
-      anchorPitch: wasPlaying ? anchorPitch : angle.pitch,
-      finish: finish.value,
-      printMode: printMode.value,
-      proof: proof.value,
-      dark: props.dark,
-      demo: studio.poster.demo,
+      design: frozenDesign,
+      contour: frozenContour,
+      thicknessMm: frozenThickness,
+      preset: frozenPreset,
+      speed: frozenSpeed,
+      shape: frozenShape,
+      anchorYaw: frozenYaw,
+      anchorPitch: frozenPitch,
+      finish: frozenFinish,
+      printMode: frozenPrintMode,
+      proof: frozenProof,
+      dark: frozenDark,
+      demo: frozenDemo,
     }, fraction => exportProgress.value = Math.floor(fraction * 100), signal)
-    if (signal.aborted)
+    if (signal.aborted || ws.design.spec.id !== frozenDesign.spec.id)
       return
     saved.value = result
     download(result.file.name, result.file)
@@ -348,6 +368,10 @@ function syncSize(): void {
 
 defineExpose({ capture, saveVideo })
 watch([finish, printMode, proof, () => props.dark], schedule)
+watch([contour, () => ws.thickness], () => {
+  saved.value = undefined
+  schedule()
+})
 watch(() => ws.design, (next, prev) => {
   // Guide visibility and the trim mask never affect the texture.
   dirty ||= next.artwork !== prev.artwork || next.transform !== prev.transform
@@ -355,6 +379,7 @@ watch(() => ws.design, (next, prev) => {
     || next.spec.trim_height_mm !== prev.spec.trim_height_mm || next.spec.dpi !== prev.spec.dpi
     || next.spec.spine_width_mm !== prev.spec.spine_width_mm || next.spec.bleed_mm !== prev.spec.bleed_mm
     || next.spec.transparent_background !== prev.spec.transparent_background
+    || next.spec.cut_policy !== prev.spec.cut_policy || next.dieCut !== prev.dieCut
   saved.value = undefined
   schedule()
 })

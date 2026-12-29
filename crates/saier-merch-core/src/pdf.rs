@@ -12,7 +12,7 @@ use crate::cmyk::rgba_to_cmyk_bytes;
 use crate::die_cut::DieCutContourResult;
 use crate::template::{
     build_print_template_geometry, print_template_total_height_mm, print_template_total_width_mm,
-    PrintGuideRole, PrintTemplateCategory, PrintTemplateSpec,
+    spec_allows_alpha_die_cut, PrintGuideRole, PrintTemplateSpec,
 };
 use crate::MerchCoreError;
 
@@ -229,8 +229,8 @@ pub fn export_print_pdf(
     let total_w_pt = print_template_total_width_mm(spec) * PT_PER_MM;
     let total_h_pt = print_template_total_height_mm(spec) * PT_PER_MM;
     let bleed_pt = spec.bleed_mm.max(0.0) * PT_PER_MM;
-    let has_cut_page = include_cut_page
-        .unwrap_or(spec.category == PrintTemplateCategory::Acrylic || contour.is_some());
+    let has_cut_page =
+        include_cut_page.unwrap_or(spec_allows_alpha_die_cut(spec) || contour.is_some());
 
     let raw_pixels = if cmyk {
         rgba_to_cmyk_bytes(rgba, width as usize, height as usize, true)

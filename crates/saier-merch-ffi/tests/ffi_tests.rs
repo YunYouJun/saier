@@ -29,7 +29,7 @@ fn ffi_full_lifecycle_export_motion_and_project_round_trip() {
 
         let templates_json = take_string(merch_copy_templates_json());
         let templates: serde_json::Value = serde_json::from_str(&templates_json).unwrap();
-        assert_eq!(templates.as_array().unwrap().len(), 21);
+        assert_eq!(templates.as_array().unwrap().len(), 28);
 
         let rev0 = merch_get_state_revision(handle);
         // Upload a 64x80 synthetic keychain silhouette with transparent margins.
@@ -454,6 +454,172 @@ fn ffi_delivery_bundle_pdf_psd_and_bleed_fill_undo() {
         ))
         .unwrap();
         assert_eq!(undone["bleedFill"], "none");
+
+        merch_engine_destroy(handle);
+    }
+}
+
+#[test]
+fn ffi_select_template_same_id_is_noop_and_switch_is_atomic_undo() {
+    unsafe {
+        let handle = merch_engine_create();
+        assert!(!handle.is_null());
+
+        let templates_json = take_string(merch_copy_templates_json());
+        let templates: serde_json::Value = serde_json::from_str(&templates_json).unwrap();
+        let arr = templates.as_array().unwrap();
+        assert_eq!(arr.len(), 28);
+        assert_eq!(arr[0]["spec"]["id"], "badge_58_circle");
+        assert_eq!(
+            arr[0]["spec"]["recommended_soft_proof"],
+            "japan_color_2001_coated"
+        );
+        assert!(arr.iter().all(|p| p["catalog"].is_object()));
+
+        // Select 6cm keychain, override DPI to 300, then re-select 6cm keychain -> no-op.
+        let sel6 =
+            CString::new(r#"{"cmd":"select_template","id":"acrylic_keychain_6cm"}"#).unwrap();
+        take_string(merch_dispatch_command_json(handle, sel6.as_ptr()));
+        let dpi300 = CString::new(r#"{"cmd":"update_spec","patch":{"dpi":300}}"#).unwrap();
+        take_string(merch_dispatch_command_json(handle, dpi300.as_ptr()));
+        let rev_before = merch_get_state_revision(handle);
+        let after_noop: serde_json::Value = serde_json::from_str(&take_string(
+            merch_dispatch_command_json(handle, sel6.as_ptr()),
+        ))
+        .unwrap();
+        assert_eq!(after_noop["spec"]["dpi"], 300.0);
+        assert_eq!(merch_get_state_revision(handle), rev_before);
+
+        // Switching 6cm -> 8cm is one atomic undo step restoring 6cm and custom DPI 300.
+        let sel8 =
+            CString::new(r#"{"cmd":"select_template","id":"acrylic_keychain_8cm"}"#).unwrap();
+        let after_8: serde_json::Value = serde_json::from_str(&take_string(
+            merch_dispatch_command_json(handle, sel8.as_ptr()),
+        ))
+        .unwrap();
+        assert_eq!(after_8["spec"]["id"], "acrylic_keychain_8cm");
+        assert_eq!(after_8["canUndo"], true);
+
+        let undo_cmd = CString::new(r#"{"cmd":"undo"}"#).unwrap();
+        let after_undo: serde_json::Value = serde_json::from_str(&take_string(
+            merch_dispatch_command_json(handle, undo_cmd.as_ptr()),
+        ))
+        .unwrap();
+        assert_eq!(after_undo["spec"]["id"], "acrylic_keychain_6cm");
+        assert_eq!(after_undo["spec"]["dpi"], 300.0);
+
+        merch_engine_destroy(handle);
+    }
+}
+
+#[test]
+fn ffi_die_cut_sticker_exports_contour_without_white_ink_and_clear_card_stays_fixed() {
+    unsafe {
+        let handle = merch_engine_create();
+        assert!(!handle.is_null());
+
+        // Upload a 64x64 transparent silhouette with a centered opaque circle.
+        let (w, h) = (64usize, 64usize);
+        let mut rgba = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let dx = (x as f64 + 0.5 - w as f64 * 0.5) / (w as f64 * 0.25);
+                let dy = (y as f64 + 0.5 - h as f64 * 0.5) / (h as f64 * 0.25);
+                if dx * dx + dy * dy <= 1.0 {
+                    let off = (y * w + x) * 4;
+                    rgba[off] = 240;
+                    rgba[off + 1] = 140;
+                    rgba[off + 2] = 180;
+                    rgba[off + 3] = 255;
+                }
+            }
+        }
+        let name = CString::new("chibi.png").unwrap();
+        assert!(merch_set_artwork_rgba(
+            handle,
+            rgba.as_ptr(),
+            w as u32,
+            h as u32,
+            name.as_ptr()
+        ));
+
+        // 1. Die-cut sticker uses automatic contour, 0.32mm thickness, SVG contour, and no white-ink PNG in ZIP.
+        let sel_sticker =
+            CString::new(r#"{"cmd":"select_template","id":"paper_sticker_7cm"}"#).unwrap();
+        let st_sticker: serde_json::Value = serde_json::from_str(&take_string(
+            merch_dispatch_command_json(handle, sel_sticker.as_ptr()),
+        ))
+        .unwrap();
+        assert_eq!(st_sticker["preflight"]["cut"]["kind"], "automatic");
+        assert!((st_sticker["thicknessMm"].as_f64().unwrap() - 0.32).abs() < 1e-3);
+        let svg_sticker = take_string(merch_export_guide_svg(handle));
+        assert!(svg_sticker.contains("data-role=\"contour\""));
+
+        // Adjust sticker border margin to 3mm.
+        let patch_3mm = CString::new(
+            r#"{"cmd":"update_spec","patch":{"cut_policy":{"default_mode":"alpha","allow_alpha":true,"margin_mm":3}}}"#,
+        )
+        .unwrap();
+        let st_3mm: serde_json::Value = serde_json::from_str(&take_string(
+            merch_dispatch_command_json(handle, patch_3mm.as_ptr()),
+        ))
+        .unwrap();
+        assert_eq!(st_3mm["spec"]["cut_policy"]["margin_mm"], 3.0);
+        assert_eq!(st_3mm["preflight"]["cut"]["kind"], "automatic");
+
+        // 2. Clear card remains fixed template cut (no automatic contour!).
+        let sel_clear =
+            CString::new(r#"{"cmd":"select_template","id":"paper_clear_card"}"#).unwrap();
+        let st_clear: serde_json::Value = serde_json::from_str(&take_string(
+            merch_dispatch_command_json(handle, sel_clear.as_ptr()),
+        ))
+        .unwrap();
+        assert_eq!(st_clear["preflight"]["cut"]["kind"], "template");
+        let svg_clear = take_string(merch_export_guide_svg(handle));
+        assert!(!svg_clear.contains("data-role=\"contour\""));
+
+        // 3. Bleed fill is coerced to `none` on alpha die-cut stickers.
+        let sel_sticker_again =
+            CString::new(r#"{"cmd":"select_template","id":"paper_sticker_7cm"}"#).unwrap();
+        take_string(merch_dispatch_command_json(
+            handle,
+            sel_sticker_again.as_ptr(),
+        ));
+        let set_mirror = CString::new(r#"{"cmd":"set_bleed_fill","mode":"mirror"}"#).unwrap();
+        let st_mirror: serde_json::Value = serde_json::from_str(&take_string(
+            merch_dispatch_command_json(handle, set_mirror.as_ptr()),
+        ))
+        .unwrap();
+        assert_eq!(st_mirror["bleedFill"], "none");
+
+        // 4. Authoritative SVG export refreshes sticker contour after live transform edits.
+        let svg_before = take_string(merch_export_guide_svg(handle));
+        assert!(svg_before.contains("data-role=\"contour\""));
+        let live_tx = CString::new(
+            r#"{"cmd":"set_transform","transform":{"offsetX":0.25,"offsetY":0.0,"scale":0.6,"rotation":0.0},"live":true}"#,
+        )
+        .unwrap();
+        take_string(merch_dispatch_command_json(handle, live_tx.as_ptr()));
+        let svg_after = take_string(merch_export_guide_svg(handle));
+        assert!(svg_after.contains("data-role=\"contour\""));
+        assert_ne!(svg_before, svg_after);
+
+        // 5. Native offscreen visual export refreshes stale contour after live transform.
+        let live_tx2 = CString::new(
+            r#"{"cmd":"set_transform","transform":{"offsetX":-0.2,"offsetY":0.1,"scale":0.5,"rotation":0.0},"live":true}"#,
+        )
+        .unwrap();
+        take_string(merch_dispatch_command_json(handle, live_tx2.as_ptr()));
+        let mode_c = CString::new("mockup3d").unwrap();
+        let (mut sp, mut sl) = (ptr::null_mut(), 0usize);
+        let stage_ok = merch_export_stage_png(handle, mode_c.as_ptr(), 160, 160, &mut sp, &mut sl);
+        if stage_ok {
+            let sbytes = slice::from_raw_parts(sp, sl);
+            assert_eq!(&sbytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+            merch_free_bytes(sp, sl);
+        }
+        let svg_after_stage = take_string(merch_export_guide_svg(handle));
+        assert_ne!(svg_after_stage, svg_after);
 
         merch_engine_destroy(handle);
     }

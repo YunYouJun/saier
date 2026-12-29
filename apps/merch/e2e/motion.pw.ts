@@ -9,6 +9,18 @@ function button(page: Page, name: string) {
   return page.getByRole('button', { name, exact: true })
 }
 
+function libraryButton(page: Page, name: string) {
+  return page.locator('.library').getByRole('button', { name, exact: true })
+}
+
+async function pickTemplate(page: Page, familyName: string, templateName: string): Promise<void> {
+  const lib = page.locator('.library')
+  const pill = lib.getByRole('button', { name: templateName, exact: true })
+  if (!await pill.isVisible())
+    await lib.getByRole('button', { name: new RegExp(`^${familyName}`) }).click()
+  await pill.click()
+}
+
 async function open(page: Page): Promise<void> {
   await page.goto('./')
   await expect(button(page, '导出')).toBeEnabled()
@@ -294,14 +306,14 @@ test('demo links load just the selected player and an offset opaque source retai
   await page.goto('./#motion/tear')
   await expect(button(page, '撕卡片')).toHaveAttribute('aria-pressed', 'true')
   await expect(button(page, exportLabel)).toBeEnabled()
-  await button(page, '57×52mm 心形吧唧').click()
+  await pickTemplate(page, '异形吧唧', '57×52mm 心形吧唧')
   await expect(page.locator('.motion-template')).toContainText('57×52 mm 心形吧唧')
   await button(page, '烫银').click()
   const heart = await image(page)
   await button(page, '按模板').click()
   expect(await image(page)).toEqual(heart)
   await button(page, '亚克力').click()
-  await button(page, '6cm 亚克力挂件').click()
+  await pickTemplate(page, '亚克力钥匙扣 / 挂件', '6cm 亚克力挂件')
   await button(page, '摇挂件').click()
   const charm = await image(page)
   expect(charm).not.toEqual(heart)
@@ -309,7 +321,7 @@ test('demo links load just the selected player and an offset opaque source retai
   await page.goto('./#motion/open')
   await expect(button(page, '拆包装')).toHaveAttribute('aria-pressed', 'true')
   await button(page, '撤销').click()
-  await expect(button(page, '57×52mm 心形吧唧')).toHaveAttribute('aria-pressed', 'true')
+  await expect(libraryButton(page, '57×52mm 心形吧唧')).toHaveAttribute('aria-pressed', 'true')
   expect(requests.some(url => /mediabunny|\/video[-.]/.test(url))).toBe(false)
 })
 

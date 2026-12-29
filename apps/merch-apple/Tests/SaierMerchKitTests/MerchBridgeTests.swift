@@ -7,7 +7,8 @@ import Testing
 @MainActor
 @Test func bridgeLoadsDemoArtSwitchesModesExportsAndRoundTripsProject() {
     let bridge = MerchEngineBridge()
-    #expect(bridge.templates.count == 21)
+    #expect(bridge.templates.count == 28)
+    #expect(bridge.templates.first?.id == "badge_58_circle")
     #expect(bridge.state.hasArtwork == true)
     #expect(bridge.isDemoMode == true)
     #expect(bridge.state.poster.title == "小云的晴天")
@@ -553,4 +554,92 @@ import Testing
     #expect(bridge.setArtworkRGBA(pixels, width: 64, height: 32, name: "user-import.png") == true)
     #expect(bridge.isDemoMode == false)
     #expect(bridge.state.bleedFill == "mirror")
+}
+
+@MainActor
+@Test func catalogSearchFamiliesSameIdNoopAndAIDisambiguation() {
+    let bridge = MerchEngineBridge()
+    #expect(bridge.templates.count == 28)
+    #expect(bridge.templates.allSatisfy { $0.catalog != nil })
+
+    let families = MerchTemplateCatalogHelper.groupByFamily(bridge.templates)
+    #expect(families.count == 12)
+
+    let kc = MerchTemplateCatalogHelper.search(bridge.templates, query: "钥匙扣")
+    #expect(kc.map(\.preset.id) == ["acrylic_keychain_5cm", "acrylic_keychain_6cm", "acrylic_keychain_8cm"])
+    #expect(kc.first?.matchedTag == nil)
+
+    let charm = MerchTemplateCatalogHelper.search(bridge.templates, query: "吊坠")
+    #expect(charm.count == 3)
+    #expect(charm.first?.matchedTag == "吊坠")
+
+    #expect(MerchTemplateCatalogHelper.search(bridge.templates, query: "钥匙扣8cm").first?.preset.id == "acrylic_keychain_8cm")
+    #expect(MerchTemplateCatalogHelper.search(bridge.templates, query: "5*6cm").first?.preset.id == "acrylic_keychain_6cm")
+    #expect(MerchTemplateCatalogHelper.search(bridge.templates, query: "吧唧 58 方").first?.preset.id == "badge_58_square")
+    let fiveCmIds = MerchTemplateCatalogHelper.search(bridge.templates, query: "5cm").map(\.preset.id)
+    #expect(fiveCmIds.contains("acrylic_keychain_5cm"))
+    #expect(!fiveCmIds.contains("acrylic_standee_15cm"))
+    #expect(MerchTemplateCatalogHelper.motionHint(for: "摇摇乐")?.action == .shaker)
+    #expect(MerchTemplateCatalogHelper.motionHint(for: "模切贴纸")?.action == .peel)
+
+    // Same-ID re-selection preserves custom DPI and does not bump revision.
+    bridge.selectTemplate(id: "acrylic_keychain_6cm")
+    bridge.updateSpec(["dpi": 300.0])
+    let revBefore = bridge.state.stateRevision
+    bridge.dispatch(["cmd": "select_template", "id": "acrylic_keychain_6cm"])
+    #expect(Int(bridge.state.spec.dpi.rounded()) == 300)
+    #expect(bridge.state.stateRevision == revBefore)
+
+    // Upgraded AI disambiguation
+    let plan8 = MerchAIAgent.planLocally(prompt: "换成8cm钥匙扣", state: bridge.state, templates: bridge.templates)
+    #expect(plan8.contains(.selectTemplate(id: "acrylic_keychain_8cm", label: "8cm 大亚克力挂件")))
+    let planSq = MerchAIAgent.planLocally(prompt: "58mm方形吧唧", state: bridge.state, templates: bridge.templates)
+    #expect(planSq.contains(.selectTemplate(id: "badge_58_square", label: "58×58mm 方形吧唧")))
+    let planPc = MerchAIAgent.planLocally(prompt: "55×85小卡", state: bridge.state, templates: bridge.templates)
+    #expect(planPc.contains(.selectTemplate(id: "paper_photocard_55x85", label: "饭制小卡 (55×85mm)")))
+    let planPeel = MerchAIAgent.planLocally(prompt: "撕贴纸", state: bridge.state, templates: bridge.templates)
+    #expect(!planPeel.contains(where: {
+        if case .selectTemplate = $0 { return true }
+        return false
+    }))
+
+    // Die-cut sticker white-border update & SVG contour export + clear-card non-regression
+    bridge.selectTemplate(id: "paper_sticker_7cm")
+    #expect(bridge.state.spec.isDieCutSticker == true)
+    #expect(bridge.state.preflight?.cut.kind == "automatic")
+    #expect(bridge.exportGuideSVG()?.contains("data-role=\"contour\"") == true)
+    bridge.updateSpec(["cut_policy": ["default_mode": "alpha", "allow_alpha": true, "margin_mm": 3.0]])
+    #expect(bridge.state.spec.cut_policy?.margin_mm == 3.0)
+    let planSt5 = MerchAIAgent.planLocally(prompt: "换成5cm模切贴纸", state: bridge.state, templates: bridge.templates)
+    #expect(planSt5.contains(.selectTemplate(id: "paper_sticker_5cm", label: "5cm 模切贴纸")))
+    let planBigStandee = MerchAIAgent.planLocally(prompt: "换成大立牌", state: bridge.state, templates: bridge.templates)
+    #expect(planBigStandee.contains(.selectTemplate(id: "acrylic_standee_18cm", label: "18cm 大立牌")))
+    let planSmallStandee = MerchAIAgent.planLocally(prompt: "换成小立牌", state: bridge.state, templates: bridge.templates)
+    #expect(planSmallStandee.contains(.selectTemplate(id: "acrylic_standee_10cm", label: "10cm 亚克力立牌")))
+    let planPosterSquare = MerchAIAgent.planLocally(prompt: "海报改成正方形", state: bridge.state, templates: bridge.templates)
+    #expect(!planPosterSquare.contains(where: {
+        if case .selectTemplate = $0 { return true }
+        return false
+    }))
+    let planRotate44 = MerchAIAgent.planLocally(prompt: "旋转44度", state: bridge.state, templates: bridge.templates)
+    #expect(!planRotate44.contains(where: {
+        if case .selectTemplate = $0 { return true }
+        return false
+    }))
+    let planWidth44 = MerchAIAgent.planLocally(prompt: "宽度44mm", state: bridge.state, templates: bridge.templates)
+    #expect(!planWidth44.contains(where: {
+        if case .selectTemplate = $0 { return true }
+        return false
+    }))
+    let planB5CoverSpaced = MerchAIAgent.planLocally(prompt: "换成 B5 封面", state: bridge.state, templates: bridge.templates)
+    #expect(planB5CoverSpaced.contains(.selectTemplate(id: "book_b5_cover_spread", label: "B5 封面展开（含书脊）")))
+    #expect(!MerchTemplateCatalogHelper.search(bridge.templates, query: "4.5x5cm").isEmpty)
+    #expect(MerchTemplateCatalogHelper.search(bridge.templates, query: "4.5x5cm").first?.id == "acrylic_keychain_5cm")
+    #expect(MerchTemplateCatalogHelper.search(bridge.templates, query: "5.5×8.5cm").first?.id == "paper_photocard_55x85")
+    #expect(MerchTemplateCatalogHelper.search(bridge.templates, query: "1000000000000000000cm").isEmpty)
+
+    bridge.selectTemplate(id: "paper_clear_card")
+    #expect(bridge.state.spec.allowsAlphaDieCut == false)
+    #expect(bridge.state.preflight?.cut.kind == "template")
+    #expect(bridge.exportGuideSVG()?.contains("data-role=\"contour\"") == false)
 }

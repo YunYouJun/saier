@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { PrintGuideRole } from '@saier/print'
-import { buildPrintTemplateGeometry } from '@saier/print'
+import { buildPrintTemplateGeometry, specAllowsAlphaDieCut } from '@saier/print'
 import { computed } from 'vue'
 import { guides } from '../render'
 import { useWorkshop } from '../workshop'
@@ -30,7 +30,7 @@ function toggle(role: PrintGuideRole): void {
       {{ guides[role].label }}
       <span :class="ws.design.hidden.includes(role) || !ws.spec.visible ? 'i-ph-eye-slash' : 'i-ph-eye'" />
     </button>
-    <div v-if="ws.spec.category === 'acrylic'" class="switch-row">
+    <div v-if="specAllowsAlphaDieCut(ws.spec)" class="switch-row">
       <span title="根据透明像素提取外轮廓">自动刀模边</span>
       <button class="switch" role="switch" aria-label="自动刀模边" :aria-checked="ws.design.dieCut" @click="ws.edit({ dieCut: !ws.design.dieCut })" />
     </div>

@@ -21,6 +21,18 @@ internal sealed class MerchStandeeSlot
     public double HeightMm { get; set; }
 }
 
+internal sealed class MerchCutPolicy
+{
+    [JsonPropertyName("default_mode")]
+    public string DefaultMode { get; set; } = "fixed";
+
+    [JsonPropertyName("allow_alpha")]
+    public bool AllowAlpha { get; set; }
+
+    [JsonPropertyName("margin_mm")]
+    public double? MarginMm { get; set; }
+}
+
 [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties)]
 internal sealed class MerchTemplateSpec
 {
@@ -35,6 +47,12 @@ internal sealed class MerchTemplateSpec
 
     [JsonPropertyName("name_en")]
     public string NameEn { get; set; } = "";
+
+    [JsonPropertyName("note_zh")]
+    public string? NoteZh { get; set; }
+
+    [JsonPropertyName("note_en")]
+    public string? NoteEn { get; set; }
 
     [JsonPropertyName("category")]
     public string Category { get; set; } = "badge";
@@ -69,11 +87,17 @@ internal sealed class MerchTemplateSpec
     [JsonPropertyName("standee_slot_mm")]
     public MerchStandeeSlot? StandeeSlotMm { get; set; }
 
+    [JsonPropertyName("cut_policy")]
+    public MerchCutPolicy? CutPolicy { get; set; }
+
     [JsonPropertyName("dpi")]
     public double Dpi { get; set; } = 350;
 
     [JsonPropertyName("transparent_background")]
     public bool TransparentBackground { get; set; }
+
+    [JsonPropertyName("recommended_soft_proof")]
+    public string RecommendedSoftProof { get; set; } = "japan_color_2001_coated";
 
     [JsonPropertyName("visible")]
     public bool Visible { get; set; } = true;
@@ -83,6 +107,43 @@ internal sealed class MerchTemplateSpec
 
     [JsonPropertyName("mask_opacity")]
     public double MaskOpacity { get; set; } = 0.42;
+
+    [JsonIgnore]
+    public bool AllowsAlphaDieCut => CutPolicy?.AllowAlpha ?? (Category == "acrylic");
+
+    [JsonIgnore]
+    public bool IsDieCutSticker => Category == "paper" && AllowsAlphaDieCut;
+}
+
+[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties)]
+internal sealed class MerchTemplateCatalogMeta
+{
+    [JsonPropertyName("family_id")]
+    public string FamilyId { get; set; } = "";
+
+    [JsonPropertyName("family_name_zh")]
+    public string FamilyNameZh { get; set; } = "";
+
+    [JsonPropertyName("family_name_en")]
+    public string FamilyNameEn { get; set; } = "";
+
+    [JsonPropertyName("variant_label_zh")]
+    public string VariantLabelZh { get; set; } = "";
+
+    [JsonPropertyName("variant_label_en")]
+    public string VariantLabelEn { get; set; } = "";
+
+    [JsonPropertyName("tags")]
+    public List<string> Tags { get; set; } = [];
+
+    [JsonPropertyName("sort_order")]
+    public int SortOrder { get; set; }
+
+    [JsonPropertyName("is_family_default")]
+    public bool IsFamilyDefault { get; set; }
+
+    [JsonPropertyName("recommended_motion")]
+    public string? RecommendedMotion { get; set; }
 }
 
 [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties)]
@@ -97,19 +158,17 @@ internal sealed class MerchTemplatePreset
     [JsonPropertyName("recommended_height_px")]
     public int RecommendedHeightPx { get; set; }
 
-    public string DimensionsLabel => $"{(int)Math.Round(Spec.TrimWidthMm)}×{(int)Math.Round(Spec.TrimHeightMm)} mm · {RecommendedWidthPx}×{RecommendedHeightPx} px";
+    [JsonPropertyName("catalog")]
+    public MerchTemplateCatalogMeta? Catalog { get; set; }
 
-    public string CompactDimensionsLabel => $"{(int)Math.Round(Spec.TrimWidthMm)}×{(int)Math.Round(Spec.TrimHeightMm)} mm";
-
-    /// <summary>Compact geometric contour glyph representing the template silhouette in the sidebar.</summary>
-    public string ShapeGlyph =>
-        Spec.Shape == "circle" ? "○"
-        : Spec.Shape == "heart" ? "♥"
-        : Spec.StandeeSlotMm is not null ? "⬓"
-        : Spec.PunchHoleMm is not null ? "◉"
-        : Spec.SpineWidthMm is not null ? "📖"
-        : Spec.Shape == "rounded_rect" ? "▢"
-        : "▭";
+    public string CompactDimensionsLabel
+    {
+        get
+        {
+            double fullW = Spec.SpineWidthMm is { } sp ? Spec.TrimWidthMm * 2 + sp : Spec.TrimWidthMm;
+            return $"{(int)Math.Round(fullW)}×{(int)Math.Round(Spec.TrimHeightMm)} mm";
+        }
+    }
 }
 
 internal sealed class MerchArtworkTransform
@@ -393,4 +452,6 @@ internal sealed class MerchStateSnapshot
 
 [JsonSerializable(typeof(MerchStateSnapshot))]
 [JsonSerializable(typeof(List<MerchTemplatePreset>))]
+[JsonSerializable(typeof(MerchTemplateCatalogMeta))]
+[JsonSerializable(typeof(MerchCutPolicy))]
 internal sealed partial class MerchJsonContext : JsonSerializerContext;

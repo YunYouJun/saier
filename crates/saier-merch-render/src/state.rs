@@ -11,7 +11,9 @@ use saier_merch_core::project::{
     ShowcaseStyling,
 };
 use saier_merch_core::shaker::{ShakerSim, SHAKER_BEAD_SLOTS};
-use saier_merch_core::template::{PrintGuideRole, PrintTemplateShape, PrintTemplateSpec};
+use saier_merch_core::template::{
+    is_die_cut_sticker, PrintGuideRole, PrintTemplateShape, PrintTemplateSpec,
+};
 
 /// Active visual view mode in the native merch stage.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -139,13 +141,14 @@ pub struct MerchStageParams {
 impl MerchStageParams {
     #[must_use]
     pub fn new(spec: PrintTemplateSpec) -> Self {
+        let thickness_mm = if is_die_cut_sticker(&spec) { 0.32 } else { 3.0 };
         Self {
             spec,
             transform: PrintArtworkTransform::default(),
             hidden_guides: Vec::new(),
             die_cut_enabled: true,
             contour: None,
-            thickness_mm: 3.0,
+            thickness_mm,
             styling: ShowcaseStyling::default(),
             poster: PosterSettings::default(),
             motion: MotionPreferences::default(),
@@ -234,7 +237,7 @@ pub struct StageUniforms {
     pub tex_flags: [f32; 4],
     /// `[star_touching, text_aspect (w/h), hide_bleed_trim_safe_mask, trim_only_flag]`
     pub extra: [f32; 4],
-    /// `[output_is_srgb, category_id (0=badge,1=book,2=acrylic,3=paper), is_clear_card, has_die_cut]`
+    /// `[output_is_srgb, category_id (0=badge,1=book,2=acrylic,3=paper), is_clear_card, cut (0=trim,1=die,2=vinyl)]`
     pub style_extra: [f32; 4],
     /// Crystal heart shaker beads: `[cx, cy, rot_rad, radius + kind * 1 + color * 10]` in the
     /// Y-down heart frame (see `saier_merch_core::shaker`). Slots `14..16` are zeroed.
@@ -361,8 +364,12 @@ impl StageUniforms {
             PrintTemplateCategory::Paper => 3.0,
         };
         let is_clear_card = if s.id == "paper_clear_card" { 1.0 } else { 0.0 };
-        let has_die_cut = if params.die_cut_enabled && params.contour.is_some() {
-            1.0
+        let cut = if params.die_cut_enabled && params.contour.is_some() {
+            if is_die_cut_sticker(s) {
+                2.0
+            } else {
+                1.0
+            }
         } else {
             0.0
         };
@@ -466,7 +473,7 @@ impl StageUniforms {
                 if output_is_srgb { 1.0 } else { 0.0 },
                 category_id,
                 is_clear_card,
-                has_die_cut,
+                cut,
             ],
             shaker_beads: params.shaker_beads,
         }

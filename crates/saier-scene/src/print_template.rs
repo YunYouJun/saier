@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +68,24 @@ pub struct PunchHoleSpec {
     pub diameter_mm: f32,
 }
 
+/// Outer contour cutting strategy decoupled from product category.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PrintCutMode {
+    #[default]
+    Fixed,
+    Alpha,
+}
+
+/// Optional per-template die-cut capability policy persisted on [`PrintTemplateSpec`].
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PrintCutPolicy {
+    pub default_mode: PrintCutMode,
+    pub allow_alpha: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin_mm: Option<f32>,
+}
+
 /// Optional acrylic standee base insertion slot centered on the bottom trim edge.
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StandeeSlotSpec {
@@ -110,6 +130,8 @@ pub struct PrintTemplateSpec {
     pub punch_hole_mm: Option<PunchHoleSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standee_slot_mm: Option<StandeeSlotSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_policy: Option<PrintCutPolicy>,
     #[serde(default = "default_print_dpi")]
     pub dpi: f32,
     #[serde(default)]
@@ -177,6 +199,14 @@ impl PrintTemplateSpec {
             width_mm: clamp_pos(s.width_mm, 1.0, trim_w, 30.0),
             height_mm: clamp_pos(s.height_mm, 0.5, 100.0, 3.0),
         });
+        let cut_policy = self.cut_policy.map(|p| PrintCutPolicy {
+            default_mode: p.default_mode,
+            allow_alpha: p.allow_alpha,
+            margin_mm: p
+                .margin_mm
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.5, 20.0)),
+        });
         let dpi = clamp_pos(self.dpi, 72.0, 2400.0, 350.0);
         let mask_opacity = clamp_pos(self.mask_opacity, 0.0, 0.95, 0.42);
         let recommended_soft_proof = match self.recommended_soft_proof.as_str() {
@@ -185,6 +215,7 @@ impl PrintTemplateSpec {
             | "fogra39_coated"
             | "swop_v2_coated"
             | "uncoated_newsprint" => self.recommended_soft_proof.clone(),
+            "japan_color2001_coated" => "japan_color_2001_coated".to_owned(),
             _ => "japan_color_2001_coated".to_owned(),
         };
 
@@ -218,6 +249,7 @@ impl PrintTemplateSpec {
             spine_width_mm: spine,
             punch_hole_mm: punch,
             standee_slot_mm: slot,
+            cut_policy,
             dpi,
             transparent_background: self.transparent_background,
             recommended_soft_proof,
@@ -257,12 +289,46 @@ impl PrintTemplateSpec {
     }
 }
 
+/// Catalog-only UI grouping and synonym search metadata (never persisted inside [`PrintTemplateSpec`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrintTemplateCatalogMeta {
+    pub family_id: String,
+    pub family_name_zh: String,
+    pub family_name_en: String,
+    pub variant_label_zh: String,
+    pub variant_label_en: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub sort_order: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_family_default: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_motion: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CatalogFile {
+    entries: HashMap<String, PrintTemplateCatalogMeta>,
+}
+
+fn builtin_catalog_map() -> &'static HashMap<String, PrintTemplateCatalogMeta> {
+    static MAP: OnceLock<HashMap<String, PrintTemplateCatalogMeta>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let raw = include_str!("../../../schemas/print-template-catalog.v1.json");
+        serde_json::from_str::<CatalogFile>(raw)
+            .expect("invalid schemas/print-template-catalog.v1.json")
+            .entries
+    })
+}
+
 /// Static definition of a built-in merchandise/print template exposed to UI shells via FFI.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PrintTemplatePreset {
     pub spec: PrintTemplateSpec,
     pub recommended_width_px: u32,
     pub recommended_height_px: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<PrintTemplateCatalogMeta>,
 }
 
 /// Single polyline guide in document-space coordinates.
@@ -346,6 +412,7 @@ fn make_preset(
         spine_width_mm,
         punch_hole_mm,
         standee_slot_mm,
+        cut_policy: None,
         dpi,
         transparent_background,
         recommended_soft_proof: recommended_soft_proof.to_owned(),
@@ -355,20 +422,22 @@ fn make_preset(
     }
     .sanitized();
     let (recommended_width_px, recommended_height_px) = resolve_canvas_size(&spec, 16384);
+    let catalog = builtin_catalog_map().get(&spec.id).cloned();
     PrintTemplatePreset {
         spec,
         recommended_width_px,
         recommended_height_px,
+        catalog,
     }
 }
 
-/// Returns the canonical list of 21 built-in merchandise/print templates shared across platforms.
+/// Returns the canonical list of 28 built-in merchandise/print templates shared across platforms.
 #[must_use]
 pub fn builtin_print_templates() -> &'static [PrintTemplatePreset] {
     static PRESETS: std::sync::OnceLock<Vec<PrintTemplatePreset>> = std::sync::OnceLock::new();
     PRESETS.get_or_init(|| {
         vec![
-            // === 1. Badge / Can Badge (4) ===
+            // === 1. Badge / Can Badge (6) ===
             make_preset(
                 "badge_58_circle",
                 "58mm 圆形吧唧",
@@ -381,6 +450,28 @@ pub fn builtin_print_templates() -> &'static [PrintTemplatePreset] {
                 58.0,
                 6.0,
                 5.0,
+                None,
+                0.0,
+                None,
+                None,
+                None,
+                350.0,
+                false,
+                "japan_color_2001_coated",
+                true,
+            ),
+            make_preset(
+                "badge_44_circle",
+                "44mm 小圆吧唧",
+                "44mm Mini Round Badge",
+                "小巧马口铁圆章，含 5.5mm 卷边出血与 4mm 安全区",
+                "Compact round badge, 5.5mm wrap bleed + 4mm safe zone",
+                PrintTemplateCategory::Badge,
+                PrintTemplateShape::Circle,
+                44.0,
+                44.0,
+                5.5,
+                4.0,
                 None,
                 0.0,
                 None,
@@ -427,6 +518,28 @@ pub fn builtin_print_templates() -> &'static [PrintTemplatePreset] {
                 4.0,
                 None,
                 4.0,
+                None,
+                None,
+                None,
+                350.0,
+                false,
+                "japan_color_2001_coated",
+                true,
+            ),
+            make_preset(
+                "badge_58_square",
+                "58×58mm 方形吧唧",
+                "58×58mm Square Badge",
+                "圆角方形徽章，含 6mm 包边出血与 5mm 安全区",
+                "Rounded square badge, 6mm wrap + 5mm safe",
+                PrintTemplateCategory::Badge,
+                PrintTemplateShape::RoundedRect,
+                58.0,
+                58.0,
+                6.0,
+                5.0,
+                None,
+                5.0,
                 None,
                 None,
                 None,
@@ -689,6 +802,31 @@ pub fn builtin_print_templates() -> &'static [PrintTemplatePreset] {
                 false,
             ),
             make_preset(
+                "acrylic_keychain_5cm",
+                "5cm 亚克力挂件",
+                "5cm Acrylic Keychain",
+                "默认透明底，45×50mm + 顶部 Ø3mm 挂孔参考（适配自动刀模）",
+                "Transparent BG, 45×50mm + top Ø3mm punch hole",
+                PrintTemplateCategory::Acrylic,
+                PrintTemplateShape::RoundedRect,
+                45.0,
+                50.0,
+                3.0,
+                3.0,
+                None,
+                4.0,
+                None,
+                Some(PunchHoleSpec {
+                    offset_top_mm: 6.5,
+                    diameter_mm: 3.0,
+                }),
+                None,
+                350.0,
+                true,
+                "japan_color_2001_coated",
+                false,
+            ),
+            make_preset(
                 "acrylic_keychain_6cm",
                 "6cm 亚克力挂件",
                 "6cm Acrylic Keychain",
@@ -713,7 +851,32 @@ pub fn builtin_print_templates() -> &'static [PrintTemplatePreset] {
                 "japan_color_2001_coated",
                 false,
             ),
-            // === 4. Paper Goods / Cards / Tickets (6) ===
+            make_preset(
+                "acrylic_keychain_8cm",
+                "8cm 大亚克力挂件",
+                "8cm Large Acrylic Keychain",
+                "默认透明底，65×80mm + 顶部 Ø3mm 挂孔参考（适配自动刀模）",
+                "Transparent BG, 65×80mm + top Ø3mm punch hole",
+                PrintTemplateCategory::Acrylic,
+                PrintTemplateShape::RoundedRect,
+                65.0,
+                80.0,
+                4.0,
+                4.0,
+                None,
+                5.0,
+                None,
+                Some(PunchHoleSpec {
+                    offset_top_mm: 8.0,
+                    diameter_mm: 3.0,
+                }),
+                None,
+                350.0,
+                true,
+                "japan_color_2001_coated",
+                false,
+            ),
+            // === 4. Paper Goods / Cards / Tickets (7) ===
             make_preset(
                 "paper_postcard",
                 "明信片 (100×148mm)",
@@ -803,6 +966,28 @@ pub fn builtin_print_templates() -> &'static [PrintTemplatePreset] {
                 false,
             ),
             make_preset(
+                "paper_photocard_55x85",
+                "饭制小卡 (55×85mm)",
+                "Photocard (55×85mm)",
+                "标准圆角饭制小卡，含 2mm 出血与 4mm 安全区",
+                "55×85mm rounded photocard, 2mm bleed + 4mm safe",
+                PrintTemplateCategory::Paper,
+                PrintTemplateShape::RoundedRect,
+                55.0,
+                85.0,
+                2.0,
+                4.0,
+                None,
+                3.0,
+                None,
+                None,
+                None,
+                350.0,
+                false,
+                "japan_color_2001_coated",
+                false,
+            ),
+            make_preset(
                 "paper_clear_card",
                 "圆角透卡 (63×88mm)",
                 "Clear Card (63×88mm)",
@@ -846,6 +1031,66 @@ pub fn builtin_print_templates() -> &'static [PrintTemplatePreset] {
                 "japan_color_2001_coated",
                 false,
             ),
+            {
+                let mut p = make_preset(
+                    "paper_sticker_5cm",
+                    "5cm 模切贴纸",
+                    "5cm Die-Cut Sticker",
+                    "白底随形模切贴纸，50×50mm，默认 2mm 等宽白边（支持 1/2/3mm）",
+                    "White vinyl die-cut sticker, 50×50mm, uniform 2mm border",
+                    PrintTemplateCategory::Paper,
+                    PrintTemplateShape::RoundedRect,
+                    50.0,
+                    50.0,
+                    2.0,
+                    3.0,
+                    None,
+                    4.0,
+                    None,
+                    None,
+                    None,
+                    350.0,
+                    false,
+                    "japan_color_2001_coated",
+                    false,
+                );
+                p.spec.cut_policy = Some(PrintCutPolicy {
+                    default_mode: PrintCutMode::Alpha,
+                    allow_alpha: true,
+                    margin_mm: Some(2.0),
+                });
+                p
+            },
+            {
+                let mut p = make_preset(
+                    "paper_sticker_7cm",
+                    "7cm 模切贴纸",
+                    "7cm Die-Cut Sticker",
+                    "白底随形模切贴纸，70×70mm，默认 2mm 等宽白边（支持 1/2/3mm）",
+                    "White vinyl die-cut sticker, 70×70mm, uniform 2mm border",
+                    PrintTemplateCategory::Paper,
+                    PrintTemplateShape::RoundedRect,
+                    70.0,
+                    70.0,
+                    2.0,
+                    4.0,
+                    None,
+                    5.0,
+                    None,
+                    None,
+                    None,
+                    350.0,
+                    false,
+                    "japan_color_2001_coated",
+                    false,
+                );
+                p.spec.cut_policy = Some(PrintCutPolicy {
+                    default_mode: PrintCutMode::Alpha,
+                    allow_alpha: true,
+                    margin_mm: Some(2.0),
+                });
+                p
+            },
         ]
     })
 }
@@ -1075,12 +1320,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_templates_have_21_valid_unique_entries() {
+    fn builtin_templates_have_28_valid_unique_entries() {
         let presets = builtin_print_templates();
-        assert_eq!(presets.len(), 21);
+        assert_eq!(presets.len(), 28);
+        assert_eq!(presets[0].spec.id, "badge_58_circle");
         let mut ids = std::collections::HashSet::new();
         for p in presets {
             assert!(ids.insert(p.spec.id.clone()), "duplicate id {}", p.spec.id);
+            assert!(p.catalog.is_some(), "missing catalog for {}", p.spec.id);
             assert!(p.recommended_width_px >= 64);
             assert!(p.recommended_height_px >= 64);
             assert_eq!(p.spec.schema, PRINT_TEMPLATE_SCHEMA);

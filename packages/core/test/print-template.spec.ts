@@ -14,8 +14,9 @@ import {
 } from '../src'
 
 describe('print templates', () => {
-  it('defines 21 unique valid templates matching the shared schema', () => {
-    expect(BUILTIN_PRINT_TEMPLATES).toHaveLength(21)
+  it('defines 28 unique valid templates matching the shared schema', () => {
+    expect(BUILTIN_PRINT_TEMPLATES).toHaveLength(28)
+    expect(BUILTIN_PRINT_TEMPLATES[0]?.spec.id).toBe('badge_58_circle')
     const ids = new Set<string>()
     for (const preset of BUILTIN_PRINT_TEMPLATES) {
       expect(ids.has(preset.spec.id)).toBe(false)

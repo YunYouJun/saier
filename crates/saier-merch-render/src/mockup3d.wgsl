@@ -66,8 +66,9 @@ fn vs_mesh(in: VertexIn) -> MeshVsOut {
     let world = rot * in.pos;
     let normal = rot * in.normal;
     let w = 1.0 - world.z / 6.0;
-    // Map WebGL2 clip Z [-1, 1] (-world.z * 0.25) to wgpu clip Z [0, 1] (0.5 * w - world.z * 0.125).
-    let z_clip = 0.5 * w - world.z * 0.125;
+    // Map WebGL2 clip Z [-w, w] (-world.z * 0.10) to wgpu clip Z [0, w] (0.5 * w - world.z * 0.05)
+    // so extended keychain crowns stay inside the depth range across all permitted camera pitches.
+    let z_clip = 0.5 * w - world.z * 0.05;
 
     var out: MeshVsOut;
     out.model = in.pos;
@@ -250,38 +251,43 @@ fn badge_ring_mask(uv_topdown: vec2<f32>) -> f32 {
 // Intersect the offset camera ray with the print plane. Use the print's alpha
 // mip for the diffuse shadow and a much lighter caustic around the clear slab.
 // shadow.xy = trim proportions, z = chain top, w = custom contour.
-fn keychain_shadow(p: vec2<f32>) -> f32 {
+fn keychain_shadow(p: vec2<f32>, bg: vec3<f32>, strength: f32) -> vec3<f32> {
     let rot = rot_mat3();
     let n = rot[2];
     let ray = vec3<f32>(p - vec2<f32>(0.166, -0.155), -6.0);
     let den = dot(n, ray);
     if (abs(den) < 0.01) {
-        return 0.0;
+        return bg;
     }
     let w = -6.0 * n.z / den;
     if (w < 0.60 || w > 1.4) {
-        return 0.0;
+        return bg;
     }
     let model = (transpose(rot) * (vec3<f32>(0, 0, 6) + w * ray)).xy;
     let q = model / u3d.shadow.xy;
-    let joint = u3d.shadow.z - 0.879;
+    let joint = u3d.punch_print.y + 0.21;
     let link = length(vec2<f32>(model.x, model.y - clamp(model.y, u3d.punch_print.y, u3d.shadow.z)));
     let metal = (1.0 - smoothstep(0.016, 0.126, link)) * mix(0.105, 0.21, smoothstep(joint - 0.04, joint + 0.02, model.y));
     let box = abs(q - vec2<f32>(0.0, 0.04)) - vec2<f32>(0.58, 0.62);
     let rim = length(max(box, vec2<f32>(0.0))) - 0.335;
     if (rim > 0.14) {
-        return metal;
+        return bg * (1.0 - metal * strength);
     }
     let uv = vec2<f32>(q.x, 0.055 - q.y) / 1.7 + 0.5;
     let a = map_trim_to_art_uv(uv);
     let m = max(abs(a.x - 0.5), abs(a.y - 0.5));
     var print = 1.0 - smoothstep(0.46, 0.54, max(m, max(abs(uv.x - 0.5), abs(uv.y - 0.5))));
+    var tint = vec3<f32>(1.0);
     if (u3d.tex_flags.x > 0.5 && print > 0.0) {
-        let lod = log2(max(f32(textureDimensions(artwork_tex).x) * 0.048, 1.0));
-        print *= textureSampleLevel(artwork_tex, stage_sampler, a, lod).a;
+        let lod = log2(max(f32(textureDimensions(artwork_tex).x) * 0.048 * w, 1.0));
+        let art = textureSampleLevel(artwork_tex, stage_sampler, a, lod);
+        print *= art.a;
+        // Reuse the linear mip colour as a weak filter on the transmitted light.
+        tint = mix(tint, art.rgb * 0.6 + 0.4, 0.16 * print);
     }
-    let glass = (0.046 * (1.0 - smoothstep(-0.06, 0.06, rim)) + 0.080 * exp(-sq(rim * 22.0))) * (1.0 - u3d.shadow.w);
-    return max(metal, glass + 0.196 * print);
+    let glass = (0.060 * (1.0 - smoothstep(-0.06, 0.06, rim)) + 0.080 * exp(-sq(rim * 22.0))) * (1.0 - u3d.shadow.w);
+    let caustic = 0.05 * exp(-sq((rim + 0.019) * 40.0)) * (1.0 - u3d.shadow.w);
+    return bg * tint * (1.0 - strength * max(metal, glass + 0.30 * print) + caustic);
 }
 
 @fragment
@@ -289,11 +295,13 @@ fn fs_studio(in: StudioVsOut) -> @location(0) vec4<f32> {
     let is_dark = u3d.scene_flags.x > 0.5;
     let is_stand = u3d.scene_flags.y > 0.5;
     let show_shadow = u3d.tex_flags.w > 0.5;
-    let a = select(vec3<f32>(216.0, 216.0, 210.0), vec3<f32>(16.0, 21.0, 32.0), is_dark);
-    let b = select(vec3<f32>(231.0, 231.0, 226.0), vec3<f32>(28.0, 36.0, 52.0), is_dark);
+    let a = select(vec3<f32>(216.0, 216.0, 210.0), vec3<f32>(16.0, 18.0, 22.0), is_dark);
+    let b = select(vec3<f32>(230.0, 230.0, 225.0), vec3<f32>(46.0, 49.0, 56.0), is_dark);
     let border = min(min(in.uv.x, 1.0 - in.uv.x), min(in.uv.y, 1.0 - in.uv.y));
     let edge_fade = smoothstep(0.0, 0.20, border);
-    var bg = mix(a, b, exp(-2.45 * sq(in.uv.y - 0.61) - 3.1 * sq(in.uv.x - 0.40))) / 255.0;
+    let aspect = u3d.frame_slope.y / max(1e-4, u3d.frame_slope.x);
+    let d = (in.uv - 0.5) * vec2<f32>(aspect, -1.0) + vec2<f32>(0.13, 0.15);
+    var bg = mix(a, b, exp(-2.2 * dot(d, d))) / 255.0;
 
     let frame = u3d.frame_slope.xyz;
     let floor_slope = u3d.frame_slope.w;
@@ -303,7 +311,12 @@ fn fs_studio(in: StudioVsOut) -> @location(0) vec4<f32> {
     let q = p / max(u3d.shadow.zw, vec2<f32>(1e-4));
 
     if (show_shadow && u3d.punch_print.z > 0.0) {
-        bg *= 1.0 - keychain_shadow(projected) * select(1.0, 1.65, is_dark);
+        bg = keychain_shadow(projected, bg, select(1.0, 1.65, is_dark));
+    } else if (show_shadow && is_stand) {
+        let ellipse_rim = (length(q) - 0.98) * (1.0 + 1.65 * sq(q.x));
+        let pool = q - vec2<f32>(0.18, -0.05);
+        bg *= 1.0 - 0.30 * exp(-9.0 * sq(ellipse_rim)) - 0.18 * exp(-0.68 * dot(pool, pool));
+        bg += vec3<f32>(0.05, 0.05, 0.045) * exp(-6.0 * sq(length(pool) - 0.84)) * select(1.0, 0.3, is_dark);
     } else if (show_shadow) {
         var contact = exp(-2.4 * dot(q, q));
         if (abs(floor_slope) > 1e-6) {
@@ -311,9 +324,6 @@ fn fs_studio(in: StudioVsOut) -> @location(0) vec4<f32> {
         }
         let soft = exp(-0.9 * sq(q.x - 0.12) - 0.19 * sq(q.y)) * edge_fade;
         bg *= 1.0 - 0.22 * contact - 0.13 * soft;
-        if (is_stand && u3d.punch_print.z == 0.0) {
-            bg += vec3<f32>(0.01, 0.12, 0.14) * exp(-6.0 * sq(length(q) - 0.84));
-        }
     }
     bg += (hash(in.pos.xy) - 0.5) / 255.0;
     return vec4<f32>(encode_srgb_target(bg), 1.0);
@@ -335,7 +345,10 @@ fn fs_mesh(in: MeshVsOut, @builtin(front_facing) front_facing: bool) -> @locatio
     let art_ddy = dpdy(art_uv);
 
     let in_art = art_uv.x >= 0.0 && art_uv.x <= 1.0 && art_uv.y >= 0.0 && art_uv.y <= 1.0;
-    let is_art_mat = in.mat_id == 0 || in.mat_id == 5;
+    let vinyl = in.mat_id == 9;
+    let is_art_mat = in.mat_id == 0 || in.mat_id == 5 || vinyl;
+    let liner_uv = vec2<f32>(in.uv.x + in.uv.y, in.uv.x - in.uv.y) * 5.0;
+    let liner_aa = max(fwidth(liner_uv), vec2<f32>(0.001));
     let has_art = u3d.tex_flags.x > 0.5;
     let has_foil_tex = u3d.tex_flags.y > 0.5;
     let is_stand = u3d.scene_flags.y > 0.5;
@@ -354,7 +367,7 @@ fn fs_mesh(in: MeshVsOut, @builtin(front_facing) front_facing: bool) -> @locatio
 
         // For opaque substrates (badge/book/card), composite transparent artwork over warm paper white.
         if (!is_stand) {
-            let paper_lin = srgb_to_linear(vec3<f32>(0.973, 0.965, 0.941));
+            let paper_lin = select(srgb_to_linear(vec3<f32>(0.973, 0.965, 0.941)), vec3<f32>(1.0, 0.993, 0.976), vinyl);
             art = vec4<f32>(mix(paper_lin, art.rgb, art.a), 1.0);
         }
         if (u3d.craft_flags.w > 0.5) {
@@ -463,15 +476,15 @@ fn fs_mesh(in: MeshVsOut, @builtin(front_facing) front_facing: bool) -> @locatio
             return vec4<f32>(film_linear(frgb), falpha);
         }
 
-        let refl_edge = environment(r_dir, 0.035);
+        let refl_edge = environment(r_dir, select(0.035, 0.29, is_base));
 
         let entry_z = select(-1.0, 1.0, front_facing);
-        let entry_n = normalize(rot * vec3<f32>(0.0, 0.0, entry_z));
+        let entry_n = rot * select(vec3<f32>(0.0, 0.0, entry_z), vec3<f32>(0.0, entry_z, 0.0), is_base);
         let inside_ray = refract(-v_dir, entry_n, 1.0 / 1.49);
         let cos_i = abs(dot(inside_ray, n));
         let sin_t2 = 1.49 * 1.49 * (1.0 - cos_i * cos_i);
         let tir = smoothstep(0.95, 1.03, sin_t2);
-        let internal_refl = environment(reflect(inside_ray, n), 0.025);
+        let internal_refl = environment(reflect(inside_ray, n), select(0.025, 0.34, is_base));
 
         let inner_crease = exp(-sq((cut_edge - 0.44) / 0.08));
         let outer_lip = exp(-sq((cut_edge - 0.84) / 0.075));
@@ -490,17 +503,18 @@ fn fs_mesh(in: MeshVsOut, @builtin(front_facing) front_facing: bool) -> @locatio
             bevel_rgb = mix(bevel_rgb, vec3<f32>(0.09, 0.12, 0.16), 0.42 * inner_crease * edge_dark_card + 0.18 * inner_crease);
         }
 
-        var wall_alpha = clamp(0.47 + 0.27 * tir + 0.18 * wall_rim + 0.20 * f_pmma, 0.28, 0.86);
+        var wall_alpha = clamp(0.47 + 0.27 * tir + 0.18 * wall_rim + 0.20 * f_pmma, 0.60, 0.86);
         var wall_rgb = pmma_tint * (internal_refl * (0.32 + 0.58 * tir) + refl_edge * 0.22) * wall_core
             + pmma_tint * (0.62 + 0.38 * refl_edge) * wall_rim * 0.55
             + vec3<f32>(spec_key * 0.65);
         if (!is_dark) {
-            wall_rgb = mix(wall_rgb, vec3<f32>(0.10, 0.14, 0.19), 0.38 * wall_core * edge_dark_card);
+            wall_rgb = mix(wall_rgb, vec3<f32>(0.10, 0.14, 0.19), 0.15 * wall_core * edge_dark_card);
         }
 
         // Narrow reflected softbox and dark return at each polished interface.
         let return_line = exp(-sq((abs(depth_t - 0.5) - 0.285) / 0.105));
-        wall_rgb *= 1.0 - 0.72 * return_line * edge_dark_card;
+        wall_rgb *= 1.0 - 0.35 * return_line * edge_dark_card;
+        wall_rgb += pmma_tint * 0.35 * (1.0 - nv);
         wall_rgb += vec3<f32>(1.15, 1.24, 1.29) * wall_rim * (0.63 + 0.72 * tir);
         bevel_rgb = mix(bevel_rgb, vec3<f32>(0.022, 0.028, 0.033), 0.92 * inner_crease * edge_dark_card);
         bevel_rgb += vec3<f32>(1.65) * outer_lip * (0.38 + 0.62 * nl);
@@ -514,6 +528,10 @@ fn fs_mesh(in: MeshVsOut, @builtin(front_facing) front_facing: bool) -> @locatio
             bevel_rgb = mix(bevel_rgb, back_edge, 0.24 * inner_crease);
         }
 
+        if (is_base) {
+            // The wide base diffuses the reflected cards over a longer path.
+            wall_rgb = mix(wall_rgb, min(wall_rgb, vec3<f32>(1.1)), 0.82) * 0.76;
+        }
         var rgb = flat_rgb * flat_mask + bevel_rgb * bevel_mask + wall_rgb * wall_mask;
         var alpha = flat_alpha * flat_mask + final_bevel_alpha * bevel_mask + wall_alpha * wall_mask;
 
@@ -543,7 +561,7 @@ fn fs_mesh(in: MeshVsOut, @builtin(front_facing) front_facing: bool) -> @locatio
     var coat_roughness = 0.07;
     var extra = vec3<f32>(0.0);
 
-    if (in.mat_id == 0 || in.mat_id == 5) {
+    if (is_art_mat) {
         if (is_stand) {
             out_alpha = art.a;
             if (out_alpha < 0.02) {
@@ -588,6 +606,21 @@ fn fs_mesh(in: MeshVsOut, @builtin(front_facing) front_facing: bool) -> @locatio
             let fiber = vec2<f32>(grain, hash(floor(in.uv * 910.0) + 17.0) - 0.5);
             n = normalize(n - 0.004 * slope + rot * vec3<f32>(fiber * mix(0.06, 0.021, foil_m), 0.0));
         }
+    } else if (in.mat_id == 7) {
+        // Satin white cut edge. A narrow catchlight rolls onto both lips.
+        let lip = smoothstep(0.56, 1.0, abs(2.0 * in.uv.y - 1.0));
+        base = vec3<f32>(0.98, 0.946, 0.886);
+        extra = base * (0.26 + 0.40 * lip);
+        rough = 0.56;
+    } else if (in.mat_id == 8) {
+        // Silicone release paper with a warm cream base, diagonal score grid, and center back-slit.
+        let d = abs(fract(liner_uv + 0.5) - 0.5);
+        let grid = (1.0 - smoothstep(vec2<f32>(0.0), liner_aa, d)) * min(vec2<f32>(1.0), 0.022 / liner_aa);
+        let slit_aa = max(fwidth(in.uv.x), 0.001);
+        let slit = (1.0 - smoothstep(0.0, slit_aa * 1.4, abs(in.uv.x - 0.5))) * 0.22;
+        base = vec3<f32>(0.84, 0.775, 0.665) * (1.0 + 0.036 * grain - 0.24 * max(grid.x, grid.y)) * (1.0 - slit);
+        extra = base * 0.08;
+        rough = 0.80;
     } else if (in.mat_id == 1) {
         // Anisotropic brushed tinplate backing & rolled badge rim
         let axis = rot * vec3<f32>(0.0, 1.0, 0.0);
@@ -621,10 +654,14 @@ fn fs_mesh(in: MeshVsOut, @builtin(front_facing) front_facing: bool) -> @locatio
     let f0 = mix(vec3<f32>(0.04), base, metallic);
     let f_term = fresnel(f0, dot(v_dir, h_dir));
     let r_dir = reflect(-v_dir, n);
-    let light_term = select(0.27 + 0.58 * nl + 0.08 * n.y, 0.34 + 0.46 * nl + 0.28 * nl2 + 0.06 * max(0.0, n.y), is_stand);
+    let light_term = select(0.0, 0.22, vinyl) + select(0.27 + 0.58 * nl + 0.08 * n.y, 0.34 + 0.46 * nl + 0.28 * nl2 + 0.06 * max(0.0, n.y), is_stand);
     let diffuse = (vec3<f32>(1.0) - f_term) * (1.0 - metallic) * base * light_term;
     var spec = environment(r_dir, rough) * fresnel(f0, nv) * (0.97 - 0.72 * rough);
     spec += f_term * ggx(nh, nv, nl, rough) * nl * 0.36;
+    if (vinyl) {
+        spec *= 0.72;
+        coat_weight *= 0.65;
+    }
     if (is_stand) {
         spec *= mix(0.14, 0.68, metallic);
     }

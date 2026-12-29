@@ -3,6 +3,7 @@ import type { Action } from './motion/model'
 import type { CheckRow } from './preflight'
 import type { OutputKind } from './render'
 import type { MobilePanel } from './workshop'
+import type { PrintMotionHintAction, PrintTemplateSpec } from '@saier/print'
 import { printDeliverySummary } from '@saier/print'
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, shallowRef, useId, useTemplateRef, watch } from 'vue'
 import logo from './assets/app-icon.png'
@@ -49,6 +50,7 @@ const menu = shallowRef<'settings' | 'export' | null>(null)
 const review = shallowRef<'print' | 'svg' | null>(null)
 const helpTab = shallowRef<'walkthrough' | 'docs' | null>(null)
 const toast = ref('')
+const toastAction = shallowRef<{ label: string, run: () => void } | null>(null)
 let toastTimer: ReturnType<typeof setTimeout> | undefined
 const report = computed(() => inspectDesign(ws.design))
 const delivery = computed(() => printDeliverySummary(ws.spec))
@@ -158,14 +160,39 @@ function formatHint(kind: OutputKind): string {
   return formats[kind].hint
 }
 
-function showToast(message: string): void {
+function showToast(message: string, action?: { label: string, run: () => void }): void {
   toast.value = message
+  toastAction.value = action ?? null
   if (toastTimer !== undefined)
     clearTimeout(toastTimer)
   toastTimer = setTimeout(() => {
     toast.value = ''
+    toastAction.value = null
     toastTimer = undefined
   }, 5000)
+}
+
+function handleTemplateSelected(spec: PrintTemplateSpec): void {
+  const w = Math.round(spec.spine_width_mm ? spec.trim_width_mm * 2 + spec.spine_width_mm : spec.trim_width_mm)
+  const h = Math.round(spec.trim_height_mm)
+  const canCompare = view.value !== 'compare'
+  showToast(
+    `已切换至 ${spec.name_zh} · ${w}×${h} mm`,
+    canCompare
+      ? {
+          label: '看看实际大小',
+          run: () => {
+            view.value = 'compare'
+          },
+        }
+      : undefined,
+  )
+}
+
+function handleMotionHint(hint: PrintMotionHintAction): void {
+  market.value = false
+  action.value = hint
+  motion.value = true
 }
 
 function fixBleedInReview(): void {
@@ -204,7 +231,7 @@ function drop(e: DragEvent): void {
 }
 
 function paste(e: ClipboardEvent): void {
-  if (e.target instanceof HTMLInputElement && e.target.type === 'text')
+  if (e.target instanceof HTMLTextAreaElement || (e.target instanceof HTMLInputElement && ['text', 'search'].includes(e.target.type)))
     return
   if (!helpTab.value)
     load(e.clipboardData?.files[0])
@@ -462,7 +489,7 @@ onUnmounted(() => {
         </div>
       </div>
     </header>
-    <TemplateLibrary @help="helpTab = 'docs'" />
+    <TemplateLibrary @help="helpTab = 'docs'" @selected="handleTemplateSelected" @motion-hint="handleMotionHint" />
     <main class="stage" :data-view="presenting ? scene : view" :aria-label="motion ? `互动试玩，印刷模板 ${templateName}` : undefined">
       <div class="stage-tools">
         <div v-if="motion" class="motion-heading">
@@ -521,7 +548,15 @@ onUnmounted(() => {
       <div v-else-if="toast" class="notice toast acrylic" role="status" aria-live="polite">
         <span class="i-ph-check-circle-fill toast-icon" aria-hidden="true" />
         <span>{{ toast }}</span>
-        <button class="icon-button" aria-label="关闭提示" @click="toast = ''"><span class="i-ph-x" /></button>
+        <button
+          v-if="toastAction"
+          class="toast-action"
+          type="button"
+          @click="toastAction.run(); toast = ''; toastAction = null"
+        >
+          {{ toastAction.label }}
+        </button>
+        <button class="icon-button" aria-label="关闭提示" @click="toast = ''; toastAction = null"><span class="i-ph-x" /></button>
       </div>
     </main>
     <div v-if="motion" :id="playerDock" class="motion-dock" />
@@ -545,7 +580,7 @@ onUnmounted(() => {
         @inspect="requestExport('print', true)" @edit="edit" @export-print="requestExport('print')"
       />
       <template v-else>
-        <SpecPanel />
+        <SpecPanel @selected="handleTemplateSelected" @motion-hint="handleMotionHint" />
         <ArtworkPanel @import="openPicker" />
         <GuidePanel />
       </template>

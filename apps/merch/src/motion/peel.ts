@@ -2,6 +2,7 @@ import type { Context } from '../showcase/drawing'
 import type { Product } from '../showcase/product'
 import type { Styling } from '../showcase/settings'
 import type { Paper } from './paper'
+import { isDieCutSticker } from '@saier/print'
 import { fill, line, linear, star } from '../showcase/drawing'
 import { drawProduct } from '../showcase/product'
 import { clamp, smooth } from './model'
@@ -16,8 +17,10 @@ export function sticker(paper: Paper, product: Product, style: Styling, thicknes
   const edge = new Path2D()
   edge.addPath(product.path, matrix)
   g.lineJoin = 'round'
-  line(g, edge, 12, `${paper.color.ink}36`, 0.35, 0.72)
-  line(g, edge, 11.5, '#fffefa')
+  // A production die already contains its millimetre white margin.
+  const vinyl = isDieCutSticker(product.spec) && product.hasProductionContour
+  line(g, edge, vinyl ? 1.5 : 12, `${paper.color.ink}36`, 0.35, 0.72)
+  line(g, edge, vinyl ? 1.5 : 11.5, '#fffefa')
   fill(g, edge, '#fff')
   drawProduct(g, product, { ...style, ring: false, shadow: false }, 'card', Math.min(0.65, thickness * 0.14), matrix)
   return g.canvas

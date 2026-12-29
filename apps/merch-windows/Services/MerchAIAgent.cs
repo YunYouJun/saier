@@ -123,33 +123,6 @@ internal static class MerchAIAgent
         "，", ",", "。", "；", ";", "、", "然后", "并且", "同时", "并", "再", " then ", " and ",
     ];
 
-    private static readonly (string[] Keywords, string Id)[] TemplateRules =
-    [
-        (["18cm", "18厘米", "大立牌"], "acrylic_standee_18cm"),
-        (["15cm", "15厘米"], "acrylic_standee_15cm"),
-        (["10cm", "10厘米", "小立牌"], "acrylic_standee_10cm"),
-        (["立牌", "standee"], "acrylic_standee_15cm"),
-        (["6cm", "6厘米", "挂件", "钥匙扣", "keychain"], "acrylic_keychain_6cm"),
-        (["心形", "爱心", "heart"], "badge_57x52_heart"),
-        (["长方形", "矩形", "65x40", "65×40", "rect"], "badge_65x40_rect"),
-        (["75mm", "75"], "badge_75_circle"),
-        (["58mm", "58"], "badge_58_circle"),
-        (["吧唧", "徽章", "badge"], "badge_58_circle"),
-        (["激光票", "票根", "ticket"], "paper_laser_ticket"),
-        (["透卡", "clear card"], "paper_clear_card"),
-        (["拍立得", "小卡", "polaroid"], "paper_polaroid"),
-        (["长色纸", "长条色纸"], "paper_shikishi_long"),
-        (["色纸", "小色纸", "shikishi"], "paper_shikishi_small"),
-        (["明信片", "postcard"], "paper_postcard"),
-        (["b5封面", "b5 封面", "b5封", "b5展开", "b5 展开"], "book_b5_cover_spread"),
-        (["b5黑白", "b5 漫画", "b5漫画", "600dpi"], "book_b5_manga_600"),
-        (["b5", "b5彩页", "b5 彩页"], "book_b5_color_page"),
-        (["a5封面", "a5 封面", "a5封", "a5展开", "a5 展开"], "book_a5_cover_spread"),
-        (["a5", "同人本"], "book_a5_page"),
-        (["a4", "画集", "artbook"], "book_a4_artbook"),
-        (["16k", "16开"], "book_16k_page"),
-    ];
-
     public static List<MerchAIAction> PlanLocally(
         string prompt,
         MerchStateSnapshot state,
@@ -306,6 +279,7 @@ internal static class MerchAIAgent
             if (lc.Contains("撕贴纸") || lc.Contains("剥离") || lc.Contains("peel")) actions.Add(new MerchAIAction("motion_action", StringValue: "peel", Label: "揭贴纸"));
             else if (lc.Contains("拆包装") || lc.Contains("撕袋") || lc.Contains("开袋") || lc.Contains("open")) actions.Add(new MerchAIAction("motion_action", StringValue: "open", Label: "拆包装"));
             else if (lc.Contains("撕票") || lc.Contains("tear")) actions.Add(new MerchAIAction("motion_action", StringValue: "tear", Label: "撕卡片"));
+            else if (lc.Contains("摇摇乐") || lc.Contains("流沙") || lc.Contains("胶囊") || lc.Contains("爱心摇") || lc.Contains("shaker")) actions.Add(new MerchAIAction("motion_action", StringValue: "shaker", Label: "摇摇乐"));
             else if (lc.Contains("晃动") || lc.Contains("摇晃") || lc.Contains("swing")) actions.Add(new MerchAIAction("motion_action", StringValue: "swing", Label: "摇挂件"));
             if (lc.Contains("关闭随形") || lc.Contains("矩形轮廓")) actions.Add(new MerchAIAction("motion_cutout", BoolValue: false));
             else if (lc.Contains("随形轮廓") || lc.Contains("开启随形")) actions.Add(new MerchAIAction("motion_cutout", BoolValue: true));
@@ -367,10 +341,11 @@ internal static class MerchAIAgent
             {
                 case "select_template":
                     bool wasDemo = session.IsDemoMode;
+                    ulong revBefore = session.State.StateRevision;
                     session.SelectTemplate(a.StringValue);
                     steps.Add($"切换模板为「{a.Label}」");
                     if (wasDemo) undoSteps = 0;
-                    else if (session.State.CanUndo) undoSteps++;
+                    else if (session.State.StateRevision != revBefore && session.State.CanUndo) undoSteps++;
                     break;
                 case "view_mode":
                     session.SetViewMode(a.StringValue);
@@ -606,7 +581,7 @@ internal static class MerchAIAgent
             "{\"summary\":\"简短中文总结\",\"commands\":[{\"cmd\":\"...\"}]}\n" +
             "允许 cmd: select_template, set_view_mode(flat|showcase|mockup3d|booth|compare|motion), fit_artwork(cover|contain|center|reset), " +
             "set_transform, set_styling(finish:gloss|matte|holo, foil:none|gold|silver|rose), reset_styling, " +
-            "set_poster(scene:card|bag, palette:sakura|sky|oat, shape:square|portrait), set_motion(action:peel|open|tear|swing), " +
+            "set_poster(scene:card|bag, palette:sakura|sky|oat, shape:square|portrait), set_motion(action:peel|open|tear|swing|shaker), " +
             "set_motion_playing, reset_motion, set_compare(reference:coin2019|coin1999|bank_card, angle:front|tilted|side), " +
             "set_compare_tilt, set_thickness, reset_thickness, set_theme, set_soft_proof, set_die_cut, toggle_guide, update_spec, reset_spec, undo, redo。\n" +
             $"可用模板：\n{tplLines}\n当前状态：\n{session.RawStateJson()}";
@@ -691,6 +666,7 @@ internal static class MerchAIAgent
             using var doc = JsonDocument.Parse(cmdJson);
             string cmd = doc.RootElement.GetProperty("cmd").GetString() ?? "";
             if (!AllowedCommands.Contains(cmd)) continue;
+            ulong revBefore = session.State.StateRevision;
             if (session.DispatchRawCommandJson(cmdJson))
             {
                 steps.Add(cmd);
@@ -702,7 +678,8 @@ internal static class MerchAIAgent
                         onThemeChanged?.Invoke(nextTheme);
                     }
                 }
-                if (cmd is "select_template" or "fit_artwork" or "set_transform" or "update_spec" or "reset_spec" or "set_die_cut" or "toggle_guide")
+                bool changed = session.State.StateRevision != revBefore;
+                if (changed && cmd is "select_template" or "fit_artwork" or "set_transform" or "update_spec" or "reset_spec" or "set_die_cut" or "toggle_guide")
                 {
                     undoSteps++;
                 }
@@ -749,39 +726,142 @@ internal static class MerchAIAgent
 
     private static MerchTemplatePreset? MatchTemplate(string clause, IReadOnlyList<MerchTemplatePreset> templates)
     {
-        // Guard against false-positive substring hits on bare numeric badge diameters (e.g. "58" inside "350" or "75%").
-        if (Regex.IsMatch(clause, @"(?<![\d.])75\s*(?:mm|毫米)?(?![\d.%])"))
+        string norm = MerchTemplateCatalog.Normalize(clause);
+        bool isPureMotion = norm.Contains("撕贴纸", StringComparison.Ordinal)
+            || norm.Contains("揭贴纸", StringComparison.Ordinal)
+            || norm.Contains("拆包装", StringComparison.Ordinal)
+            || norm.Contains("撕袋", StringComparison.Ordinal)
+            || norm.Contains("撕票", StringComparison.Ordinal)
+            || norm.Contains("摇摇乐", StringComparison.Ordinal)
+            || norm.Contains("流沙", StringComparison.Ordinal);
+        if (isPureMotion && !norm.Contains("切换", StringComparison.Ordinal) && !norm.Contains("换成", StringComparison.Ordinal) && !norm.Contains("改成", StringComparison.Ordinal))
         {
-            var found75 = templates.FirstOrDefault(t => t.Spec.Id == "badge_75_circle");
-            if (found75 is not null) return found75;
+            return null;
         }
-        if (Regex.IsMatch(clause, @"(?<![\d.])58\s*(?:mm|毫米)?(?![\d.%])"))
+
+        var exact = templates.FirstOrDefault(t =>
+            norm.Contains(MerchTemplateCatalog.Normalize(t.Spec.NameZh), StringComparison.Ordinal) ||
+            norm.Contains(MerchTemplateCatalog.Normalize(t.Spec.NameEn), StringComparison.Ordinal) ||
+            norm.Contains(t.Spec.Id.ToLowerInvariant(), StringComparison.Ordinal));
+        if (exact is not null) return exact;
+
+        bool wantsSticker = norm.Contains("模切贴纸", StringComparison.Ordinal)
+            || norm.Contains("不干胶", StringComparison.Ordinal)
+            || norm.Contains("sticker", StringComparison.Ordinal)
+            || (norm.Contains("贴纸", StringComparison.Ordinal) && !norm.Contains("揭贴纸", StringComparison.Ordinal) && !norm.Contains("撕贴纸", StringComparison.Ordinal));
+        bool wantsKeychain = norm.Contains("挂件", StringComparison.Ordinal) || norm.Contains("钥匙扣", StringComparison.Ordinal) || norm.Contains("挂饰", StringComparison.Ordinal) || norm.Contains("吊坠", StringComparison.Ordinal) || norm.Contains("keychain", StringComparison.Ordinal) || norm.Contains("charm", StringComparison.Ordinal);
+        bool wantsStandee = norm.Contains("立牌", StringComparison.Ordinal) || norm.Contains("standee", StringComparison.Ordinal);
+        bool wantsBadge = norm.Contains("吧唧", StringComparison.Ordinal) || norm.Contains("徽章", StringComparison.Ordinal) || norm.Contains("badge", StringComparison.Ordinal);
+        bool isPosterOrVideoShapeClause = norm.Contains("海报", StringComparison.Ordinal)
+            || norm.Contains("展示图", StringComparison.Ordinal)
+            || norm.Contains("视频", StringComparison.Ordinal)
+            || norm.Contains("1:1", StringComparison.Ordinal)
+            || norm.Contains("方图", StringComparison.Ordinal)
+            || norm.Contains("竖图", StringComparison.Ordinal);
+        bool wantsSquare = norm.Contains("方吧唧", StringComparison.Ordinal)
+            || norm.Contains("方章", StringComparison.Ordinal)
+            || ((!isPosterOrVideoShapeClause || wantsBadge) && (norm.Contains("方形", StringComparison.Ordinal) || norm.Contains("square", StringComparison.Ordinal)));
+        bool wantsRect = norm.Contains("长方", StringComparison.Ordinal) || norm.Contains("矩形", StringComparison.Ordinal) || norm.Contains("65x40", StringComparison.Ordinal) || norm.Contains("rect", StringComparison.Ordinal);
+        bool wantsHeart = norm.Contains("心形", StringComparison.Ordinal) || norm.Contains("爱心", StringComparison.Ordinal) || norm.Contains("heart", StringComparison.Ordinal);
+        bool wants5cm = Regex.IsMatch(norm, @"(?<![\d.])5\s*(?:cm|厘米)(?![\d.%])");
+        bool wants6cm = Regex.IsMatch(norm, @"(?<![\d.])6\s*(?:cm|厘米)(?![\d.%])");
+        bool wants8cm = Regex.IsMatch(norm, @"(?<![\d.])8\s*(?:cm|厘米)(?![\d.%])");
+        bool wants10cm = Regex.IsMatch(norm, @"(?<![\d.])10\s*(?:cm|厘米)(?![\d.%])");
+        bool wants15cm = Regex.IsMatch(norm, @"(?<![\d.])15\s*(?:cm|厘米)(?![\d.%])");
+        bool wants18cm = Regex.IsMatch(norm, @"(?<![\d.])18\s*(?:cm|厘米)(?![\d.%])");
+        bool wants44 = Regex.IsMatch(norm, @"(?<![\d.])44\s*(?:mm|毫米)?(?![\d.%])");
+        bool wants58 = Regex.IsMatch(norm, @"(?<![\d.])58\s*(?:mm|毫米)?(?![\d.%])");
+        bool wants75 = Regex.IsMatch(norm, @"(?<![\d.])75\s*(?:mm|毫米)?(?![\d.%])");
+
+        MerchTemplatePreset? ById(string id) => templates.FirstOrDefault(t => t.Spec.Id == id);
+
+        string compact = norm.Replace(" ", "", StringComparison.Ordinal);
+        bool hasEditKeyword = norm.Contains("旋转", StringComparison.Ordinal)
+            || norm.Contains("角度", StringComparison.Ordinal)
+            || norm.Contains("度", StringComparison.Ordinal)
+            || norm.Contains("缩放", StringComparison.Ordinal)
+            || norm.Contains("放大", StringComparison.Ordinal)
+            || norm.Contains("缩小", StringComparison.Ordinal)
+            || norm.Contains("宽度", StringComparison.Ordinal)
+            || norm.Contains("高度", StringComparison.Ordinal)
+            || norm.Contains("出血", StringComparison.Ordinal)
+            || norm.Contains("安全", StringComparison.Ordinal)
+            || norm.Contains("圆角", StringComparison.Ordinal)
+            || norm.Contains("书脊", StringComparison.Ordinal)
+            || norm.Contains("孔径", StringComparison.Ordinal)
+            || norm.Contains("孔心", StringComparison.Ordinal)
+            || norm.Contains("槽宽", StringComparison.Ordinal)
+            || norm.Contains("厚度", StringComparison.Ordinal)
+            || norm.Contains("dpi", StringComparison.Ordinal)
+            || norm.Contains("ppi", StringComparison.Ordinal);
+        bool hasTemplateSwitchIntent = norm.Contains("切换", StringComparison.Ordinal)
+            || norm.Contains("换成", StringComparison.Ordinal)
+            || norm.Contains("改成", StringComparison.Ordinal)
+            || norm.Contains("做个", StringComparison.Ordinal)
+            || norm.Contains("做一个", StringComparison.Ordinal)
+            || norm.Contains("要一个", StringComparison.Ordinal);
+
+        // 1. Explicit product + size combinations first.
+        if (wantsSticker)
         {
-            var found58 = templates.FirstOrDefault(t => t.Spec.Id == "badge_58_circle");
-            if (found58 is not null) return found58;
+            if (wants5cm) return ById("paper_sticker_5cm");
+            return ById("paper_sticker_7cm");
         }
-        foreach (var (keywords, id) in TemplateRules)
+        if (wantsKeychain)
         {
-            if (id is "badge_75_circle" or "badge_58_circle" && keywords.Length == 2 && keywords[1] is "75" or "58")
-            {
-                if (clause.Contains(keywords[0], StringComparison.Ordinal))
-                {
-                    var found = templates.FirstOrDefault(t => t.Spec.Id == id);
-                    if (found is not null) return found;
-                }
-                continue;
-            }
-            if (keywords.Any(kw => clause.Contains(kw, StringComparison.Ordinal)))
-            {
-                var found = templates.FirstOrDefault(t => t.Spec.Id == id);
-                if (found is not null)
-                {
-                    return found;
-                }
-            }
+            if (wants5cm) return ById("acrylic_keychain_5cm");
+            if (wants8cm) return ById("acrylic_keychain_8cm");
+            return ById("acrylic_keychain_6cm");
         }
-        return templates.FirstOrDefault(t =>
-            clause.Contains(t.Spec.NameZh, StringComparison.OrdinalIgnoreCase) ||
-            clause.Contains(t.Spec.NameEn, StringComparison.OrdinalIgnoreCase));
+        if (wantsStandee)
+        {
+            if (wants10cm || norm.Contains("小立牌", StringComparison.Ordinal)) return ById("acrylic_standee_10cm");
+            if (wants18cm || norm.Contains("大立牌", StringComparison.Ordinal)) return ById("acrylic_standee_18cm");
+            return ById("acrylic_standee_15cm");
+        }
+
+        // 2. Explicit paper & book products.
+        if (norm.Contains("饭制小卡", StringComparison.Ordinal) || norm.Contains("55x85", StringComparison.Ordinal) || norm.Contains("photocard", StringComparison.Ordinal)) return ById("paper_photocard_55x85");
+        if (norm.Contains("透卡", StringComparison.Ordinal) || norm.Contains("63x88", StringComparison.Ordinal) || norm.Contains("clear card", StringComparison.Ordinal)) return ById("paper_clear_card");
+        if (norm.Contains("拍立得", StringComparison.Ordinal) || norm.Contains("小卡", StringComparison.Ordinal) || norm.Contains("polaroid", StringComparison.Ordinal)) return ById("paper_polaroid");
+        if (norm.Contains("激光票", StringComparison.Ordinal) || norm.Contains("镭射票", StringComparison.Ordinal) || norm.Contains("票根", StringComparison.Ordinal) || norm.Contains("ticket", StringComparison.Ordinal)) return ById("paper_laser_ticket");
+        if (norm.Contains("长色纸", StringComparison.Ordinal) || norm.Contains("长条色纸", StringComparison.Ordinal)) return ById("paper_shikishi_long");
+        if (norm.Contains("色纸", StringComparison.Ordinal) || norm.Contains("小色纸", StringComparison.Ordinal) || norm.Contains("shikishi", StringComparison.Ordinal)) return ById("paper_shikishi_small");
+        if (norm.Contains("明信片", StringComparison.Ordinal) || norm.Contains("postcard", StringComparison.Ordinal)) return ById("paper_postcard");
+        if (compact.Contains("b5封面", StringComparison.Ordinal) || compact.Contains("b5封", StringComparison.Ordinal) || compact.Contains("b5展开", StringComparison.Ordinal)) return ById("book_b5_cover_spread");
+        if (compact.Contains("b5黑白", StringComparison.Ordinal) || compact.Contains("b5漫画", StringComparison.Ordinal) || compact.Contains("600dpi", StringComparison.Ordinal)) return ById("book_b5_manga_600");
+        if (compact.Contains("b5", StringComparison.Ordinal)) return ById("book_b5_color_page");
+        if (compact.Contains("a5封面", StringComparison.Ordinal) || compact.Contains("a5封", StringComparison.Ordinal) || compact.Contains("a5展开", StringComparison.Ordinal)) return ById("book_a5_cover_spread");
+        if (compact.Contains("a5", StringComparison.Ordinal) || norm.Contains("同人本", StringComparison.Ordinal)) return ById("book_a5_page");
+        if (compact.Contains("a4", StringComparison.Ordinal) || norm.Contains("画集", StringComparison.Ordinal) || norm.Contains("artbook", StringComparison.Ordinal)) return ById("book_a4_artbook");
+        if (compact.Contains("16k", StringComparison.Ordinal) || compact.Contains("16开", StringComparison.Ordinal)) return ById("book_16k_page");
+
+        // 3. Badge shape / size rules.
+        if (wantsHeart) return ById("badge_57x52_heart");
+        if (wantsRect) return ById("badge_65x40_rect");
+        if (wantsSquare) return ById("badge_58_square");
+        bool allowBareBadgeSize = !hasEditKeyword && (wantsBadge || hasTemplateSwitchIntent || norm.Contains("mm", StringComparison.Ordinal) || norm.Contains("毫米", StringComparison.Ordinal));
+        if (allowBareBadgeSize && wants44) return ById("badge_44_circle");
+        if (allowBareBadgeSize && wants75) return ById("badge_75_circle");
+        if (allowBareBadgeSize && wants58) return ById("badge_58_circle");
+        if (wantsBadge) return ById("badge_58_circle");
+
+        // 4. Bare size fallbacks last.
+        if (!hasEditKeyword)
+        {
+            if (wants18cm) return ById("acrylic_standee_18cm");
+            if (wants15cm) return ById("acrylic_standee_15cm");
+            if (wants10cm) return ById("acrylic_standee_10cm");
+            if (wants8cm) return ById("acrylic_keychain_8cm");
+            if (wants6cm) return ById("acrylic_keychain_6cm");
+            if (wants5cm) return ById("acrylic_keychain_5cm");
+        }
+
+        var hits = MerchTemplateCatalog.Search(templates, clause);
+        if (hits.Count > 0 && (hits.Count == 1 || hits[0].Score >= hits[1].Score + 40))
+        {
+            return hits[0].Preset;
+        }
+        return null;
     }
 }

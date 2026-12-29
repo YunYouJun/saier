@@ -37,7 +37,8 @@ use saier_merch_core::project::{
 use saier_merch_core::psd::{export_layered_psd, PsdLayer};
 use saier_merch_core::shaker::{simulate_shaker_at_time, ShakerSim};
 use saier_merch_core::template::{
-    builtin_print_templates, find_builtin_template, sanitize_print_template_spec, PrintGuideRole,
+    builtin_print_templates, effective_cut_policy, find_builtin_template, is_die_cut_sticker,
+    sanitize_print_template_spec, spec_allows_alpha_die_cut, PrintCutMode, PrintGuideRole,
     PrintTemplateCategory, PrintTemplateSpec,
 };
 use saier_merch_core::turntable::{
@@ -239,6 +240,7 @@ pub struct MerchController {
     cached_contour_attempted: bool,
     cached_preflight: Option<PrintPreflight>,
     contour_dirty: bool,
+    contour_stale: bool,
     state_revision: u64,
     renderer: Option<MerchGpuRenderer>,
 }
@@ -249,8 +251,11 @@ impl Default for MerchController {
     }
 }
 
-fn default_thickness(cat: PrintTemplateCategory) -> f64 {
-    match cat {
+fn default_thickness(spec: &PrintTemplateSpec) -> f64 {
+    if is_die_cut_sticker(spec) {
+        return 0.32;
+    }
+    match spec.category {
         PrintTemplateCategory::Badge => 3.0,
         PrintTemplateCategory::Acrylic => 3.0,
         PrintTemplateCategory::Paper => 0.4,
@@ -356,6 +361,7 @@ impl MerchController {
             cached_contour_attempted: false,
             cached_preflight: None,
             contour_dirty: true,
+            contour_stale: false,
             state_revision: 1,
             renderer: None,
         }
@@ -385,6 +391,7 @@ impl MerchController {
         self.cached_preflight = None;
         self.cached_stage_params = None;
         self.contour_dirty = true;
+        self.contour_stale = false;
     }
 
     fn invalidate_transform_cache(&mut self, live: bool) {
@@ -392,14 +399,28 @@ impl MerchController {
         self.cached_preflight = None;
         self.cached_stage_params = None;
         let cur = self.undo.current();
-        let uses_die_cut = cur.spec.category == PrintTemplateCategory::Acrylic
-            && cur.die_cut_enabled
-            && self.artwork.is_some();
-        if !live && uses_die_cut {
+        let uses_die_cut =
+            spec_allows_alpha_die_cut(&cur.spec) && cur.die_cut_enabled && self.artwork.is_some();
+        if uses_die_cut {
+            if live {
+                self.contour_stale = true;
+            } else {
+                self.cached_contour = None;
+                self.cached_contour_attempted = false;
+                self.contour_dirty = true;
+                self.contour_stale = false;
+            }
+        }
+    }
+
+    fn ensure_authoritative_sample_and_contour(&mut self) {
+        if self.contour_stale {
             self.cached_contour = None;
             self.cached_contour_attempted = false;
             self.contour_dirty = true;
+            self.contour_stale = false;
         }
+        self.ensure_sample_and_contour();
     }
 
     fn active_thickness(&self) -> f64 {
@@ -407,7 +428,7 @@ impl MerchController {
         self.thicknesses_mm
             .get(&cur.spec.id)
             .copied()
-            .unwrap_or_else(|| default_thickness(cur.spec.category))
+            .unwrap_or_else(|| default_thickness(&cur.spec))
     }
 
     fn ensure_sample_and_contour(&mut self) {
@@ -429,9 +450,7 @@ impl MerchController {
         if !self.cached_contour_attempted {
             self.cached_contour_attempted = true;
             self.cached_contour = None;
-            if cur.spec.category == PrintTemplateCategory::Acrylic
-                && cur.die_cut_enabled
-                && self.artwork.is_some()
+            if spec_allows_alpha_die_cut(&cur.spec) && cur.die_cut_enabled && self.artwork.is_some()
             {
                 if let Some(ref sample) = self.cached_sample {
                     let opts = print_template_die_cut_options(&cur.spec, DieCutTarget::Sheet);
@@ -442,7 +461,7 @@ impl MerchController {
     }
 
     fn run_preflight(&mut self) {
-        self.ensure_sample_and_contour();
+        self.ensure_authoritative_sample_and_contour();
         let cur = self.undo.current();
         let Some(ref sample_data) = self.cached_sample else {
             self.cached_preflight = None;
@@ -455,9 +474,8 @@ impl MerchController {
                 [px[0] as f64, px[1] as f64]
             }
         };
-        let want_auto = cur.spec.category == PrintTemplateCategory::Acrylic
-            && cur.die_cut_enabled
-            && self.artwork.is_some();
+        let want_auto =
+            spec_allows_alpha_die_cut(&cur.spec) && cur.die_cut_enabled && self.artwork.is_some();
         let contour = if want_auto {
             match &self.cached_contour {
                 Some(c) => PreflightContour::Automatic(c),
@@ -856,13 +874,12 @@ impl MerchController {
     pub fn commit_gesture(&mut self) {
         if self.gesture_start.take().is_some() {
             let cur = self.undo.current();
-            if cur.spec.category == PrintTemplateCategory::Acrylic
-                && cur.die_cut_enabled
-                && self.artwork.is_some()
+            if spec_allows_alpha_die_cut(&cur.spec) && cur.die_cut_enabled && self.artwork.is_some()
             {
                 self.cached_contour = None;
                 self.cached_contour_attempted = false;
                 self.contour_dirty = true;
+                self.contour_stale = false;
             }
             self.run_preflight();
             self.bump_revision();
@@ -1148,9 +1165,22 @@ impl MerchController {
         self.gesture_start = None;
         match cmd {
             MerchCommand::SelectTemplate { id } => {
+                if self.undo.current().spec.id == id {
+                    // Re-selecting the active template ID is a no-op so user overrides & undo stay intact.
+                    return Ok(self.state_json());
+                }
                 let spec = find_builtin_template(&id)
                     .ok_or_else(|| format!("Unknown template id: {id}"))?;
                 let mut next = self.undo.current().clone();
+                if spec.transparent_background
+                    || spec.bleed_mm <= 0.0
+                    || spec_allows_alpha_die_cut(&spec)
+                {
+                    next.bleed_fill = BleedFillMode::None;
+                }
+                if effective_cut_policy(&spec).default_mode == PrintCutMode::Alpha {
+                    next.die_cut_enabled = true;
+                }
                 next.spec = spec;
                 self.undo.commit(next);
                 self.zoom = 1.0;
@@ -1185,9 +1215,11 @@ impl MerchController {
                 }
             }
             MerchCommand::SetTransform { transform, live } => {
-                let mut next = self.undo.current().clone();
-                next.transform = transform;
-                self.undo.commit(next);
+                if self.undo.current().transform != transform {
+                    let mut next = self.undo.current().clone();
+                    next.transform = transform;
+                    self.undo.commit(next);
+                }
                 self.invalidate_transform_cache(live);
                 if !live {
                     self.run_preflight();
@@ -1245,7 +1277,14 @@ impl MerchController {
             }
             MerchCommand::SetBleedFill { mode } => {
                 let mut next = self.undo.current().clone();
-                next.bleed_fill = mode;
+                next.bleed_fill = if next.spec.transparent_background
+                    || next.spec.bleed_mm <= 0.0
+                    || spec_allows_alpha_die_cut(&next.spec)
+                {
+                    BleedFillMode::None
+                } else {
+                    mode
+                };
                 self.undo.commit(next);
                 self.run_preflight();
             }
@@ -1433,7 +1472,7 @@ impl MerchController {
     }
 
     pub fn export_sheet_png(&mut self, kind: ExportKind) -> Result<Vec<u8>, String> {
-        self.ensure_sample_and_contour();
+        self.ensure_authoritative_sample_and_contour();
         let cur = self.undo.current();
         let (art_slice, art_size) = match &self.artwork {
             Some(art) => (Some(art.rgba.as_slice()), [art.width, art.height]),
@@ -1452,7 +1491,7 @@ impl MerchController {
     }
 
     pub fn export_print_bundle_zip(&mut self) -> Result<Vec<u8>, String> {
-        self.ensure_sample_and_contour();
+        self.ensure_authoritative_sample_and_contour();
         let cur = self.undo.current();
         let stem = self.artwork.as_ref().map_or("saier", |a| a.name.as_str());
         let (art_slice, art_size, has_transparency) = match &self.artwork {
@@ -1477,7 +1516,7 @@ impl MerchController {
     }
 
     pub fn export_print_pdf(&mut self, cmyk: bool) -> Result<Vec<u8>, String> {
-        self.ensure_sample_and_contour();
+        self.ensure_authoritative_sample_and_contour();
         let cur = self.undo.current();
         let (art_slice, art_size) = match &self.artwork {
             Some(art) => (Some(art.rgba.as_slice()), [art.width, art.height]),
@@ -1506,7 +1545,7 @@ impl MerchController {
     }
 
     pub fn export_print_psd(&mut self, cmyk: bool) -> Result<Vec<u8>, String> {
-        self.ensure_sample_and_contour();
+        self.ensure_authoritative_sample_and_contour();
         let cur = self.undo.current();
         let (art_slice, art_size, has_transparency) = match &self.artwork {
             Some(art) => (
@@ -1561,7 +1600,7 @@ impl MerchController {
     }
 
     pub fn export_guide_svg(&mut self) -> String {
-        self.ensure_sample_and_contour();
+        self.ensure_authoritative_sample_and_contour();
         export_guide_svg(&self.undo.current().spec, self.cached_contour.as_ref())
     }
 
@@ -1572,6 +1611,7 @@ impl MerchController {
         height: u32,
     ) -> Result<(Vec<u8>, MerchFrameEvents, AudioCue), String> {
         self.ensure_headless_renderer()?;
+        self.ensure_authoritative_sample_and_contour();
         self.sync_contour_mask_to_renderer();
 
         let before = self.motion_pose;
@@ -1618,6 +1658,7 @@ impl MerchController {
         height: u32,
     ) -> Result<Vec<u8>, String> {
         self.ensure_headless_renderer()?;
+        self.ensure_authoritative_sample_and_contour();
         self.sync_contour_mask_to_renderer();
         let (anchor_yaw, anchor_pitch, anchor_zoom) = if self.turntable_playing {
             (
@@ -1655,6 +1696,7 @@ impl MerchController {
         height: u32,
     ) -> Result<Vec<u8>, String> {
         self.ensure_headless_renderer()?;
+        self.ensure_authoritative_sample_and_contour();
         self.sync_contour_mask_to_renderer();
         let mut params = self.build_stage_params();
         params.view_mode = view_mode;

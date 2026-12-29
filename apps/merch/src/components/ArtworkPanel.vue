@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { BleedFillMode } from '@saier/print'
-import { printResolution } from '@saier/print'
+import { printResolution, specAllowsAlphaDieCut } from '@saier/print'
 import { computed } from 'vue'
 import { useWorkshop } from '../workshop'
 import MeasureField from './MeasureField.vue'
@@ -14,7 +14,7 @@ const bleedModes: { id: BleedFillMode, label: string }[] = [
   { id: 'mirror', label: '镜像' },
   { id: 'edge', label: '边缘' },
 ]
-const showBleedFill = computed(() => ws.spec.bleed_mm > 0 && !ws.spec.transparent_background)
+const showBleedFill = computed(() => ws.spec.bleed_mm > 0 && !ws.spec.transparent_background && !specAllowsAlphaDieCut(ws.spec))
 const sliders = [
   { key: 'scale', label: '缩放', min: 1, max: 400, unit: '%' },
   { key: 'rotation', label: '旋转', min: -180, max: 180, unit: '°' },

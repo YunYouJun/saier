@@ -1,5 +1,5 @@
 import type { PrintTemplateSpec } from './printTemplate'
-import { pointsToSvgPath, printTemplateTotalHeightMm, printTemplateTotalWidthMm } from './printTemplate'
+import { effectivePrintCutPolicy, pointsToSvgPath, printTemplateTotalHeightMm, printTemplateTotalWidthMm } from './printTemplate'
 
 /**
  * Shared mechanical dimensions (model space) keeping the standee plug tab and
@@ -37,6 +37,8 @@ export interface DieCutContourOptions {
   marginRatio?: number
   /** Alpha threshold (`1..254`) marking opaque pixels. Default: `38` (~15%). */
   alphaThreshold?: number
+  /** Optional horizontal margin ratio for anisotropic uniform-mm dilation on non-square sheets. */
+  marginRatioX?: number
   /** Working square grid resolution for the distance field. Default: `128`. */
   gridSize?: number
   /** Number of Taubin smoothing iterations (lambda/mu pairs). Default: `6`. */
@@ -59,7 +61,13 @@ export interface DieCutContourOptions {
 export function printTemplateDieCutOptions(tpl: PrintTemplateSpec, target: 'model' | 'sheet' = 'model'): DieCutContourOptions {
   const totalH = Math.max(1, printTemplateTotalHeightMm(tpl))
   const totalW = Math.max(1, printTemplateTotalWidthMm(tpl))
-  const marginRatio = Math.max(0.02, Math.min(0.12, (tpl.bleed_mm || 3.5) / totalH))
+  const policy = effectivePrintCutPolicy(tpl)
+  const marginRatio = policy.margin_mm != null
+    ? Math.max(0.0005, Math.min(0.22, policy.margin_mm / totalH))
+    : Math.max(0.02, Math.min(0.12, (tpl.bleed_mm || 3.5) / totalH))
+  const marginRatioX = policy.margin_mm != null
+    ? Math.max(0.0005, Math.min(0.22, policy.margin_mm / totalW))
+    : undefined
   const punchHole = tpl.punch_hole_mm
     ? {
         cxNorm: 0.5,
@@ -69,6 +77,7 @@ export function printTemplateDieCutOptions(tpl: PrintTemplateSpec, target: 'mode
     : null
   return {
     marginRatio,
+    ...(marginRatioX !== undefined ? { marginRatioX } : {}),
     gridSize: 128,
     includeStandeeTab: Boolean(tpl.standee_slot_mm),
     sheetTab: target === 'sheet' && tpl.standee_slot_mm
@@ -196,6 +205,82 @@ function edt1d(
     const d = q - r
     out[q] = d * d + f[r]!
   }
+}
+
+function edt1dWeighted(
+  f: Float64Array,
+  n: number,
+  w2: number,
+  out: Float64Array,
+  v: Int32Array,
+  z: Float64Array,
+): void {
+  let k = 0
+  v[0] = 0
+  z[0] = -INF
+  z[1] = INF
+  for (let q = 1; q < n; q++) {
+    let s = 0
+    while (true) {
+      const r = v[k]!
+      s = ((f[q]! + w2 * q * q) - (f[r]! + w2 * r * r)) / (2 * w2 * (q - r))
+      if (s <= z[k]! && k > 0)
+        k--
+      else
+        break
+    }
+    k++
+    v[k] = q
+    z[k] = s
+    z[k + 1] = INF
+  }
+  k = 0
+  for (let q = 0; q < n; q++) {
+    while (z[k + 1]! < q)
+      k++
+    const r = v[k]!
+    const d = q - r
+    out[q] = w2 * d * d + f[r]!
+  }
+}
+
+function computeWeightedDistanceField(
+  solid: Uint8Array,
+  w: number,
+  h: number,
+  marginCellsX: number,
+  marginCellsY: number,
+): Float64Array {
+  const w2x = 1 / Math.max(1e-6, marginCellsX * marginCellsX)
+  const w2y = 1 / Math.max(1e-6, marginCellsY * marginCellsY)
+  const dist2 = new Float64Array(w * h)
+  const maxDim = Math.max(w, h)
+  const f = new Float64Array(maxDim)
+  const d = new Float64Array(maxDim)
+  const v = new Int32Array(maxDim)
+  const z = new Float64Array(maxDim + 1)
+
+  for (let i = 0; i < solid.length; i++)
+    dist2[i] = solid[i] ? 0 : INF
+
+  for (let y = 0; y < h; y++) {
+    const row = y * w
+    for (let x = 0; x < w; x++)
+      f[x] = dist2[row + x]!
+    edt1dWeighted(f, w, w2x, d, v, z)
+    for (let x = 0; x < w; x++)
+      dist2[row + x] = d[x]!
+  }
+
+  for (let x = 0; x < w; x++) {
+    for (let y = 0; y < h; y++)
+      f[y] = dist2[y * w + x]!
+    edt1dWeighted(f, h, w2y, d, v, z)
+    for (let y = 0; y < h; y++)
+      dist2[y * w + x] = d[y]!
+  }
+
+  return dist2
 }
 
 function computeSquaredDistanceField(solid: Uint8Array, w: number, h: number): Float64Array {
@@ -670,19 +755,30 @@ function extractContourFromSolid(
   if (solidCount < 8 || solidCount > 0.94 * gridSize * gridSize)
     return null
 
-  const marginRatio = clamp(options.marginRatio ?? 0.055, 0.012, 0.14)
+  const hasAniso = options.marginRatioX != null
+  const marginRatio = hasAniso
+    ? clamp(options.marginRatio ?? 0.055, 0.0005, 0.22)
+    : clamp(options.marginRatio ?? 0.055, 0.012, 0.14)
   const smoothIterations = Math.round(clamp(options.smoothIterations ?? 6, 0, 20))
   const maxPoints = Math.round(clamp(options.maxPoints ?? 160, 24, 320))
   const includeTab = Boolean(options.includeStandeeTab)
   const tabBottom = options.sheetTab?.bottomNorm ?? STANDEE_PLUG_BOTTOM_NORM_Y
-  const marginCells = Math.max(1.5, marginRatio * gridSize)
+  // Occupied cell centers lie 0.5 cells inside the outer cell boundary, so explicit physical
+  // margins add 0.5 cells to avoid cutting inside the artwork when `marginMm` is sub-cell.
+  const effMarginY = hasAniso
+    ? Math.max(0.55, marginRatio * gridSize + 0.5)
+    : Math.max(1.5, marginRatio * gridSize)
+  const effMarginX = hasAniso
+    ? Math.max(0.55, clamp(options.marginRatioX!, 0.0005, 0.22) * gridSize + 0.5)
+    : effMarginY
+  const isAnisotropic = Math.abs(effMarginX - effMarginY) > 1e-4
 
-  const { mainCells, mainCount } = bridgeDisconnectedIslands(solid, w, h, marginCells)
+  const { mainCells, mainCount } = bridgeDisconnectedIslands(solid, w, h, Math.max(1.0, Math.max(effMarginX, effMarginY)))
 
   if (options.punchHole) {
     const hx = pad + options.punchHole.cxNorm * gridSize
     const hy = pad + options.punchHole.cyNorm * gridSize
-    const hr = Math.max(options.punchHole.radiusNorm * gridSize, marginCells * 0.45)
+    const hr = Math.max(options.punchHole.radiusNorm * gridSize, effMarginY * 0.45)
     let bestD2 = INF
     let bestX = pad + gridSize * 0.5
     let bestY = pad + gridSize * 0.5
@@ -732,15 +828,15 @@ function extractContourFromSolid(
     const tabCenterGridX = pad + tabCenterXNorm * gridSize
     const plugTargetBottomGrid = pad + tabBottom * gridSize
     const plugHalfWidth = options.sheetTab ? options.sheetTab.widthNorm / 2 : STANDEE_PLUG_HALF_W_NORM
-    const plugHalfWGrid = Math.max(1.5, plugHalfWidth * gridSize - marginCells)
-    const plugSolidBottom = Math.max(pad + gridSize * 0.5, plugTargetBottomGrid - marginCells)
+    const plugHalfWGrid = Math.max(1.5, plugHalfWidth * gridSize - effMarginX)
+    const plugSolidBottom = Math.max(pad + gridSize * 0.5, plugTargetBottomGrid - effMarginY)
     const neckTopY = Math.max(pad, maxGy - 2)
-    const plugTopY = Math.min(neckTopY, pad + gridSize - marginCells)
+    const plugTopY = Math.min(neckTopY, pad + gridSize - effMarginY)
 
     const x0 = Math.max(1, Math.floor(tabCenterGridX - plugHalfWGrid))
     const x1 = Math.min(w - 2, Math.ceil(tabCenterGridX + plugHalfWGrid))
     const y0 = Math.max(1, Math.floor(plugTopY))
-    const y1 = Math.min(h - Math.ceil(marginCells) - 2, Math.ceil(plugSolidBottom))
+    const y1 = Math.min(h - Math.ceil(effMarginY) - 2, Math.ceil(plugSolidBottom))
 
     let bridgeX = tabCenterGridX
     let bridgeD2 = INF
@@ -756,7 +852,7 @@ function extractContourFromSolid(
         }
       }
     }
-    drawBridgeLine(solid, w, h, bridgeX, maxGy, tabCenterGridX, Math.min(y1, y0 + 1), Math.max(1.5, marginCells * 0.55))
+    drawBridgeLine(solid, w, h, bridgeX, maxGy, tabCenterGridX, Math.min(y1, y0 + 1), Math.max(1.5, effMarginY * 0.55))
 
     for (let y = y0; y <= y1; y++) {
       const row = y * w
@@ -765,10 +861,18 @@ function extractContourFromSolid(
     }
   }
 
-  const finalDist2 = computeSquaredDistanceField(solid, w, h)
   const phi = new Float64Array(w * h)
-  for (let i = 0; i < finalDist2.length; i++)
-    phi[i] = Math.sqrt(finalDist2[i]!) - marginCells
+  if (isAnisotropic) {
+    const scale = Math.max(1e-3, Math.min(effMarginX, effMarginY))
+    const weightedDist2 = computeWeightedDistanceField(solid, w, h, effMarginX, effMarginY)
+    for (let i = 0; i < weightedDist2.length; i++)
+      phi[i] = (Math.sqrt(weightedDist2[i]!) - 1) * scale
+  }
+  else {
+    const finalDist2 = computeSquaredDistanceField(solid, w, h)
+    for (let i = 0; i < finalDist2.length; i++)
+      phi[i] = Math.sqrt(finalDist2[i]!) - effMarginY
+  }
 
   const loops = extractMarchingSquaresLoops(phi, w, h)
   if (!loops.length)
@@ -831,14 +935,19 @@ export function extractDieCutContourFromAlpha(
   if (alpha.length < g * g)
     return null
 
-  const marginRatio = clamp(options.marginRatio ?? 0.055, 0.012, 0.14)
+  const hasAniso = options.marginRatioX != null
+  const marginCellsY = hasAniso
+    ? Math.max(0.55, clamp(options.marginRatio ?? 0.055, 0.0005, 0.22) * g + 0.5)
+    : Math.max(1.5, clamp(options.marginRatio ?? 0.055, 0.012, 0.14) * g)
+  const marginCellsX = hasAniso
+    ? Math.max(0.55, clamp(options.marginRatioX!, 0.0005, 0.22) * g + 0.5)
+    : marginCellsY
   const alphaThreshold = Math.round(clamp(options.alphaThreshold ?? 38, 1, 254))
   const includeTab = Boolean(options.includeStandeeTab)
-  const marginCells = Math.max(1.5, marginRatio * g)
   const tabExtraCells = includeTab
     ? Math.ceil(Math.max(0.085, STANDEE_PLUG_BOTTOM_NORM_Y - 1.0) * g)
     : 0
-  const pad = Math.ceil(marginCells) + tabExtraCells + 6
+  const pad = Math.ceil(Math.max(marginCellsX, marginCellsY)) + tabExtraCells + 6
   const w = g + pad * 2
   const h = g + pad * 2
   const solid = new Uint8Array(w * h)

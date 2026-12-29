@@ -7,7 +7,7 @@ use crate::delivery::BleedFillMode;
 use crate::die_cut::{polygon_has_self_intersection, DieCutContourResult};
 use crate::template::{
     build_print_template_geometry, find_builtin_template, print_template_total_height_mm,
-    print_template_total_width_mm, PrintGuideRole, PrintTemplateCategory, PrintTemplateSpec,
+    print_template_total_width_mm, spec_allows_alpha_die_cut, PrintGuideRole, PrintTemplateSpec,
     MM_PER_INCH,
 };
 use crate::MerchCoreError;
@@ -370,7 +370,7 @@ pub fn preflight_print_with_bleed_fill(
     let mut bleed = BleedReport {
         mm: spec.bleed_mm,
         recommended_mm: preset.bleed_mm,
-        full_bleed: !spec.transparent_background && spec.category != PrintTemplateCategory::Acrylic,
+        full_bleed: !spec.transparent_background && !spec_allows_alpha_die_cut(spec),
         issues: Vec::new(),
     };
     let mut safe = SafeReport {

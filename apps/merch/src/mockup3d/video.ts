@@ -1,3 +1,4 @@
+import type { DieCutContourResult } from '@saier/print'
 import type { AcrylicPrintMode, PrintCraftFinish } from '@saier/print-web'
 import type { VideoShape } from '../motion/model'
 import type { Movie, VideoJob } from '../videoEncode'
@@ -11,6 +12,8 @@ import { sampleTurntablePose, turntableDuration } from './animation'
 
 export interface MockupVideoInput {
   design: Design
+  contour: DieCutContourResult | null
+  thicknessMm: number
   preset: TurntablePreset
   speed: TurntableSpeed
   shape: VideoShape
@@ -64,6 +67,8 @@ function createMockupJob(
       renderer.render({
         preset: preset3d,
         template: spec,
+        contour: input.contour,
+        thicknessMm: input.thicknessMm,
         yaw: pose.yaw,
         pitch: pose.pitch,
         finish: input.finish,

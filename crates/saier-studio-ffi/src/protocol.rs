@@ -6639,7 +6639,7 @@ mod tests {
         unsafe { crate::saier_studio_free_string(presets_ptr) };
         let parsed: serde_json::Value = serde_json::from_str(&presets_json).unwrap();
         let arr = parsed.as_array().unwrap();
-        assert_eq!(arr.len(), 21);
+        assert_eq!(arr.len(), 28);
 
         let badge = arr
             .iter()

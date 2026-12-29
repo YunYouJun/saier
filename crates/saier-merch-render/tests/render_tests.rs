@@ -425,6 +425,110 @@ fn mockup3d_renders_distinct_3d_meshes_and_back_face() {
 }
 
 #[test]
+fn p5_sticker_visual_qa() {
+    let Ok(dir) =
+        std::env::var("SAIER_MERCH_DUMP_QA_DIR").or_else(|_| std::env::var("SAIER_MERCH_QA_DIR"))
+    else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let mut renderer = match MerchGpuRenderer::new_headless() {
+        Ok(r) => r,
+        Err(MerchRenderError::NoAdapter) => {
+            eprintln!("No graphics adapter available. Skipped QA image capture.");
+            return;
+        }
+        Err(e) => panic!("GPU adapter init failed: {e}"),
+    };
+    // A round-eared mascot with deep notches at the neck, arms and feet.
+    let mut art = vec![0; 512 * 512 * 4];
+    for (i, pixel) in art.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let x = (((i % 512) as f32 + 0.5) / 512.0 - 0.5).abs();
+        let y = ((i / 512) as f32 + 0.5) / 512.0;
+        let oval = |cx: f32, cy: f32, rx: f32, ry: f32| ((x - cx) / rx).hypot((y - cy) / ry) < 1.0;
+        let rgb = if oval(0.086, 0.39, 0.009, 0.011) {
+            [255, 255, 255]
+        } else if oval(0.09, 0.4, 0.024, 0.038) || oval(0.0, 0.46, 0.017, 0.012) {
+            [49, 39, 80]
+        } else if oval(0.16, 0.462, 0.041, 0.019) || oval(0.20, 0.196, 0.054, 0.052) {
+            [255, 149, 154]
+        } else if oval(0.0, 0.405, 0.233, 0.173) {
+            [255, 227, 195]
+        } else if oval(0.0, 0.4, 0.275, 0.225)
+            || oval(0.20, 0.196, 0.094, 0.091)
+            || oval(0.094, 0.835, 0.072, 0.066)
+        {
+            [75, 82, 162]
+        } else if oval(0.0, 0.685, 0.155, 0.145) || oval(0.176, 0.66, 0.081, 0.059) {
+            [40, 173, 186]
+        } else {
+            continue;
+        };
+        pixel[..3].copy_from_slice(&rgb);
+        pixel[3] = 255;
+    }
+    let mut p = MerchStageParams::new(find_builtin_template("paper_sticker_7cm").unwrap());
+    let opts = print_template_die_cut_options(&p.spec, DieCutTarget::Sheet);
+    p.contour = extract_die_cut_contour(&art, 512, 512, &opts);
+    assert!(p.contour.as_ref().is_some_and(|c| c.points_norm.len() >= 6));
+    p.has_artwork = true;
+    p.artwork_size = [512, 512];
+    renderer.set_artwork(512, 512, art);
+    let (w, h) = (960, 800);
+    let upload_cut = |r: &mut MerchGpuRenderer, p: &MerchStageParams| {
+        let mask = rasterize_contour_mask(&p.spec, p.contour.as_ref(), CONTOUR_MASK_SIZE);
+        r.set_contour_mask(CONTOUR_MASK_SIZE, CONTOUR_MASK_SIZE, mask);
+    };
+    let capture = |r: &mut MerchGpuRenderer, p: &MerchStageParams, name| {
+        let rgba = r.render_offscreen_rgba(p, w, h).unwrap();
+        save_qa_png(&dir, name, &rgba, w, h);
+        rgba
+    };
+    upload_cut(&mut renderer, &p);
+    p.view_mode = StageViewMode::Showcase;
+    let showcase = capture(&mut renderer, &p, "p5_sticker_showcase.png");
+    p.theme = StageTheme::Dark;
+    let dark = renderer.render_offscreen_rgba(&p, w, h).unwrap();
+    p.theme = StageTheme::Light;
+    p.view_mode = StageViewMode::Mockup3d;
+    p.camera_yaw = -0.42;
+    p.camera_pitch = 0.22;
+    let front = capture(&mut renderer, &p, "p5_sticker_3d_front.png");
+    p.camera_yaw = 2.68;
+    p.camera_pitch = 0.18;
+    let back = capture(&mut renderer, &p, "p5_sticker_3d_back.png");
+    assert_all_distinct("sticker faces", &[(0.0, front), (1.0, back)]);
+    p.view_mode = StageViewMode::Motion;
+    set_amount(&mut p, MotionAction::Peel, 0.0);
+    let flat = capture(&mut renderer, &p, "p5_sticker_peel_0.png");
+    set_amount(&mut p, MotionAction::Peel, 0.55);
+    let curl = capture(&mut renderer, &p, "p5_sticker_peel_55.png");
+    assert_all_distinct("sticker peel", &[(0.0, flat), (0.55, curl)]);
+
+    p.spec = find_builtin_template("paper_clear_card").unwrap();
+    p.contour = None;
+    p.die_cut_enabled = false;
+    p.thickness_mm = 0.4;
+    p.view_mode = StageViewMode::Showcase;
+    upload_cut(&mut renderer, &p);
+    let card = capture(&mut renderer, &p, "p5_clear_card_showcase.png");
+    p.theme = StageTheme::Dark;
+    let card_dark = renderer.render_offscreen_rgba(&p, w, h).unwrap();
+    // Probe the unprinted white border and an empty corner in sheet coordinates.
+    // Only the clear stock should transmit the change in studio lighting.
+    let red = |frame: &[u8], aspect: f32, u: f32, v: f32| {
+        let x = (w as f32 * 0.5 + (u - 0.5) * h as f32 * 0.77 * aspect) as usize;
+        let y = (h as f32 * (0.5 + (v - 0.5) * 0.77)) as usize;
+        frame[(y * w as usize + x) * 4]
+    };
+    let border = |f: &[u8]| red(f, 1.0, 0.789, 0.4);
+    assert!(border(&dark) > 235 && border(&dark).abs_diff(border(&showcase)) < 4);
+    let corner = |f: &[u8]| red(f, 67.0 / 92.0, 0.14, 0.81);
+    assert!(corner(&card) > corner(&card_dark) + 30);
+    assert!(corner(&card_dark) > red(&dark, 1.0, 0.14, 0.81) + 30);
+}
+
+#[test]
 fn dump_visual_qa_screenshots_when_requested() {
     let Ok(out_dir_str) = std::env::var("SAIER_MERCH_QA_DIR") else {
         return;

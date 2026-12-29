@@ -33,6 +33,9 @@ pub use state::{
 
 const MSAA_SAMPLE_COUNT: u32 = 4;
 
+// shader.wgsl uses 17 vec4s (including the cut kind in style_extra.w), then the bead array.
+const _: () = assert!(std::mem::offset_of!(StageUniforms, shaker_beads) == 17 * 16);
+
 /// Errors produced by [`MerchGpuRenderer`].
 #[derive(Debug, Error)]
 pub enum MerchRenderError {
@@ -900,7 +903,8 @@ impl MerchGpuRenderer {
         }
     }
 
-    /// Stage artwork RGBA8 pixels for upload inside the next active render frame.
+    /// Stage straight-alpha sRGB RGBA8 for upload inside the next active render frame.
+    /// Preserve coverage for clear stock. Vinyl is composited over white in the shaders.
     pub fn set_artwork(&mut self, width: u32, height: u32, rgba: Vec<u8>) {
         if width > 0 && height > 0 && rgba.len() == (width as usize * height as usize * 4) {
             self.pending_artwork = Some((width, height, rgba));

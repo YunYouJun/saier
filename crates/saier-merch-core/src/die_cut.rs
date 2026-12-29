@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::template::{
-    js_round, points_to_svg_path, print_template_total_height_mm, print_template_total_width_mm,
-    PrintTemplateSpec,
+    effective_cut_policy, js_round, points_to_svg_path, print_template_total_height_mm,
+    print_template_total_width_mm, PrintTemplateSpec,
 };
 
 /// Shared mechanical dimensions (model space) keeping the standee plug tab and acrylic base slot aligned.
@@ -62,6 +62,8 @@ pub struct SheetTabSpec {
 #[serde(rename_all = "camelCase")]
 pub struct DieCutContourOptions {
     pub margin_ratio: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin_ratio_x: Option<f64>,
     pub alpha_threshold: u8,
     pub grid_size: usize,
     pub smooth_iterations: usize,
@@ -76,6 +78,7 @@ impl Default for DieCutContourOptions {
     fn default() -> Self {
         Self {
             margin_ratio: 0.055,
+            margin_ratio_x: None,
             alpha_threshold: 38,
             grid_size: 128,
             smooth_iterations: 6,
@@ -106,12 +109,20 @@ pub fn print_template_die_cut_options(
 ) -> DieCutContourOptions {
     let total_h = print_template_total_height_mm(tpl).max(1.0);
     let total_w = print_template_total_width_mm(tpl).max(1.0);
-    let bleed_for_margin = if tpl.bleed_mm == 0.0 {
-        3.5
+    let policy = effective_cut_policy(tpl);
+    let (margin_ratio, margin_ratio_x) = if let Some(mm) = policy.margin_mm {
+        (
+            (mm / total_h).clamp(0.0005, 0.22),
+            Some((mm / total_w).clamp(0.0005, 0.22)),
+        )
     } else {
-        tpl.bleed_mm
+        let bleed_for_margin = if tpl.bleed_mm == 0.0 {
+            3.5
+        } else {
+            tpl.bleed_mm
+        };
+        ((bleed_for_margin / total_h).clamp(0.02, 0.12), None)
     };
-    let margin_ratio = (bleed_for_margin / total_h).clamp(0.02, 0.12);
     let punch_hole = tpl.punch_hole_mm.map(|hole| DieCutPunchHole {
         cx_norm: 0.5,
         cy_norm: (tpl.bleed_mm + hole.offset_top_mm) / total_h,
@@ -130,6 +141,7 @@ pub fn print_template_die_cut_options(
         .map_or(0.36, |slot| (slot.width_mm / total_w).clamp(0.18, 0.55));
     DieCutContourOptions {
         margin_ratio,
+        margin_ratio_x,
         grid_size: 128,
         include_standee_tab: tpl.standee_slot_mm.is_some(),
         sheet_tab,
@@ -240,6 +252,80 @@ fn edt_1d(f: &[f64], n: usize, out: &mut [f64], v: &mut [usize], z: &mut [f64]) 
         let d = qf - v[k] as f64;
         *out_q = d * d + f[v[k]];
     }
+}
+
+fn edt_1d_weighted(f: &[f64], n: usize, w2: f64, out: &mut [f64], v: &mut [usize], z: &mut [f64]) {
+    let mut k = 0usize;
+    v[0] = 0;
+    z[0] = -INF;
+    z[1] = INF;
+    for q in 1..n {
+        let qf = q as f64;
+        let mut s;
+        loop {
+            let r = v[k];
+            let rf = r as f64;
+            s = ((f[q] + w2 * qf * qf) - (f[r] + w2 * rf * rf)) / (2.0 * w2 * (qf - rf));
+            if s <= z[k] && k > 0 {
+                k -= 1;
+            } else {
+                break;
+            }
+        }
+        k += 1;
+        v[k] = q;
+        z[k] = s;
+        z[k + 1] = INF;
+    }
+    k = 0;
+    for (q, out_q) in out.iter_mut().enumerate().take(n) {
+        let qf = q as f64;
+        while z[k + 1] < qf {
+            k += 1;
+        }
+        let d = qf - v[k] as f64;
+        *out_q = w2 * d * d + f[v[k]];
+    }
+}
+
+fn compute_weighted_distance_field(
+    solid: &[u8],
+    w: usize,
+    h: usize,
+    margin_cells_x: f64,
+    margin_cells_y: f64,
+) -> Vec<f64> {
+    let w2_x = 1.0 / (margin_cells_x * margin_cells_x).max(1e-6);
+    let w2_y = 1.0 / (margin_cells_y * margin_cells_y).max(1e-6);
+    let mut dist2 = vec![INF; w * h];
+    let max_dim = w.max(h);
+    let mut f = vec![0.0_f64; max_dim];
+    let mut d = vec![0.0_f64; max_dim];
+    let mut v = vec![0usize; max_dim];
+    let mut z = vec![0.0_f64; max_dim + 1];
+
+    for (dst, &s) in dist2.iter_mut().zip(solid.iter()) {
+        *dst = if s != 0 { 0.0 } else { INF };
+    }
+
+    for y in 0..h {
+        let row = y * w;
+        f[..w].copy_from_slice(&dist2[row..row + w]);
+        edt_1d_weighted(&f, w, w2_x, &mut d, &mut v, &mut z);
+        dist2[row..row + w].copy_from_slice(&d[..w]);
+    }
+
+    for x in 0..w {
+        for y in 0..h {
+            f[y] = dist2[y * w + x];
+        }
+        edt_1d_weighted(&f, h, w2_y, &mut d, &mut v, &mut z);
+        for y in 0..h {
+            dist2[y * w + x] = d[y];
+        }
+    }
+
+    dist2
 }
 
 fn compute_squared_distance_field(solid: &[u8], w: usize, h: usize) -> Vec<f64> {
@@ -746,22 +832,39 @@ fn extract_contour_from_solid(
         return None;
     }
 
-    let margin_ratio = clamp_or_min(options.margin_ratio, 0.012, 0.14);
+    let has_aniso = options.margin_ratio_x.is_some();
+    let (margin_ratio, margin_ratio_x) = if let Some(rx) = options.margin_ratio_x {
+        (
+            clamp_or_min(options.margin_ratio, 0.0005, 0.22),
+            Some(clamp_or_min(rx, 0.0005, 0.22)),
+        )
+    } else {
+        (clamp_or_min(options.margin_ratio, 0.012, 0.14), None)
+    };
     let smooth_iterations = options.smooth_iterations.min(20);
     let max_points = options.max_points.clamp(24, 320);
     let include_tab = options.include_standee_tab;
     let tab_bottom = options
         .sheet_tab
         .map_or(STANDEE_PLUG_BOTTOM_NORM_Y, |t| t.bottom_norm);
-    let margin_cells = (margin_ratio * g_f).max(1.5);
+    // Occupied cell centers lie 0.5 cells inside the outer cell boundary, so explicit physical
+    // margins add 0.5 cells to avoid cutting inside the artwork when `margin_mm` is sub-cell.
+    let eff_margin_y = if has_aniso {
+        (margin_ratio * g_f + 0.5).max(0.55)
+    } else {
+        (margin_ratio * g_f).max(1.5)
+    };
+    let eff_margin_x = margin_ratio_x.map_or(eff_margin_y, |rx| (rx * g_f + 0.5).max(0.55));
+    let is_anisotropic = (eff_margin_x - eff_margin_y).abs() > 1e-4;
     let pad_f = pad as f64;
 
-    let main_cells = bridge_disconnected_islands(solid, w, h, margin_cells);
+    let main_cells =
+        bridge_disconnected_islands(solid, w, h, eff_margin_x.max(eff_margin_y).max(1.0));
 
     if let Some(hole) = options.punch_hole {
         let hx = pad_f + hole.cx_norm * g_f;
         let hy = pad_f + hole.cy_norm * g_f;
-        let hr = (hole.radius_norm * g_f).max(margin_cells * 0.45);
+        let hr = (hole.radius_norm * g_f).max(eff_margin_y * 0.45);
         let mut best_d2 = INF;
         let mut best_x = pad_f + g_f * 0.5;
         let mut best_y = pad_f + g_f * 0.5;
@@ -819,16 +922,16 @@ fn extract_contour_from_solid(
         let plug_half_width = options
             .sheet_tab
             .map_or(STANDEE_PLUG_HALF_W_NORM, |t| t.width_norm * 0.5);
-        let plug_half_w_grid = (plug_half_width * g_f - margin_cells).max(1.5);
-        let plug_solid_bottom = (plug_target_bottom_grid - margin_cells).max(pad_f + g_f * 0.5);
+        let plug_half_w_grid = (plug_half_width * g_f - eff_margin_x).max(1.5);
+        let plug_solid_bottom = (plug_target_bottom_grid - eff_margin_y).max(pad_f + g_f * 0.5);
         let neck_top_y = (max_gy_f - 2.0).max(pad_f);
-        let plug_top_y = neck_top_y.min(pad_f + g_f - margin_cells);
+        let plug_top_y = neck_top_y.min(pad_f + g_f - eff_margin_y);
 
         let x0 = (tab_center_grid_x - plug_half_w_grid).floor().max(1.0) as usize;
         let x1 = ((tab_center_grid_x + plug_half_w_grid).ceil().max(1.0) as usize).min(w - 2);
         let y0 = plug_top_y.floor().max(1.0) as usize;
         let y1 = (plug_solid_bottom.ceil().max(1.0) as usize)
-            .min(h.saturating_sub(margin_cells.ceil() as usize + 2));
+            .min(h.saturating_sub(eff_margin_y.ceil() as usize + 2));
 
         let mut bridge_x = tab_center_grid_x;
         let mut bridge_d2 = INF;
@@ -851,7 +954,7 @@ fn extract_contour_from_solid(
             max_gy_f,
             tab_center_grid_x,
             y1.min(y0 + 1) as f64,
-            (margin_cells * 0.55).max(1.5),
+            (eff_margin_y * 0.55).max(1.5),
         );
 
         if x0 <= x1 && y0 <= y1 {
@@ -864,11 +967,19 @@ fn extract_contour_from_solid(
         }
     }
 
-    let final_dist2 = compute_squared_distance_field(solid, w, h);
-    let phi: Vec<f64> = final_dist2
-        .into_iter()
-        .map(|d2| d2.sqrt() - margin_cells)
-        .collect();
+    let phi: Vec<f64> = if is_anisotropic {
+        let scale = eff_margin_x.min(eff_margin_y).max(1e-3);
+        compute_weighted_distance_field(solid, w, h, eff_margin_x, eff_margin_y)
+            .into_iter()
+            .map(|d2| (d2.sqrt() - 1.0) * scale)
+            .collect()
+    } else {
+        let final_dist2 = compute_squared_distance_field(solid, w, h);
+        final_dist2
+            .into_iter()
+            .map(|d2| d2.sqrt() - eff_margin_y)
+            .collect()
+    };
 
     let loops = extract_marching_squares_loops(&phi, w, h);
     if loops.is_empty() {
@@ -942,16 +1053,23 @@ pub fn extract_die_cut_contour_from_alpha(
         return None;
     }
 
-    let margin_ratio = clamp_or_min(options.margin_ratio, 0.012, 0.14);
+    let (margin_cells_x, margin_cells_y) = if let Some(rx) = options.margin_ratio_x {
+        (
+            (clamp_or_min(rx, 0.0005, 0.22) * g as f64 + 0.5).max(0.55),
+            (clamp_or_min(options.margin_ratio, 0.0005, 0.22) * g as f64 + 0.5).max(0.55),
+        )
+    } else {
+        let mc = (clamp_or_min(options.margin_ratio, 0.012, 0.14) * g as f64).max(1.5);
+        (mc, mc)
+    };
     let alpha_threshold = options.alpha_threshold.clamp(1, 254);
     let include_tab = options.include_standee_tab;
-    let margin_cells = (margin_ratio * g as f64).max(1.5);
     let tab_extra_cells = if include_tab {
         ((STANDEE_PLUG_BOTTOM_NORM_Y - 1.0).max(0.085) * g as f64).ceil() as usize
     } else {
         0
     };
-    let pad = margin_cells.ceil() as usize + tab_extra_cells + 6;
+    let pad = margin_cells_x.max(margin_cells_y).ceil() as usize + tab_extra_cells + 6;
     let w = g + pad * 2;
     let h = g + pad * 2;
     let mut solid = vec![0u8; w * h];

@@ -9,6 +9,7 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Animation;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Xaml.Shapes;
+using SaierMerchWin.Controls;
 using SaierMerchWin.Models;
 using SaierMerchWin.Services;
 using System.Numerics;
@@ -60,8 +61,14 @@ public sealed partial class MainWindow : Window
     private const double CamTransDuration = 0.38;
     private long _lastTickTicks;
     private string _categoryFilter = "all";
+    private readonly HashSet<string> _expandedFamilyIds = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _lastVariantByFamily = new(StringComparer.Ordinal);
+    private string? _inspectorMotionHintAction;
     private int _toastUndoSteps;
+    private Action? _toastAction;
     private bool _isExportingVideo;
+    private string? _lastSidebarCatalogKey;
+    private string? _lastInspectorCatalogKey;
 
     public MainWindow(string? initialFilePath = null)
     {
@@ -97,6 +104,8 @@ public sealed partial class MainWindow : Window
             _toastTimer.Stop();
             ToastBanner.Visibility = Visibility.Collapsed;
             _toastUndoSteps = 0;
+            _toastAction = null;
+            ToastActionBtn.Visibility = Visibility.Collapsed;
         };
         _guideTimer.Tick += (_, _) => DismissStageGuide(markLearned: false);
 
@@ -269,7 +278,10 @@ public sealed partial class MainWindow : Window
         {
             _session.FitArtwork("contain");
         }
-        if (_prefs.DefaultBleedFillMode != "none")
+        if (_prefs.DefaultBleedFillMode != "none"
+            && !_session.State.Spec.TransparentBackground
+            && _session.State.Spec.BleedMm > 0
+            && !_session.State.Spec.AllowsAlphaDieCut)
         {
             _session.SetBleedFill(_prefs.DefaultBleedFillMode);
         }
@@ -558,13 +570,20 @@ public sealed partial class MainWindow : Window
         DpiSlider.Value = Math.Clamp(st.Spec.Dpi, 72, 600);
         TransparentBgCheck.IsChecked = st.Spec.TransparentBackground;
         DieCutCheck.IsChecked = st.DieCutEnabled;
+        DieCutCheck.Visibility = st.Spec.AllowsAlphaDieCut ? Visibility.Visible : Visibility.Collapsed;
+        StickerBorderRow.Visibility = st.Spec.IsDieCutSticker ? Visibility.Visible : Visibility.Collapsed;
+        if (st.Spec.IsDieCutSticker)
+        {
+            double mm = st.Spec.CutPolicy?.MarginMm ?? 2.0;
+            StickerBorderCombo.SelectedIndex = mm <= 1.5 ? 0 : (mm >= 2.5 ? 2 : 1);
+        }
         BleedFillCombo.SelectedIndex = st.BleedFill switch
         {
             "mirror" => 1,
             "edge" => 2,
             _ => 0,
         };
-        BleedFillCombo.IsEnabled = st.Spec.BleedMm > 0 && !st.Spec.TransparentBackground;
+        BleedFillCombo.IsEnabled = st.Spec.BleedMm > 0 && !st.Spec.TransparentBackground && !st.Spec.AllowsAlphaDieCut;
         TrimMaskCheck.IsChecked = st.Spec.ShowTrimMask;
         GuidesVisibleCheck.IsChecked = st.Spec.Visible;
         SoftProofCheck.IsChecked = st.SoftProof;
@@ -662,32 +681,369 @@ public sealed partial class MainWindow : Window
             ? (st.MotionPose.Amount + 1.0) * 0.5
             : Math.Clamp(st.MotionPose.Amount, 0, 1);
 
+        // Keep sidebar expansion/highlight & inspector same-family quick switcher in sync (Undo / AI / Open).
+        var activePreset = _session.Templates.FirstOrDefault(t => t.Spec.Id == st.Spec.Id);
+        if (activePreset?.Catalog?.FamilyId is { Length: > 0 } activeFid)
+        {
+            _expandedFamilyIds.Add(activeFid);
+            _lastVariantByFamily[activeFid] = activePreset.Spec.Id;
+        }
+        string sidebarKey = ComputeSidebarCatalogKey(st.Spec.Id);
+        if (sidebarKey != _lastSidebarCatalogKey)
+        {
+            RefreshTemplateList();
+        }
+        string inspectorKey = ComputeInspectorCatalogKey(activePreset);
+        if (inspectorKey != _lastInspectorCatalogKey)
+        {
+            RefreshInspectorFamilySection(activePreset);
+        }
+
         _syncingUi = false;
+    }
+
+    private string ComputeSidebarCatalogKey(string activeId)
+    {
+        string q = TemplateSearchBox.Text.Trim();
+        string expanded = string.Join(',', _expandedFamilyIds.OrderBy(static id => id, StringComparer.Ordinal));
+        return $"{activeId}|{_categoryFilter}|{q}|{(_isExportingVideo ? 1 : 0)}|{expanded}";
+    }
+
+    private string ComputeInspectorCatalogKey(MerchTemplatePreset? activePreset)
+    {
+        bool customized = MerchTemplateCatalog.IsSpecCustomized(_session.State.Spec, activePreset);
+        string recMotion = activePreset?.Catalog?.RecommendedMotion ?? "";
+        bool inMotion = _session.State.ViewMode == "motion";
+        return $"{_session.State.Spec.Id}|{(customized ? 1 : 0)}|{recMotion}|{(inMotion ? 1 : 0)}|{(_isExportingVideo ? 1 : 0)}";
+    }
+
+    private void RefreshCatalogForExportState()
+    {
+        var activePreset = _session.Templates.FirstOrDefault(t => t.Spec.Id == _session.State.Spec.Id);
+        RefreshTemplateList();
+        RefreshInspectorFamilySection(activePreset);
+    }
+
+    private void SelectTemplateFromUi(MerchTemplatePreset preset)
+    {
+        if (_isExportingVideo) return;
+        if (preset.Spec.Id == _session.State.Spec.Id) return;
+        ulong revBefore = _session.State.StateRevision;
+        _session.SelectTemplate(preset.Spec.Id);
+        if (preset.Catalog?.FamilyId is { Length: > 0 } fid)
+        {
+            _expandedFamilyIds.Add(fid);
+            _lastVariantByFamily[fid] = preset.Spec.Id;
+        }
+        if (_session.State.StateRevision != revBefore)
+        {
+            double fullW = preset.Spec.SpineWidthMm is { } sp ? preset.Spec.TrimWidthMm * 2 + sp : preset.Spec.TrimWidthMm;
+            int w = (int)Math.Round(fullW);
+            int h = (int)Math.Round(preset.Spec.TrimHeightMm);
+            bool canCompare = _session.State.ViewMode != "compare";
+            ShowToast(
+                $"已切换至 {preset.Spec.NameZh} · {w}×{h} mm",
+                undoSteps: 0,
+                actionTitle: canCompare ? "看看实际大小" : null,
+                action: canCompare ? () => _session.SetViewMode("compare") : null);
+        }
+    }
+
+    private void RefreshInspectorFamilySection(MerchTemplatePreset? activePreset)
+    {
+        _lastInspectorCatalogKey = ComputeInspectorCatalogKey(activePreset);
+        bool customized = MerchTemplateCatalog.IsSpecCustomized(_session.State.Spec, activePreset);
+        SpecCustomizedBadge.Visibility = customized ? Visibility.Visible : Visibility.Collapsed;
+        ResetSpecBtn.IsEnabled = !_isExportingVideo;
+
+        string? recMotion = activePreset?.Catalog?.RecommendedMotion;
+        if (!string.IsNullOrEmpty(recMotion) && _session.State.ViewMode != "motion")
+        {
+            _inspectorMotionHintAction = recMotion;
+            InspectorMotionHintBtn.Content = $"试试「{MerchTemplateCatalog.MotionLabel(recMotion)}」";
+            InspectorMotionHintBtn.IsEnabled = !_isExportingVideo;
+            InspectorMotionHintBtn.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            _inspectorMotionHintAction = null;
+            InspectorMotionHintBtn.Visibility = Visibility.Collapsed;
+        }
+
+        string? fid = activePreset?.Catalog?.FamilyId;
+        var siblings = string.IsNullOrEmpty(fid)
+            ? []
+            : _session.Templates
+                .Where(t => t.Catalog?.FamilyId == fid)
+                .OrderBy(t => t.Catalog?.SortOrder ?? 999)
+                .ToList();
+        InspectorFamilyPills.Children.Clear();
+        if (siblings.Count <= 1)
+        {
+            InspectorFamilySection.Visibility = Visibility.Collapsed;
+            return;
+        }
+        InspectorFamilySection.Visibility = Visibility.Visible;
+        InspectorFamilyPills.Children.Add(BuildVariantPillRows(siblings, _session.State.Spec.Id, perRow: 3));
+    }
+
+    private UIElement BuildVariantPillRows(IReadOnlyList<MerchTemplatePreset> variants, string activeId, int perRow)
+    {
+        var outer = new StackPanel { Spacing = 4 };
+        for (int i = 0; i < variants.Count; i += perRow)
+        {
+            var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
+            for (int j = i; j < Math.Min(variants.Count, i + perRow); j++)
+            {
+                var preset = variants[j];
+                bool selected = preset.Spec.Id == activeId;
+                string label = preset.Catalog?.VariantLabelZh is { Length: > 0 } vl ? vl : preset.Spec.NameZh;
+                var btn = new Button
+                {
+                    Content = selected ? $"✓ {label}" : label,
+                    FontSize = 11,
+                    Padding = new Thickness(8, 3, 8, 3),
+                    CornerRadius = new CornerRadius(12),
+                    IsEnabled = !_isExportingVideo,
+                    Style = selected
+                        ? (Style)Application.Current.Resources["AccentButtonStyle"]
+                        : null,
+                };
+                ToolTipService.SetToolTip(btn, $"{preset.Spec.NameZh} · {preset.CompactDimensionsLabel}");
+                var captured = preset;
+                btn.Click += (_, _) => SelectTemplateFromUi(captured);
+                row.Children.Add(btn);
+            }
+            outer.Children.Add(row);
+        }
+        return outer;
     }
 
     private void RefreshTemplateList()
     {
-        string q = TemplateSearchBox.Text.Trim().ToLowerInvariant();
-        var filtered = _session.Templates.Where(t =>
-        {
-            if (_categoryFilter != "all" && t.Spec.Category != _categoryFilter)
-            {
-                return false;
-            }
-            if (string.IsNullOrEmpty(q))
-            {
-                return true;
-            }
-            return t.Spec.NameZh.Contains(q, StringComparison.OrdinalIgnoreCase)
-                || t.Spec.NameEn.Contains(q, StringComparison.OrdinalIgnoreCase)
-                || t.Spec.Id.Contains(q, StringComparison.OrdinalIgnoreCase)
-                || $"{(int)Math.Round(t.Spec.TrimWidthMm)}x{(int)Math.Round(t.Spec.TrimHeightMm)}".Contains(q, StringComparison.OrdinalIgnoreCase);
-        }).ToList();
+        _lastSidebarCatalogKey = ComputeSidebarCatalogKey(_session.State.Spec.Id);
+        TemplateSidebarHost.Children.Clear();
+        string q = TemplateSearchBox.Text.Trim();
+        string activeId = _session.State.Spec.Id;
+        var accentBrush = (Brush)Application.Current.Resources["AccentFillColorDefaultBrush"];
+        var secondaryBrush = (Brush)Application.Current.Resources["TextFillColorSecondaryBrush"];
+        var cardBg = (Brush)Application.Current.Resources["SubtleFillColorSecondaryBrush"];
+        var selectedBg = (Brush)Application.Current.Resources["AccentFillColorTertiaryBrush"];
 
-        _syncingUi = true;
-        TemplateList.ItemsSource = filtered;
-        TemplateList.SelectedItem = filtered.FirstOrDefault(t => t.Spec.Id == _session.State.Spec.Id);
-        _syncingUi = false;
+        if (q.Length > 0)
+        {
+            var hint = MerchTemplateCatalog.GetMotionHint(q);
+            if (hint is not null)
+            {
+                var hintBtn = new Button
+                {
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    HorizontalContentAlignment = HorizontalAlignment.Left,
+                    Padding = new Thickness(10, 8, 10, 8),
+                    Margin = new Thickness(0, 0, 0, 6),
+                    CornerRadius = new CornerRadius(8),
+                    IsEnabled = !_isExportingVideo,
+                };
+                var sp = new StackPanel { Spacing = 1 };
+                sp.Children.Add(new TextBlock { Text = hint.LabelZh, FontSize = 12, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+                sp.Children.Add(new TextBlock { Text = hint.HintZh, FontSize = 10.5, Foreground = secondaryBrush, TextWrapping = TextWrapping.Wrap });
+                hintBtn.Content = sp;
+                string action = hint.Action;
+                hintBtn.Click += (_, _) =>
+                {
+                    if (_isExportingVideo) return;
+                    var m = _session.State.Motion;
+                    _session.SetMotion(new MerchMotionPrefs
+                    {
+                        Action = action,
+                        Cutout = m.Cutout,
+                        VideoShape = m.VideoShape,
+                    });
+                    _session.SetViewMode("motion");
+                };
+                TemplateSidebarHost.Children.Add(hintBtn);
+            }
+
+            var matches = MerchTemplateCatalog.Search(_session.Templates, q, _categoryFilter);
+            if (matches.Count == 0 && hint is null)
+            {
+                TemplateSidebarHost.Children.Add(new TextBlock
+                {
+                    Text = "未找到匹配的制品模板",
+                    FontSize = 12,
+                    Foreground = secondaryBrush,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    Margin = new Thickness(0, 20, 0, 20),
+                });
+                return;
+            }
+            foreach (var match in matches)
+            {
+                TemplateSidebarHost.Children.Add(BuildTemplateRow(match.Preset, activeId, match.MatchedTag, selectedBg, secondaryBrush));
+            }
+            return;
+        }
+
+        string[] order = _categoryFilter == "all"
+            ? ["badge", "acrylic", "paper", "book"]
+            : [_categoryFilter];
+        foreach (string cat in order)
+        {
+            var families = MerchTemplateCatalog.GroupByFamily(_session.Templates, cat);
+            if (families.Count == 0) continue;
+            int total = families.Sum(f => f.Variants.Count);
+            if (_categoryFilter == "all")
+            {
+                string catTitle = cat switch
+                {
+                    "badge" => "吧唧",
+                    "acrylic" => "亚克力",
+                    "paper" => "纸品",
+                    "book" => "装帧",
+                    _ => cat,
+                };
+                var header = new Grid { Margin = new Thickness(4, 8, 4, 2) };
+                header.Children.Add(new TextBlock { Text = catTitle, FontSize = 11.5, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Foreground = secondaryBrush });
+                header.Children.Add(new TextBlock
+                {
+                    Text = families.Count == total ? $"{total}" : $"{families.Count} 系列 · {total} 款",
+                    FontSize = 10.5,
+                    Foreground = secondaryBrush,
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                });
+                TemplateSidebarHost.Children.Add(header);
+            }
+
+            foreach (var fam in families)
+            {
+                if (fam.Variants.Count <= 1)
+                {
+                    TemplateSidebarHost.Children.Add(BuildTemplateRow(fam.DefaultPreset, activeId, null, selectedBg, secondaryBrush));
+                    continue;
+                }
+
+                bool containsActive = fam.Variants.Any(v => v.Spec.Id == activeId);
+                bool expanded = _expandedFamilyIds.Contains(fam.FamilyId) || containsActive;
+                var display = fam.Variants.FirstOrDefault(v => v.Spec.Id == activeId)
+                    ?? (_lastVariantByFamily.TryGetValue(fam.FamilyId, out string? rid) ? fam.Variants.FirstOrDefault(v => v.Spec.Id == rid) : null)
+                    ?? fam.DefaultPreset;
+
+                var rowBtn = new Button
+                {
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                    Padding = new Thickness(8, 6, 8, 6),
+                    CornerRadius = new CornerRadius(7),
+                    BorderThickness = new Thickness(containsActive ? 1 : 0),
+                    BorderBrush = containsActive ? accentBrush : null,
+                    Background = containsActive ? cardBg : new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+                };
+                var grid = new Grid { ColumnSpacing = 9 };
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(28) });
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                var badge = new TemplateSilhouetteBadge { Spec = display.Spec };
+                Grid.SetColumn(badge, 0);
+                grid.Children.Add(badge);
+                var textStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Spacing = 1 };
+                textStack.Children.Add(new TextBlock
+                {
+                    Text = fam.FamilyNameZh,
+                    FontSize = 12.5,
+                    FontWeight = containsActive ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                });
+                textStack.Children.Add(new TextBlock { Text = display.CompactDimensionsLabel, FontSize = 10.5, Foreground = secondaryBrush });
+                Grid.SetColumn(textStack, 1);
+                grid.Children.Add(textStack);
+                var rightMeta = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, VerticalAlignment = VerticalAlignment.Center };
+                rightMeta.Children.Add(new TextBlock { Text = $"{fam.Variants.Count} 款", FontSize = 10, Foreground = secondaryBrush });
+                rightMeta.Children.Add(new TextBlock { Text = expanded ? "▾" : "▸", FontSize = 10.5, Foreground = secondaryBrush });
+                Grid.SetColumn(rightMeta, 2);
+                grid.Children.Add(rightMeta);
+                rowBtn.Content = grid;
+                string fid = fam.FamilyId;
+                rowBtn.Click += (_, _) =>
+                {
+                    // Clicking a collapsed unselected family ONLY toggles expansion without modifying design.
+                    if (_expandedFamilyIds.Contains(fid) && !containsActive)
+                    {
+                        _expandedFamilyIds.Remove(fid);
+                    }
+                    else
+                    {
+                        _expandedFamilyIds.Add(fid);
+                    }
+                    RefreshTemplateList();
+                };
+                TemplateSidebarHost.Children.Add(rowBtn);
+
+                if (expanded)
+                {
+                    var tray = new Border { Margin = new Thickness(38, 2, 2, 6) };
+                    tray.Child = BuildVariantPillRows(fam.Variants, activeId, perRow: 2);
+                    TemplateSidebarHost.Children.Add(tray);
+                }
+            }
+        }
+    }
+
+    private Button BuildTemplateRow(MerchTemplatePreset preset, string activeId, string? matchedTag, Brush selectedBg, Brush secondaryBrush)
+    {
+        bool selected = preset.Spec.Id == activeId;
+        var btn = new Button
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Padding = new Thickness(8, 6, 8, 6),
+            CornerRadius = new CornerRadius(7),
+            IsEnabled = !_isExportingVideo,
+            Background = selected ? selectedBg : new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            BorderThickness = new Thickness(selected ? 1 : 0),
+        };
+        var grid = new Grid { ColumnSpacing = 9 };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(28) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var badge = new TemplateSilhouetteBadge { Spec = preset.Spec };
+        Grid.SetColumn(badge, 0);
+        grid.Children.Add(badge);
+        var textStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Spacing = 1 };
+        textStack.Children.Add(new TextBlock
+        {
+            Text = preset.Spec.NameZh,
+            FontSize = 12.5,
+            FontWeight = selected ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        });
+        textStack.Children.Add(new TextBlock { Text = preset.CompactDimensionsLabel, FontSize = 10.5, Foreground = secondaryBrush });
+        Grid.SetColumn(textStack, 1);
+        grid.Children.Add(textStack);
+        if (!string.IsNullOrEmpty(matchedTag) || selected)
+        {
+            var meta = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, VerticalAlignment = VerticalAlignment.Center };
+            if (!string.IsNullOrEmpty(matchedTag))
+            {
+                meta.Children.Add(new Border
+                {
+                    CornerRadius = new CornerRadius(8),
+                    Padding = new Thickness(5, 1, 5, 1),
+                    Background = (Brush)Application.Current.Resources["SubtleFillColorTertiaryBrush"],
+                    Child = new TextBlock { Text = matchedTag, FontSize = 9.5, Foreground = secondaryBrush },
+                });
+            }
+            if (selected)
+            {
+                meta.Children.Add(new TextBlock { Text = "✓", FontSize = 11.5, FontWeight = Microsoft.UI.Text.FontWeights.Bold });
+            }
+            Grid.SetColumn(meta, 2);
+            grid.Children.Add(meta);
+        }
+        btn.Content = grid;
+        ToolTipService.SetToolTip(btn, $"{preset.Spec.NameZh} · {preset.CompactDimensionsLabel}");
+        var captured = preset;
+        btn.Click += (_, _) => SelectTemplateFromUi(captured);
+        return btn;
     }
 
     private static string? SelectedTag(ComboBox box) =>
@@ -705,12 +1061,22 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void ShowToast(string message, int undoSteps = 0)
+    private void ShowToast(string message, int undoSteps = 0, string? actionTitle = null, Action? action = null)
     {
         DismissStageGuide(markLearned: false);
         _toastTimer.Stop();
         ToastText.Text = message;
         _toastUndoSteps = undoSteps;
+        _toastAction = action;
+        if (!string.IsNullOrEmpty(actionTitle) && action is not null)
+        {
+            ToastActionBtn.Content = actionTitle;
+            ToastActionBtn.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            ToastActionBtn.Visibility = Visibility.Collapsed;
+        }
         ToastUndoBtn.Visibility = undoSteps > 0 ? Visibility.Visible : Visibility.Collapsed;
         ToastBanner.Visibility = Visibility.Visible;
         _toastTimer.Start();
@@ -794,12 +1160,38 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void OnToastActionClick(object sender, RoutedEventArgs e)
+    {
+        var act = _toastAction;
+        _toastTimer.Stop();
+        ToastBanner.Visibility = Visibility.Collapsed;
+        _toastUndoSteps = 0;
+        _toastAction = null;
+        ToastActionBtn.Visibility = Visibility.Collapsed;
+        act?.Invoke();
+    }
+
+    private void OnInspectorMotionHintClick(object sender, RoutedEventArgs e)
+    {
+        if (_isExportingVideo || string.IsNullOrEmpty(_inspectorMotionHintAction)) return;
+        var m = _session.State.Motion;
+        _session.SetMotion(new MerchMotionPrefs
+        {
+            Action = _inspectorMotionHintAction,
+            Cutout = m.Cutout,
+            VideoShape = m.VideoShape,
+        });
+        _session.SetViewMode("motion");
+    }
+
     private void OnToastUndoClick(object sender, RoutedEventArgs e)
     {
         MerchAIAgent.UndoLast(_toastUndoSteps, _session);
         _toastTimer.Stop();
         ToastBanner.Visibility = Visibility.Collapsed;
         _toastUndoSteps = 0;
+        _toastAction = null;
+        ToastActionBtn.Visibility = Visibility.Collapsed;
     }
 
     // MARK: - Pointer, Wheel & Keyboard Gestures
@@ -1182,12 +1574,6 @@ public sealed partial class MainWindow : Window
         RefreshTemplateList();
     }
 
-    private void OnTemplateSelected(object sender, SelectionChangedEventArgs e)
-    {
-        if (_syncingUi || TemplateList.SelectedItem is not MerchTemplatePreset preset) return;
-        _session.SelectTemplate(preset.Spec.Id);
-    }
-
     // MARK: - Inspector & HUD Controls
 
     private void OnScaleChanged(object sender, RangeBaseValueChangedEventArgs e)
@@ -1204,6 +1590,22 @@ public sealed partial class MainWindow : Window
         var t = _session.State.Transform;
         t.Rotation = Math.Round(e.NewValue);
         _session.SetTransform(t, live: true);
+    }
+
+    private void OnTransformSliderCaptureLost(object sender, PointerRoutedEventArgs e)
+    {
+        if (_syncingUi) return;
+        _session.SetTransform(_session.State.Transform, live: false);
+    }
+
+    private void OnTransformSliderKeyUp(object sender, KeyRoutedEventArgs e)
+    {
+        if (_syncingUi) return;
+        if (e.Key is VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down
+            or VirtualKey.Home or VirtualKey.End or VirtualKey.PageUp or VirtualKey.PageDown)
+        {
+            _session.SetTransform(_session.State.Transform, live: false);
+        }
     }
 
     private void OnFitCoverClick(object sender, RoutedEventArgs e) => _session.FitArtwork("cover");
@@ -1265,6 +1667,13 @@ public sealed partial class MainWindow : Window
     {
         if (_syncingUi) return;
         _session.SetDieCut(DieCutCheck.IsChecked == true);
+    }
+
+    private void OnStickerBorderChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_syncingUi || StickerBorderCombo.SelectedItem is not ComboBoxItem item || item.Tag is not string raw) return;
+        if (!double.TryParse(raw, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double mm)) return;
+        _session.UpdateCutPolicy("alpha", true, mm);
     }
 
     private void OnSoftProofChanged(object sender, RoutedEventArgs e)
@@ -1978,6 +2387,7 @@ public sealed partial class MainWindow : Window
         var file = await CreateSavePicker($"saier-{_session.State.Spec.Id}-motion", "MP4 Video", ".mp4").PickSaveFileAsync();
         if (file is null) return;
         _isExportingVideo = true;
+        RefreshCatalogForExportState();
         ExportMp4Btn.IsEnabled = false;
         ExportMp4Btn.Content = "正在导出 MP4…";
         try
@@ -1996,6 +2406,7 @@ public sealed partial class MainWindow : Window
         finally
         {
             _isExportingVideo = false;
+            RefreshCatalogForExportState();
             ExportMp4Btn.IsEnabled = true;
             ExportMp4Btn.Content = "导出 6 秒动态视频 MP4";
         }
@@ -2012,6 +2423,7 @@ public sealed partial class MainWindow : Window
             _session.SetTurntablePlaying(false);
         }
         _isExportingVideo = true;
+        RefreshCatalogForExportState();
         Export3dMp4Btn.IsEnabled = false;
         Export3dMp4Btn.Content = "正在导出 MP4…";
         try
@@ -2032,6 +2444,7 @@ public sealed partial class MainWindow : Window
         finally
         {
             _isExportingVideo = false;
+            RefreshCatalogForExportState();
             Export3dMp4Btn.IsEnabled = true;
             Export3dMp4Btn.Content = "导出 3D 展示视频 MP4";
         }

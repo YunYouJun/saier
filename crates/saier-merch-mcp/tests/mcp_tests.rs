@@ -44,7 +44,7 @@ fn mcp_full_workflow_templates_dispatch_export_and_project_round_trip() {
     assert_eq!(list_res["result"]["isError"], false);
     let templates: Value =
         serde_json::from_str(list_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(templates.as_array().unwrap().len(), 21);
+    assert_eq!(templates.as_array().unwrap().len(), 28);
 
     let dispatch_res = call(
         &mut server,

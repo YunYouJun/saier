@@ -45,11 +45,15 @@ public struct MerchWorkspaceView: View {
     @State private var helpGuidePlaying = true
     @State private var showAIAssistant = false
     @State private var templateSearch = ""
+    @State private var expandedFamilyIds: Set<String> = []
+    @State private var lastVariantByFamily: [String: String] = [:]
     @State private var selectedPhotoItem: PhotosPickerItem?
     @State private var selectedFoilItem: PhotosPickerItem?
     @State private var errorAlertMessage: String?
     @State private var toastMessage: String?
     @State private var toastUndoSteps = 0
+    @State private var toastActionTitle: String?
+    @State private var toastAction: (() -> Void)?
     @State private var toastTask: Task<Void, Never>?
     @State private var activeGuideKey: String?
     @State private var guideDismissTask: Task<Void, Never>?
@@ -379,18 +383,58 @@ public struct MerchWorkspaceView: View {
 
     // MARK: - Left Template Library Sidebar
 
-    private var filteredTemplatesByCategory: [(MerchCategory, [MerchTemplatePreset])] {
-        let q = templateSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return Self.sidebarCategoryOrder.compactMap { cat in
-            let items = bridge.templates.filter { preset in
-                guard preset.spec.category == cat else { return false }
-                if q.isEmpty { return true }
-                return preset.spec.name_zh.lowercased().contains(q)
-                    || preset.spec.name_en.lowercased().contains(q)
-                    || preset.id.lowercased().contains(q)
-                    || "\(Int(preset.spec.trim_width_mm))x\(Int(preset.spec.trim_height_mm))".contains(q)
-            }
-            return items.isEmpty ? nil : (cat, items)
+    private var templateSearchPlaceholder: String {
+        bridge.templates.isEmpty ? "搜索制品模板 / 钥匙扣 / 尺寸" : "搜索 \(bridge.templates.count) 套模板 / 钥匙扣 / 尺寸"
+    }
+
+    private var activePreset: MerchTemplatePreset? {
+        bridge.templates.first(where: { $0.id == bridge.state.spec.id })
+    }
+
+    private var activeFamily: MerchTemplateFamily? {
+        guard let fid = activePreset?.catalog?.family_id else { return nil }
+        return MerchTemplateCatalogHelper.groupByFamily(bridge.templates).first(where: { $0.familyId == fid })
+    }
+
+    private var filteredFamiliesByCategory: [(MerchCategory, [MerchTemplateFamily])] {
+        Self.sidebarCategoryOrder.compactMap { cat in
+            let fams = MerchTemplateCatalogHelper.groupByFamily(bridge.templates, category: cat)
+            return fams.isEmpty ? nil : (cat, fams)
+        }
+    }
+
+    private var filteredSearchMatches: [MerchTemplateSearchMatch] {
+        MerchTemplateCatalogHelper.search(bridge.templates, query: templateSearch)
+    }
+
+    private var searchMotionHint: MerchTemplateMotionHint? {
+        MerchTemplateCatalogHelper.motionHint(for: templateSearch)
+    }
+
+    private func selectTemplateVariant(_ preset: MerchTemplatePreset, closesSheet: Bool = false) {
+        guard !isExportingVideo else { return }
+        if preset.id == bridge.state.spec.id {
+            if closesSheet { mobileSheetTab = .params }
+            return
+        }
+        let revBefore = bridge.state.stateRevision
+        bridge.selectTemplate(id: preset.id)
+        if let fid = preset.catalog?.family_id {
+            expandedFamilyIds.insert(fid)
+            lastVariantByFamily[fid] = preset.id
+        }
+        if closesSheet {
+            mobileSheetTab = .params
+        }
+        if bridge.state.stateRevision != revBefore {
+            let w = Int((preset.spec.spine_width_mm.map { preset.spec.trim_width_mm * 2 + $0 } ?? preset.spec.trim_width_mm).rounded())
+            let h = Int(preset.spec.trim_height_mm.rounded())
+            let canCompare = bridge.state.viewMode != .compare
+            showToast(
+                "已切换至 \(preset.spec.name_zh) · \(w)×\(h) mm",
+                actionTitle: canCompare ? "看看实际大小" : nil,
+                action: canCompare ? { bridge.setViewMode(.compare) } : nil
+            )
         }
     }
 
@@ -400,7 +444,7 @@ public struct MerchWorkspaceView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                TextField("搜索 \(bridge.templates.isEmpty ? 21 : bridge.templates.count) 套制品模板", text: $templateSearch)
+                TextField(templateSearchPlaceholder, text: $templateSearch)
                     .textFieldStyle(.plain)
                     .font(.callout)
                 if !templateSearch.isEmpty {
@@ -434,18 +478,78 @@ public struct MerchWorkspaceView: View {
     }
 
     private func templateListView(selectionClosesSheet: Bool) -> some View {
-        ScrollViewReader { scrollProxy in
+        let queryTrimmed = templateSearch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isSearching = !queryTrimmed.isEmpty
+        return ScrollViewReader { scrollProxy in
             ScrollView(.vertical) {
                 LazyVStack(alignment: .leading, spacing: 2) {
-                    if filteredTemplatesByCategory.isEmpty {
-                        Text("未找到匹配的制品模板")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 24)
+                    if isSearching {
+                        if let hint = searchMotionHint {
+                            Button {
+                                guard !isExportingVideo else { return }
+                                var m = bridge.state.motion
+                                m.action = hint.action
+                                bridge.setMotion(m)
+                                bridge.setViewMode(.motion)
+                                if selectionClosesSheet {
+                                    showMobileSheet = false
+                                }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Image(systemName: hint.action.symbolName)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                        .frame(width: 24, height: 24)
+                                        .background(Color.accentColor.opacity(0.14), in: Circle())
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(hint.labelZh)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                        Text(hint.hintZh)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer(minLength: 4)
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 8)
+                                .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: MerchRadius.md))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: MerchRadius.md)
+                                        .strokeBorder(Color.accentColor.opacity(0.24), lineWidth: 0.6)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.bottom, 6)
+                        }
+
+                        let matches = filteredSearchMatches
+                        if matches.isEmpty && searchMotionHint == nil {
+                            Text("未找到匹配的制品模板")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 24)
+                        } else {
+                            ForEach(matches) { match in
+                                SidebarTemplateRow(
+                                    preset: match.preset,
+                                    isSelected: bridge.state.spec.id == match.preset.id,
+                                    matchedTag: match.matchedTag
+                                ) {
+                                    selectTemplateVariant(match.preset, closesSheet: selectionClosesSheet)
+                                }
+                                .disabled(isExportingVideo)
+                                .id(match.preset.id)
+                            }
+                        }
                     } else {
-                        ForEach(Array(filteredTemplatesByCategory.enumerated()), id: \.element.0.id) { index, group in
-                            let (category, items) = group
+                        ForEach(Array(filteredFamiliesByCategory.enumerated()), id: \.element.0.id) { index, group in
+                            let (category, families) = group
+                            let totalCount = families.reduce(0) { $0 + $1.variants.count }
                             HStack(spacing: 6) {
                                 Image(systemName: categorySymbol(category))
                                     .font(.caption2.weight(.semibold))
@@ -453,7 +557,7 @@ public struct MerchWorkspaceView: View {
                                 Text(category.shortLabelZh)
                                     .font(.caption.weight(.semibold))
                                 Spacer(minLength: 4)
-                                Text("\(items.count)")
+                                Text(families.count == totalCount ? "\(totalCount)" : "\(families.count) 系列 · \(totalCount) 款")
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.tertiary)
                             }
@@ -462,17 +566,48 @@ public struct MerchWorkspaceView: View {
                             .padding(.top, index == 0 ? 4 : 14)
                             .padding(.bottom, 4)
 
-                            ForEach(items) { preset in
-                                SidebarTemplateRow(
-                                    preset: preset,
-                                    isSelected: bridge.state.spec.id == preset.id
-                                ) {
-                                    bridge.selectTemplate(id: preset.id)
-                                    if selectionClosesSheet {
-                                        mobileSheetTab = .params
+                            ForEach(families) { family in
+                                if family.variants.count <= 1 {
+                                    let preset = family.defaultPreset
+                                    SidebarTemplateRow(
+                                        preset: preset,
+                                        isSelected: bridge.state.spec.id == preset.id
+                                    ) {
+                                        selectTemplateVariant(preset, closesSheet: selectionClosesSheet)
                                     }
+                                    .disabled(isExportingVideo)
+                                    .id(preset.id)
+                                } else {
+                                    let containsActive = family.variants.contains { $0.id == bridge.state.spec.id }
+                                    let isExpanded = expandedFamilyIds.contains(family.familyId) || containsActive
+                                    let remembered = lastVariantByFamily[family.familyId].flatMap { rid in
+                                        family.variants.first { $0.id == rid }
+                                    }
+                                    let displayPreset = family.variants.first(where: { $0.id == bridge.state.spec.id })
+                                        ?? remembered
+                                        ?? family.defaultPreset
+
+                                    SidebarFamilySection(
+                                        family: family,
+                                        displayPreset: displayPreset,
+                                        activeId: bridge.state.spec.id,
+                                        isExpanded: isExpanded,
+                                        isDisabled: isExportingVideo,
+                                        onToggleExpand: {
+                                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+                                                if expandedFamilyIds.contains(family.familyId) && !containsActive {
+                                                    expandedFamilyIds.remove(family.familyId)
+                                                } else {
+                                                    expandedFamilyIds.insert(family.familyId)
+                                                }
+                                            }
+                                        },
+                                        onSelectVariant: { preset in
+                                            selectTemplateVariant(preset, closesSheet: selectionClosesSheet)
+                                        }
+                                    )
+                                    .id(family.familyId)
                                 }
-                                .id(preset.id)
                             }
                         }
                     }
@@ -483,9 +618,18 @@ public struct MerchWorkspaceView: View {
             }
             .verticalScrollEdgeFade(top: 22, bottom: 48)
             .onChange(of: bridge.state.spec.id) { _, newId in
-                guard templateSearch.isEmpty else { return }
-                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-                    scrollProxy.scrollTo(newId)
+                if let fid = bridge.templates.first(where: { $0.id == newId })?.catalog?.family_id {
+                    expandedFamilyIds.insert(fid)
+                    lastVariantByFamily[fid] = newId
+                    guard templateSearch.isEmpty else { return }
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                        scrollProxy.scrollTo(fid)
+                    }
+                } else {
+                    guard templateSearch.isEmpty else { return }
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                        scrollProxy.scrollTo(newId)
+                    }
                 }
             }
         }
@@ -650,9 +794,19 @@ public struct MerchWorkspaceView: View {
                             Image(systemName: "magnifyingglass")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                            TextField("搜索 21 套制品模板", text: $templateSearch)
+                            TextField(templateSearchPlaceholder, text: $templateSearch)
                                 .textFieldStyle(.plain)
                                 .font(.callout)
+                            if !templateSearch.isEmpty {
+                                Button {
+                                    templateSearch = ""
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 7)
@@ -702,11 +856,25 @@ public struct MerchWorkspaceView: View {
                             .foregroundStyle(.green)
                         Text(toastMessage)
                             .font(.caption.weight(.medium))
+                        if let toastActionTitle, let toastAction {
+                            Button(toastActionTitle) {
+                                toastAction()
+                                self.toastMessage = nil
+                                self.toastUndoSteps = 0
+                                self.toastActionTitle = nil
+                                self.toastAction = nil
+                            }
+                            .font(.caption.weight(.semibold))
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.mini)
+                        }
                         if toastUndoSteps > 0 {
                             Button("撤销") {
                                 MerchAIAgent.undoLast(steps: toastUndoSteps, on: bridge)
                                 self.toastMessage = nil
                                 self.toastUndoSteps = 0
+                                self.toastActionTitle = nil
+                                self.toastAction = nil
                             }
                             .font(.caption.weight(.semibold))
                             .buttonStyle(.bordered)
@@ -715,7 +883,7 @@ public struct MerchWorkspaceView: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .merchGlassSurface(in: Capsule(), interactive: toastUndoSteps > 0)
+                    .merchGlassSurface(in: Capsule(), interactive: toastUndoSteps > 0 || toastAction != nil)
                     .padding(.top, MerchSpacing.md)
                     Spacer()
                 }
@@ -1107,6 +1275,7 @@ public struct MerchWorkspaceView: View {
                     Divider()
                     inspectorSectionHeader("尺寸、规格与参考线", symbol: "ruler")
                     specAndGuidesSection
+                        .disabled(isExportingVideo)
                 case .showcase, .mockup3d:
                     inspectorSectionHeader("工艺与材质", symbol: "sparkles")
                     craftSection
@@ -1161,7 +1330,12 @@ public struct MerchWorkspaceView: View {
                         bridge.setTransform(t, live: true)
                     }
                 ),
-                in: 0.2...4.0
+                in: 0.2...4.0,
+                onEditingChanged: { editing in
+                    if !editing {
+                        bridge.setTransform(bridge.state.transform, live: false)
+                    }
+                }
             )
 
             HStack {
@@ -1181,7 +1355,12 @@ public struct MerchWorkspaceView: View {
                         bridge.setTransform(t, live: true)
                     }
                 ),
-                in: -180...180
+                in: -180...180,
+                onEditingChanged: { editing in
+                    if !editing {
+                        bridge.setTransform(bridge.state.transform, live: false)
+                    }
+                }
             )
 
             HStack(spacing: 6) {
@@ -1196,11 +1375,81 @@ public struct MerchWorkspaceView: View {
     }
 
     private var specAndGuidesSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let isCustomized = MerchTemplateCatalogHelper.isSpecCustomized(bridge.state.spec, comparedTo: activePreset)
+        let recommendedMotion = MerchTemplateCatalogHelper.motionAction(from: activePreset?.catalog?.recommended_motion)
+        return VStack(alignment: .leading, spacing: 8) {
+            if let family = activeFamily, family.variants.count > 1 {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("同系列规格")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    WrappingPillLayout(spacing: 5, lineSpacing: 5) {
+                        ForEach(family.variants) { preset in
+                            let selected = preset.id == bridge.state.spec.id
+                            Button {
+                                selectTemplateVariant(preset)
+                            } label: {
+                                Text(preset.catalog?.variant_label_zh ?? preset.spec.name_zh)
+                                    .font(.caption2.weight(selected ? .semibold : .regular))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .foregroundStyle(selected ? Color.accentColor : Color.primary)
+                                    .background(
+                                        selected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.06),
+                                        in: Capsule()
+                                    )
+                                    .overlay(
+                                        Capsule()
+                                            .strokeBorder(selected ? Color.accentColor.opacity(0.45) : Color.clear, lineWidth: 0.7)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isExportingVideo)
+                            .accessibilityLabel(preset.spec.name_zh)
+                        }
+                    }
+                }
+                .padding(.bottom, 2)
+            }
+
+            if let recommendedMotion, bridge.state.viewMode != .motion {
+                Button {
+                    var m = bridge.state.motion
+                    m.action = recommendedMotion
+                    bridge.setMotion(m)
+                    bridge.setViewMode(.motion)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: recommendedMotion.symbolName)
+                            .font(.caption2)
+                        Text("试试「\(recommendedMotion.labelZh)」")
+                            .font(.caption2.weight(.medium))
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.accentColor.opacity(0.10), in: Capsule())
+                    .foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(.plain)
+                .disabled(isExportingVideo)
+            }
+
             HStack {
+                if isCustomized {
+                    Text("已调整")
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.15), in: Capsule())
+                        .foregroundStyle(.orange)
+                }
                 Spacer()
                 Button("重置规格") { bridge.resetSpec() }
                     .font(.caption)
+                    .disabled(isExportingVideo)
             }
 
             HStack(spacing: 8) {
@@ -1278,7 +1527,7 @@ public struct MerchWorkspaceView: View {
             ))
             .font(.caption)
 
-            if bridge.state.spec.bleed_mm > 0 && !bridge.state.spec.transparent_background {
+            if bridge.state.spec.bleed_mm > 0 && !bridge.state.spec.transparent_background && !bridge.state.spec.allowsAlphaDieCut {
                 Picker("自动补出血", selection: Binding(
                     get: { bridge.state.bleedFill ?? "none" },
                     set: { bridge.setBleedFill($0) }
@@ -1291,11 +1540,39 @@ public struct MerchWorkspaceView: View {
                 .font(.caption)
             }
 
-            Toggle("自动提取刀模线（亚克力）", isOn: Binding(
-                get: { bridge.state.dieCutEnabled },
-                set: { bridge.setDieCut(enabled: $0) }
-            ))
-            .font(.caption)
+            if bridge.state.spec.isDieCutSticker {
+                Picker("贴纸白边", selection: Binding<Double>(
+                    get: {
+                        let mm = bridge.state.spec.cut_policy?.margin_mm ?? 2.0
+                        if mm <= 1.5 { return 1.0 }
+                        if mm >= 2.5 { return 3.0 }
+                        return 2.0
+                    },
+                    set: { mm in
+                        bridge.updateSpec([
+                            "cut_policy": [
+                                "default_mode": "alpha",
+                                "allow_alpha": true,
+                                "margin_mm": mm,
+                            ],
+                        ])
+                    }
+                )) {
+                    Text("1 mm").tag(1.0)
+                    Text("2 mm").tag(2.0)
+                    Text("3 mm").tag(3.0)
+                }
+                .pickerStyle(.segmented)
+                .font(.caption)
+            }
+
+            if bridge.state.spec.allowsAlphaDieCut {
+                Toggle("自动提取刀模线", isOn: Binding(
+                    get: { bridge.state.dieCutEnabled },
+                    set: { bridge.setDieCut(enabled: $0) }
+                ))
+                .font(.caption)
+            }
 
             Toggle("显示成品裁切遮罩", isOn: Binding(
                 get: { bridge.state.spec.show_trim_mask },
@@ -1805,18 +2082,27 @@ public struct MerchWorkspaceView: View {
 
     // MARK: - Actions, Toasts & Sheets
 
-    private func showToast(_ message: String, undoSteps: Int = 0) {
+    private func showToast(
+        _ message: String,
+        undoSteps: Int = 0,
+        actionTitle: String? = nil,
+        action: (() -> Void)? = nil
+    ) {
         toastTask?.cancel()
         withAnimation(.easeOut(duration: 0.18)) {
             toastMessage = message
             toastUndoSteps = undoSteps
+            toastActionTitle = actionTitle
+            toastAction = action
         }
         toastTask = Task {
-            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
             guard !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.22)) {
                 toastMessage = nil
                 toastUndoSteps = 0
+                toastActionTitle = nil
+                toastAction = nil
             }
         }
     }
@@ -2217,14 +2503,156 @@ private struct MotionScrubSlider: View {
     }
 }
 
+private struct WrappingPillLayout: Layout {
+    var spacing: CGFloat = 5
+    var lineSpacing: CGFloat = 5
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var usedWidth: CGFloat = 0
+
+        for sub in subviews {
+            let size = sub.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > maxWidth {
+                x = 0
+                y += rowHeight + lineSpacing
+                rowHeight = 0
+            }
+            x += size.width + spacing
+            usedWidth = max(usedWidth, x - spacing)
+            rowHeight = max(rowHeight, size.height)
+        }
+        return CGSize(width: usedWidth, height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for sub in subviews {
+            let size = sub.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + lineSpacing
+                rowHeight = 0
+            }
+            sub.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+    }
+}
+
+private struct SidebarFamilySection: View {
+    let family: MerchTemplateFamily
+    let displayPreset: MerchTemplatePreset
+    let activeId: String
+    let isExpanded: Bool
+    let isDisabled: Bool
+    let onToggleExpand: () -> Void
+    let onSelectVariant: (MerchTemplatePreset) -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        let containsActive = family.variants.contains { $0.id == activeId }
+        let sizeText = "\(Int(displayPreset.spec.trim_width_mm.rounded()))×\(Int(displayPreset.spec.trim_height_mm.rounded())) mm"
+        VStack(alignment: .leading, spacing: 4) {
+            Button(action: onToggleExpand) {
+                HStack(spacing: 10) {
+                    MerchTemplateSilhouetteView(spec: displayPreset.spec, isSelected: containsActive)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(family.familyNameZh)
+                            .font(.callout.weight(containsActive ? .semibold : .regular))
+                            .foregroundStyle(containsActive ? Color.accentColor : Color.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Text(sizeText)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 4)
+                    Text("\(family.variants.count) 款")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(containsActive ? Color.accentColor : .secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            containsActive ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.06),
+                            in: Capsule()
+                        )
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.vertical, 5)
+                .padding(.horizontal, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(RoundedRectangle(cornerRadius: MerchRadius.md))
+                .background(
+                    containsActive ? Color.accentColor.opacity(0.10) : (isHovered ? Color.primary.opacity(0.055) : Color.clear),
+                    in: RoundedRectangle(cornerRadius: MerchRadius.md)
+                )
+            }
+            .buttonStyle(.plain)
+            .onHover { isHovered = $0 }
+            .accessibilityLabel("\(family.familyNameZh)，\(family.variants.count) 种规格，\(isExpanded ? "已展开" : "点击展开")")
+
+            if isExpanded {
+                WrappingPillLayout(spacing: 5, lineSpacing: 5) {
+                    ForEach(family.variants) { preset in
+                        let selected = preset.id == activeId
+                        Button {
+                            onSelectVariant(preset)
+                        } label: {
+                            HStack(spacing: 3) {
+                                if selected {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                }
+                                Text(preset.catalog?.variant_label_zh ?? preset.spec.name_zh)
+                                    .font(.caption2.weight(selected ? .semibold : .regular))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .foregroundStyle(selected ? Color.accentColor : Color.primary)
+                            .background(
+                                selected ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.055),
+                                in: Capsule()
+                            )
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(selected ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: 0.6)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isDisabled)
+                        .accessibilityLabel(preset.spec.name_zh)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .help("\(preset.spec.name_zh) · \(Int(preset.spec.trim_width_mm.rounded()))×\(Int(preset.spec.trim_height_mm.rounded())) mm")
+                    }
+                }
+                .padding(.leading, 44)
+                .padding(.trailing, 6)
+                .padding(.bottom, 4)
+            }
+        }
+    }
+}
+
 private struct SidebarTemplateRow: View {
     let preset: MerchTemplatePreset
     let isSelected: Bool
+    var matchedTag: String? = nil
     let action: () -> Void
     @State private var isHovered = false
 
     var body: some View {
-        let sizeText = "\(Int(preset.spec.trim_width_mm))×\(Int(preset.spec.trim_height_mm)) mm"
+        let sizeText = "\(Int(preset.spec.trim_width_mm.rounded()))×\(Int(preset.spec.trim_height_mm.rounded())) mm"
         Button(action: action) {
             HStack(spacing: 10) {
                 MerchTemplateSilhouetteView(spec: preset.spec, isSelected: isSelected)
@@ -2239,6 +2667,15 @@ private struct SidebarTemplateRow: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 4)
+                if let matchedTag, !matchedTag.isEmpty {
+                    Text(matchedTag)
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.primary.opacity(0.07), in: Capsule())
+                        .lineLimit(1)
+                }
                 if isSelected {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.caption)

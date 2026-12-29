@@ -1,13 +1,55 @@
 <script setup lang="ts">
-import type { PrintTemplateSpec } from '@saier/print'
-import { BUILTIN_PRINT_TEMPLATES } from '@saier/print'
+import type { PrintMotionHintAction, PrintTemplateSpec } from '@saier/print'
+import { BUILTIN_PRINT_TEMPLATES, getPrintTemplateCatalog, groupPrintTemplatesByFamily, isDieCutSticker } from '@saier/print'
 import { computed } from 'vue'
 import { useWorkshop } from '../workshop'
 import MeasureField from './MeasureField.vue'
 
+const emit = defineEmits<{
+  selected: [spec: PrintTemplateSpec]
+  motionHint: [action: PrintMotionHintAction]
+}>()
+
 const ws = useWorkshop()
 const spec = computed(() => ws.spec)
 const safeMax = computed(() => Math.min(200, Math.min(spec.value.trim_width_mm, spec.value.trim_height_mm) * 0.45))
+const activeCatalog = computed(() => getPrintTemplateCatalog(spec.value.id))
+const familySiblings = computed(() => {
+  const fid = activeCatalog.value?.family_id
+  if (!fid)
+    return []
+  return groupPrintTemplatesByFamily(BUILTIN_PRINT_TEMPLATES).find(f => f.family_id === fid)?.variants ?? []
+})
+const motionLabels: Partial<Record<PrintMotionHintAction, string>> = {
+  peel: '揭贴纸',
+  open: '拆包装',
+  tear: '撕卡片',
+  swing: '摇挂件',
+  shaker: '摇摇乐',
+}
+const recommendedMotion = computed(() => activeCatalog.value?.recommended_motion)
+const stickerBorders = [1, 2, 3] as const
+const currentStickerBorder = computed(() => {
+  const mm = spec.value.cut_policy?.margin_mm ?? 2
+  if (mm <= 1.5)
+    return 1
+  if (mm >= 2.5)
+    return 3
+  return 2
+})
+
+function setStickerBorder(mm: number): void {
+  ws.changeSpec({
+    cut_policy: { default_mode: 'alpha', allow_alpha: true, margin_mm: mm },
+  })
+}
+
+function selectSibling(target: PrintTemplateSpec): void {
+  if (ws.exporting)
+    return
+  if (ws.select(target))
+    emit('selected', target)
+}
 
 function resize(patch: Partial<PrintTemplateSpec>): void {
   ws.changeSpec(patch)
@@ -27,6 +69,47 @@ function reset(): void {
       <button class="icon-button" title="重置制品规格" aria-label="重置制品规格" @click="reset">
         <span class="i-ph-arrow-counter-clockwise" />
       </button>
+    </div>
+    <div v-if="familySiblings.length > 1" class="spec-family-switcher">
+      <span class="field-label">同系列规格</span>
+      <div class="variant-strip" role="group" aria-label="同系列规格">
+        <button
+          v-for="item in familySiblings" :key="item.spec.id"
+          class="variant-pill"
+          type="button"
+          :disabled="ws.exporting"
+          :aria-pressed="item.spec.id === spec.id"
+          :aria-label="item.spec.name_zh"
+          @click="selectSibling(item.spec)"
+        >
+          <span v-if="item.spec.id === spec.id" class="i-ph-check-bold" aria-hidden="true" />
+          {{ item.catalog?.variant_label_zh ?? item.spec.name_zh }}
+        </button>
+      </div>
+    </div>
+    <button
+      v-if="recommendedMotion"
+      class="spec-motion-hint"
+      type="button"
+      @click="emit('motionHint', recommendedMotion)"
+    >
+      <span class="i-ph-sparkle" aria-hidden="true" />
+      试试「{{ motionLabels[recommendedMotion] ?? '互动试玩' }}」
+      <span class="i-ph-caret-right" aria-hidden="true" />
+    </button>
+    <div v-if="isDieCutSticker(spec)" class="spec-family-switcher">
+      <span class="field-label">贴纸白边</span>
+      <div class="variant-strip" role="group" aria-label="贴纸白边">
+        <button
+          v-for="mm in stickerBorders" :key="mm"
+          class="variant-pill"
+          type="button"
+          :aria-pressed="currentStickerBorder === mm"
+          @click="setStickerBorder(mm)"
+        >
+          {{ mm }} mm
+        </button>
+      </div>
     </div>
     <div class="measure-grid">
       <MeasureField

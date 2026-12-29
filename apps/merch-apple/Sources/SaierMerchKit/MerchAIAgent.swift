@@ -463,12 +463,14 @@ public enum MerchAIAgent {
             switch action {
             case let .selectTemplate(id, label):
                 let wasDemo = bridge.isDemoMode
+                let revBefore = bridge.state.stateRevision
                 bridge.selectTemplate(id: id)
                 steps.append("切换模板为「\(label)」")
                 // In demo mode, swapping the demo sample resets the undo stack (followed by demo transform).
+                // When re-selecting the active template ID, revision is unchanged -> do not increment undoSteps.
                 if wasDemo {
                     undoSteps = 0
-                } else if bridge.state.canUndo {
+                } else if bridge.state.stateRevision != revBefore && bridge.state.canUndo {
                     undoSteps += 1
                 }
             case let .setViewMode(mode):
@@ -780,9 +782,11 @@ public enum MerchAIAgent {
         var undoSteps = 0
         for cmdDict in commands {
             guard let cmd = cmdDict["cmd"] as? String, allowedCommands.contains(cmd) else { continue }
+            let revBefore = bridge.state.stateRevision
             if bridge.dispatch(cmdDict) {
                 steps.append(label(for: cmd, payload: cmdDict))
-                if ["select_template", "fit_artwork", "set_transform", "update_spec", "reset_spec", "set_die_cut", "toggle_guide"].contains(cmd) {
+                let changed = bridge.state.stateRevision != revBefore
+                if changed, ["select_template", "fit_artwork", "set_transform", "update_spec", "reset_spec", "set_die_cut", "toggle_guide"].contains(cmd) {
                     undoSteps += 1
                 }
             }
@@ -859,42 +863,122 @@ public enum MerchAIAgent {
     }
 
     private static func matchTemplate(clause: String, templates: [MerchTemplatePreset]) -> MerchTemplatePreset? {
-        let rules: [(keywords: [String], id: String)] = [
-            (["18cm", "18厘米", "大立牌"], "acrylic_standee_18cm"),
-            (["15cm", "15厘米"], "acrylic_standee_15cm"),
-            (["10cm", "10厘米", "小立牌"], "acrylic_standee_10cm"),
-            (["立牌", "standee"], "acrylic_standee_15cm"),
-            (["6cm", "6厘米", "挂件", "钥匙扣", "keychain"], "acrylic_keychain_6cm"),
-            (["心形", "爱心", "heart"], "badge_57x52_heart"),
-            (["长方形", "矩形", "65x40", "65×40", "rect"], "badge_65x40_rect"),
-            (["75mm", "75"], "badge_75_circle"),
-            (["58mm", "58"], "badge_58_circle"),
-            (["吧唧", "徽章", "badge"], "badge_58_circle"),
-            (["激光票", "票根", "ticket"], "paper_laser_ticket"),
-            (["透卡", "clear card"], "paper_clear_card"),
-            (["拍立得", "小卡", "polaroid"], "paper_polaroid"),
-            (["长色纸", "长条色纸"], "paper_shikishi_long"),
-            (["色纸", "小色纸", "shikishi"], "paper_shikishi_small"),
-            (["明信片", "postcard"], "paper_postcard"),
-            (["b5封面", "b5封", "b5展开"], "book_b5_cover_spread"),
-            (["b5黑白", "b5漫画", "600dpi"], "book_b5_manga_600"),
-            (["b5", "b5彩页"], "book_b5_color_page"),
-            (["a5封面", "a5封", "a5展开"], "book_a5_cover_spread"),
-            (["a5", "同人本"], "book_a5_page"),
-            (["a4", "画集", "artbook"], "book_a4_artbook"),
-            (["16k", "16开"], "book_16k_page"),
-        ]
-        for rule in rules {
-            if rule.keywords.contains(where: { clause.contains($0) }) {
-                if let exact = templates.first(where: { $0.id == rule.id }) {
-                    return exact
-                }
-            }
+        let norm = MerchTemplateCatalogHelper.normalize(clause)
+        // Guard against motion-action clauses accidentally switching templates (e.g. "撕贴纸", "摇摇乐").
+        let isPureMotionAction = norm.contains("撕贴纸") || norm.contains("揭贴纸") || norm.contains("拆包装")
+            || norm.contains("撕袋") || norm.contains("撕票") || norm.contains("摇摇乐") || norm.contains("流沙")
+        if isPureMotionAction && !norm.contains("切换") && !norm.contains("换成") && !norm.contains("改成") {
+            return nil
         }
-        // Fallback: substring match against template Chinese/English names.
-        return templates.first { tpl in
-            clause.contains(tpl.spec.name_zh.lowercased()) || clause.contains(tpl.spec.name_en.lowercased())
+
+        // Exact full-name or ID match wins immediately.
+        if let exact = templates.first(where: {
+            norm.contains(MerchTemplateCatalogHelper.normalize($0.spec.name_zh))
+                || norm.contains(MerchTemplateCatalogHelper.normalize($0.spec.name_en))
+                || norm.contains($0.id.lowercased())
+        }) {
+            return exact
         }
+
+        let hasNumber = { (pattern: String) -> Bool in
+            guard let rx = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return false }
+            return rx.firstMatch(in: norm, range: NSRange(norm.startIndex..<norm.endIndex, in: norm)) != nil
+        }
+
+        // Disambiguate category + size / shape / craft using scored candidate matching.
+        let wantsSticker = norm.contains("模切贴纸") || norm.contains("不干胶") || norm.contains("sticker")
+            || (norm.contains("贴纸") && !norm.contains("揭贴纸") && !norm.contains("撕贴纸"))
+        let wantsKeychain = norm.contains("挂件") || norm.contains("钥匙扣") || norm.contains("挂饰") || norm.contains("吊坠") || norm.contains("keychain") || norm.contains("charm")
+        let wantsStandee = norm.contains("立牌") || norm.contains("standee")
+        let wantsBadge = norm.contains("吧唧") || norm.contains("徽章") || norm.contains("badge")
+        let isPosterOrVideoShapeClause = norm.contains("海报") || norm.contains("展示图") || norm.contains("视频")
+            || norm.contains("1:1") || norm.contains("方图") || norm.contains("竖图")
+        let wantsSquare = norm.contains("方吧唧") || norm.contains("方章")
+            || ((!isPosterOrVideoShapeClause || wantsBadge) && (norm.contains("方形") || norm.contains("square")))
+        let wantsRect = norm.contains("长方") || norm.contains("矩形") || norm.contains("65x40") || norm.contains("rect")
+        let wantsHeart = norm.contains("心形") || norm.contains("爱心") || norm.contains("heart")
+        let wantsPhotocard = norm.contains("饭制小卡") || norm.contains("55x85") || norm.contains("photocard")
+        let wantsPolaroid = norm.contains("拍立得") || norm.contains("54x86") || norm.contains("polaroid")
+        let wantsClearCard = norm.contains("透卡") || norm.contains("63x88") || norm.contains("clear card")
+
+        let wants5cm = hasNumber(#"(?<![\d.])5\s*(?:cm|厘米)(?![\d.%])"#)
+        let wants6cm = hasNumber(#"(?<![\d.])6\s*(?:cm|厘米)(?![\d.%])"#)
+        let wants8cm = hasNumber(#"(?<![\d.])8\s*(?:cm|厘米)(?![\d.%])"#)
+        let wants10cm = hasNumber(#"(?<![\d.])10\s*(?:cm|厘米)(?![\d.%])"#)
+        let wants15cm = hasNumber(#"(?<![\d.])15\s*(?:cm|厘米)(?![\d.%])"#)
+        let wants18cm = hasNumber(#"(?<![\d.])18\s*(?:cm|厘米)(?![\d.%])"#)
+        let wants44 = hasNumber(#"(?<![\d.])44\s*(?:mm|毫米)?(?![\d.%])"#)
+        let wants58 = hasNumber(#"(?<![\d.])58\s*(?:mm|毫米)?(?![\d.%])"#)
+        let wants75 = hasNumber(#"(?<![\d.])75\s*(?:mm|毫米)?(?![\d.%])"#)
+
+        func byId(_ id: String) -> MerchTemplatePreset? {
+            templates.first { $0.id == id }
+        }
+
+        let compact = norm.replacingOccurrences(of: " ", with: "")
+        let hasEditKeyword = ["旋转", "角度", "度", "缩放", "放大", "缩小", "宽度", "高度", "出血", "安全", "圆角", "书脊", "孔径", "孔心", "槽宽", "厚度", "dpi", "ppi"].contains { norm.contains($0) }
+        let hasTemplateSwitchIntent = ["切换", "换成", "改成", "做个", "做一个", "要一个"].contains { norm.contains($0) }
+
+        // 1. Explicit product + size combinations first.
+        if wantsSticker {
+            if wants5cm { return byId("paper_sticker_5cm") }
+            return byId("paper_sticker_7cm")
+        }
+        if wantsKeychain {
+            if wants5cm { return byId("acrylic_keychain_5cm") }
+            if wants8cm { return byId("acrylic_keychain_8cm") }
+            return byId("acrylic_keychain_6cm")
+        }
+        if wantsStandee {
+            if wants10cm || norm.contains("小立牌") { return byId("acrylic_standee_10cm") }
+            if wants18cm || norm.contains("大立牌") { return byId("acrylic_standee_18cm") }
+            return byId("acrylic_standee_15cm")
+        }
+
+        // 2. Explicit paper & book products.
+        if wantsPhotocard { return byId("paper_photocard_55x85") }
+        if wantsClearCard { return byId("paper_clear_card") }
+        if wantsPolaroid || norm.contains("小卡") { return byId("paper_polaroid") }
+        if norm.contains("激光票") || norm.contains("镭射票") || norm.contains("票根") || norm.contains("ticket") {
+            return byId("paper_laser_ticket")
+        }
+        if norm.contains("长色纸") || norm.contains("长条色纸") { return byId("paper_shikishi_long") }
+        if norm.contains("色纸") || norm.contains("小色纸") || norm.contains("shikishi") { return byId("paper_shikishi_small") }
+        if norm.contains("明信片") || norm.contains("postcard") { return byId("paper_postcard") }
+        if compact.contains("b5封面") || compact.contains("b5封") || compact.contains("b5展开") { return byId("book_b5_cover_spread") }
+        if compact.contains("b5黑白") || compact.contains("b5漫画") || compact.contains("600dpi") { return byId("book_b5_manga_600") }
+        if compact.contains("b5") { return byId("book_b5_color_page") }
+        if compact.contains("a5封面") || compact.contains("a5封") || compact.contains("a5展开") { return byId("book_a5_cover_spread") }
+        if compact.contains("a5") || norm.contains("同人本") { return byId("book_a5_page") }
+        if compact.contains("a4") || norm.contains("画集") || norm.contains("artbook") { return byId("book_a4_artbook") }
+        if compact.contains("16k") || compact.contains("16开") { return byId("book_16k_page") }
+
+        // 3. Badge shape / size rules.
+        if wantsHeart { return byId("badge_57x52_heart") }
+        if wantsRect { return byId("badge_65x40_rect") }
+        if wantsSquare { return byId("badge_58_square") }
+        let allowBareBadgeSize = !hasEditKeyword && (wantsBadge || hasTemplateSwitchIntent || norm.contains("mm") || norm.contains("毫米"))
+        if allowBareBadgeSize && wants44 { return byId("badge_44_circle") }
+        if allowBareBadgeSize && wants75 { return byId("badge_75_circle") }
+        if allowBareBadgeSize && wants58 { return byId("badge_58_circle") }
+        if wantsBadge { return byId("badge_58_circle") }
+
+        // 4. Bare size fallbacks last.
+        if !hasEditKeyword {
+            if wants18cm { return byId("acrylic_standee_18cm") }
+            if wants15cm { return byId("acrylic_standee_15cm") }
+            if wants10cm { return byId("acrylic_standee_10cm") }
+            if wants8cm { return byId("acrylic_keychain_8cm") }
+            if wants6cm { return byId("acrylic_keychain_6cm") }
+            if wants5cm { return byId("acrylic_keychain_5cm") }
+        }
+
+        // Final fallback: reuse catalog synonym search only when unambiguous.
+        let hits = MerchTemplateCatalogHelper.search(templates, query: clause)
+        if let first = hits.first, hits.count == 1 || first.score >= (hits.dropFirst().first?.score ?? 0) + 40 {
+            return first.preset
+        }
+        return nil
     }
 
     private static func deduplicate(_ actions: [MerchAIAction]) -> [MerchAIAction] {

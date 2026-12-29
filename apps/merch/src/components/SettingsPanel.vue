@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import type { DefaultBleedFill, ImportFitMode, Theme } from '../useAppearance'
+import { ref } from 'vue'
 
-defineProps<{ disabledReason: string }>()
-const emit = defineEmits<{ reset: [] }>()
+defineProps<{ disabledReason: string, draftStatus: string, hasDraft: boolean, canRestore: boolean }>()
+const emit = defineEmits<{ reset: [], clear: [], restore: [] }>()
 
+const confirming = ref(false)
 const theme = defineModel<Theme>('theme', { required: true })
 const acrylic = defineModel<boolean>('acrylic', { required: true })
 const preflightGate = defineModel<boolean>('preflightGate', { required: true })
@@ -95,6 +97,17 @@ const bleedChoices = [
       </div>
     </div>
 
+    <div class="group">
+      <h3>本机草稿 · {{ draftStatus }}</h3>
+      <p>仅保留最近一份设计和原图，导入新图会替换草稿。请另行导出重要作品。</p>
+      <button v-if="canRestore && !confirming" class="reset-button" @click="emit('restore')">恢复上次草稿</button>
+      <template v-if="hasDraft && confirming">
+        <p>删除后当前画面会保留，下次编辑时重新保存。</p>
+        <button class="reset-button" @click="confirming = false">取消</button>
+        <button class="reset-button" @click="confirming = false; emit('clear')">确认删除</button>
+      </template>
+      <button v-else-if="hasDraft" class="reset-button" @click="confirming = true">删除本机草稿</button>
+    </div>
     <div class="footer">
       <button class="reset-button" type="button" @click="emit('reset')">
         恢复默认设置
@@ -117,6 +130,10 @@ const bleedChoices = [
   margin-top: 14px;
   padding-top: 12px;
   border-top: 1px solid var(--saier-color-border);
+}
+.group p {
+  font-size: 12px;
+  margin-bottom: 8px;
 }
 .group h3 {
   margin: 0 0 8px;

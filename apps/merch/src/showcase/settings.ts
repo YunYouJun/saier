@@ -48,7 +48,7 @@ export interface Poster {
 
 export type Lighting = 'day' | 'night' | 'card' | 'bag'
 
-/** Keep the composition local to the session. Never put an uploaded filename on the poster. */
+/** Keep the composition on this device. Never put an uploaded filename on the poster. */
 function createShowcase(ws: Workshop) {
   const defaults: Styling = { finish: 'gloss', foil: 'none', yaw: -12, gloss: 68, shadow: true, ring: true }
   const styling = reactive({ ...defaults })
@@ -61,6 +61,8 @@ function createShowcase(ws: Workshop) {
     demo: false,
   })
   const mask = shallowRef<HTMLImageElement | null>(null)
+  const maskFiles = new WeakMap<HTMLImageElement, File>()
+  const maskFile = computed(() => mask.value ? maskFiles.get(mask.value) : undefined)
   const loadingMask = ref(false)
   const cutout = ref(true)
   const videoShape = ref<VideoShape>('portrait')
@@ -86,6 +88,7 @@ function createShowcase(ws: Workshop) {
     ws.notice = ''
     try {
       const image = await readFoilMask(file, art.size)
+      maskFiles.set(image, file)
       if (art === ws.artwork)
         mask.value = image
     }
@@ -103,7 +106,7 @@ function createShowcase(ws: Workshop) {
     zoom.value = 100
   }
 
-  return reactive({ styling, poster, cutout, videoShape, zoom, size, reset, mask, loadingMask, loadMask })
+  return reactive({ styling, poster, cutout, videoShape, zoom, size, reset, mask, maskFile, loadingMask, loadMask })
 }
 
 type Studio = ReturnType<typeof createShowcase>

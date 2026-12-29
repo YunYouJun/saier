@@ -34,7 +34,14 @@ export function usePlayer(action: () => Action, depthDirection: () => number) {
   const reduced = matchMedia('(prefers-reduced-motion: reduce)')
   const pendulum = computed(() => isPendulum(action()))
   const info = computed(() => actions.find(item => item.id === action())!)
-  const value = computed(() => Math.round(pose.value.amount * 100))
+  const value = computed(() => {
+    const { amount, depth = 0 } = pose.value
+    if (!depth || !depthDirection())
+      return Math.round(amount * 100)
+    // The stronger axis sets the sign on the bipolar slider.
+    const direction = Math.abs(amount) >= Math.abs(depth) ? amount : depth
+    return Math.round(Math.sign(direction) * Math.hypot(amount, depth) * 100)
+  })
   const hint = computed(() => {
     if (playing.value)
       return '正在演示 · 轻点暂停'
@@ -83,7 +90,11 @@ export function usePlayer(action: () => Action, depthDirection: () => number) {
   function seek(percent: number): void {
     stop()
     timeline.value = false
-    apply({ ...pose.value, depth: 0, depthSpeed: 0, amount: clamp(percent / 100, pendulum.value ? -1 : 0, 1), velocity: 0, time: 0 })
+    const next = clamp(percent / 100, pendulum.value ? -1 : 0, 1)
+    const { amount, depth = 0 } = pose.value
+    const direction = Math.abs(amount) >= Math.abs(depth) ? amount : depth
+    const ratio = depthDirection() && depth ? next * Math.sign(direction) / Math.hypot(amount, depth) : 0
+    apply({ ...pose.value, depth: depth * ratio, depthSpeed: 0, amount: ratio ? amount * ratio : next, velocity: 0, time: 0 })
   }
 
   function scrub(time: number): void {

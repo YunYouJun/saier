@@ -10,6 +10,7 @@ import shyUrl from './assets/yun-shy.png'
 export type MobilePanel = 'templates' | 'spec' | 'image' | 'guides'
 
 export interface Artwork {
+  file?: File
   name: string
   image: HTMLImageElement
   size: PrintSize
@@ -221,6 +222,7 @@ function createWorkshop() {
     try {
       const art = await decode(url, file.name)
       if (id === loadId) {
+        art.file = file
         samples.value = undefined
         installArt(art, options)
       }
@@ -234,6 +236,27 @@ function createWorkshop() {
       if (id === loadId)
         busy.value = false
     }
+  }
+
+  async function restoreDraft(saved: Omit<Design, 'artwork'>, sampleCutout: boolean, file?: File): Promise<void> {
+    const id = ++loadId
+    const spec = sampleCutout ? first : sanitizePrintTemplateSpec(saved.spec)
+    let artwork = artworkFor(spec)
+    if (file) {
+      const url = URL.createObjectURL(file)
+      try {
+        artwork = { ...await decode(url, file.name), file }
+      }
+      finally {
+        URL.revokeObjectURL(url)
+      }
+    }
+    if (!artwork || id !== loadId)
+      throw new Error('草稿图片不可用')
+    if (file)
+      samples.value = undefined
+    installArt(artwork)
+    design.value = { ...saved, spec, artwork, transform: sampleCutout ? origin : saved.transform }
   }
 
   async function loadSamples(): Promise<void> {
@@ -302,6 +325,7 @@ function createWorkshop() {
     transform,
     fit,
     openFile,
+    restoreDraft,
   })
 }
 

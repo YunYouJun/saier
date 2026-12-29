@@ -24,12 +24,24 @@ import { downloadDesign, formats, sheetSizeWarning } from './output'
 import { inspectDesign } from './preflight'
 import { provideShowcase } from './showcase/settings'
 import { usePreferences } from './useAppearance'
+import { useDraft } from './useDraft'
 import { provideWorkshop } from './workshop'
 
 const MockupView = defineAsyncComponent(() => import('./components/MockupView.vue'))
 const MotionView = defineAsyncComponent(() => import('./components/MotionView.vue'))
 const ws = provideWorkshop()
 const studio = provideShowcase(ws)
+const { offer, available, saving, failed, restore, clear } = useDraft(ws, studio)
+const draftDismissed = ref(false)
+const draftStatus = computed(() => {
+  if (failed.value)
+    return '未能保存'
+  if (saving.value)
+    return '正在保存…'
+  if (offer.value)
+    return '待恢复，示例不会覆盖草稿'
+  return available.value ? '已保存在此浏览器' : '编辑后自动保存'
+})
 const showcase = useTemplateRef('showcase')
 const focusButton = useTemplateRef('focusButton')
 const boothButton = useTemplateRef('boothButton')
@@ -216,7 +228,7 @@ function openPicker(): void {
 }
 
 function load(file?: File): void {
-  if (file && !review.value)
+  if (file && !review.value && !ws.busy)
     void ws.openFile(file, { fit: importFit.value, bleedFill: defaultBleedFill.value })
 }
 
@@ -451,6 +463,11 @@ onUnmounted(() => {
             v-model:import-fit="importFit"
             v-model:default-bleed-fill="defaultBleedFill"
             :disabled-reason="disabledReason"
+            :draft-status="draftStatus"
+            :can-restore="offer && !!ws.artwork && !ws.busy"
+            @restore="menu = null; restore()"
+            :has-draft="available && !saving && !ws.busy"
+            @clear="clear"
             @reset="resetPreferences"
           />
         </div>
@@ -515,7 +532,7 @@ onUnmounted(() => {
     <main class="stage" :data-view="presenting ? scene : view" :aria-label="motion ? `互动试玩，印刷模板 ${templateName}` : undefined">
       <div class="stage-tools">
         <div v-if="motion" class="motion-heading">
-          <h2><img :src="cloud" width="35" height="22" alt=""><span>互动试玩</span></h2>
+          <h2><img :src="cloud" width="35" height="22" alt=""><span>{{ focused ? actions.find(item => item.id === action)?.label : '互动试玩' }}</span></h2>
           <span class="motion-template" :title="templateName">印刷模板 <b>{{ templateName }}</b></span>
         </div>
         <div v-if="!motion || ws.canUndo || ws.canRedo" class="history" :class="{ acrylic: !motion }">
@@ -553,7 +570,7 @@ onUnmounted(() => {
           :aria-label="focused ? '退出专注' : '专注'" title="专注视图 (F)" aria-keyshortcuts="F" @click="toggleFocus"
         >
           <span :class="focused ? 'i-ph-corners-in' : 'i-ph-frame-corners'" />
-          <span>{{ focused ? '退出' : '专注' }}</span>
+          <span>{{ focused ? '退出' : motion ? '沉浸' : '专注' }}</span>
         </button>
       </div>
       <div v-show="!presenting && !overlay" class="stage-surface">
@@ -566,6 +583,11 @@ onUnmounted(() => {
       <div v-if="ws.notice || ws.busy" class="notice acrylic" role="alert">
         {{ ws.busy ? '正在载入图片…' : ws.notice }}
         <button v-if="!ws.busy" class="icon-button" aria-label="关闭提示" @click="ws.notice = ''"><span class="i-ph-x" /></button>
+      </div>
+      <div v-else-if="offer && !draftDismissed && ws.artwork" class="notice acrylic" role="status">
+        <span>有一份本机草稿</span>
+        <button class="toast-action" @click="restore">恢复草稿</button>
+        <button class="icon-button" aria-label="暂不恢复" @click="draftDismissed = true"><span class="i-ph-x" /></button>
       </div>
       <div v-else-if="toast" class="notice toast acrylic" role="status" aria-live="polite">
         <span class="i-ph-check-circle-fill toast-icon" aria-hidden="true" />

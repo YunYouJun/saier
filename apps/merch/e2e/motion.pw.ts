@@ -257,6 +257,8 @@ test('orbiting the 3D standee preserves the pose and lets the user pull in depth
   await page.mouse.move(x, y)
   await page.mouse.down()
   await page.mouse.move(x, y + rect.width * 0.19, { steps: 4 })
+  await expect(canvas).toHaveAttribute('aria-valuenow', /^8\d$/)
+  await expect(page.getByRole('slider', { name: '摇摇乐摆幅' })).toHaveValue(/^8\d$/)
   expect(await image(page)).not.toBe(side)
   await page.mouse.up()
   await expect.poll(async () => (await image(page)) === side, { timeout: 8000 }).toBe(true)
@@ -521,4 +523,35 @@ test('reduced motion stops a manual fling, and a new image cancels an active com
   await expect(button(page, '再次保存')).toHaveCount(0)
   await expect(page.getByRole('alert')).toHaveCount(0)
   expect(downloads).toBe(0)
+})
+
+test('phone immersive play enlarges the same canvas and preserves the camera across rotation', async ({ browser, baseURL }) => {
+  const page = await browser.newPage({ baseURL, isMobile: true, hasTouch: true, viewport: { width: 375, height: 667 } })
+  try {
+    await page.goto('./#motion/shaker')
+    const canvas = page.locator('.motion-frame canvas')
+    await button(page, '转视角').tap()
+    await canvas.press('ArrowRight')
+    const angle = await canvas.getAttribute('aria-valuetext')
+    const before = (await canvas.boundingBox())!
+    await button(page, '专注').tap()
+    await expect(page.locator('.topbar')).toBeHidden()
+    expect((await canvas.boundingBox())!.height).toBeGreaterThan(before.height * 1.6)
+    await expect(button(page, '播放演示')).toBeInViewport()
+    for (const [width, height] of [[568, 320], [320, 568], [390, 844]]) {
+      await page.setViewportSize({ width, height })
+      for (const label of ['拨动', '转视角', '恢复初始视角', '退出专注']) {
+        const target = button(page, label)
+        await target.tap({ trial: true })
+        const rect = (await target.boundingBox())!
+        expect(Math.min(rect.width, rect.height)).toBeGreaterThanOrEqual(44)
+      }
+    }
+    await button(page, '退出专注').tap()
+    await expect(canvas).toHaveAttribute('aria-valuetext', angle!)
+    await expect(button(page, exportLabel)).toBeVisible()
+  }
+  finally {
+    await page.close()
+  }
 })

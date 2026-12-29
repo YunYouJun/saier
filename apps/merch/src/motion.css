@@ -230,6 +230,7 @@
   }
 }
 .stage[data-view='motion'] {
+  container-name: stage-motion;
   --motion-bar: clamp(48px, 7dvh, 59px);
   background: radial-gradient(
     ellipse 74% 62% at 50% 44%,
@@ -394,5 +395,57 @@
     border: 1px solid var(--saier-color-border);
     box-shadow: var(--saier-shadow-control);
     border-radius: 10px;
+  }
+}
+
+/* Keep the canvas and player mounted so entering immersive mode preserves a live gesture or seek. */
+@media (max-width: 960px) {
+  .workshop[data-scene='motion'].focused {
+    grid-template:
+      'stage' minmax(0, 1fr)
+      'player' 56px / minmax(0, 1fr);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .workshop[data-scene='motion'].focused
+    :is(.topbar, .history, .motion-template, .player-heading, .motion-modes, .export-video),
+  .focused .player-strip.exporting .motion-controls {
+    display: none;
+  }
+  .workshop[data-scene='motion'].focused .player-strip {
+    display: flex;
+    justify-content: center;
+    padding-inline: 12px;
+  }
+  .focused .motion-dock .readout,
+  [data-view='motion'] .focus-toggle span:last-child {
+    display: inline;
+  }
+  [data-view='motion'] .stage-tools .focus-toggle {
+    width: auto;
+    padding-inline: 8px;
+    gap: 4px;
+  }
+}
+@container stage-motion (max-height: 290px) {
+  [data-view='motion'] .stage-tools .focus-toggle span:last-child {
+    display: none;
+  }
+}
+@media (max-width: 350px) {
+  [data-scene='motion'] .topbar h1 {
+    font-size: 0;
+    gap: 0;
+  }
+}
+
+@container stage-motion (max-height: 220px) {
+  [data-view='motion']:has(.view-controls) .stage-tools {
+    flex-direction: column-reverse;
+    justify-content: flex-end;
+    width: 44px;
+    height: auto;
+  }
+  [data-view='motion']:has(.view-controls) .motion-heading {
+    display: none;
   }
 }

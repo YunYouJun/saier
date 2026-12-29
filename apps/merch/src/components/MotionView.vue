@@ -252,10 +252,10 @@ onBeforeUnmount(() => {
       @keydown.enter.prevent="!$event.repeat && play()" @keydown.space.prevent="!$event.repeat && play()"
     />
     <div v-if="spatial" class="view-controls" role="group" aria-label="3D 摇摇乐">
-      <button :aria-pressed="!orbit" @click="orbit = false">
+      <button aria-label="拨动" :aria-pressed="!orbit" @click="orbit = false">
         <span class="i-ph-hand-grabbing" />拨动
       </button>
-      <button :aria-pressed="orbit" @click="orbit = true">
+      <button aria-label="转视角" :aria-pressed="orbit" @click="orbit = true">
         <span class="i-ph-cube" />转视角
       </button>
       <button aria-label="恢复初始视角" title="恢复初始视角" @click="view = homeView">
@@ -286,7 +286,7 @@ onBeforeUnmount(() => {
 
   <!-- Keep playback, pointer and export state in one place as the dock changes grid areas. -->
   <Teleport defer :to="`#${dock}`">
-    <div class="player-strip">
+    <div class="player-strip" :class="{ exporting }">
       <div class="player-heading">
         <h3>试玩动效</h3>
         <span>不改变印刷稿</span>
@@ -357,6 +357,16 @@ canvas {
   color: var(--saier-color-accent);
   background: color-mix(in srgb, currentColor 12%, transparent);
 }
+@media (pointer: coarse) {
+  .view-controls button {
+    min-width: 44px;
+    min-height: 44px;
+    border-radius: 22px;
+  }
+  .view-controls {
+    border-radius: 26px;
+  }
+}
 .view-controls span {
   font-size: 16px;
 }
@@ -369,6 +379,13 @@ canvas {
   .view-controls button {
     font-size: 0;
     gap: 0;
+  }
+}
+@container stage-motion (max-height: 290px) {
+  .view-controls {
+    top: auto;
+    bottom: 0;
+    right: -44px;
   }
 }
 canvas.active {

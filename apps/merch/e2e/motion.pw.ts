@@ -71,11 +71,41 @@ test('direct play distinguishes hand gestures from the linear movie timeline', a
   await button(page, '摇挂件').click()
   await canvas.press('ArrowLeft')
   await expect(page.getByRole('slider', { name: '挂件摆幅' })).toHaveValue('-5')
+  await button(page, '摇摇乐').click()
+  await canvas.press('ArrowRight')
+  await expect(page.getByRole('slider', { name: '摇摇乐摆幅' })).toHaveValue('5')
   await expect(button(page, exportLabel)).toBeEnabled()
   await expect(button(page, '撤销')).toBeHidden()
 })
 
-test('four reversible interactions preserve the booth, poster controls and print history', async ({ page }) => {
+test('holding Space toggles playback once and Escape exits from the timeline', async ({ page }) => {
+  await open(page)
+  const canvas = page.locator('.motion-frame canvas')
+  await canvas.focus()
+  await page.keyboard.down('Space')
+  await page.keyboard.down('Space')
+  await page.keyboard.up('Space')
+  await expect(button(page, '暂停演示')).toBeVisible()
+  await canvas.press('Space')
+  const timeline = page.getByRole('slider', { name: '播放进度' })
+  await timeline.press('Escape')
+  await expect(button(page, '互动试玩')).toBeFocused()
+  await expect(canvas).toBeHidden()
+})
+
+test('cancelling a gesture restores the running demo', async ({ page }) => {
+  await open(page)
+  await button(page, '播放演示').click()
+  const canvas = page.locator('.motion-frame canvas')
+  await canvas.hover()
+  await page.mouse.down()
+  await expect(button(page, '播放演示')).toBeVisible()
+  await canvas.dispatchEvent('pointercancel', { pointerId: 1 })
+  await page.mouse.up()
+  await expect(button(page, '暂停演示')).toBeVisible()
+})
+
+test('five reversible interactions preserve the booth, poster controls and print history', async ({ page }) => {
   await page.goto('./')
   await expect(button(page, '导出')).toBeEnabled()
   await button(page, '同人摊位').click()

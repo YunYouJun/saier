@@ -1,12 +1,13 @@
 <script setup lang="ts">
+import type { Action } from '../../motion/model'
 import { computed } from 'vue'
-import { fps, seconds } from '../../motion/model'
+import { fps, isPendulum, seconds } from '../../motion/model'
 
 const props = defineProps<{
   playing: boolean
   sound: boolean
   disabled: boolean
-  pendulum: boolean
+  action: Action
   amount: number
   time: number | null
 }>()
@@ -26,8 +27,8 @@ const slider = computed(() => {
   }
   const text = `${props.amount}%`
   return {
-    name: props.pendulum ? '挂件摆幅' : '互动进度',
-    min: props.pendulum ? -100 : 0,
+    name: props.action === 'shaker' ? '摇摇乐摆幅' : props.action === 'swing' ? '挂件摆幅' : '互动进度',
+    min: isPendulum(props.action) ? -100 : 0,
     max: 100,
     value: props.amount,
     text,

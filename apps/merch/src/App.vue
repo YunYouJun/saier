@@ -323,7 +323,8 @@ function shortcuts(e: KeyboardEvent): void {
     openTemplateSearch()
     return
   }
-  if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement || e.target instanceof HTMLTextAreaElement || e.isComposing)
+  const escapeSlider = e.key === 'Escape' && e.target instanceof HTMLInputElement && e.target.type === 'range'
+  if (e.isComposing || (!escapeSlider && (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement || e.target instanceof HTMLTextAreaElement)))
     return
   if (e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey && !presenting.value) {
     e.preventDefault()

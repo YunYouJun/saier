@@ -10,7 +10,7 @@ import { backing, perforation, ticket } from './card'
 import { attachment, hanger, swingCharm } from './charm'
 import { seconds, smooth } from './model'
 import { cast, Paper, tabletop } from './paper'
-import { adhesive, createPeel, sticker } from './peel'
+import { adhesive, castSticker, createPeel, sticker } from './peel'
 import { createShaker, gallery } from './shaker'
 import { rip, wrapper } from './wrapper'
 
@@ -58,6 +58,9 @@ function print(input: Composition, density: number) {
     product.spec = spec
     product.hasProductionContour = false
   }
+  // The badge dome would darken everything outside its circle on a flat cutout.
+  if (action === 'peel' && design.spec.category === 'badge')
+    product.spec = { ...product.spec, category: 'paper' }
   if (action === 'swing' && !isDieCutSticker(design.spec))
     product.spec = { ...product.spec, category: 'acrylic' }
   return product
@@ -124,8 +127,10 @@ function paperScene(paper: Paper, input: Composition, skin: HTMLCanvasElement): 
       peel(g, amount, pose.angle)
     }
     else {
-      if (shade)
-        cast(g, 2.4 + 14 * fly, 1.1 + 5 * fly, 2 + 11 * fly, '#32193960')
+      if (shade && peel)
+        castSticker(g, amount >= 0.84 ? 1 : 0)
+      else if (shade)
+        cast(g, 2.4, 1.1, 2, '#32193960')
       const surface = style.finish === 'matte' || !style.gloss ? undefined : polish
       if (surface) {
         surface.save()

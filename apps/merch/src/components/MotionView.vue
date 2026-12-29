@@ -173,7 +173,7 @@ onBeforeUnmount(() => {
       @keydown.left.prevent="seek(value - 5)" @keydown.right.prevent="seek(value + 5)"
       @keydown.up.prevent="seek(value + 5)" @keydown.down.prevent="seek(value - 5)"
       @keydown.home.prevent="reset" @keydown.end.prevent="seek(100)"
-      @keydown.enter.prevent="play" @keydown.space.prevent="play"
+      @keydown.enter.prevent="!$event.repeat && play()" @keydown.space.prevent="!$event.repeat && play()"
     />
   </div>
   <div v-if="saved" class="motion-saved" role="status">
@@ -206,7 +206,7 @@ onBeforeUnmount(() => {
       </div>
       <MotionPicker :action="action" @select="$emit('select', $event)" />
       <MotionTransport
-        :playing="playing" :sound="sound" :disabled="!ready || exporting" :pendulum="pendulum"
+        :playing="playing" :sound="sound" :disabled="!ready || exporting" :action="action"
         :time="timeline ? pose.time : null" :amount="value"
         @play="play" @reset="reset" @mute="mute" @seek="seek" @scrub="scrub"
       />

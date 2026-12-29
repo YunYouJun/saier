@@ -43,6 +43,11 @@ export function adhesive(paper: Paper, skin: HTMLCanvasElement): HTMLCanvasEleme
   return g.canvas
 }
 
+// Keep the shadow close to the thin vinyl, including the handoff to the detached sticker.
+export function castSticker(g: Context, lift: number): void {
+  cast(g, 1.5 + 4 * lift, 0.6 + 1.4 * lift, 1 + 3 * lift, '#391c4538')
+}
+
 /** Rotate once when the user chooses an edge. Subsequent frames only sample occupied columns. */
 function scan(g: Context, skin: HTMLCanvasElement, angle: number) {
   const n = g.canvas.width
@@ -237,9 +242,9 @@ export function createPeel(paper: Paper, skin: HTMLCanvasElement, style: Styling
     const highY = Math.max(low[column], high[column]) / unit
     crease.save()
     crease.clearRect(0, 0, 360, 360)
-    const behind = 1.2 + 9 * height
-    const ahead = 1.5 + 6 * height
-    const depth = 0.24 + 0.32 * height
+    const behind = 1.2 + 3 * height
+    const ahead = 1.5 + 2 * height
+    const depth = 0.14 + 0.14 * height
     crease.fillStyle = linear(crease, f - behind, 0, f + ahead, 0, [
       [0, `${c.ink}00`],
       [clamp((behind - 0.5) / (behind + ahead)), hex(c.ink, depth)],
@@ -261,7 +266,7 @@ export function createPeel(paper: Paper, skin: HTMLCanvasElement, style: Styling
     g.rotate(angle)
     g.drawImage(crease.canvas, -180, -180, 360, 360)
     if (style.shadow) {
-      cast(g, 2 + 14 * height, 1 + 6 * height, 2 + 13 * height, '#391c4580')
+      castSticker(g, height)
       g.drawImage(curl.canvas, -180, -180, 360, 360)
     }
     // Vinyl thickness: a crisp ~1.5 px cut edge, offset away from the studio light.

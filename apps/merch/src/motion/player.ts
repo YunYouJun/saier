@@ -237,6 +237,8 @@ export function usePlayer(action: () => Action) {
     if (e.type !== 'pointerup') {
       pose.value = d.start
       timeline.value = d.timeline
+      if (d.pause)
+        play()
     }
     else if (!d.moved) {
       if (!d.pause) {

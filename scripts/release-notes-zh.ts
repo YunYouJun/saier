@@ -55,6 +55,10 @@ type Rule = readonly [RegExp, string]
 // Keep capability wording specific to features. A fix mentioning a tool
 // does not introduce it.
 const features: Rule[] = [
+  [/\btimelapse video export\b/i, '可以将绘画过程导出为延时视频。'],
+  [/\b3D reference\b/i, '绘画时可以对照 3D 模型。'],
+  [/\b(?:customizable|customisable) workspaces?\b/i, '可以按自己的习惯调整工作区布局。'],
+  [/\b(?:support tickets?|feedback tickets?)\b/i, '可以在应用内提交问题反馈。'],
   [/\bcatalog search\b/i, '可以搜索模板，快速找到想制作的款式。'],
   [/\bfamily variants\b/i, '同系列模板可以直接切换款式。'],
   [/\bdie[- ]cut (?:paper )?stickers?\b/i, '新增异形纸贴纸模板，可沿图案轮廓裁切。'],
@@ -144,7 +148,8 @@ export function describeChange(message: string, product: 'studio' | 'merch', pla
   const rawType = match?.[1].toLowerCase()
   const type = rawType === 'bug' ? 'fix' : rawType === 'feature' ? 'feat' : rawType
   const scope = match?.[2]?.toLowerCase() ?? ''
-  const text = match?.[3] ?? subject
+  // A verification clause describes what was tested, not another product change.
+  const text = (match?.[3] ?? subject).replace(/(?:,\s*|\s+and\s+)(?:verify|validate|test|benchmark)\b.*$/i, '')
   const scopes = scope.split(',').map(s => s.trim())
   if (product === 'studio' && scopes.some(s => /^merch(?:-|$)/.test(s)) && !scopes.includes('studio'))
     return []
@@ -178,6 +183,7 @@ export function describeChange(message: string, product: 'studio' | 'merch', pla
   }
   if (scopes.every(s => /^(?:ci|test|tests|build|docs|deps|release|web|site|ios|ipad)$/.test(s))
     || /\b(?:compile errors?|clippy|smoke tests?|CI workflow|analyzer warnings?|test fixtures?|lint|unit tests?)\b/i.test(text)
+    || /^(?:verify|validate|test|benchmark)\b/i.test(text)
     || /^(?:更新依赖|调整构建|修复编译|修复测试|修复构建|修复 CI)/i.test(text)) {
     return []
   }
@@ -195,17 +201,26 @@ export function describeChange(message: string, product: 'studio' | 'merch', pla
   if (/\b(?:remove|disable|drop|retire|revert|deprecate)\b/i.test(text) && type === 'feat')
     return []
   if (type === 'feat') {
+    const improves = /^(?:improve|refine|polish|optimi[sz]e|tune|speed up)\b/i.test(text)
     const items = features.filter(([pattern]) => pattern.test(text))
+      .map(([, line]) => note(line))
+      .filter(item => !improves || item.category !== 'feature')
     if (items.length)
-      return items.map(([, text]) => note(text))
+      return items
   }
   const operation = fileOperation(text, type)
   if (operation)
     return [note(operation)]
+  if (type === 'perf' && /\btimelapse previews?\b/i.test(text))
+    return [note('加快了延时绘画预览，回看绘制过程时等待更短。')]
   if (type === 'perf' && /\blive gestures\b/i.test(text))
     return [note('拖动和缩放时，预览画面更新更流畅。')]
   if (type === 'fix' && /\b(?:startup crash|crash(?:es)? (?:on|at) (?:startup|launch))/i.test(text))
     return [note('修复了应用启动时可能闪退的问题。')]
+  if (type === 'fix' && /\breopen one workspace\b/i.test(text))
+    return [note('修复了重新打开应用时出现多个空白工作区的问题。')]
+  if (type === 'fix' && /\blayer list\b.+\bflicker\b/i.test(text))
+    return [note('修复了绘画时图层列表闪烁的问题。')]
   if (type === 'fix' && /\bshutdown race\b/i.test(text))
     return [note('修复了退出应用时可能发生的异常。')]
   if (type === 'fix' && /\bstartup error dialog\b/i.test(text))

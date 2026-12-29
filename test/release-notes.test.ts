@@ -64,6 +64,17 @@ describe('chinese release wording', () => {
       .toEqual(['可以使用快捷键。', '也可随时关闭。'])
   })
 
+  it('separates the actual change from checks and improvements to existing features', () => {
+    const preview = describeChange('perf(studio): accelerate large-canvas timelapse previews and verify draft recovery', 'studio', 'macos')
+    expect(preview).toMatchObject([{ category: 'improvement', text: expect.stringContaining('延时绘画预览') }])
+    expect(preview[0]?.text).not.toContain('恢复')
+    expect(describeChange('feat(studio): verify SVG export', 'studio', 'macos')).toEqual([])
+    expect(describeChange('feat(studio): improve autosave on large canvases', 'studio', 'windows'))
+      .toMatchObject([{ category: 'improvement' }])
+    expect(describeChange('fix(studio): reopen one workspace and reuse untitled numbers', 'studio', 'macos'))
+      .toMatchObject([{ category: 'fix', text: expect.stringContaining('空白工作区') }])
+  })
+
   it('does not describe Windows software rendering fixes as macOS changes', () => {
     const subject = 'fix(merch-render): poll GPU readback in a bounded loop to prevent WARP deadlock'
     expect(describeChange(subject, 'merch', 'macos')).toEqual([])

@@ -83,6 +83,7 @@ struct MsaaTargets3D {
 pub struct MerchGpuRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    adapter_info: wgpu::AdapterInfo,
     target_format: wgpu::TextureFormat,
     // 2D stage pipeline (Flat / Showcase / Booth / Compare / Motion)
     pipeline: wgpu::RenderPipeline,
@@ -444,6 +445,7 @@ impl MerchGpuRenderer {
         surface: Option<(wgpu::Surface<'static>, u32, u32)>,
     ) -> Result<Self, MerchRenderError> {
         let adapter = acquire_adapter(&instance, surface.as_ref().map(|(s, _, _)| s))?;
+        let adapter_info = adapter.get_info();
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("saier_merch_device"),
@@ -764,6 +766,7 @@ impl MerchGpuRenderer {
         Ok(Self {
             device,
             queue,
+            adapter_info,
             target_format,
             pipeline,
             shaker_pipeline,
@@ -808,12 +811,18 @@ impl MerchGpuRenderer {
         })
     }
 
+    /// Adapter metadata for diagnostics and backend/driver inspection.
+    #[must_use]
+    pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
+        &self.adapter_info
+    }
+
     /// Create a headless renderer for offscreen MP4 frame rendering and automated GPU tests.
     pub fn new_headless() -> Result<Self, MerchRenderError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: select_backends(),
-            flags: select_instance_flags(),
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
+            flags: select_instance_flags().with_env(),
+            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
         });
         Self::from_instance_and_surface(instance, None)
     }

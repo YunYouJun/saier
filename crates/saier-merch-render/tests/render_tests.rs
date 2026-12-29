@@ -132,7 +132,11 @@ fn validates_stage_shaders_without_an_adapter() {
 fn motion_peel_and_shaker_render_rich_dynamic_frames() {
     let mut renderer = match MerchGpuRenderer::new_headless() {
         Ok(r) => r,
-        Err(MerchRenderError::NoAdapter) => return,
+        Err(MerchRenderError::NoAdapter)
+            if std::env::var_os("SAIER_MERCH_REQUIRE_GPU").is_none() =>
+        {
+            return;
+        }
         Err(e) => panic!("GPU adapter init failed: {e}"),
     };
     let spec = find_builtin_template("badge_58_circle").unwrap();
@@ -150,9 +154,13 @@ fn motion_peel_and_shaker_render_rich_dynamic_frames() {
         set_amount(&mut params, MotionAction::Peel, amount);
         let rgba = renderer.render_offscreen_rgba(&params, w, h).unwrap();
         let (lo, hi) = luma_range(&rgba);
+        let center_off = ((h as usize / 2) * w as usize + w as usize / 2) * 4;
         assert!(
             hi - lo > 60,
-            "peel amount {amount} lacks contrast ({lo}..{hi})"
+            "peel amount {amount} lacks contrast ({lo}..{hi}), adapter={:?}, corner00={:?}, center={:?}",
+            renderer.adapter_info(),
+            &rgba[0..4],
+            &rgba[center_off..center_off + 4]
         );
         peel.push((amount, rgba));
     }
@@ -199,7 +207,11 @@ fn motion_peel_and_shaker_render_rich_dynamic_frames() {
 fn headless_renders_all_six_stage_modes() {
     let mut renderer = match MerchGpuRenderer::new_headless() {
         Ok(renderer) => renderer,
-        Err(MerchRenderError::NoAdapter) => return,
+        Err(MerchRenderError::NoAdapter)
+            if std::env::var_os("SAIER_MERCH_REQUIRE_GPU").is_none() =>
+        {
+            return;
+        }
         Err(e) => panic!("GPU adapter init failed: {e}"),
     };
     let spec = find_builtin_template("badge_58_circle").unwrap();
@@ -252,7 +264,11 @@ fn headless_renders_all_six_stage_modes() {
 fn flat_mode_preserves_srgb_midgray_without_double_gamma() {
     let mut renderer = match MerchGpuRenderer::new_headless() {
         Ok(renderer) => renderer,
-        Err(MerchRenderError::NoAdapter) => return,
+        Err(MerchRenderError::NoAdapter)
+            if std::env::var_os("SAIER_MERCH_REQUIRE_GPU").is_none() =>
+        {
+            return;
+        }
         Err(e) => panic!("GPU adapter init failed: {e}"),
     };
     let mut spec = find_builtin_template("paper_postcard").unwrap();
@@ -285,7 +301,9 @@ fn flat_mode_preserves_srgb_midgray_without_double_gamma() {
     for (ch_name, ch) in [("R", r), ("G", g), ("B", b)] {
         assert!(
             (125..=131).contains(&ch),
-            "double-gamma regression: expected midgray {ch_name} in 125..=131, got {ch} (rgb=[{r},{g},{b}])"
+            "double-gamma regression: expected midgray {ch_name} in 125..=131, got {ch} (rgb=[{r},{g},{b}]), adapter={:?}, corner00={:?}",
+            renderer.adapter_info(),
+            &rgba[0..4]
         );
     }
 }
@@ -294,7 +312,11 @@ fn flat_mode_preserves_srgb_midgray_without_double_gamma() {
 fn compare_mode_renders_distinct_minted_coins_and_bank_card() {
     let mut renderer = match MerchGpuRenderer::new_headless() {
         Ok(renderer) => renderer,
-        Err(MerchRenderError::NoAdapter) => return,
+        Err(MerchRenderError::NoAdapter)
+            if std::env::var_os("SAIER_MERCH_REQUIRE_GPU").is_none() =>
+        {
+            return;
+        }
         Err(e) => panic!("GPU adapter init failed: {e}"),
     };
     let spec = find_builtin_template("badge_58_circle").unwrap();
@@ -364,7 +386,11 @@ fn compare_mode_renders_distinct_minted_coins_and_bank_card() {
 fn mockup3d_renders_distinct_3d_meshes_and_back_face() {
     let mut renderer = match MerchGpuRenderer::new_headless() {
         Ok(renderer) => renderer,
-        Err(MerchRenderError::NoAdapter) => return,
+        Err(MerchRenderError::NoAdapter)
+            if std::env::var_os("SAIER_MERCH_REQUIRE_GPU").is_none() =>
+        {
+            return;
+        }
         Err(e) => panic!("GPU adapter init failed: {e}"),
     };
     let art = make_gradient_art(128, 128, false);
@@ -784,7 +810,11 @@ fn dump_visual_qa_screenshots_when_requested() {
 fn mockup3d_turntable_presets_render_distinct_loop_frames() {
     let mut renderer = match MerchGpuRenderer::new_headless() {
         Ok(r) => r,
-        Err(MerchRenderError::NoAdapter) => return,
+        Err(MerchRenderError::NoAdapter)
+            if std::env::var_os("SAIER_MERCH_REQUIRE_GPU").is_none() =>
+        {
+            return;
+        }
         Err(e) => panic!("GPU adapter init failed: {e}"),
     };
     renderer.set_artwork(128, 128, make_gradient_art(128, 128, false));

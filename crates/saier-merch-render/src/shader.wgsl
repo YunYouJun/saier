@@ -73,8 +73,12 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     let clamped = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
     let lo = clamped * 12.92;
-    let hi = 1.055 * pow(clamped, vec3<f32>(1.0 / 2.4)) - 0.055;
+    let hi = 1.055 * pow(max(clamped, vec3<f32>(1e-6)), vec3<f32>(1.0 / 2.4)) - 0.055;
     return select(hi, lo, clamped <= vec3<f32>(0.0031308));
+}
+
+fn sq(x: f32) -> f32 {
+    return x * x;
 }
 
 fn over_rgba(src: vec4<f32>, dst: vec4<f32>) -> vec4<f32> {
@@ -95,7 +99,7 @@ fn star_cov(p: vec2<f32>, r: f32, aa: f32) -> f32 {
     // Analytic 4-point sparkle diamond with pinched curves.
     let ax = abs(p.x) / max(r, 1e-5);
     let ay = abs(p.y) / max(r, 1e-5);
-    let d = (pow(ax, 0.52) + pow(ay, 0.52)) - 1.0;
+    let d = (pow(max(ax, 1e-6), 0.52) + pow(max(ay, 1e-6), 0.52)) - 1.0;
     return 1.0 - smoothstep(-aa / max(r, 1e-5), aa / max(r, 1e-5), d);
 }
 
@@ -314,13 +318,13 @@ fn product_edge_color(u_x: f32, v_y: f32, is_nickel: bool, is_badge: bool, is_ac
     } else if (is_badge) {
         col = badge_edge_gradient(u_x);
         // Tinplate crimp band highlight/shadow
-        col = mix(col, vec3<f32>(0.98, 0.985, 1.0), exp(-pow((v_y - 0.32) / 0.24, 2.0)) * 0.31);
-        col = mix(col, vec3<f32>(0.157, 0.184, 0.251), exp(-pow((v_y - 0.63) / 0.06, 2.0)) * 0.47);
-        col = mix(col, vec3<f32>(1.0), exp(-pow((v_y - 0.73) / 0.035, 2.0)) * 0.53);
+        col = mix(col, vec3<f32>(0.98, 0.985, 1.0), exp(-sq((v_y - 0.32) / 0.24)) * 0.31);
+        col = mix(col, vec3<f32>(0.157, 0.184, 0.251), exp(-sq((v_y - 0.63) / 0.06)) * 0.47);
+        col = mix(col, vec3<f32>(1.0), exp(-sq((v_y - 0.73) / 0.035)) * 0.53);
     } else if (is_acrylic) {
         col = acrylic_edge_gradient(u_x);
-        col = mix(col, vec3<f32>(1.0), exp(-pow((v_y - 0.25) / 0.11, 2.0)) * 0.58);
-        col = mix(col, vec3<f32>(0.145, 0.337, 0.518), exp(-pow((v_y - 0.70) / 0.09, 2.0)) * 0.34);
+        col = mix(col, vec3<f32>(1.0), exp(-sq((v_y - 0.25) / 0.11)) * 0.58);
+        col = mix(col, vec3<f32>(0.145, 0.337, 0.518), exp(-sq((v_y - 0.70) / 0.09)) * 0.34);
     } else if (is_card && production_sticker()) {
         let lip = 1.0 - smoothstep(0.0, 0.36, v_y);
         return mix(vec3<f32>(0.84, 0.817, 0.78), vec3<f32>(1.0, 0.994, 0.98), lip + 0.1 * u_x);
@@ -337,9 +341,9 @@ fn product_edge_color(u_x: f32, v_y: f32, is_nickel: bool, is_badge: bool, is_ac
         col = select(mix(b, c, (u_x - 0.5) * 2.0), mix(a, b, u_x * 2.0), u_x < 0.5);
     }
     // Universal upper/lower specular bevel lips & bottom contact occlusion
-    col = mix(col, vec3<f32>(1.0), exp(-pow((v_y - 0.07) / 0.06, 2.0)) * 0.68);
-    col = mix(col, vec3<f32>(1.0), exp(-pow((v_y - 0.89) / 0.045, 2.0)) * 0.61);
-    col = mix(col, vec3<f32>(0.145, 0.157, 0.200), exp(-pow((v_y - 0.98) / 0.055, 2.0)) * 0.67);
+    col = mix(col, vec3<f32>(1.0), exp(-sq((v_y - 0.07) / 0.06)) * 0.68);
+    col = mix(col, vec3<f32>(1.0), exp(-sq((v_y - 0.89) / 0.045)) * 0.61);
+    col = mix(col, vec3<f32>(0.145, 0.157, 0.200), exp(-sq((v_y - 0.98) / 0.055)) * 0.67);
     return col;
 }
 
@@ -371,7 +375,7 @@ fn apply_craft(base_col: vec3<f32>, sheet_uv: vec2<f32>, outer_sdf: f32, yaw_rad
     // Circular tinplate badge spherical dome shading
     if (is_badge && is_circle) {
         let r = length((sheet_uv - vec2<f32>(0.5)) * 2.0);
-        let dome_hi = exp(-pow((r - 0.90) / 0.055, 2.0)) * 0.42;
+        let dome_hi = exp(-sq((r - 0.90) / 0.055)) * 0.42;
         let dome_rim = smoothstep(0.91, 1.02, r) * 0.44;
         col = col + vec3<f32>(1.0) * dome_hi * (0.5 + 0.5 * gloss);
         col = mix(col, vec3<f32>(0.06, 0.10, 0.22), dome_rim);
@@ -421,7 +425,7 @@ fn apply_craft(base_col: vec3<f32>, sheet_uv: vec2<f32>, outer_sdf: f32, yaw_rad
             let inner_d = outer_sdf;
             let border_gate = smoothstep(0.0285, 0.0255, inner_d);
             let border_outer = (1.0 - smoothstep(0.0040, 0.0062, abs(inner_d - 0.0085))) * border_gate;
-            let deboss = exp(-pow((inner_d - 0.0028) / 0.0032, 2.0)) * 0.36;
+            let deboss = exp(-sq((inner_d - 0.0028) / 0.0032)) * 0.36;
             let inner_hair = (1.0 - smoothstep(0.0014, 0.0030, abs(inner_d - 0.0195))) * border_gate;
             let border_cov = clamp(border_outer + inner_hair * 0.85, 0.0, 1.0);
             col = mix(col, vec3<f32>(0.26, 0.14, 0.06), deboss * (1.0 - border_cov));
@@ -950,7 +954,7 @@ fn render_compare(uv: vec2<f32>, is_dark: bool) -> vec3<f32> {
             if (prod.a > 0.002) {
                 // Dynamic diagonal tilt sheen matching comparison.ts::drawPlate
                 let sheen_x = 0.66 - sin_t * 0.47;
-                let sheen = exp(-pow((f_uv.x - sheen_x) * 4.5 + f_uv.y * 0.6, 2.0)) * sin_t * 0.13;
+                let sheen = exp(-sq((f_uv.x - sheen_x) * 4.5 + f_uv.y * 0.6)) * sin_t * 0.13;
                 let lit_prod = vec4<f32>(clamp(prod.rgb + vec3<f32>(sheen), vec3<f32>(0.0), vec3<f32>(1.0)), prod.a);
                 col = over_rgba(lit_prod, vec4<f32>(col, 1.0)).rgb;
             }
@@ -1013,7 +1017,7 @@ fn render_compare(uv: vec2<f32>, is_dark: bool) -> vec3<f32> {
             let r_ddy = vec2<f32>(0.0, px_mm / max(ref_front_h, 0.5));
             let face_tex = sample_ref_tex(r_uv, r_ddx, r_ddy);
             let sheen_x = 0.66 - sin_t * 0.47;
-            let glint = exp(-pow((r_uv.x - sheen_x) * 4.0 + r_uv.y * 0.5, 2.0)) * sin_t * 0.15;
+            let glint = exp(-sq((r_uv.x - sheen_x) * 4.0 + r_uv.y * 0.5)) * sin_t * 0.15;
             let coin_col = clamp(face_tex.rgb + vec3<f32>(glint), vec3<f32>(0.0), vec3<f32>(1.0));
             col = mix(col, coin_col, face_cov * face_tex.a);
         }
@@ -1042,7 +1046,7 @@ fn render_compare(uv: vec2<f32>, is_dark: bool) -> vec3<f32> {
             let r_ddy = vec2<f32>(0.0, px_mm / max(ref_front_h, 0.5));
             let face_tex = sample_ref_tex(r_uv, r_ddx, r_ddy);
             let sheen_x = 0.66 - sin_t * 0.47;
-            let glint = exp(-pow((r_uv.x - sheen_x) * 4.2 + r_uv.y * 0.4, 2.0)) * sin_t * 0.13;
+            let glint = exp(-sq((r_uv.x - sheen_x) * 4.2 + r_uv.y * 0.4)) * sin_t * 0.13;
             let card_col = clamp(face_tex.rgb + vec3<f32>(glint), vec3<f32>(0.0), vec3<f32>(1.0));
             col = mix(col, card_col, card_cov * face_tex.a);
         }
@@ -1728,7 +1732,7 @@ fn render_shaker(uv: vec2<f32>, is_dark: bool) -> vec3<f32> {
         let ao = smoothstep(-0.021, 0.0, chamber);
         inner = inner * mix(vec3<f32>(1.0), deep * 0.55 + vec3<f32>(0.28), ao * 0.86);
         let bottom_w = smoothstep(-0.10, 0.12, screen_y);
-        inner = inner + light * exp(-pow((chamber + 0.0068) / 0.0032, 2.0)) * (0.10 + 0.40 * bottom_w);
+        inner = inner + light * exp(-sq((chamber + 0.0068) / 0.0032)) * (0.10 + 0.40 * bottom_w);
 
         // Soft colored bead drop shadows on the artwork
         let sh_off = rot2(vec2<f32>(0.0045, 0.0085), -tilt);
@@ -1779,7 +1783,7 @@ fn render_shaker(uv: vec2<f32>, is_dark: bool) -> vec3<f32> {
         }
 
         // Front curved glass dome over the chamber
-        let slope = pow(1.0 - e_d, 2.2) * 2.4 + 0.05 * (1.0 - smoothstep(0.080, 0.090, -shell));
+        let slope = pow(max(1.0 - e_d, 1e-6), 2.2) * 2.4 + 0.05 * (1.0 - smoothstep(0.080, 0.090, -shell));
         let n_d = normalize(vec3<f32>(g_s * slope, 1.0));
         let fres = fresnel_schlick(n_d.z);
         inner = mix(inner, mix(vec3<f32>(1.0), light, 0.35), clamp(fres * 1.65, 0.0, 0.75));
@@ -1817,7 +1821,7 @@ fn render_shaker(uv: vec2<f32>, is_dark: bool) -> vec3<f32> {
     let bc = dot(pv + n_off * 0.018, bdir);
     let b0 = -0.088;
     let along = dot(pv, vec2<f32>(-bdir.y, bdir.x));
-    let rib_fade = exp(-pow(along / 0.11, 2.0));
+    let rib_fade = exp(-sq(along / 0.11));
     let rib = (1.0 - smoothstep(0.008, 0.013, abs(bc - b0))) * 0.20 + (1.0 - smoothstep(0.0022, 0.0042, abs(bc - b0 + 0.026))) * 0.22;
     heart = heart + vec3<f32>(rib * rib_fade * (1.0 + impact * 0.6));
 

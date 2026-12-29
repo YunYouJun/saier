@@ -26,8 +26,8 @@ on:
           - macos
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   release-version:
@@ -91,6 +91,17 @@ jobs:
           if [[ "$CLEAN" == *$'\n'* || "$CLEAN" == *$'\r'* || ! "$CLEAN" =~ $SEMVER_RE ]]; then
             echo "Error: invalid SemVer version resolved from release input: '$RAW_TAG'" >&2
             exit 1
+          fi
+          R2_VERSION_RE='^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}$'
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            if [[ "$RAW_TAG" != "${TAG_PREFIX}${CLEAN}" ]]; then
+              echo "::error::Release tag '${RAW_TAG}' does not match normalized '${TAG_PREFIX}${CLEAN}'"
+              exit 1
+            fi
+            if [[ "${CLEAN%%+*}" != *-* && ! "$CLEAN" =~ $R2_VERSION_RE ]]; then
+              echo "::error::Stable releases require R2-compatible X.Y.Z version (got '${CLEAN}')"
+              exit 1
+            fi
           fi
           printf 'version=%s\n' "$CLEAN" >> "$GITHUB_OUTPUT"
           printf 'tag_prefix=%s\n' "$TAG_PREFIX" >> "$GITHUB_OUTPUT"
@@ -157,9 +168,11 @@ jobs:
           done
           xcodebuild -version
 
-      - name: Test YunMerch Rust core and FFI
+      - name: Test YunMerch Rust core, render, and FFI
+        env:
+          SAIER_MERCH_REQUIRE_GPU: '1'
         run: |
-          cargo test -p saier-merch-core -p saier-merch-ffi
+          cargo test --locked -p saier-merch-core -p saier-merch-render -p saier-merch-ffi
 
       - name: Build YunMerch macOS binary (no signing secrets)
         env:
@@ -289,12 +302,14 @@ jobs:
 
       - name: Check YunMerch Rust crates before packaging
         shell: pwsh
+        env:
+          SAIER_MERCH_REQUIRE_GPU: '1'
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           cargo fmt --check -p saier-merch-core -p saier-merch-render -p saier-merch-ffi -p saier-merch-mcp
           cargo clippy -p saier-merch-core -p saier-merch-render -p saier-merch-ffi -p saier-merch-mcp --all-targets -- -D warnings
-          cargo test -p saier-merch-core -p saier-merch-render -p saier-merch-ffi -p saier-merch-mcp
+          cargo test --locked -p saier-merch-core -p saier-merch-render -p saier-merch-ffi -p saier-merch-mcp -- --test-threads=1
 
       - name: Build self-contained WinUI 3 YunMerch and export signing inputs
         shell: pwsh
@@ -379,7 +394,7 @@ jobs:
 
   publish-release:
     needs: [release-version, macos-merch, windows-merch]
-    if: always() && github.event_name == 'push' && github.repository == 'YunYouJun/saier' && startsWith(github.ref, 'refs/tags/merch-') && needs.release-version.result == 'success' && (needs.release-version.outputs.run_windows != 'true' || needs.windows-merch.result == 'success') && (needs.release-version.outputs.run_macos != 'true' || needs.macos-merch.result == 'success')
+    if: ${{ !cancelled() && !github.event.deleted && github.event_name == 'push' && github.repository == 'YunYouJun/saier' && startsWith(github.ref, 'refs/tags/merch-') && needs.release-version.result == 'success' && (needs.release-version.outputs.run_windows != 'true' || needs.windows-merch.result == 'success') && (needs.release-version.outputs.run_macos != 'true' || needs.macos-merch.result == 'success') }}
     permissions:
       contents: write
       id-token: write
@@ -392,6 +407,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
+      - name: Verify release tag still matches this run
+        run: |
+          git fetch --no-tags --depth=1 origin "$GITHUB_REF"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$(git rev-parse "${GITHUB_SHA}^{commit}")"
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "${GITHUB_SHA}^{commit}")"
 
       - name: Set up Node.js
         uses: actions/setup-node@v6
@@ -541,7 +562,7 @@ jobs:
           DELETE_LIST_FILE="$(mktemp)"
           trap 'rm -f "$REMOTE_ASSETS_FILE" "$UPLOAD_LIST_FILE" "$DELETE_LIST_FILE"' EXIT
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "$TAG" "${PRERELEASE_FLAG[@]}" --notes "$NOTES"
+            gh release create "$TAG" --verify-tag --title "$TAG" "${PRERELEASE_FLAG[@]}" --notes "$NOTES"
             printf '[]\n' > "$REMOTE_ASSETS_FILE"
           else
             gh release edit "$TAG" --notes "$NOTES"
@@ -630,25 +651,6 @@ jobs:
             fs.writeFileSync(p, JSON.stringify(data, null, 2) + '\n', 'utf8');
           "
 
-      - name: Publish Windows artifacts & update clients-latest.json on R2
-        if: steps.release_meta.outputs.is_prerelease != 'true' && steps.r2_config.outputs.r2_enabled == 'true' && needs.release-version.outputs.run_windows == 'true'
-        uses: YunLeFun/ylf/.github/actions/publish-release-r2@28aa41b93f44c8ef4564a76057d2f6fdb89b1531 # release-r2-v0.1.1
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.RELEASE_S3_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.RELEASE_S3_SECRET_ACCESS_KEY }}
-          RELEASE_S3_ENDPOINT: ${{ secrets.RELEASE_S3_ENDPOINT }}
-          RELEASE_S3_BUCKET: ${{ secrets.RELEASE_S3_BUCKET }}
-        with:
-          command: publish-r2
-          product: yunmerch
-          platform: windows
-          tag: windows-v${{ needs.release-version.outputs.version }}
-          assets-dir: r2-win-assets
-          manifest: r2-win-meta/clients-windows.json
-          checksums: r2-win-meta/SHA256SUMS.txt
-          bucket: ${{ secrets.RELEASE_S3_BUCKET }}
-          endpoint: ${{ secrets.RELEASE_S3_ENDPOINT }}
-
       - name: Stage macOS assets for ClientReleaseManifest v1 (R2)
         if: steps.release_meta.outputs.is_prerelease != 'true' && steps.r2_config.outputs.r2_enabled == 'true' && needs.release-version.outputs.run_macos == 'true'
         run: |
@@ -685,6 +687,25 @@ jobs:
             if (data.release) delete data.release.releaseUrl;
             fs.writeFileSync(p, JSON.stringify(data, null, 2) + '\n', 'utf8');
           "
+
+      - name: Publish Windows artifacts & update clients-latest.json on R2
+        if: steps.release_meta.outputs.is_prerelease != 'true' && steps.r2_config.outputs.r2_enabled == 'true' && needs.release-version.outputs.run_windows == 'true'
+        uses: YunLeFun/ylf/.github/actions/publish-release-r2@28aa41b93f44c8ef4564a76057d2f6fdb89b1531 # release-r2-v0.1.1
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.RELEASE_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.RELEASE_S3_SECRET_ACCESS_KEY }}
+          RELEASE_S3_ENDPOINT: ${{ secrets.RELEASE_S3_ENDPOINT }}
+          RELEASE_S3_BUCKET: ${{ secrets.RELEASE_S3_BUCKET }}
+        with:
+          command: publish-r2
+          product: yunmerch
+          platform: windows
+          tag: windows-v${{ needs.release-version.outputs.version }}
+          assets-dir: r2-win-assets
+          manifest: r2-win-meta/clients-windows.json
+          checksums: r2-win-meta/SHA256SUMS.txt
+          bucket: ${{ secrets.RELEASE_S3_BUCKET }}
+          endpoint: ${{ secrets.RELEASE_S3_ENDPOINT }}
 
       - name: Publish macOS artifacts & update clients-latest.json on R2
         if: steps.release_meta.outputs.is_prerelease != 'true' && steps.r2_config.outputs.r2_enabled == 'true' && needs.release-version.outputs.run_macos == 'true'

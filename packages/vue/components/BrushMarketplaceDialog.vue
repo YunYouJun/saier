@@ -64,7 +64,15 @@ const DEFAULT_LABELS: BrushMarketplaceLabels = {
   allEditions: 'All editions',
   editionFree: 'Free open-source',
   editionSample: 'Free sample (+ full pack)',
+  editionPaid: 'Paid (Points)',
   sampleBadge: 'Sample',
+  paidBadge: 'pts',
+  ownedBadge: 'Owned',
+  unlockFullPack: 'Unlock',
+  installOwnedPack: 'Install Full',
+  insufficientCoinsHint: 'Not enough points',
+  topUpDeficitBtn: 'Top up',
+  scopePurchased: 'Purchased',
   fullPackBtn: 'Full Pack',
   tryLive: 'Try Live',
   install: 'Install',
@@ -124,6 +132,7 @@ const emit = defineEmits<{
   'install': [entry: BrushMarketplaceEntry]
   'published': [entry: BrushMarketplaceEntry]
   'remix': [preset: BrushPreset]
+  'topup': [payload: { slug: string, deficitCoins: number, requiredCoins: number, balance: number }]
 }>()
 
 const text = computed(() => ({ ...DEFAULT_LABELS, ...props.labels }))
@@ -237,6 +246,8 @@ const visible = computed(() => entries.value.filter(item => {
     return item.mine
   if (scope.value === 'saved')
     return item.saved
+  if (scope.value === 'purchased')
+    return item.owned && item.saleMode === 'paid'
   if (scope.value === 'review')
     return item.moderator && (item.reports || item.hidden)
   return !item.hidden && (scope.value === 'all' || item.publisherId === scope.value)
@@ -257,7 +268,7 @@ async function refreshEntries(): Promise<void> {
     const result = await props.provider.listEntries()
     if (current === generation) {
       entries.value = result
-      if (!['all', 'mine', 'saved', 'review'].includes(scope.value) && !publisher.value)
+      if (!['all', 'mine', 'saved', 'purchased', 'review'].includes(scope.value) && !publisher.value)
         scope.value = 'all'
       offline.value = !!props.provider.offline
       needsLogin.value = !!props.provider.needsLogin
@@ -525,6 +536,58 @@ function handleInstall(entry: BrushMarketplaceEntry): void {
   emit('install', entry)
 }
 
+async function handleUnlockOrInstallPaid(entry: BrushMarketplaceEntry): Promise<void> {
+  if (!props.accountId) {
+    emit('login')
+    return
+  }
+  if (!props.provider.purchaseEntry || !props.provider.downloadPaidPackage) {
+    handleInstall(entry)
+    return
+  }
+  if (busy.value)
+    return
+  busy.value = true
+  failure.value = ''
+  try {
+    if (!entry.owned) {
+      const result = await props.provider.purchaseEntry(entry)
+      if (!result.ok) {
+        failure.value = zh.value
+          ? `${text.value.insufficientCoinsHint}（还差 ${result.deficitCoins} 云点）`
+          : `${text.value.insufficientCoinsHint} (need ${result.deficitCoins} more ${text.value.paidBadge})`
+        emit('topup', {
+          slug: entry.slug,
+          deficitCoins: result.deficitCoins,
+          requiredCoins: result.requiredCoins,
+          balance: result.balance,
+        })
+        return
+      }
+      entry.owned = true
+    }
+    const fullPackage = await props.provider.downloadPaidPackage(entry.slug)
+    emit('install', { ...entry, owned: true, package: fullPackage })
+  }
+  catch (error) {
+    const code = error instanceof Error ? error.message : ''
+    if (code === '401') {
+      needsLogin.value = true
+      failure.value = zh.value ? '请重新登录云乐坊。' : 'Please sign in again.'
+    }
+    else if (code === '409') {
+      failure.value = zh.value ? '价格已更新，请刷新后重试。' : 'Price changed. Refresh and try again.'
+      await refreshEntries()
+    }
+    else {
+      failure.value = zh.value ? '解锁或下载失败，请稍后重试。' : 'Unlock or download failed. Please retry.'
+    }
+  }
+  finally {
+    busy.value = false
+  }
+}
+
 function handleRemix(entry: BrushMarketplaceEntry): void {
   const basePreset = registerEntryAssets(entry)
   const remixed = createRemixPreset(basePreset, {
@@ -736,6 +799,7 @@ function entryDescription(entry: BrushMarketplaceEntry): string {
           <option v-if="publisher" :value="publisher.publisherId">{{ publisher.author.name }}</option>
           <option v-if="accountId" value="mine">{{ zh ? '我的发布' : 'Published by me' }}</option>
           <option v-if="accountId" value="saved">{{ zh ? '我的收藏' : 'Saved' }}</option>
+          <option v-if="accountId" value="purchased">{{ text.scopePurchased }}</option>
           <option v-if="entries.some(e => e.moderator)" value="review">{{ zh ? '举报与下架' : 'Review reports' }}</option>
         </select>
         <span v-if="failure" role="alert">{{ failure }}</span>
@@ -755,6 +819,7 @@ function entryDescription(entry: BrushMarketplaceEntry): string {
             <option value="all">{{ text.allEditions }}</option>
             <option value="free">{{ text.editionFree }}</option>
             <option value="sample">{{ text.editionSample }}</option>
+            <option value="paid">{{ text.editionPaid }}</option>
           </select>
           <select v-model="selectedLicense" class="brush-market__select">
             <option value="all">{{ text.allLicenses }}</option>
@@ -816,6 +881,12 @@ function entryDescription(entry: BrushMarketplaceEntry): string {
               <div class="brush-market__card-head">
                 <strong class="brush-market__card-name">{{ entryName(entry) }}</strong>
                 <div class="brush-market__badges">
+                  <span v-if="entry.saleMode === 'paid' && entry.owned" class="brush-market__badge brush-market__badge--owned">
+                    {{ text.ownedBadge }}
+                  </span>
+                  <span v-else-if="entry.saleMode === 'paid'" class="brush-market__badge brush-market__badge--paid">
+                    {{ entry.priceCoins }} {{ text.paidBadge }}
+                  </span>
                   <span v-if="entryMeta(entry).distribution === 'sample'" class="brush-market__badge brush-market__badge--sample">
                     {{ text.sampleBadge }}
                   </span>
@@ -879,6 +950,16 @@ function entryDescription(entry: BrushMarketplaceEntry): string {
                 {{ text.remix }}
               </button>
               <button
+                v-if="entry.saleMode === 'paid'"
+                type="button"
+                class="brush-market__btn brush-market__btn--accent"
+                :disabled="busy"
+                @click="handleUnlockOrInstallPaid(entry)"
+              >
+                {{ entry.owned ? text.installOwnedPack : `${text.unlockFullPack} · ${entry.priceCoins} ${text.paidBadge}` }}
+              </button>
+              <button
+                v-else
                 type="button"
                 class="brush-market__btn brush-market__btn--accent"
                 @click="handleInstall(entry)"

@@ -92,11 +92,19 @@ title: Paid Brush Commerce & Entitlements (RFC)
 - `action: 'my_purchases'`（需登录）
   - 分页返回当前账号已购 `slug`、`purchasedRevision`、`orderId`、`grantedAt`，支持跨端一键恢复安装。
 
-## 4. 开工前需确认的 4 项业务规则
+## 4. Stage 1 已确认落地策略（2027-01-02）
 
-在创建 PostgreSQL 迁移与开放写入前，需与协作者确认：
+1. **支付通道**：不额外引入第三方分账 SaaS。社区普通作者继续使用免费/试画版 + 外部链接（爱发电/BOOTH/Gumroad/Ko-fi）；官方与签约精选画师采用 **云乐坊云点统一结算**（复用 `coin_writer.post_wallet('consume', ...)`，通过 `main-api` 独立作用域接口 `/v1/service/saier/coins/deductions` 调用），并在扣点不足时返回 `402 insufficient_coins` + `{ requiredCoins, balance, deficitCoins }`，支撑 Web/Windows 端「精准补差充值」体验。
+2. **准入与抽成**：首期通过 `SAIER_MARKET_PAID_PUBLISHERS` 白名单开放站内付费投稿；默认平台服务费 `15%`（`SAIER_MARKET_PLATFORM_FEE_BPS=1500`，允许配置 `0..3000`），签约画师按月走正规稿酬/采购协议结算，避开 C2C 二清。
+3. **定价区间、退款与下架**：定价范围 `1..100000` 云点；数字商品未下载 7 天内可退、已下载原则上不退；作者更新或主动撤下商品后，**若仍有有效 `brush_entitlements` 引用原 `paid_object_key`，服务端不入队回收该对象**，确保已购用户保留历史版本重下载权。
+4. **第二阶段演进触发条件**：当活跃付费画师 > 30 人且月交易量稳定时，国内 Web 端接入微信支付「电商收付通」，海外创作者保留外链或评估 Stripe Connect；App Store 端维持云点解锁 + 跨端已购同步。
 
-1. **支付通道**：是否按推荐方案使用 **云乐坊点数全平台统一结算**（Web 后续可选微信直付充值）？
-2. **平台抽成比例**：创作者实得 / 平台服务费比例（例如 85% / 15% 或早期推广期 95% / 5%），以及支付通道手续费由哪方承担？
-3. **定价区间与退款策略**：允许的最低/最高点数价位；数字商品是否支持「未下载前 N 天可退、已下载仅在严重货不对板/下架时人工退款」？作者主动撤下商品后，已购用户是否仍可继续重新下载历史版本？
-4. **创作者入驻与结算门槛（衔接第 4 步）**：首期仅开放白名单认证创作者还是全员可定价投稿？最低提现门槛、冻结期（如 T+7 / T+14）以及实名/税务合规流程如何安排？
+## 5. 本地实现清单与待上线项
+
+- `YunLeFun/api`：
+  - `postgres/storage/brush-commerce.sql`（幂等增量迁移，**尚未在生产库执行**）
+  - `services/main-api/src/account/service-v1.ts`：新增 `/v1/service/saier/coins/deductions`（独立凭证 `SAIER_BRUSH_COMMERCE_SERVICE_TOKEN`）
+  - `services/storage/src/brush-market.ts` & `server.ts`：白名单付费发布、公开试画包与私有完整包隔离、`purchase` / `download` / `my_purchases`、下架保留已购对象
+- `YunYouJun/saier`：
+  - `@saier/core`：扩展 `BrushSaleMode`、`BrushPurchaseResult`、`BrushPurchaseEntitlement` 与过滤逻辑
+  - `site/app/utils/brushMarketplace.ts` & `BrushMarketplaceDialog.vue`：对接购买/下载接口、已购筛选与 `deficitCoins` 补差事件

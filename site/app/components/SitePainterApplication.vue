@@ -218,6 +218,17 @@ const {
 const storageAccount = useStorageAccount()
 const { isAuthenticated: storageAuthenticated } = storageAccount
 
+function handleBrushTopUp(payload: { slug: string, deficitCoins: number, requiredCoins: number, balance: number }): void {
+  const message = locale.value === 'zh'
+    ? `云点余额不足，还差 ${payload.deficitCoins} 云点即可解锁完整笔刷包。`
+    : `Not enough points — need ${payload.deficitCoins} more points to unlock the full brush pack.`
+  showSiteNotice('info', message)
+  if (typeof window !== 'undefined') {
+    const url = `https://www.yunle.fun/pricing?source=saier-brush&slug=${encodeURIComponent(payload.slug)}&deficit=${payload.deficitCoins}`
+    window.open(url, '_blank', 'noopener,noreferrer')
+  }
+}
+
 const {
   downloadProject: downloadCloudProject,
   failureMessage: cloudFileFailureMessage,
@@ -1810,6 +1821,7 @@ installSiteCloudRoomE2eBridge({
     @export-share-card="brushWorkflow.exportShareCard"
     @copy-share-link="(payload) => brushWorkflow.copyShareLink(payload)"
     @copy-pr-json="brushWorkflow.copyMarketplacePrJson"
+    @topup="handleBrushTopUp"
     @published="entry => showSiteNotice('info', text.notices.brushPublishedToMarketplace, entry.name)"
   />
 </template>

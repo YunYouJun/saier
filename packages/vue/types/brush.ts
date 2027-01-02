@@ -81,7 +81,15 @@ export interface BrushMarketplaceLabels {
   allEditions?: string
   editionFree?: string
   editionSample?: string
+  editionPaid?: string
   sampleBadge?: string
+  paidBadge?: string
+  ownedBadge?: string
+  unlockFullPack?: string
+  installOwnedPack?: string
+  insufficientCoinsHint?: string
+  topUpDeficitBtn?: string
+  scopePurchased?: string
   fullPackBtn?: string
   tryLive: string
   install: string

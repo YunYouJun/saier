@@ -688,6 +688,65 @@ export function createOpenSourceBrushMarketplaceProvider(session?: MarketSession
       if (session?.uid())
         await request({ action: 'install', slug })
     },
+    async purchaseEntry(entry, options) {
+      if (!session?.uid())
+        throw new Error('401')
+      const expectedUid = session.uid()
+      const idempotencyKey = options?.idempotencyKey
+        ?? (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(16).slice(2)}`)
+      const token = await session.token().catch(() => {
+        throw new Error('401')
+      })
+      if (session.uid() !== expectedUid)
+        throw new Error('401')
+      const response = await fetch('https://api.yunle.fun/v1/storage/brush-market', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        redirect: 'error',
+        credentials: 'omit',
+        signal: AbortSignal.timeout(15000),
+        body: JSON.stringify({
+          action: 'purchase',
+          slug: entry.slug,
+          expectedPriceCoins: entry.priceCoins,
+          idempotencyKey,
+          expectedUid,
+        }),
+      })
+      const data = await response.json().catch(() => ({}))
+      if (response.status === 402 && data?.code === 'insufficient_coins') {
+        return {
+          ok: false as const,
+          code: 'insufficient_coins' as const,
+          requiredCoins: Number(data.requiredCoins ?? entry.priceCoins ?? 0),
+          balance: Number(data.balance ?? 0),
+          deficitCoins: Number(data.deficitCoins ?? 0),
+        }
+      }
+      if (!response.ok)
+        throw new Error(String(response.status))
+      if (session.uid() !== expectedUid)
+        throw new Error('401')
+      return data
+    },
+    async downloadPaidPackage(slug) {
+      const result = await request<{ package: SaierBrushPackageV1 }>({ action: 'download', slug })
+      if (!result?.package || result.package.integrity?.digest !== computeBrushPackageDigest(result.package))
+        throw new Error('invalid_package')
+      parseBrushPackage(JSON.stringify(result.package))
+      return result.package
+    },
+    async listMyPurchases() {
+      const result = await request<{ purchases: Array<{ slug: string, orderId: string, purchasedRevision: number, grantedAt: string, metadata: Record<string, unknown>, listingAvailable: boolean }> }>({
+        action: 'my_purchases',
+      })
+      return Array.isArray(result?.purchases) ? result.purchases : []
+    },
   }
   return provider
 }

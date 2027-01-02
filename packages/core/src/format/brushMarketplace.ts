@@ -14,7 +14,35 @@ export type BrushMarketplaceCategory
     | 'community'
 
 export type BrushMarketplaceSort = 'popular' | 'newest' | 'name'
-export type BrushMarketplaceDistributionFilter = 'all' | 'free' | 'sample'
+export type BrushSaleMode = 'free' | 'paid'
+export type BrushMarketplaceDistributionFilter = 'all' | 'free' | 'sample' | 'paid'
+
+export type BrushPurchaseResult
+  = | {
+    ok: true
+    orderId: string
+    slug: string
+    purchasedRevision: number
+    alreadyOwned?: boolean
+    priceCoins?: number
+    balance?: number
+  }
+  | {
+    ok: false
+    code: 'insufficient_coins'
+    requiredCoins: number
+    balance: number
+    deficitCoins: number
+  }
+
+export interface BrushPurchaseEntitlement {
+  slug: string
+  orderId: string
+  purchasedRevision: number
+  grantedAt: string
+  metadata: Record<string, unknown>
+  listingAvailable: boolean
+}
 
 export interface ResolvedMarketplaceEntryMeta {
   distribution: BrushDistributionMode
@@ -51,6 +79,9 @@ export interface BrushMarketplaceEntry {
   hidden?: boolean
   reports?: number
   featured?: boolean
+  saleMode?: BrushSaleMode
+  priceCoins?: number
+  owned?: boolean
   package: SaierBrushPackageV1
 }
 
@@ -77,6 +108,9 @@ export interface BrushMarketplaceProvider {
   offline?: boolean
   change?: (action: 'like' | 'save' | 'report' | 'remove' | 'hide' | 'restore', entry: BrushMarketplaceEntry, enabled?: boolean) => Promise<void>
   recordInstall?: (slug: string) => Promise<void>
+  purchaseEntry?: (entry: BrushMarketplaceEntry, options?: { idempotencyKey?: string }) => Promise<BrushPurchaseResult>
+  downloadPaidPackage?: (slug: string) => Promise<SaierBrushPackageV1>
+  listMyPurchases?: () => Promise<BrushPurchaseEntitlement[]>
 }
 
 export interface CreateRemixPresetOptions {
@@ -130,8 +164,18 @@ export function filterMarketplaceEntries(
       return false
     if (license !== 'all' && entry.license !== license)
       return false
-    if (distribution !== 'all' && resolveMarketplaceEntryMeta(entry).distribution !== distribution)
-      return false
+    if (distribution === 'paid') {
+      if (entry.saleMode !== 'paid')
+        return false
+    }
+    else if (distribution === 'free') {
+      if (entry.saleMode === 'paid' || resolveMarketplaceEntryMeta(entry).distribution !== 'free')
+        return false
+    }
+    else if (distribution === 'sample') {
+      if (resolveMarketplaceEntryMeta(entry).distribution !== 'sample')
+        return false
+    }
     if (!query)
       return true
 

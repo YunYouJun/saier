@@ -208,7 +208,7 @@ pub fn print_spec_readme(
     };
 
     let mut lines = vec![
-        "云造制品工坊 · 送印规格说明".to_owned(),
+        "云打样制品工坊 · 送印规格说明".to_owned(),
         "================================".to_owned(),
         format!("制品模板：{}（{}）", spec.name_zh, spec.id),
         format!("成品尺寸：{} × {} mm", fmt_mm(trim_w), fmt_mm(trim_h)),

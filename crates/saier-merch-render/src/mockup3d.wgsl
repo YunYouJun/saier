@@ -1,4 +1,4 @@
-// True 3D MSAA PBR shader for YunMerch (云造) ported from packages/print-web/src/printMockup3d.ts.
+// True 3D MSAA PBR shader for YunMerch (云打样) ported from packages/print-web/src/printMockup3d.ts.
 // All GPU artwork/foil textures use mipmaps + anisotropic filtering.
 // NOTE: `artwork_tex` is Rgba8UnormSrgb — hardware sampling ALREADY returns linear RGB!
 // Do NOT apply an extra `pow(art.rgb, 2.2)`.

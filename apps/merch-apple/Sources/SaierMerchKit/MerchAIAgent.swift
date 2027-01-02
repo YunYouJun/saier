@@ -701,7 +701,7 @@ public enum MerchAIAgent {
         let stateJSON = bridge.rawStateJSON() ?? "{}"
 
         let systemPrompt = """
-        你是「云造 (YunMerch)」的 AI 操作助手。根据用户指令，输出严格 JSON 对象：
+        你是「云打样 (YunMerch)」的 AI 操作助手。根据用户指令，输出严格 JSON 对象：
         {"summary":"简短中文总结","commands":[{"cmd":"..."}]}
 
         允许的 cmd 与参数：

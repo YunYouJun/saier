@@ -19,7 +19,7 @@
 | ----------------------------- | --------------------------------------------------------------------------- |
 | 🏠 **Landing / Homepage**     | <https://www.yunle.fun/apps/saier>                                          |
 | 🖼️ **Web App / Preview**      | <https://saier.yunle.fun>                                                   |
-| 🎨 **YunMerch (云造)**        | <https://www.yunle.fun/apps/yunmerch>                                       |
+| 🎨 **YunMerch (云打样)**      | <https://www.yunle.fun/apps/yunmerch>                                       |
 | ✨ **Merch Workshop (Trial)** | <https://saier.yunle.fun/merch/>                                            |
 | 💻 **Native Client Download** | <https://saier.yunle.fun/download>                                          |
 | 📦 **GitHub Releases**        | <https://github.com/YunYouJun/saier/releases>                               |

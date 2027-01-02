@@ -35,9 +35,9 @@ ShowInstDetails show
 ShowUninstDetails show
 
 VIProductVersion "${APP_VI_VERSION}"
-VIAddVersionKey "ProductName" "云造 (YunMerch)"
+VIAddVersionKey "ProductName" "云打样 (YunMerch)"
 VIAddVersionKey "CompanyName" "${APP_PUBLISHER}"
-VIAddVersionKey "FileDescription" "云造 · YunMerch (WinUI 3) Installer"
+VIAddVersionKey "FileDescription" "云打样 · YunMerch (WinUI 3) Installer"
 VIAddVersionKey "FileVersion" "${APP_VI_VERSION}"
 VIAddVersionKey "ProductVersion" "${APP_VI_VERSION}"
 VIAddVersionKey "LegalCopyright" "Copyright (C) YunLeFun (MPL-2.0)"
@@ -66,22 +66,22 @@ VIAddVersionKey "LegalCopyright" "Copyright (C) YunLeFun (MPL-2.0)"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
 
-LangString BrandName ${LANG_SIMPCHINESE} "云造"
+LangString BrandName ${LANG_SIMPCHINESE} "云打样"
 LangString BrandName ${LANG_ENGLISH} "YunMerch"
 
-LangString ShortcutName ${LANG_SIMPCHINESE} "云造"
+LangString ShortcutName ${LANG_SIMPCHINESE} "云打样"
 LangString ShortcutName ${LANG_ENGLISH} "YunMerch"
 
-LangString UninstallLabel ${LANG_SIMPCHINESE} "卸载 云造"
+LangString UninstallLabel ${LANG_SIMPCHINESE} "卸载 云打样"
 LangString UninstallLabel ${LANG_ENGLISH} "Uninstall YunMerch"
 
-LangString LaunchNow ${LANG_SIMPCHINESE} "立即启动 云造"
+LangString LaunchNow ${LANG_SIMPCHINESE} "立即启动 云打样"
 LangString LaunchNow ${LANG_ENGLISH} "Launch YunMerch"
 
-LangString ProjectTypeDesc ${LANG_SIMPCHINESE} "云造工程文件"
+LangString ProjectTypeDesc ${LANG_SIMPCHINESE} "云打样工程文件"
 LangString ProjectTypeDesc ${LANG_ENGLISH} "YunMerch Project"
 
-LangString AppLockedAbort ${LANG_SIMPCHINESE} "云造 (SaierMerchWin.exe 或 saier_merch_ffi.dll) 仍在运行，无法安全更新。请先退出云造后重试。"
+LangString AppLockedAbort ${LANG_SIMPCHINESE} "云打样 (SaierMerchWin.exe 或 saier_merch_ffi.dll) 仍在运行，无法安全更新。请先退出云打样后重试。"
 LangString AppLockedAbort ${LANG_ENGLISH} "YunMerch (SaierMerchWin.exe or saier_merch_ffi.dll) is still running and cannot be updated safely. Please close YunMerch and try again."
 
 Function .onInit
@@ -136,6 +136,12 @@ Section "MainApplication" SecMain
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 !endif
 
+  ; Remove legacy 云造 shortcuts when upgrading
+  Delete "$DESKTOP\云造.lnk"
+  Delete "$SMPROGRAMS\云造\云造.lnk"
+  Delete "$SMPROGRAMS\云造\卸载 云造.lnk"
+  RMDir "$SMPROGRAMS\云造"
+
   ; Start Menu & Desktop shortcuts using localized brand name
   CreateDirectory "$SMPROGRAMS\$(ShortcutName)"
   CreateShortcut "$SMPROGRAMS\$(ShortcutName)\$(ShortcutName).lnk" "$INSTDIR\SaierMerchWin.exe" "" "$INSTDIR\SaierMerchWin.exe" 0
@@ -188,8 +194,12 @@ Section "Uninstall"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
 
+  Delete "$DESKTOP\云打样.lnk"
   Delete "$DESKTOP\云造.lnk"
   Delete "$DESKTOP\YunMerch.lnk"
+  Delete "$SMPROGRAMS\云打样\云打样.lnk"
+  Delete "$SMPROGRAMS\云打样\卸载 云打样.lnk"
+  RMDir "$SMPROGRAMS\云打样"
   Delete "$SMPROGRAMS\云造\云造.lnk"
   Delete "$SMPROGRAMS\云造\卸载 云造.lnk"
   RMDir "$SMPROGRAMS\云造"

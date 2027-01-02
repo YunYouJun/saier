@@ -136,7 +136,7 @@ internal static class MerchSettingsDialog
                 MakeDivider(),
                 new TextBlock
                 {
-                    Text = $"云造 · YunMerch  v{appVersion}",
+                    Text = $"云打样 · YunMerch  v{appVersion}",
                     FontSize = 12,
                     Opacity = 0.68,
                 },

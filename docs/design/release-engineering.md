@@ -23,7 +23,7 @@ Separate npm library releases from desktop/native binary releases by tag namespa
 
 ---
 
-### Chinese release notes for 云绘 and 云造
+### Chinese release notes for 云绘 and 云打样
 
 Both desktop workflows run `scripts/generate-release-notes.ts` on Node 24. The generator puts a `### 更新内容` section above downloads and first-launch instructions in the GitHub Release. The application pages on `www.yunle.fun` read these groups from the releases feed. The npm workflow and download manifests are independent.
 
@@ -38,7 +38,7 @@ pnpm release:notes --tag studio-v0.5.6 --ref HEAD
 
 For an offline preview, add `--published-tags path/to/tags.txt` with one published tag per line. Exclude drafts, failed builds and unpublished tags. Keep `fetch-depth: 0` in the publish jobs so the selected tag and its history are available.
 
-- **Range** — Each platform starts at its highest earlier published version in the current history. A matching full Git tree can identify a release after a history rewrite. Stable builds include changes made during release candidates. Preview builds can compare against earlier previews. A combined 云造 build checks both OS histories and merges shared changes once.
+- **Range** — Each platform starts at its highest earlier published version in the current history. A matching full Git tree can identify a release after a history rewrite. Stable builds include changes made during release candidates. Preview builds can compare against earlier previews. A combined 云打样 build checks both OS histories and merges shared changes once.
 - **Selection** — Native paths and commit scopes separate Studio, YunMerch and their platforms. The generator skips merges, reverted changes within the range and test-only changes. It prefers explicit notes, then Chinese subjects and supported English feature, fix and performance descriptions in `scripts/release-notes-zh.ts`. It lists at most ten distinct changes. If there is no usable description, the release keeps the installation information alone.
 - **Categories** — The non-empty sections appear in the order ✨ 新功能, ⚡ 体验优化, 🐛 问题修复. The wording and commit type (`feat` / `feature`, `perf` / `style`, `fix` / `bug`) determine the group. A long release reserves a line for each category. Prefix a note with `[feat]`, `[perf]` or `[fix]` to override the group for that line.
 - **Editorial control** — Add one or more plain Chinese `Release-Note` lines to the commit body for precise wording, especially for a new English term. Use `Release-Note: none` to omit the commit. For example, a commit can include the following text.

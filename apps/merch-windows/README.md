@@ -1,6 +1,6 @@
-# 云造 · YunMerch (Windows Native WinUI 3 + DX12)
+# 云打样 · YunMerch (Windows Native WinUI 3 + DX12)
 
-独立的 **云造 (YunMerch)** Windows 11 原生客户端（WinUI 3 / Fluent 2 / DirectX 12 `SwapChainPanel`），与 Apple 端共享同一套 `saier-merch-{core,render,ffi}` Rust 引擎（零反射 `LibraryImport` + NativeAOT `System.Text.Json` 源生成）。
+独立的 **云打样 (YunMerch)** Windows 11 原生客户端（WinUI 3 / Fluent 2 / DirectX 12 `SwapChainPanel`），与 Apple 端共享同一套 `saier-merch-{core,render,ffi}` Rust 引擎（零反射 `LibraryImport` + NativeAOT `System.Text.Json` 源生成）。
 
 ## 架构与功能对齐
 

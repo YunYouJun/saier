@@ -620,7 +620,7 @@ jobs:
           IS_PRERELEASE: ${{ steps.release_meta.outputs.is_prerelease }}
         run: |
           NOTE_LINES=(
-            '### 云造 · YunMerch Native Desktop Downloads'
+            '### 云打样 · YunMerch Native Desktop Downloads'
             ''
             '- **Official Homepage**: https://www.yunle.fun/apps/yunmerch'
             '- **Web Online Trial**: https://saier.yunle.fun/merch/'

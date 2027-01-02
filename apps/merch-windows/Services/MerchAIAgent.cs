@@ -577,7 +577,7 @@ internal static class MerchAIAgent
         string model = string.IsNullOrWhiteSpace(config.Model) ? DefaultModel : config.Model.Trim();
         string tplLines = string.Join("\n", session.Templates.Select(t => $"{t.Spec.Id}: {t.Spec.NameZh}"));
         string sysPrompt =
-            "你是「云造 (YunMerch)」的 AI 操作助手。输出严格 JSON 对象：\n" +
+            "你是「云打样 (YunMerch)」的 AI 操作助手。输出严格 JSON 对象：\n" +
             "{\"summary\":\"简短中文总结\",\"commands\":[{\"cmd\":\"...\"}]}\n" +
             "允许 cmd: select_template, set_view_mode(flat|showcase|mockup3d|booth|compare|motion), fit_artwork(cover|contain|center|reset), " +
             "set_transform, set_styling(finish:gloss|matte|holo, foil:none|gold|silver|rose), reset_styling, " +

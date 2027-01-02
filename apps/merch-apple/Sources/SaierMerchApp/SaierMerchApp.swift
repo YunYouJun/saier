@@ -8,7 +8,7 @@ struct SaierMerchApp: App {
     @State private var bridge = MerchEngineBridge()
 
     var body: some Scene {
-        WindowGroup("云造 · YunMerch") {
+        WindowGroup("云打样 · YunMerch") {
             MerchWorkspaceView(bridge: bridge)
                 .frame(minWidth: 980, minHeight: 640)
         }

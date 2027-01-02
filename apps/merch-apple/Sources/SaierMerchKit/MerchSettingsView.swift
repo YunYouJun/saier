@@ -205,8 +205,8 @@ public struct MerchSettingsView: View {
     }
 
     private var aboutSection: some View {
-        Section("关于云造") {
-            LabeledContent("应用", value: "云造 · YunMerch")
+        Section("关于云打样") {
+            LabeledContent("应用", value: "云打样 · YunMerch")
             LabeledContent("版本", value: appVersion)
         }
     }

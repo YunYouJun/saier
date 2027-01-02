@@ -19,7 +19,7 @@
 | ----------------------------- | ----------------------------------------------------------------------- |
 | 🏠 **Landing / Homepage**     | <https://www.yunle.fun/apps/saier>                                      |
 | 🖼️ **Web App / Preview**      | <https://saier.yunle.fun>                                               |
-| 🎨 **云造 YunMerch**          | <https://www.yunle.fun/apps/yunmerch>                                   |
+| 🎨 **云打样 YunMerch**        | <https://www.yunle.fun/apps/yunmerch>                                   |
 | ✨ **制品工坊（在线试玩）**   | <https://saier.yunle.fun/merch/>                                        |
 | 💻 **Native Client Download** | <https://saier.yunle.fun/download>                                      |
 | 📦 **GitHub Releases**        | <https://github.com/YunYouJun/saier/releases>                           |
@@ -115,8 +115,8 @@ packages/
   shodo/          # @saier/shodo — experimental calligraphy stroke engine
 crates/           # Rust native engine (saier-{scene,brush,command,gpu,mcp,storage,timelapse,studio,studio-ffi})
 apps/merch/         # 独立响应式制品工坊（在线试玩）
-apps/merch-apple/   # 原生 iOS / iPadOS / macOS SwiftUI Liquid Glass + Metal 客户端（云造 YunMerch）
-apps/merch-windows/ # 原生 Windows WinUI 3 + Fluent 2 + DX12 客户端（云造 YunMerch）
+apps/merch-apple/   # 原生 iOS / iPadOS / macOS SwiftUI Liquid Glass + Metal 客户端（云打样 YunMerch）
+apps/merch-windows/ # 原生 Windows WinUI 3 + Fluent 2 + DX12 客户端（云打样 YunMerch）
 apps/macos/       # Native macOS SwiftUI + AppKit + Metal desktop shell (links saier-studio-ffi)
 addons/           # Blender 5.2 LTS live bridge extension (addons/blender-saier-bridge)
 schemas/          # Shared TS <-> Rust JSON schemas (MCP, presets, project, release manifest)

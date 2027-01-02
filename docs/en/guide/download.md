@@ -19,8 +19,8 @@ title: Download Saier Studio
 This repository publishes both npm packages (`v*` tags) and native desktop releases (`studio-v*` tags). Always download desktop binaries from the Web Download Portal, Release Manifest, or `studio-v*` release tags rather than `/releases/latest` (which switches to npm tags whenever an npm package is published).
 :::
 
-::: info YunMerch (云造) Standalone Merch Client
-For print-ready merch templates and 3D mockups, **YunMerch (云造)** has its dedicated product & download page at <https://www.yunle.fun/apps/yunmerch> (online trial: <https://saier.yunle.fun/merch/>).
+::: info YunMerch (云打样) Standalone Merch Client
+For print-ready merch templates and 3D mockups, **YunMerch (云打样)** has its dedicated product & download page at <https://www.yunle.fun/apps/yunmerch> (online trial: <https://saier.yunle.fun/merch/>).
 :::
 
 ## Artifacts & Companion Packages

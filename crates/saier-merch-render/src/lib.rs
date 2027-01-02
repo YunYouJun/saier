@@ -1,4 +1,4 @@
-//! Cross-platform `wgpu 31` unified stage renderer for YunMerch (云造).
+//! Cross-platform `wgpu 31` unified stage renderer for YunMerch (云打样).
 //!
 //! Combines two pipelines sharing one device, surface, and mipmapped texture set:
 //! - A 2D SDF stage shader (`shader.wgsl`) for Flat, Showcase, Booth, Compare (minted ¥1 coins &

@@ -205,8 +205,8 @@ if [[ "$HAS_ASSET_CATALOG" -eq 1 ]]; then
 fi
 
 cat > "$ZH_LPROJ_DIR/InfoPlist.strings" <<'EOF'
-CFBundleDisplayName = "云造";
-CFBundleName = "云造";
+CFBundleDisplayName = "云打样";
+CFBundleName = "云打样";
 EOF
 
 cat > "$EN_LPROJ_DIR/InfoPlist.strings" <<'EOF'

@@ -416,7 +416,7 @@ onUnmounted(() => {
     <header class="topbar">
       <h1>
         <img :src="logo" width="36" height="36" alt="">
-        云造 <span>制品工坊</span>
+        云打样 <span>制品工坊</span>
       </h1>
       <nav class="scene-tabs" aria-label="工作场景">
         <button :aria-pressed="scene === 'day'" @click="chooseDesk('light')">
@@ -438,7 +438,7 @@ onUnmounted(() => {
           href="https://www.yunle.fun/apps/yunmerch"
           target="_blank"
           rel="noopener noreferrer"
-          title="查看云造 macOS / iOS / Windows 原生客户端"
+          title="查看云打样 macOS / iOS / Windows 原生客户端"
         >
           <span class="i-ph-devices" /><span>下载原生版</span>
         </a>

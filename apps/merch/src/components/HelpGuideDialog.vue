@@ -231,10 +231,10 @@ onBeforeUnmount(() => {
         <p>可体验揭贴纸、拆包装、撕卡片、摇挂件和摇摇乐。手机点画面右上角的放大按钮进入沉浸试玩。点击「导出完整视频」生成 {{ seconds }} 秒演示，优先保存 MP4。</p>
         <h3>一键送印与更多印厂格式</h3>
         <p>确认效果后导出「印刷稿 PNG」，会自动按模板尺寸（含出血）裁切并写入 DPI，去掉所有参考线和遮罩。也可以一键导出「送印打包 ZIP」（亚克力自动包含白墨参考层、刀模 SVG 和送印说明），或在「更多印厂格式」导出带物理裁切框的 PDF（RGB / CMYK）与分层 PSD（RGB / CMYK）。</p>
-        <h3>云造原生客户端</h3>
+        <h3>云打样原生客户端</h3>
         <p>
           需要保存多个本地工程（<code>.saiermerch</code>）、120Hz 原生渲染与 <code>CoreHaptics</code> 触感、硬件编码视频或 AI 指令操作，可前往
-          <a href="https://www.yunle.fun/apps/yunmerch" target="_blank" rel="noopener noreferrer">云造官网下载页</a>
+          <a href="https://www.yunle.fun/apps/yunmerch" target="_blank" rel="noopener noreferrer">云打样官网下载页</a>
           了解 macOS / iOS / Windows 原生版本。
         </p>
         <h3>示例插画</h3>

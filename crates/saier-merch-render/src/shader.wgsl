@@ -1,4 +1,4 @@
-// Cross-platform 2D stage shader for YunMerch (云造):
+// Cross-platform 2D stage shader for YunMerch (云打样):
 // Modes: 0=Flat, 1=Showcase, 2=Mockup3d (handled by mockup3d.wgsl), 3=Booth, 4=Compare, 5=Motion.
 //
 // Color-space contract:

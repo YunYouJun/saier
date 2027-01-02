@@ -307,7 +307,7 @@ public struct MerchWorkspaceView: View {
         } detail: {
             stageContainer
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .navigationTitle("云造")
+                .navigationTitle("云打样")
                 #if os(macOS)
                 .navigationSubtitle("\(bridge.state.spec.name_zh) · \(Int(bridge.state.spec.trim_width_mm))×\(Int(bridge.state.spec.trim_height_mm)) mm · \(Int(bridge.state.spec.dpi)) DPI")
                 .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
@@ -353,7 +353,7 @@ public struct MerchWorkspaceView: View {
                         }
                         .help("30 秒看懂怎么送印")
 
-                        // macOS: Settings lives in the app menu (云造 → 设置… ⌘,) per HIG, keeping the
+                        // macOS: Settings lives in the app menu (云打样 → 设置… ⌘,) per HIG, keeping the
                         // toolbar for document actions. iPadOS has no app menu, so keep a gear there.
                         #if os(iOS)
                         Button {
@@ -744,7 +744,7 @@ public struct MerchWorkspaceView: View {
                     .padding(.horizontal, MerchSpacing.md)
                     .padding(.bottom, MerchSpacing.sm)
             }
-            .navigationTitle("云造")
+            .navigationTitle("云打样")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif

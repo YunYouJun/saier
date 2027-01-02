@@ -144,7 +144,7 @@ export function printSpecReadme(
       : '未启用（按原图构图裁切）'
 
   const lines: string[] = [
-    '云造制品工坊 · 送印规格说明',
+    '云打样制品工坊 · 送印规格说明',
     '================================',
     `制品模板：${spec.name_zh}（${spec.id}）`,
     `成品尺寸：${s.trimLabel}`,

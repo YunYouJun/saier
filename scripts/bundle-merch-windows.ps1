@@ -210,7 +210,7 @@ try {
         'Framework-dependent build: requires .NET 10 Desktop Runtime (x64).'
     }
     $readmeContent = @(
-        '云造 · YunMerch (Windows x64 Native WinUI 3 + DX12)'
+        '云打样 · YunMerch (Windows x64 Native WinUI 3 + DX12)'
         "Version: $Version"
         $runtimeNote
         ''

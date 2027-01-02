@@ -1,7 +1,7 @@
-import type { BrushMarketplaceEntry, BrushMarketplaceProvider } from '@saier/core'
+import type { BrushCreatorDashboard, BrushMarketplaceEntry, BrushMarketplaceProvider, BrushOrderSummary } from '@saier/core'
 import { DEFAULT_BRUSH_PRESETS } from '@saier/core'
 import { expect, it, vi } from 'vitest'
-import { createApp, nextTick } from 'vue'
+import { createApp, h, nextTick, ref } from 'vue'
 import BrushMarketplaceDialog from '../components/BrushMarketplaceDialog.vue'
 
 it('keeps the studio draft after failure and shows the confirmed server revision after retry', async () => {
@@ -106,6 +106,167 @@ it('publishes sample edition with validated support/store links, blocks non-HTTP
       expect(anchor.getAttribute('rel')).toBe('noopener noreferrer')
   }
   finally {
+    app.unmount()
+    root.remove()
+  }
+})
+
+it('preserves refund notice, isolates accounts, distinguishes errors from empty state, guards stale refreshes, and reloads on 409', async () => {
+  const accountId = ref<string | undefined>('buyer-1')
+  let orders: BrushOrderSummary[] = [{
+    orderId: 'ord-1',
+    slug: 'ink-pack',
+    revision: 1,
+    priceCoins: 40,
+    status: 'paid',
+    createdAt: '2027-01-02T10:00:00Z',
+    paidAt: '2027-01-02T10:00:05Z',
+    firstDownloadedAt: null,
+    downloadState: 'not_downloaded',
+    refundable: true,
+  }]
+  const dash: BrushCreatorDashboard = {
+    summary: {
+      totalGrossCoins: 40,
+      totalFeeCoins: 6,
+      totalNetCoins: 34,
+      frozenCoins: 34,
+      settleableCoins: 0,
+      settledCoins: 0,
+      availablePayoutCoins: 0,
+    },
+    orders: [],
+    ledger: [{
+      entryId: 'led-1',
+      orderId: 'ord-1',
+      kind: 'sale',
+      amountCoins: 34,
+      settleAfter: '2027-01-09T10:00:05Z',
+      note: 'brush_sale',
+      createdAt: '2027-01-02T10:00:05Z',
+    }],
+  }
+
+  let resolveStaleOrders: ((value: BrushOrderSummary[]) => void) | undefined
+  let nextOrdersMode: 'normal' | 'fail' | 'stale' = 'normal'
+  let refundMode: 'ok' | 'conflict' = 'ok'
+
+  const listMyOrders = vi.fn(async () => {
+    if (nextOrdersMode === 'fail')
+      throw new Error('503')
+    if (nextOrdersMode === 'stale') {
+      return await new Promise<BrushOrderSummary[]>((resolve) => {
+        resolveStaleOrders = resolve
+      })
+    }
+    return orders.map(o => ({ ...o }))
+  })
+  const getCreatorDashboard = vi.fn(async () => {
+    if (nextOrdersMode === 'fail')
+      throw new Error('503')
+    return dash
+  })
+  const requestRefund = vi.fn(async (orderId: string) => {
+    if (refundMode === 'conflict') {
+      orders = orders.map(o => o.orderId === orderId ? { ...o, refundable: false, downloadState: 'downloaded' } : o)
+      throw new Error('409')
+    }
+    orders = orders.map(o => o.orderId === orderId ? { ...o, status: 'refunded', refundable: false } : o)
+    return { ok: true as const, orderId, slug: 'ink-pack', refundedCoins: 40, status: 'refunded' as const, balance: 100 }
+  })
+
+  const provider: BrushMarketplaceProvider = {
+    listEntries: async () => [],
+    getEntry: async () => undefined,
+    listMyOrders,
+    getCreatorDashboard,
+    requestRefund,
+  }
+
+  vi.stubGlobal('confirm', () => true)
+  const root = document.createElement('div')
+  document.body.append(root)
+  const app = createApp({
+    setup: () => () => h(BrushMarketplaceDialog, {
+      open: true,
+      accountId: accountId.value,
+      userPresets: [],
+      provider,
+    }),
+  })
+  try {
+    app.mount(root)
+    await nextTick()
+
+    const tabs = () => Array.from(root.querySelectorAll<HTMLButtonElement>('[role="tab"]'))
+    const ordersTab = tabs().find(t => t.textContent?.includes('Orders & Earnings'))!
+    ordersTab.click()
+    await vi.waitFor(() => expect(root.querySelector('.brush-market__orders')?.textContent).toContain('ink-pack'))
+
+    // Refund success keeps confirmation notice across reload and disables further refunds.
+    const refundBtn = () => Array.from(root.querySelectorAll<HTMLButtonElement>('.brush-market__orders button'))
+      .find(b => b.textContent?.trim() === 'Refund')
+    refundBtn()!.click()
+    await vi.waitFor(() => expect(root.querySelector('.brush-market__notice')?.textContent).toContain('Refunded 40 pts'))
+    expect(root.querySelector('.brush-market__orders')?.textContent).toContain('Refunded')
+    expect(refundBtn()).toBeUndefined()
+
+    // Failed refresh shows alert and preserves loaded dashboard/orders instead of empty state.
+    nextOrdersMode = 'fail'
+    const refreshBtn = () => Array.from(root.querySelectorAll<HTMLButtonElement>('.brush-market__orders-section button'))
+      .find(b => b.textContent?.trim() === 'Refresh')!
+    refreshBtn().click()
+    await vi.waitFor(() => expect(root.querySelector('.brush-market__orders [role="alert"]')?.textContent).toContain('Failed to load'))
+    expect(root.querySelector('.brush-market__orders')?.textContent).not.toContain('No purchase orders yet')
+    expect(root.querySelector('.brush-market__orders')?.textContent).toContain('ink-pack')
+
+    // 409 conflict reloads order eligibility and removes stale refund button.
+    orders = [{
+      ...orders[0]!,
+      orderId: 'ord-2',
+      status: 'paid',
+      refundable: true,
+      downloadState: 'not_downloaded',
+    }]
+    nextOrdersMode = 'normal'
+    refundMode = 'conflict'
+    refreshBtn().click()
+    await vi.waitFor(() => expect(refundBtn()).toBeTruthy())
+    refundBtn()!.click()
+    await vi.waitFor(() => expect(root.querySelector('[role="alert"]')?.textContent).toContain('Order status changed'))
+    await vi.waitFor(() => expect(refundBtn()).toBeUndefined())
+
+    // Stale in-flight refresh is ignored after account switch clears data.
+    nextOrdersMode = 'stale'
+    refreshBtn().click()
+    await nextTick()
+    accountId.value = 'buyer-2'
+    nextOrdersMode = 'normal'
+    orders = []
+    await vi.waitFor(() => expect(root.querySelector('.brush-market__orders')?.textContent).toContain('No purchase orders yet'))
+    expect(resolveStaleOrders).toBeDefined()
+    resolveStaleOrders!([{
+      orderId: 'ord-leaked',
+      slug: 'leaked-brush',
+      revision: 1,
+      priceCoins: 99,
+      status: 'paid',
+      createdAt: '2027-01-02T10:00:00Z',
+      paidAt: '2027-01-02T10:00:05Z',
+      firstDownloadedAt: null,
+      downloadState: 'not_downloaded',
+      refundable: true,
+    }])
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await nextTick()
+    expect(root.querySelector('.brush-market__orders')?.textContent).not.toContain('leaked-brush')
+
+    // Logging out hides orders data and leaves the orders tab.
+    accountId.value = undefined
+    await vi.waitFor(() => expect(root.querySelector('.brush-market__orders')).toBeNull())
+  }
+  finally {
+    vi.unstubAllGlobals()
     app.unmount()
     root.remove()
   }

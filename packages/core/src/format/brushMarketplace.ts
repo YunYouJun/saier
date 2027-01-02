@@ -23,10 +23,12 @@ export interface BrushOrderSummary {
   slug: string
   revision: number
   priceCoins: number
-  status: 'pending' | 'paid' | 'refunded' | 'failed'
+  status: 'pending' | 'paid' | 'refund_pending' | 'refunded' | 'failed'
   createdAt: string | null
   paidAt: string | null
   firstDownloadedAt: string | null
+  downloadState?: 'not_downloaded' | 'downloaded' | 'legacy_unknown'
+  retryRefund?: boolean
   refundable: boolean
 }
 
@@ -36,6 +38,7 @@ export interface BrushCreatorLedgerEntry {
   kind: 'sale' | 'refund_reversal' | 'payout'
   amountCoins: number
   settleAfter: string | null
+  payoutRef?: string | null
   note: string | null
   createdAt: string | null
 }

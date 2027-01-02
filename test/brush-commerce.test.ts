@@ -201,4 +201,68 @@ describe('brush commerce (client contracts)', () => {
     await provider.setReviewStatus!('paid-oil', 'suspended', 'policy')
     expect(calls.map(c => c.action)).toEqual(['my_orders', 'creator_dashboard', 'refund', 'set_review_status'])
   })
+
+  it('preserves refund_pending, retryRefund, downloadState, and payoutRef fields from api', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      if (body.action === 'my_orders') {
+        return Response.json({
+          orders: [{
+            orderId: 'ord-2',
+            slug: 'ink-full',
+            revision: 2,
+            priceCoins: 30,
+            status: 'refund_pending',
+            createdAt: '2027-01-02T10:00:00Z',
+            paidAt: '2027-01-02T10:00:05Z',
+            firstDownloadedAt: null,
+            downloadState: 'legacy_unknown',
+            retryRefund: true,
+            refundable: true,
+          }],
+        })
+      }
+      if (body.action === 'creator_dashboard') {
+        return Response.json({
+          summary: {
+            totalGrossCoins: 30,
+            totalFeeCoins: 5,
+            totalNetCoins: 25,
+            frozenCoins: 0,
+            settleableCoins: 5,
+            settledCoins: 20,
+            availablePayoutCoins: 5,
+          },
+          orders: [],
+          ledger: [{
+            entryId: 'led-2',
+            orderId: null,
+            kind: 'payout',
+            amountCoins: -20,
+            settleAfter: '2027-01-02T12:00:00Z',
+            payoutRef: 'pay-2027-01',
+            note: 'january',
+            createdAt: '2027-01-02T12:00:00Z',
+          }],
+        })
+      }
+      return new Response('{}', { status: 400 })
+    }))
+
+    const provider = createOpenSourceBrushMarketplaceProvider({
+      uid: () => 'u-1',
+      token: async () => 'tok-1',
+    })
+
+    const orders = await provider.listMyOrders!()
+    expect(orders[0]).toMatchObject({
+      status: 'refund_pending',
+      downloadState: 'legacy_unknown',
+      retryRefund: true,
+      refundable: true,
+    })
+
+    const dash = await provider.getCreatorDashboard!()
+    expect(dash.ledger[0]).toMatchObject({ kind: 'payout', payoutRef: 'pay-2027-01', amountCoins: -20 })
+  })
 })

@@ -145,8 +145,11 @@ const entries = ref<BrushMarketplaceEntry[]>([])
 const loading = shallowRef(false)
 const myOrders = ref<BrushOrderSummary[]>([])
 const creatorDashboard = ref<BrushCreatorDashboard | null>(null)
+const ordersLoaded = shallowRef(false)
 const ordersLoading = shallowRef(false)
+const ordersError = shallowRef('')
 const ordersNotice = shallowRef('')
+let ordersGeneration = 0
 
 const query = ref('')
 const selectedCategory = shallowRef<BrushMarketplaceCategory>('all')
@@ -327,44 +330,122 @@ function change(action: 'like' | 'save' | 'report' | 'remove' | 'hide' | 'restor
   void mutate(async () => props.provider.change?.(action, entry, enabled))
 }
 
-async function loadOrdersAndEarnings(): Promise<void> {
+async function loadOrdersAndEarnings(options: { preserveNotice?: boolean } = {}): Promise<void> {
   if (!props.accountId || (!props.provider.listMyOrders && !props.provider.getCreatorDashboard))
     return
+  const current = ++ordersGeneration
   ordersLoading.value = true
-  ordersNotice.value = ''
+  ordersError.value = ''
+  if (!options.preserveNotice)
+    ordersNotice.value = ''
   try {
-    const [ordersRes, dashRes] = await Promise.all([
-      props.provider.listMyOrders ? props.provider.listMyOrders().catch(() => []) : Promise.resolve([]),
-      props.provider.getCreatorDashboard ? props.provider.getCreatorDashboard().catch(() => null) : Promise.resolve(null),
+    const [ordersResult, dashResult] = await Promise.allSettled([
+      props.provider.listMyOrders ? props.provider.listMyOrders() : Promise.resolve(null),
+      props.provider.getCreatorDashboard ? props.provider.getCreatorDashboard() : Promise.resolve(null),
     ])
-    myOrders.value = ordersRes
-    creatorDashboard.value = dashRes
+    if (current !== ordersGeneration)
+      return
+
+    let authFailed = false
+    let failed = false
+
+    if (ordersResult.status === 'fulfilled') {
+      if (ordersResult.value !== null) {
+        myOrders.value = ordersResult.value
+        ordersLoaded.value = true
+      }
+    }
+    else {
+      failed = true
+      if (ordersResult.reason instanceof Error && ordersResult.reason.message === '401')
+        authFailed = true
+    }
+
+    if (dashResult.status === 'fulfilled') {
+      if (dashResult.value !== null)
+        creatorDashboard.value = dashResult.value
+    }
+    else {
+      failed = true
+      if (dashResult.reason instanceof Error && dashResult.reason.message === '401')
+        authFailed = true
+    }
+
+    if (authFailed) {
+      myOrders.value = []
+      creatorDashboard.value = null
+      ordersLoaded.value = false
+      ordersNotice.value = ''
+      needsLogin.value = true
+      ordersError.value = zh.value
+        ? '请重新登录云乐坊以查看订单与收益。'
+        : 'Please sign in again to view orders and earnings.'
+    }
+    else if (failed) {
+      ordersError.value = zh.value
+        ? '订单或收益加载失败，请稍后重试。'
+        : 'Failed to load orders or earnings. Please try again.'
+    }
+    else {
+      needsLogin.value = false
+    }
   }
   finally {
-    ordersLoading.value = false
+    if (current === ordersGeneration)
+      ordersLoading.value = false
   }
 }
 
 async function handleRequestRefund(order: BrushOrderSummary): Promise<void> {
-  if (!props.provider.requestRefund || !order.refundable || busy.value)
+  if (!props.provider.requestRefund || !order.refundable || busy.value || ordersLoading.value)
     return
-  if (!window.confirm(zh.value ? `确认申请退回「${order.slug}」（${order.priceCoins} 云点）？` : `Refund "${order.slug}" (${order.priceCoins} pts)?`))
+  const isRetry = Boolean(order.retryRefund || order.status === 'refund_pending')
+  const confirmMessage = isRetry
+    ? (zh.value ? `确认继续重试退回「${order.slug}」（${order.priceCoins} 云点）？` : `Retry refund for "${order.slug}" (${order.priceCoins} pts)?`)
+    : (zh.value ? `确认申请退回「${order.slug}」（${order.priceCoins} 云点）？` : `Refund "${order.slug}" (${order.priceCoins} pts)?`)
+  if (!window.confirm(confirmMessage))
     return
   busy.value = true
   failure.value = ''
+  ordersError.value = ''
   ordersNotice.value = ''
+  const requestAccountId = props.accountId
   try {
-    const res = await props.provider.requestRefund(order.orderId, 'buyer_request')
-    ordersNotice.value = zh.value
+    const res = await props.provider.requestRefund(order.orderId, isRetry ? 'retry_refund' : 'buyer_request')
+    if (props.accountId !== requestAccountId)
+      return
+    myOrders.value = myOrders.value.map(item => item.orderId === order.orderId
+      ? { ...item, status: 'refunded', refundable: false, retryRefund: false }
+      : item)
+    const successNotice = zh.value
       ? `已退回 ${res.refundedCoins} 云点，对应权益已撤回。`
       : `Refunded ${res.refundedCoins} pts and revoked entitlement.`
-    await Promise.all([loadOrdersAndEarnings(), refreshEntries()])
+    ordersNotice.value = successNotice
+    await Promise.all([loadOrdersAndEarnings({ preserveNotice: true }), refreshEntries()])
+    if (props.accountId === requestAccountId && !ordersNotice.value)
+      ordersNotice.value = successNotice
   }
   catch (error) {
+    if (props.accountId !== requestAccountId)
+      return
     const code = error instanceof Error ? error.message : ''
-    failure.value = code === '409'
-      ? (zh.value ? '该订单已下载或已超过 7 天退款窗口，暂不支持自助退款。' : 'Order is already downloaded or past the 7-day refund window.')
-      : (zh.value ? '退款暂不可用，请稍后重试或联系客服。' : 'Refund is currently unavailable. Please try again later.')
+    if (code === '401') {
+      resetOrdersState()
+      needsLogin.value = true
+      failure.value = zh.value ? '请重新登录云乐坊。' : 'Please sign in again.'
+    }
+    else if (code === '409') {
+      myOrders.value = myOrders.value.map(item => item.orderId === order.orderId
+        ? { ...item, refundable: false, retryRefund: false }
+        : item)
+      failure.value = zh.value
+        ? '订单状态已变化，当前不可自助退款，已为你刷新最新状态。'
+        : 'Order status changed and can no longer be self-refunded. Refreshed latest status.'
+      await Promise.all([loadOrdersAndEarnings({ preserveNotice: false }), refreshEntries()])
+    }
+    else {
+      failure.value = zh.value ? '退款暂不可用，请稍后重试或联系客服。' : 'Refund is currently unavailable. Please try again later.'
+    }
   }
   finally {
     busy.value = false
@@ -374,11 +455,21 @@ async function handleRequestRefund(order: BrushOrderSummary): Promise<void> {
 function orderStatusLabel(status: BrushOrderSummary['status']): string {
   if (status === 'paid')
     return zh.value ? '已支付' : 'Paid'
+  if (status === 'refund_pending')
+    return zh.value ? '退款处理中' : 'Refund pending'
   if (status === 'refunded')
     return zh.value ? '已退款' : 'Refunded'
   if (status === 'failed')
     return zh.value ? '失败' : 'Failed'
   return zh.value ? '处理中' : 'Pending'
+}
+
+function orderDownloadLabel(order: BrushOrderSummary): string {
+  if (order.firstDownloadedAt || order.downloadState === 'downloaded')
+    return zh.value ? '已下载' : 'Downloaded'
+  if (order.downloadState === 'legacy_unknown')
+    return zh.value ? '历史订单' : 'Legacy'
+  return zh.value ? '未下载' : 'Not downloaded'
 }
 
 function ledgerKindLabel(kind: 'sale' | 'refund_reversal' | 'payout'): string {
@@ -395,6 +486,37 @@ function formatShortDate(iso: string | null): string {
   return iso.slice(0, 10)
 }
 
+function resetOrdersState(): void {
+  ordersGeneration++
+  myOrders.value = []
+  creatorDashboard.value = null
+  ordersLoaded.value = false
+  ordersLoading.value = false
+  ordersError.value = ''
+  ordersNotice.value = ''
+}
+
+watch(() => props.accountId, (next, prev) => {
+  if (next === prev)
+    return
+  resetOrdersState()
+  generation++
+  scope.value = 'all'
+  entries.value = []
+  failure.value = ''
+  needsLogin.value = false
+  trialEntry.value = null
+  updateSlug.value = ''
+  if (props.open)
+    void refreshEntries()
+  if (activeTab.value === 'orders') {
+    if (next)
+      void loadOrdersAndEarnings()
+    else
+      activeTab.value = 'explore'
+  }
+})
+
 watch(activeTab, (tab) => {
   if (tab === 'orders')
     void loadOrdersAndEarnings()
@@ -407,6 +529,8 @@ watch(() => props.open, (open) => {
     selectedShareId.value = shareablePresets.value[0]?.id ?? ''
     updateSlug.value = ''
     failure.value = ''
+    ordersError.value = ''
+    ordersNotice.value = ''
     scope.value = 'all'
     trialEntry.value = null
     void refreshEntries()
@@ -1063,6 +1187,9 @@ function entryDescription(entry: BrushMarketplaceEntry): string {
       </div>
 
       <div v-else-if="activeTab === 'orders'" class="brush-market__orders">
+        <p v-if="ordersError" class="brush-market__error" role="alert">
+          {{ ordersError }}
+        </p>
         <p v-if="ordersNotice" class="brush-market__notice" role="status">
           {{ ordersNotice }}
         </p>
@@ -1073,7 +1200,7 @@ function entryDescription(entry: BrushMarketplaceEntry): string {
         >
           <div class="brush-market__section-head">
             <h3>{{ zh ? '创作者收益概览' : 'Creator Earnings' }}</h3>
-            <button type="button" class="brush-market__btn" :disabled="ordersLoading || busy" @click="loadOrdersAndEarnings">
+            <button type="button" class="brush-market__btn" :disabled="ordersLoading || busy" @click="loadOrdersAndEarnings()">
               {{ zh ? '刷新' : 'Refresh' }}
             </button>
           </div>
@@ -1122,17 +1249,17 @@ function entryDescription(entry: BrushMarketplaceEntry): string {
         <section class="brush-market__orders-section">
           <div class="brush-market__section-head">
             <h3>{{ zh ? '我的购买订单' : 'My Orders' }}</h3>
-            <button type="button" class="brush-market__btn" :disabled="ordersLoading || busy" @click="loadOrdersAndEarnings">
+            <button type="button" class="brush-market__btn" :disabled="ordersLoading || busy" @click="loadOrdersAndEarnings()">
               {{ zh ? '刷新' : 'Refresh' }}
             </button>
           </div>
           <p v-if="ordersLoading && !myOrders.length" class="brush-market__empty">
             {{ zh ? '正在加载订单…' : 'Loading orders…' }}
           </p>
-          <p v-else-if="!myOrders.length" class="brush-market__empty">
+          <p v-else-if="!ordersLoading && !ordersError && ordersLoaded && !myOrders.length" class="brush-market__empty">
             {{ zh ? '暂无购买订单。' : 'No purchase orders yet.' }}
           </p>
-          <div v-else class="brush-market__table-wrap">
+          <div v-else-if="myOrders.length" class="brush-market__table-wrap">
             <table class="brush-market__table">
               <thead>
                 <tr>
@@ -1149,17 +1276,17 @@ function entryDescription(entry: BrushMarketplaceEntry): string {
                   <td>{{ order.slug }} · v{{ order.revision }}</td>
                   <td>{{ order.priceCoins }} {{ text.paidBadge }}</td>
                   <td>{{ orderStatusLabel(order.status) }}</td>
-                  <td>{{ order.firstDownloadedAt ? (zh ? '已下载' : 'Downloaded') : (zh ? '未下载' : 'Not downloaded') }}</td>
+                  <td>{{ orderDownloadLabel(order) }}</td>
                   <td>{{ formatShortDate(order.paidAt ?? order.createdAt) }}</td>
                   <td>
                     <button
                       v-if="order.refundable && provider.requestRefund"
                       type="button"
                       class="brush-market__btn"
-                      :disabled="busy"
+                      :disabled="busy || ordersLoading"
                       @click="handleRequestRefund(order)"
                     >
-                      {{ zh ? '申请退款' : 'Refund' }}
+                      {{ order.retryRefund || order.status === 'refund_pending' ? (zh ? '重试退款' : 'Retry Refund') : (zh ? '申请退款' : 'Refund') }}
                     </button>
                     <span v-else class="brush-market__hint">—</span>
                   </td>
@@ -1751,11 +1878,11 @@ function entryDescription(entry: BrushMarketplaceEntry): string {
 }
 
 .brush-market__table .is-plus {
-  color: #4ade80;
+  color: var(--saier-color-success-text, rgb(167 243 208));
 }
 
 .brush-market__table .is-minus {
-  color: #f87171;
+  color: var(--saier-color-danger-text, #fda48c);
 }
 
 @media (max-width: 720px) {

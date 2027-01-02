@@ -1,12 +1,16 @@
 import type {
   BrushAuthor,
+  BrushCreatorDashboard,
   BrushDistributionMode,
   BrushLicense,
   BrushMarketplaceCatalog,
   BrushMarketplaceEntry,
   BrushMarketplaceFilter,
   BrushMarketplaceProvider,
+  BrushOrderSummary,
   BrushPreset,
+  BrushRefundResult,
+  BrushReviewStatus,
   BrushSupportLink,
   BrushTip,
   PaperTexture,
@@ -746,6 +750,29 @@ export function createOpenSourceBrushMarketplaceProvider(session?: MarketSession
         action: 'my_purchases',
       })
       return Array.isArray(result?.purchases) ? result.purchases : []
+    },
+    async listMyOrders() {
+      const result = await request<{ orders: BrushOrderSummary[] }>({ action: 'my_orders' })
+      return Array.isArray(result?.orders) ? result.orders : []
+    },
+    async getCreatorDashboard() {
+      const result = await request<BrushCreatorDashboard>({ action: 'creator_dashboard' })
+      return result
+    },
+    async requestRefund(orderId, reason) {
+      return await request<BrushRefundResult>({
+        action: 'refund',
+        orderId,
+        ...(reason ? { reason } : {}),
+      })
+    },
+    async setReviewStatus(slug, reviewStatus: BrushReviewStatus, riskReason) {
+      await request({
+        action: 'set_review_status',
+        slug,
+        reviewStatus,
+        ...(riskReason ? { riskReason } : {}),
+      })
     },
   }
   return provider

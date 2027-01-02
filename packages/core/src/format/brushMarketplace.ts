@@ -15,7 +15,63 @@ export type BrushMarketplaceCategory
 
 export type BrushMarketplaceSort = 'popular' | 'newest' | 'name'
 export type BrushSaleMode = 'free' | 'paid'
+export type BrushReviewStatus = 'pending_review' | 'approved' | 'suspended'
 export type BrushMarketplaceDistributionFilter = 'all' | 'free' | 'sample' | 'paid'
+
+export interface BrushOrderSummary {
+  orderId: string
+  slug: string
+  revision: number
+  priceCoins: number
+  status: 'pending' | 'paid' | 'refunded' | 'failed'
+  createdAt: string | null
+  paidAt: string | null
+  firstDownloadedAt: string | null
+  refundable: boolean
+}
+
+export interface BrushCreatorLedgerEntry {
+  entryId: string
+  orderId: string | null
+  kind: 'sale' | 'refund_reversal' | 'payout'
+  amountCoins: number
+  settleAfter: string | null
+  note: string | null
+  createdAt: string | null
+}
+
+export interface BrushCreatorDashboard {
+  summary: {
+    totalGrossCoins: number
+    totalFeeCoins: number
+    totalNetCoins: number
+    frozenCoins: number
+    settleableCoins: number
+    settledCoins: number
+    availablePayoutCoins: number
+  }
+  orders: Array<{
+    orderId: string
+    slug: string
+    revision: number
+    priceCoins: number
+    platformFeeCoins: number
+    sellerNetCoins: number
+    status: string
+    createdAt: string | null
+    paidAt: string | null
+  }>
+  ledger: BrushCreatorLedgerEntry[]
+}
+
+export interface BrushRefundResult {
+  ok: true
+  orderId: string
+  slug: string
+  refundedCoins: number
+  status: 'refunded'
+  balance?: number
+}
 
 export type BrushPurchaseResult
   = | {
@@ -82,6 +138,8 @@ export interface BrushMarketplaceEntry {
   saleMode?: BrushSaleMode
   priceCoins?: number
   owned?: boolean
+  reviewStatus?: BrushReviewStatus
+  riskReason?: string
   package: SaierBrushPackageV1
 }
 
@@ -111,6 +169,10 @@ export interface BrushMarketplaceProvider {
   purchaseEntry?: (entry: BrushMarketplaceEntry, options?: { idempotencyKey?: string }) => Promise<BrushPurchaseResult>
   downloadPaidPackage?: (slug: string) => Promise<SaierBrushPackageV1>
   listMyPurchases?: () => Promise<BrushPurchaseEntitlement[]>
+  listMyOrders?: () => Promise<BrushOrderSummary[]>
+  getCreatorDashboard?: () => Promise<BrushCreatorDashboard>
+  requestRefund?: (orderId: string, reason?: string) => Promise<BrushRefundResult>
+  setReviewStatus?: (slug: string, reviewStatus: BrushReviewStatus, riskReason?: string) => Promise<void>
 }
 
 export interface CreateRemixPresetOptions {

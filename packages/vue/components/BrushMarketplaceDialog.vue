@@ -1,5 +1,6 @@
 <script lang="ts" setup>
 import type {
+  BrushCreatorDashboard,
   BrushDab,
   BrushDistributionMode,
   BrushEngine,
@@ -9,6 +10,7 @@ import type {
   BrushMarketplaceEntry,
   BrushMarketplaceProvider,
   BrushMarketplaceSort,
+  BrushOrderSummary,
   BrushPreset,
   BrushSupportLink,
 } from '@saier/core'
@@ -48,6 +50,7 @@ const DEFAULT_LABELS: BrushMarketplaceLabels = {
   close: 'Close',
   tabExplore: 'Explore Plaza',
   tabUpload: 'Share & Upload',
+  tabOrders: 'Orders & Earnings',
   searchPlaceholder: 'Search brushes, authors, tags…',
   sortPopular: 'Popular',
   sortNewest: 'Newest',
@@ -137,9 +140,13 @@ const emit = defineEmits<{
 
 const text = computed(() => ({ ...DEFAULT_LABELS, ...props.labels }))
 
-const activeTab = shallowRef<'explore' | 'upload'>('explore')
+const activeTab = shallowRef<'explore' | 'upload' | 'orders'>('explore')
 const entries = ref<BrushMarketplaceEntry[]>([])
 const loading = shallowRef(false)
+const myOrders = ref<BrushOrderSummary[]>([])
+const creatorDashboard = ref<BrushCreatorDashboard | null>(null)
+const ordersLoading = shallowRef(false)
+const ordersNotice = shallowRef('')
 
 const query = ref('')
 const selectedCategory = shallowRef<BrushMarketplaceCategory>('all')
@@ -319,6 +326,79 @@ function change(action: 'like' | 'save' | 'report' | 'remove' | 'hide' | 'restor
     return
   void mutate(async () => props.provider.change?.(action, entry, enabled))
 }
+
+async function loadOrdersAndEarnings(): Promise<void> {
+  if (!props.accountId || (!props.provider.listMyOrders && !props.provider.getCreatorDashboard))
+    return
+  ordersLoading.value = true
+  ordersNotice.value = ''
+  try {
+    const [ordersRes, dashRes] = await Promise.all([
+      props.provider.listMyOrders ? props.provider.listMyOrders().catch(() => []) : Promise.resolve([]),
+      props.provider.getCreatorDashboard ? props.provider.getCreatorDashboard().catch(() => null) : Promise.resolve(null),
+    ])
+    myOrders.value = ordersRes
+    creatorDashboard.value = dashRes
+  }
+  finally {
+    ordersLoading.value = false
+  }
+}
+
+async function handleRequestRefund(order: BrushOrderSummary): Promise<void> {
+  if (!props.provider.requestRefund || !order.refundable || busy.value)
+    return
+  if (!window.confirm(zh.value ? `确认申请退回「${order.slug}」（${order.priceCoins} 云点）？` : `Refund "${order.slug}" (${order.priceCoins} pts)?`))
+    return
+  busy.value = true
+  failure.value = ''
+  ordersNotice.value = ''
+  try {
+    const res = await props.provider.requestRefund(order.orderId, 'buyer_request')
+    ordersNotice.value = zh.value
+      ? `已退回 ${res.refundedCoins} 云点，对应权益已撤回。`
+      : `Refunded ${res.refundedCoins} pts and revoked entitlement.`
+    await Promise.all([loadOrdersAndEarnings(), refreshEntries()])
+  }
+  catch (error) {
+    const code = error instanceof Error ? error.message : ''
+    failure.value = code === '409'
+      ? (zh.value ? '该订单已下载或已超过 7 天退款窗口，暂不支持自助退款。' : 'Order is already downloaded or past the 7-day refund window.')
+      : (zh.value ? '退款暂不可用，请稍后重试或联系客服。' : 'Refund is currently unavailable. Please try again later.')
+  }
+  finally {
+    busy.value = false
+  }
+}
+
+function orderStatusLabel(status: BrushOrderSummary['status']): string {
+  if (status === 'paid')
+    return zh.value ? '已支付' : 'Paid'
+  if (status === 'refunded')
+    return zh.value ? '已退款' : 'Refunded'
+  if (status === 'failed')
+    return zh.value ? '失败' : 'Failed'
+  return zh.value ? '处理中' : 'Pending'
+}
+
+function ledgerKindLabel(kind: 'sale' | 'refund_reversal' | 'payout'): string {
+  if (kind === 'sale')
+    return zh.value ? '销售分成' : 'Sale'
+  if (kind === 'refund_reversal')
+    return zh.value ? '退款冲正' : 'Refund reversal'
+  return zh.value ? '已打款结算' : 'Payout'
+}
+
+function formatShortDate(iso: string | null): string {
+  if (!iso)
+    return '—'
+  return iso.slice(0, 10)
+}
+
+watch(activeTab, (tab) => {
+  if (tab === 'orders')
+    void loadOrdersAndEarnings()
+})
 
 watch(() => props.open, (open) => {
   if (open) {
@@ -784,6 +864,17 @@ function entryDescription(entry: BrushMarketplaceEntry): string {
             >
               {{ text.tabUpload }}
             </button>
+            <button
+              v-if="accountId && (provider.listMyOrders || provider.getCreatorDashboard)"
+              type="button"
+              role="tab"
+              class="brush-market__tab"
+              :class="{ 'is-active': activeTab === 'orders' }"
+              :aria-selected="activeTab === 'orders'"
+              @click="activeTab = 'orders'"
+            >
+              {{ text.tabOrders }}
+            </button>
           </div>
         </div>
         <button type="button" class="brush-market__close" :aria-label="text.close" @click="emit('close')">
@@ -969,6 +1060,114 @@ function entryDescription(entry: BrushMarketplaceEntry): string {
             </div>
           </article>
         </div>
+      </div>
+
+      <div v-else-if="activeTab === 'orders'" class="brush-market__orders">
+        <p v-if="ordersNotice" class="brush-market__notice" role="status">
+          {{ ordersNotice }}
+        </p>
+
+        <section
+          v-if="creatorDashboard && (creatorDashboard.summary.totalGrossCoins > 0 || creatorDashboard.ledger.length > 0)"
+          class="brush-market__orders-section"
+        >
+          <div class="brush-market__section-head">
+            <h3>{{ zh ? '创作者收益概览' : 'Creator Earnings' }}</h3>
+            <button type="button" class="brush-market__btn" :disabled="ordersLoading || busy" @click="loadOrdersAndEarnings">
+              {{ zh ? '刷新' : 'Refresh' }}
+            </button>
+          </div>
+          <div class="brush-market__stats-grid">
+            <div class="brush-market__stat-card">
+              <span>{{ zh ? '累计净收益' : 'Total Net' }}</span>
+              <strong>{{ creatorDashboard.summary.totalNetCoins }} {{ text.paidBadge }}</strong>
+            </div>
+            <div class="brush-market__stat-card">
+              <span>{{ zh ? '7天冻结中' : 'Frozen (7d)' }}</span>
+              <strong>{{ creatorDashboard.summary.frozenCoins }} {{ text.paidBadge }}</strong>
+            </div>
+            <div class="brush-market__stat-card">
+              <span>{{ zh ? '可结算余额' : 'Settleable' }}</span>
+              <strong>{{ creatorDashboard.summary.availablePayoutCoins }} {{ text.paidBadge }}</strong>
+            </div>
+            <div class="brush-market__stat-card">
+              <span>{{ zh ? '已结算' : 'Paid Out' }}</span>
+              <strong>{{ creatorDashboard.summary.settledCoins }} {{ text.paidBadge }}</strong>
+            </div>
+          </div>
+          <div v-if="creatorDashboard.ledger.length" class="brush-market__table-wrap">
+            <table class="brush-market__table">
+              <thead>
+                <tr>
+                  <th>{{ zh ? '类型' : 'Type' }}</th>
+                  <th>{{ zh ? '金额' : 'Amount' }}</th>
+                  <th>{{ zh ? '可结算日' : 'Settle After' }}</th>
+                  <th>{{ zh ? '备注' : 'Note' }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="item in creatorDashboard.ledger" :key="item.entryId">
+                  <td>{{ ledgerKindLabel(item.kind) }}</td>
+                  <td :class="item.amountCoins >= 0 ? 'is-plus' : 'is-minus'">
+                    {{ item.amountCoins >= 0 ? `+${item.amountCoins}` : item.amountCoins }}
+                  </td>
+                  <td>{{ formatShortDate(item.settleAfter) }}</td>
+                  <td>{{ item.note || '—' }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="brush-market__orders-section">
+          <div class="brush-market__section-head">
+            <h3>{{ zh ? '我的购买订单' : 'My Orders' }}</h3>
+            <button type="button" class="brush-market__btn" :disabled="ordersLoading || busy" @click="loadOrdersAndEarnings">
+              {{ zh ? '刷新' : 'Refresh' }}
+            </button>
+          </div>
+          <p v-if="ordersLoading && !myOrders.length" class="brush-market__empty">
+            {{ zh ? '正在加载订单…' : 'Loading orders…' }}
+          </p>
+          <p v-else-if="!myOrders.length" class="brush-market__empty">
+            {{ zh ? '暂无购买订单。' : 'No purchase orders yet.' }}
+          </p>
+          <div v-else class="brush-market__table-wrap">
+            <table class="brush-market__table">
+              <thead>
+                <tr>
+                  <th>{{ zh ? '笔刷' : 'Brush' }}</th>
+                  <th>{{ zh ? '金额' : 'Price' }}</th>
+                  <th>{{ zh ? '状态' : 'Status' }}</th>
+                  <th>{{ zh ? '下载状态' : 'Download' }}</th>
+                  <th>{{ zh ? '时间' : 'Date' }}</th>
+                  <th>{{ zh ? '操作' : 'Action' }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="order in myOrders" :key="order.orderId">
+                  <td>{{ order.slug }} · v{{ order.revision }}</td>
+                  <td>{{ order.priceCoins }} {{ text.paidBadge }}</td>
+                  <td>{{ orderStatusLabel(order.status) }}</td>
+                  <td>{{ order.firstDownloadedAt ? (zh ? '已下载' : 'Downloaded') : (zh ? '未下载' : 'Not downloaded') }}</td>
+                  <td>{{ formatShortDate(order.paidAt ?? order.createdAt) }}</td>
+                  <td>
+                    <button
+                      v-if="order.refundable && provider.requestRefund"
+                      type="button"
+                      class="brush-market__btn"
+                      :disabled="busy"
+                      @click="handleRequestRefund(order)"
+                    >
+                      {{ zh ? '申请退款' : 'Refund' }}
+                    </button>
+                    <span v-else class="brush-market__hint">—</span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
       </div>
 
       <div v-else class="brush-market__upload">
@@ -1461,6 +1660,102 @@ function entryDescription(entry: BrushMarketplaceEntry): string {
   text-align: center;
   color: var(--saier-color-text-muted, #a1a1aa);
   padding: 32px 0;
+}
+
+.brush-market__orders {
+  display: grid;
+  align-content: start;
+  gap: 16px;
+  overflow-y: auto;
+  padding: 16px;
+}
+
+.brush-market__orders-section {
+  display: grid;
+  gap: 10px;
+}
+
+.brush-market__section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.brush-market__section-head h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.brush-market__notice {
+  margin: 0;
+  border: 1px solid var(--saier-color-accent-border, rgb(96 165 250 / 40%));
+  border-radius: 6px;
+  background: var(--saier-color-accent-soft, rgb(96 165 250 / 12%));
+  padding: 8px 10px;
+  font-size: 11px;
+}
+
+.brush-market__stats-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+}
+
+.brush-market__stat-card {
+  display: grid;
+  gap: 4px;
+  border: 1px solid var(--saier-color-border, rgb(255 255 255 / 12%));
+  border-radius: 7px;
+  background: var(--saier-color-surface, rgb(255 255 255 / 4%));
+  padding: 10px;
+  font-size: 11px;
+  color: var(--saier-color-text-muted, #a1a1aa);
+}
+
+.brush-market__stat-card strong {
+  color: var(--saier-color-text, #fff);
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+
+.brush-market__table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--saier-color-border, rgb(255 255 255 / 12%));
+  border-radius: 7px;
+}
+
+.brush-market__table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.brush-market__table th,
+.brush-market__table td {
+  border-bottom: 1px solid var(--saier-color-border, rgb(255 255 255 / 8%));
+  padding: 7px 9px;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.brush-market__table th {
+  color: var(--saier-color-text-muted, #a1a1aa);
+  font-weight: 500;
+}
+
+.brush-market__table tr:last-child td {
+  border-bottom: 0;
+}
+
+.brush-market__table .is-plus {
+  color: #4ade80;
+}
+
+.brush-market__table .is-minus {
+  color: #f87171;
 }
 
 @media (max-width: 720px) {

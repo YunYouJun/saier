@@ -108,3 +108,15 @@ title: Paid Brush Commerce & Entitlements (RFC)
 - `YunYouJun/saier`：
   - `@saier/core`：扩展 `BrushSaleMode`、`BrushPurchaseResult`、`BrushPurchaseEntitlement` 与过滤逻辑
   - `site/app/utils/brushMarketplace.ts` & `BrushMarketplaceDialog.vue`：对接购买/下载接口、已购筛选与 `deficitCoins` 补差事件
+
+## 6. Step 4 创作者分成结算、订单管理与风控审核（本地实现）
+
+- `YunLeFun/api`：
+  - `postgres/storage/brush-commerce-settlement.sql`（幂等增量迁移，**尚未在生产库执行**）：新增 `brush_entitlements.first_downloaded_at`、`brush_listings.review_status / risk_reason`、`brush_creator_ledger`（`sale` / `refund_reversal` / `payout`）。
+  - `services/storage/src/brush-market.ts`：
+    - 成交写入 7 天冻结期的 `sale` 流水，首次下载（非作者）锁定 `first_downloaded_at`；
+    - 新增 `my_orders`（含 7 天未下载 `refundable` 判定）、`creator_dashboard`（汇总毛收入、平台服务费、净收益、7 天冻结、可结算余额与已结算金额）、`refund`（买家 7 天未下载自助退款 / 审核员强退，未配置 `refundCoins` 时失败关闭 `503`）、`set_review_status`（审核员下架/暂停并隐藏商品）、`record_payout`（审核员按可结算余额登记打款）。
+- `YunYouJun/saier`：
+  - `@saier/core` 与 `site/app/utils/brushMarketplace.ts`：补齐 `listMyOrders`、`getCreatorDashboard`、`requestRefund`、`setReviewStatus` 契约与调用。
+  - `BrushMarketplaceDialog.vue`：新增「订单与收益」页签，展示买家订单与 7 天未下载退款入口、创作者收益概览卡片及分成流水。
+- **待上线前置**：审批执行生产 `brush-commerce-settlement.sql`，并在 `main-api` / `storage` 接入授权退款打点凭证（`refundCoins`）后上线验收。

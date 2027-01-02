@@ -124,4 +124,81 @@ describe('brush commerce (client contracts)', () => {
     expect(mine).toHaveLength(1)
     expect(mine[0]?.slug).toBe('paid-oil')
   })
+
+  it('wires my_orders, creator_dashboard, refund, and set_review_status actions', async () => {
+    const calls: Array<Record<string, unknown>> = []
+    vi.stubGlobal('fetch', vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      calls.push(body)
+      if (body.action === 'my_orders') {
+        return Response.json({
+          orders: [{
+            orderId: 'ord-1',
+            slug: 'paid-oil',
+            revision: 1,
+            priceCoins: 40,
+            status: 'paid',
+            createdAt: '2027-01-02T10:00:00Z',
+            paidAt: '2027-01-02T10:00:05Z',
+            firstDownloadedAt: null,
+            refundable: true,
+          }],
+        })
+      }
+      if (body.action === 'creator_dashboard') {
+        return Response.json({
+          summary: {
+            totalGrossCoins: 40,
+            totalFeeCoins: 6,
+            totalNetCoins: 34,
+            frozenCoins: 34,
+            settleableCoins: 0,
+            settledCoins: 0,
+            availablePayoutCoins: 0,
+          },
+          orders: [],
+          ledger: [{
+            entryId: 'led-1',
+            orderId: 'ord-1',
+            kind: 'sale',
+            amountCoins: 34,
+            settleAfter: '2027-01-09T10:00:05Z',
+            note: 'brush_sale',
+            createdAt: '2027-01-02T10:00:05Z',
+          }],
+        })
+      }
+      if (body.action === 'refund') {
+        return Response.json({
+          ok: true,
+          orderId: 'ord-1',
+          slug: 'paid-oil',
+          refundedCoins: 40,
+          status: 'refunded',
+          balance: 100,
+        })
+      }
+      if (body.action === 'set_review_status')
+        return Response.json({ ok: true })
+      return new Response('{}', { status: 400 })
+    }))
+
+    const provider = createOpenSourceBrushMarketplaceProvider({
+      uid: () => 'u-1',
+      token: async () => 'tok-1',
+    })
+
+    const orders = await provider.listMyOrders!()
+    expect(orders).toHaveLength(1)
+    expect(orders[0]).toMatchObject({ orderId: 'ord-1', refundable: true })
+
+    const dash = await provider.getCreatorDashboard!()
+    expect(dash.summary).toMatchObject({ totalGrossCoins: 40, totalNetCoins: 34, frozenCoins: 34 })
+
+    const refund = await provider.requestRefund!('ord-1', 'duplicate')
+    expect(refund).toMatchObject({ ok: true, refundedCoins: 40, status: 'refunded' })
+
+    await provider.setReviewStatus!('paid-oil', 'suspended', 'policy')
+    expect(calls.map(c => c.action)).toEqual(['my_orders', 'creator_dashboard', 'refund', 'set_review_status'])
+  })
 })

@@ -65,6 +65,7 @@ export interface BrushMarketplaceLabels {
   close: string
   tabExplore: string
   tabUpload: string
+  tabOrders?: string
   searchPlaceholder: string
   sortPopular: string
   sortNewest: string

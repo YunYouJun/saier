@@ -7,6 +7,7 @@ function makeEntry(slug: string, name: string, extra: Partial<BrushMarketplaceEn
   const preset = {
     id: slug,
     name,
+    engine: 'simple' as const,
     tipId: 'round',
     size: 12,
     spacing: 0.1,
